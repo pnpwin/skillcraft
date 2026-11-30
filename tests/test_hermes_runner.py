@@ -381,6 +381,39 @@ class HermesRunnerTest(unittest.TestCase):
                     self.assertEqual(hermes_runner.trigger_profile_settings(),
                                      {'catalog': expected, 'model': {'reasoning_effort': 'medium'}})
 
+    def test_chat_reconnects_only_before_native_session_or_provider_request(self):
+        from unittest.mock import patch
+
+        self.profile.mkdir()
+        command = ['hermes', 'chat']
+        init = {'type': 'system', 'subtype': 'init', 'session_id': ''}
+        result = {'type': 'result', 'session_id': '', 'exit_code': 1, 'tokens': {'total': 0},
+                  'error': 'Gateway connection failed; no local fallback'}
+
+        def stream(final):
+            return '\n'.join(map(json.dumps, (init, final))) + '\n'
+
+        initial = (1, stream(result), '')
+        completed = (0, 'completed', '')
+        with (patch.object(hermes_runner, 'invoke', side_effect=[initial, completed]) as invoke,
+              patch.object(hermes_runner.time, 'monotonic', side_effect=[20, 25])):
+            run = hermes_runner.invoke_chat(command, self.root, {}, 60, self.root, self.profile)
+        self.assertEqual(completed, run)
+        self.assertEqual(55, invoke.call_args.args[-1])
+        self.assertEqual(initial[1], (self.root / 'gateway-startup-failure.jsonl').read_text())
+
+        for final in ({**result, 'session_id': 'native-session'}, {**result, 'tokens': {'total': 1}}):
+            failure = (1, stream(final), '')
+            with patch.object(hermes_runner, 'invoke', return_value=failure) as invoke:
+                self.assertEqual(failure, hermes_runner.invoke_chat(
+                    command, self.root, {}, 60, self.root, self.profile))
+            invoke.assert_called_once()
+        (self.profile / 'requests.jsonl').touch()
+        with patch.object(hermes_runner, 'invoke', return_value=initial) as invoke:
+            self.assertEqual(initial, hermes_runner.invoke_chat(
+                command, self.root, {}, 60, self.root, self.profile))
+        invoke.assert_called_once()
+
     def test_child_timeout_and_cancel(self):
         from unittest.mock import patch
         launcher = [sys.executable, '-c', 'import time; print("started", flush=True); time.sleep(60)']

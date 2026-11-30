@@ -170,6 +170,11 @@ the native JSONL events and request receipts for diagnosis. The runner keeps
 execution directories to support review and recovery; remove only experiment
 directories you own after retaining required evidence.
 
+If the native CLI reports a gateway connection failure before creating a
+session, and no provider request was recorded, the runner can reconnect once
+within the original deadline. `gateway-startup-failure.jsonl` preserves that
+attempt. Failures after session creation still make the run incomplete.
+
 ## Natural skill selection
 
 Use `run_eval.py --harness hermes` with positive and close negative requests.

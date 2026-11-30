@@ -461,6 +461,30 @@ def invoke(command, cwd, env, timeout):
                 stderr.read_text(encoding='utf-8', errors='replace'))
 
 
+def invoke_chat(command, cwd, env, timeout, output, home):
+    """Retry once only if Hermes failed to connect before creating a session."""
+    deadline = time.monotonic() + timeout
+    code, stdout, stderr = invoke(command, cwd, env, timeout)
+    if code == 0 or (home / 'requests.jsonl').exists():
+        return code, stdout, stderr
+    try:
+        start, result = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    except (ValueError, TypeError):
+        return code, stdout, stderr
+    if (not isinstance(start, dict) or not isinstance(result, dict)
+            or start.get('type') != 'system' or start.get('subtype') != 'init'
+            or result.get('type') != 'result' or result.get('exit_code') != code
+            or start.get('session_id') != '' or result.get('session_id') != ''
+            or result.get('error') != 'Gateway connection failed; no local fallback'
+            or not isinstance(result.get('tokens'), dict) or result['tokens'].get('total') != 0):
+        return code, stdout, stderr
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return code, stdout, stderr
+    (output / 'gateway-startup-failure.jsonl').write_text(stdout, encoding='utf-8')
+    return invoke(command, cwd, env, remaining)
+
+
 @contextmanager
 def private_profile(parent):
     directory = Path(tempfile.mkdtemp(prefix='hermes-', dir=parent)).resolve()
@@ -623,7 +647,7 @@ def run(request):
                 command += ['--skills', request['skill_id']]
             events = output / 'events.jsonl'
             try:
-                code, stdout, _ = invoke(command, directory, env, request['timeout_seconds'])
+                code, stdout, _ = invoke_chat(command, directory, env, request['timeout_seconds'], output, home)
             except subprocess.TimeoutExpired as error:
                 complete, newline, _ = (error.stdout or '').rpartition('\n')
                 if newline:
