@@ -14,31 +14,31 @@ _ADDITION = re.compile(r'\b(?:also|add|include|keep|preserve|retain|additionally
 
 def owner_bound_text(rows, lesson, name, *, original=None, version=None):
     """Render only a verbatim owner instruction. Model suggestions remain private."""
-    proof = basic_evidence(rows, lesson, lesson.get('rule'))
-    if proof['kind'] != 'explicit_durable_correction':
-        raise ValueError('Publication without A/B requires a verbatim owner instruction')
-    source_ids = set(proof['source_ids'])
+    source_ids = set(lesson['source_ids'])
     cited = [_evidence(row) for row in rows if row['id'] in source_ids]
-    proposed = lesson['rule'].strip().rstrip('.!?').casefold()
+    if not cited or any(e is None or e['kind'] != 'user_rule' for e in cited):
+        raise ValueError('Publication without A/B requires a verbatim owner instruction')
     rule = None
     for e in cited:
         feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
         first = re.split(r'(?<=[.!?])\s+|\n', feedback, maxsplit=1)[0].strip()
-        if (first.rstrip('.!?').casefold() != proposed or not _DURABLE_RULE.search(first)
-                or not first or len(first) > 360 or any(ord(char) < 32 for char in first)):
-            raise ValueError('Publication without A/B requires the exact first owner instruction')
+        if (not _DURABLE_RULE.search(first) or len(first) > 360 or any(ord(char) < 32 for char in first)):
+            raise ValueError('Publication without A/B requires a clear first owner instruction')
         if original is not None and (e['skill'] != name or e['version'] != version or not _ADDITION.search(first)):
             raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
         if rule is not None and rule != first:
             raise ValueError('Conflicting owner instructions require review')
         rule = first
+    proof = basic_evidence(rows, lesson, rule)
+    proof['instruction'] = rule
     if original is not None:
         if rule in original:
             raise ValueError('The exact owner instruction is already present')
         separator = '\n' if original.endswith('\n') else '\n\n'
-        return original + separator + rule + '\n'
+        return original + separator + rule + '\n', proof
     description = json.dumps(rule, ensure_ascii=False)
-    return f'---\nname: {name}\ndescription: {description}\n---\n\n# {name.replace("-", " ").capitalize()}\n\n{rule}\n'
+    return (f'---\nname: {name}\ndescription: {description}\n---\n\n'
+            f'# {name.replace("-", " ").capitalize()}\n\n{rule}\n'), proof
 
 
 def review(config, db, rows, lesson, record, candidate):
@@ -86,10 +86,9 @@ def review(config, db, rows, lesson, record, candidate):
                 raise ValueError('A reflected revision may change only SKILL.md')
         if protected_success_cases(db, name, version) or protected_session_cases(db, name, version):
             raise ValueError('Protected behavior checks require an A/B run before this revision can publish')
-    expected = owner_bound_text(rows, lesson, record['name'], original=original, version=record['source_hash'])
+    expected, proof = owner_bound_text(rows, lesson, record['name'], original=original, version=record['source_hash'])
     if text != expected:
         raise ValueError('The snapshot is not the deterministic rendering of the owner instruction')
-    proof = basic_evidence(rows, lesson, lesson['rule'])
     return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
 
 

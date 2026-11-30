@@ -120,6 +120,25 @@ class LearningBatchTests(unittest.TestCase):
         self.assertEqual(report['status'], 'done')
         self.assertEqual(calls, [('new-skill', 3, 360, None)])
 
+    def test_scheduled_creation_is_kept_when_reflection_is_disabled(self):
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_observations import SCHEMA
+
+        self.db.executescript(SCHEMA)
+        self.config['automation'] = parse_automation({
+            'selection': 'all', 'automation': {'create': True, 'ab_before_apply': False},
+        })
+        self.add_observation(topic='new-skill', session='chat', independent='case')
+        calls = []
+
+        def evaluate(name, settings, rows, batch_id):
+            calls.append((name, settings['automation_operation']))
+            return {'status': 'qualified'}
+
+        report = run_batch(self.config, self.db, update=evaluate, now=self.now)
+        self.assertEqual(report['status'], 'done')
+        self.assertEqual(calls, [('new-skill', 'create')])
+
     def test_existing_topic_is_reported_and_never_reaches_model_callback(self):
         self.db.execute("""CREATE TABLE observations(
             id INTEGER PRIMARY KEY, witness TEXT UNIQUE, harness TEXT, session TEXT, turn TEXT,

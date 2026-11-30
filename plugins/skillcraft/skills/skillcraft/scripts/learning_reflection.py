@@ -409,7 +409,8 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows):
         from scripts.learning_basic import owner_bound_text
 
         try:
-            grounded = owner_bound_text(rows, lesson, name, original=original, version=version)
+            grounded, proof = owner_bound_text(rows, lesson, name, original=original, version=version)
+            lesson['rule'] = proof['instruction']
         except ValueError:
             pass  # Keep the proposed draft for preview; basic review will refuse publication.
     if grounded is not None:

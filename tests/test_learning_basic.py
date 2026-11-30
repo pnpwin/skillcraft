@@ -122,11 +122,13 @@ class BasicPublicationTests(unittest.TestCase):
         target = Path(record['target_path']) / 'SKILL.md'
         with learning.connection(config) as db:
             observations = db.execute('SELECT * FROM observations').fetchall()
-        self.assertEqual(target.read_text(), owner_bound_text(observations, record['lesson'], record['name']))
+        expected, proof = owner_bound_text(observations, record['lesson'], record['name'])
+        self.assertEqual(target.read_text(), expected)
+        self.assertEqual(proof['instruction'], record['lesson']['rule'])
         self.assertIn('always preserve the owner label for every action.', target.read_text())
         self.assertNotIn('Create action lists from meeting notes.', target.read_text())
 
-    def test_unrelated_model_rule_stays_in_preview(self):
+    def test_unrelated_model_rule_cannot_enter_published_text(self):
         config = self.enroll(self.project)
         self.add_lesson(config)
 
@@ -140,9 +142,23 @@ class BasicPublicationTests(unittest.TestCase):
 
         self.run_model.side_effect = unrelated
         result = work(config)['items'][0]['result']['candidate']
-        self.assertEqual(result['status'], 'needs_review')
-        self.assertIn('exact first owner instruction', result['reason'])
-        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.assertEqual(result['status'], 'applied_checked')
+        installed = Path(result['candidate']['target_path']) / 'SKILL.md'
+        self.assertIn('always preserve the owner label for every action.', installed.read_text())
+        self.assertNotIn('change the action identifiers', installed.read_text())
+
+    def test_basic_review_refuses_the_free_form_draft(self):
+        from scripts.learning_basic import review
+
+        self.enroll(self.project)
+        config = self.change_policy(self.project, auto_apply=False)
+        self.add_lesson(config)
+        result = work(config)['items'][0]['result']['candidate']
+        record, snapshot = load_candidate(state_dir=config['state'], candidate_id=result['candidate_id'])
+        with learning.connection(config) as db:
+            observations = db.execute('SELECT * FROM observations').fetchall()
+            with self.assertRaisesRegex(ValueError, 'not the deterministic rendering'):
+                review(config, db, observations, record['lesson'], record, snapshot)
         self.catalog.assert_not_called()
 
     def test_publish_and_rollback_in_each_scope_and_native_adapter(self):

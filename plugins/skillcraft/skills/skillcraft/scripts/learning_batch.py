@@ -706,7 +706,9 @@ def _scope_hash(config):
 
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
-    reflection_only = automation.get('ab_before_apply') is False or reflect_topic is not None
+    reflection_only = reflect_topic is not None or (
+        automation.get('reflect') is True and automation.get('ab_before_apply') is False
+    )
     groups = [] if reflection_only else _create_groups(db, automation) + _improve_groups(config, db, automation)
     # A topic can be reached through both operation settings only if explicitly
     # enabled; retain each operation but never duplicate its own topic.
