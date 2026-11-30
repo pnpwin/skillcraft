@@ -327,7 +327,8 @@ def binary():
 
 
 def selected_profile():
-    return Path(os.environ.get('SKILLCRAFT_HERMES_HOME', os.environ.get('HERMES_HOME', '~/.hermes'))).expanduser().resolve()
+    configured = os.environ.get('SKILLCRAFT_HERMES_HOME') or os.environ.get('HERMES_HOME')
+    return (Path(configured).expanduser() if configured else Path.home() / '.hermes').resolve()
 
 
 def read_profile_config(source):

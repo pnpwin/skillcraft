@@ -37,7 +37,8 @@ class BasicPublicationTests(unittest.TestCase):
 
     def enroll(self, root, harness='codex'):
         model = {'codex': 'fixture-model', 'opencode': 'test/model', 'hermes': 'test:model'}[harness]
-        learning.enroll_automatic_policy(root, harness, model)
+        profile = Path.home() / '.hermes' if harness == 'hermes' else None
+        learning.enroll_automatic_policy(root, harness, model, hermes_home=profile)
         return learning.config_for(root)
 
     def change_policy(self, root, **changes):
@@ -63,7 +64,7 @@ class BasicPublicationTests(unittest.TestCase):
         text = ('---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
                 f'For every action, {self.suffix}.\n')
         proposal = {'decision': 'draft', 'reason': 'The user taught a recurring requirement.',
-                    'rule': 'Preserve the owner label.', 'applies_when': 'When creating the meeting action list.',
+                    'rule': f'Always {self.suffix} for every action.', 'applies_when': 'When creating the meeting action list.',
                     'source_ids': [evidence[0]['id']], 'matches': [self.target_name] if self.revision else [],
                     'name': '' if self.revision else self.target_name, 'skill_md': '' if self.revision else text,
                     'old_text': self.old_line if self.revision else '',
@@ -90,6 +91,59 @@ class BasicPublicationTests(unittest.TestCase):
         basic = {**original, 'automation': {'reflect': True, 'ab_before_apply': False}}
         self.assertEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(strict))
         self.assertNotEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(basic))
+        with_defaults = {**strict, 'automation': {**strict['automation'], 'new_skill': {'timeout': 360}}}
+        self.assertEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(with_defaults))
+
+    def test_hermes_preset_enrolls_shared_state_and_only_the_active_profile(self):
+        profile = self.home / '.hermes/profiles/acceptance'
+        another_profile = profile.with_name('other')
+        with redirect_stdout(io.StringIO()) as output:
+            code = learning.main(['--hermes-home', str(profile), 'enable', str(self.home),
+                                  '--harness', 'hermes', '--model', 'test:model'])
+        self.assertEqual(code, 0)
+        shared = learning.config_for(self.home)
+        local = learning.config_for(self.home, hermes_home=profile)
+        self.assertEqual(shared['fingerprint'], local['fingerprint'])
+        self.assertTrue(local['auto_import'])
+        self.assertIsNone(local['automation_inputs'])
+        self.assertIsNone(local['approval'])
+        self.assertEqual(profile, shared['hermes_skill_home'])
+        self.assertEqual(str(profile), shared['automation']['harnesses']['hermes']['home'])
+        self.assertIsNone(learning.config_for(self.home, hermes_home=another_profile))
+        self.assertEqual(str(local['state']), json.loads(output.getvalue())['hermes_journal'])
+
+    def test_basic_publication_uses_owner_words_only(self):
+        from scripts.learning_basic import owner_bound_text
+
+        config = self.enroll(self.project)
+        self.add_lesson(config)
+        result = work(config)['items'][0]['result']['candidate']
+        record = result['candidate']
+        target = Path(record['target_path']) / 'SKILL.md'
+        with learning.connection(config) as db:
+            observations = db.execute('SELECT * FROM observations').fetchall()
+        self.assertEqual(target.read_text(), owner_bound_text(observations, record['lesson'], record['name']))
+        self.assertIn('always preserve the owner label for every action.', target.read_text())
+        self.assertNotIn('Create action lists from meeting notes.', target.read_text())
+
+    def test_unrelated_model_rule_stays_in_preview(self):
+        config = self.enroll(self.project)
+        self.add_lesson(config)
+
+        def unrelated(prompt, output, model, **options):
+            result = self.reflect(prompt, output, model, **options)
+            path = output / 'response.txt'
+            proposal = json.loads(path.read_text())
+            proposal['rule'] = 'Always change the action identifiers.'
+            path.write_text(json.dumps(proposal))
+            return result
+
+        self.run_model.side_effect = unrelated
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual(result['status'], 'needs_review')
+        self.assertIn('exact first owner instruction', result['reason'])
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.catalog.assert_not_called()
 
     def test_publish_and_rollback_in_each_scope_and_native_adapter(self):
         for harness, scope in product(('codex', 'opencode', 'hermes'), ('home', 'project')):

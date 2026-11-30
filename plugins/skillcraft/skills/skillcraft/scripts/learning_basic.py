@@ -1,7 +1,44 @@
 """Authorize scheduled text-only publication from a confirmed reflected lesson."""
+import json
+import re
+
 from scripts.learning import SECRET
-from scripts.learning_reflection import basic_evidence
+from scripts.learning_reflection import _DURABLE_RULE, _evidence, basic_evidence
 from scripts.utils import digest, parse_frontmatter, tree_hash
+
+_TEACHING_PREFIX = re.compile(r'^(?:how to do it|correction|remember|save this|'
+                              r'делай так|исправление|поправка|запомни|сохрани)\s*:\s*', re.I)
+_ADDITION = re.compile(r'\b(?:also|add|include|keep|preserve|retain|additionally)\b|'
+                       r'\b(?:также|добав\w*|включ\w*|сохран\w*|остав\w*)\b', re.I)
+
+
+def owner_bound_text(rows, lesson, name, *, original=None, version=None):
+    """Render only a verbatim owner instruction. Model suggestions remain private."""
+    proof = basic_evidence(rows, lesson, lesson.get('rule'))
+    if proof['kind'] != 'explicit_durable_correction':
+        raise ValueError('Publication without A/B requires a verbatim owner instruction')
+    source_ids = set(proof['source_ids'])
+    cited = [_evidence(row) for row in rows if row['id'] in source_ids]
+    proposed = lesson['rule'].strip().rstrip('.!?').casefold()
+    rule = None
+    for e in cited:
+        feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
+        first = re.split(r'(?<=[.!?])\s+|\n', feedback, maxsplit=1)[0].strip()
+        if (first.rstrip('.!?').casefold() != proposed or not _DURABLE_RULE.search(first)
+                or not first or len(first) > 360 or any(ord(char) < 32 for char in first)):
+            raise ValueError('Publication without A/B requires the exact first owner instruction')
+        if original is not None and (e['skill'] != name or e['version'] != version or not _ADDITION.search(first)):
+            raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
+        if rule is not None and rule != first:
+            raise ValueError('Conflicting owner instructions require review')
+        rule = first
+    if original is not None:
+        if rule in original:
+            raise ValueError('The exact owner instruction is already present')
+        separator = '\n' if original.endswith('\n') else '\n\n'
+        return original + separator + rule + '\n'
+    description = json.dumps(rule, ensure_ascii=False)
+    return f'---\nname: {name}\ndescription: {description}\n---\n\n# {name.replace("-", " ").capitalize()}\n\n{rule}\n'
 
 
 def review(config, db, rows, lesson, record, candidate):
@@ -13,6 +50,7 @@ def review(config, db, rows, lesson, record, candidate):
     identity = {
         'policy_hash': config['fingerprint'], 'candidate_hash': record['candidate_hash'],
         'source_hash': record['source_hash'], 'lesson_id': lesson['lesson_id'],
+        'binding': 'verbatim_owner_instruction_v1',
     }
     previous = record.get('basic_checks') or {}
     if record['status'] == 'applying':
@@ -26,7 +64,7 @@ def review(config, db, rows, lesson, record, candidate):
     modes = record['candidate_modes_map']
     if modes['SKILL.md'] & 0o111 or SECRET.search(text) or '[redacted]' in text:
         raise ValueError('Automatic publication requires a plain text skill without sensitive values')
-    evidence_text = text
+    original = None
     if record['kind'] == 'new':
         if set(modes) != {'.', 'SKILL.md'}:
             raise ValueError('New reflected skills may contain only SKILL.md')
@@ -48,10 +86,10 @@ def review(config, db, rows, lesson, record, candidate):
                 raise ValueError('A reflected revision may change only SKILL.md')
         if protected_success_cases(db, name, version) or protected_session_cases(db, name, version):
             raise ValueError('Protected behavior checks require an A/B run before this revision can publish')
-        from difflib import ndiff
-        evidence_text = '\n'.join(line[2:] for line in ndiff(original.splitlines(), text.splitlines())
-                                  if line.startswith('+ '))
-    proof = basic_evidence(rows, lesson, evidence_text)
+    expected = owner_bound_text(rows, lesson, record['name'], original=original, version=record['source_hash'])
+    if text != expected:
+        raise ValueError('The snapshot is not the deterministic rendering of the owner instruction')
+    proof = basic_evidence(rows, lesson, lesson['rule'])
     return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
 
 

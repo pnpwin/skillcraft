@@ -383,7 +383,7 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
                 json.dumps([row['id'] for row in rows]), json.dumps(lesson, ensure_ascii=False), candidate_id))
 
 
-def _draft(config, name, target, proposal, candidate_id, lesson):
+def _draft(config, name, target, proposal, candidate_id, lesson, rows):
     from scripts.learning import SECRET
     from scripts.learning_candidates import load_candidate, stage_candidate
     from scripts.learning_promotion import write_recovery_record
@@ -399,10 +399,22 @@ def _draft(config, name, target, proposal, candidate_id, lesson):
         if 'candidate_not_found' not in str(error):
             raise
     source, version = target or (None, None)
+    original = None
     if source:
         if tree_hash(source) != version:
             raise ValueError('Skill changed during reflection')
         original = (source / 'SKILL.md').read_text(encoding='utf-8')
+    grounded = None
+    if config['automation'].get('ab_before_apply') is False and config['automation'].get('auto_apply'):
+        from scripts.learning_basic import owner_bound_text
+
+        try:
+            grounded = owner_bound_text(rows, lesson, name, original=original, version=version)
+        except ValueError:
+            pass  # Keep the proposed draft for preview; basic review will refuse publication.
+    if grounded is not None:
+        text = grounded
+    elif source:
         old, new = proposal['old_text'], proposal['new_text']
         if not old or original.count(old) != 1 or old == new:
             raise ValueError('A reflected patch must uniquely match text in the current skill')
@@ -412,7 +424,6 @@ def _draft(config, name, target, proposal, candidate_id, lesson):
         if before != after or max(len(old), len(new)) > 2400 or SECRET.search(new):
             raise ValueError('A reflected patch must be small, redacted, and leave frontmatter intact')
     else:
-        original = ''
         text = proposal['skill_md']
         metadata, _ = parse_frontmatter(text, required=True)
         if (set(metadata) - {'name', 'description', 'license', 'compatibility'} or metadata.get('name') != name
@@ -429,7 +440,7 @@ def _draft(config, name, target, proposal, candidate_id, lesson):
                                  name=name, kind='revision' if source else 'new', source_path=source,
                                  candidate_id=candidate_id, expected_source_hash=version, lesson=lesson,
                                  collision_roots=collision_roots(config))
-    diff = ''.join(unified_diff(original.splitlines(keepends=True), text.splitlines(keepends=True),
+    diff = ''.join(unified_diff((original or '').splitlines(keepends=True), text.splitlines(keepends=True),
                                 'before/SKILL.md', 'after/SKILL.md'))
     write_recovery_record(state / 'candidates' / candidate_id / 'lesson-diff.json', {'diff': diff})
     return record
@@ -492,6 +503,7 @@ def reflect(config, db, topic, rows, batch_id, slot):
             prior.append({key: entry[key] for key in ('rule', 'applies_when')})
     skill_name = next(iter(bound), None)
     skill_settings = config.get('skills', {}).get(skill_name, {})
+    timeout = skill_settings.get('timeout', config['automation'].get('new_skill', {}).get('timeout', 180))
     harnesses = skill_settings.get('harnesses') or config['automation'].get('harnesses', {})
     override = skill_settings.get('optimizer')
     if not harnesses and override is None:
@@ -540,6 +552,10 @@ def reflect(config, db, topic, rows, batch_id, slot):
     else:
         prompt += ('\nIn "matches", list only existing skill names copied verbatim from "catalog". '
                    'Use "matches": [] if none covers the task.')
+    if config['automation'].get('ab_before_apply') is False:
+        prompt += ('\nWhen the user gives a durable instruction, copy the first complete directive in '
+                   'their feedback verbatim into "rule", without the correction or remember prefix. '
+                   'Leave meta-instructions about replying to this chat out of the rule.')
     if harness == 'hermes':
         prompt += ('\nReturn exactly one JSON object matching this schema. Do not use YAML, Markdown fences, '
                    'or explanatory text outside the object.\n' + json.dumps(output_schema, separators=(',', ':')))
@@ -558,7 +574,7 @@ def reflect(config, db, topic, rows, batch_id, slot):
     else:
         with approved_runner(config, harness, optimizer_settings, skill_name=skill_name):
             run = run_model(prompt, attempt, optimizer_model,
-                            mode='optimizer', harness=harness, output_schema=output_schema)
+                            mode='optimizer', harness=harness, timeout=timeout, output_schema=output_schema)
     if run.get('status') == 'preflight_error':
         return {'status': 'reflection_preflight_error', 'lesson_id': identity,
                 'reason': 'Reflection did not start; check the approved model profile'}
@@ -633,7 +649,7 @@ def reflect(config, db, topic, rows, batch_id, slot):
         else:
             require_model_consent()
             try:
-                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson)
+                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows)
                 status = 'awaiting_checks'
             except (OSError, ValueError) as error:
                 status = 'needs_review'

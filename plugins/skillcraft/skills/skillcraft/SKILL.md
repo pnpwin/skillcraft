@@ -91,10 +91,10 @@ separate apply action when the user requests publication. Read
 [scheduled Learning](references/learning.md#scheduled-learning) before enabling
 automatic creation, updates, or session reflection.
 
-For confirmed lessons, the automatic enrollment preset supports a bounded
-deterministic-check path without A/B only when the lesson is confirmed, its
-precise teaching details are preserved, the draft is text-only, and
-`auto_apply` is enabled. A common deterministic preflight checks format, scope,
+The automatic enrollment preset can publish a text-only skill rendered from
+an explicit owner instruction when `auto_apply` is enabled. A revision must
+add that instruction to the exact skill version used in the cited turn. A
+common deterministic preflight checks format, scope,
 write access, name collisions, snapshot integrity, and current hashes before
 any evaluation. On failure, show the reason in preview and skip evaluation. Existing
 authored policies keep mandatory A/B when `ab_before_apply` is omitted.

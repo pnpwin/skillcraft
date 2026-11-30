@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -134,6 +135,8 @@ class CodexRunnerTests(unittest.TestCase):
             self.assertIn(f'"{home}" = "deny"', config)
             self.assertIn('enabled = false', config)
             self.assertIn('protocol = "json"', config)
+            self.assertIn('inherit = "none"', config)
+            self.assertIn(f'[shell_environment_policy.set]\nPATH = {json.dumps(os.defpath)}', config)
 
     def test_background_identity_and_configuration_fingerprint_ignore_temp_paths(self):
         with tempfile.TemporaryDirectory() as root:

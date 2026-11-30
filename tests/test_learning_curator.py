@@ -142,6 +142,86 @@ class LearningCuratorTest(unittest.TestCase):
         report = curator.dispatch("report", root=self.root, state_dir=self.state)
         self.assertTrue(any(item["signal"] == "same_name" for item in report["duplicates"]))
 
+    def test_report_keeps_complete_discovery_with_explicit_learning_selection(self):
+        other_root = self.root / ".codex/skills/generated-skill"
+        other_root.mkdir(parents=True)
+        (other_root / "SKILL.md").write_text(
+            "---\nname: generated-skill\ndescription: Another copy.\n---\n", encoding="utf-8")
+        config_dir = self.root / ".skillcraft"
+        config_dir.mkdir()
+        (config_dir / "learning.json").write_text(json.dumps({
+            "schema_version": 1,
+            "enabled": True,
+            "selection": "explicit",
+            "skills": {"generated-skill": {"source": ".agents/skills/generated-skill"}},
+        }), encoding="utf-8")
+
+        report = curator.dispatch("report", root=self.root, state_dir=self.state)
+
+        inventory = {(item["name"], item["source"]): item for item in report["inventory"]}
+        self.assertEqual(set(inventory), {
+            ("generated-skill", ".agents/skills/generated-skill"),
+            ("generated-skill", ".codex/skills/generated-skill"),
+        })
+        self.assertTrue(inventory[("generated-skill", ".agents/skills/generated-skill")]
+                        ["selected_for_learning"])
+        self.assertFalse(inventory[("generated-skill", ".codex/skills/generated-skill")]
+                         ["selected_for_learning"])
+        self.assertTrue(any(item["signal"] == "same_name" for item in report["duplicates"]))
+        with self.assertRaisesRegex(ValueError, "not_in_local_inventory"):
+            curator.dispatch("archive", root=self.root, skill="generated-skill",
+                             source=".codex/skills/generated-skill", state_dir=self.state)
+
+    def test_excluded_duplicate_remains_reported_but_cannot_be_pinned_or_archived(self):
+        other_root = self.root / ".codex/skills/generated-skill"
+        other_root.mkdir(parents=True)
+        (other_root / "SKILL.md").write_text(
+            "---\nname: generated-skill\ndescription: Another copy.\n---\n", encoding="utf-8")
+        config_dir = self.root / ".skillcraft"
+        config_dir.mkdir()
+        (config_dir / "learning.json").write_text(json.dumps({
+            "schema_version": 1,
+            "enabled": True,
+            "selection": "all",
+            "exclude": ["generated-skill"],
+            "skills": {},
+        }), encoding="utf-8")
+
+        report = curator.dispatch("report", root=self.root, state_dir=self.state)
+
+        self.assertEqual(len(report["inventory"]), 2)
+        self.assertFalse(any(item["selected_for_learning"] for item in report["inventory"]))
+        self.assertTrue(any(item["signal"] == "same_name" for item in report["duplicates"]))
+        with self.assertRaisesRegex(ValueError, "not_in_local_inventory"):
+            curator.dispatch("pin", root=self.root, skill="generated-skill",
+                             source=".agents/skills/generated-skill", state_dir=self.state)
+        with self.assertRaisesRegex(ValueError, "not_in_local_inventory"):
+            curator.dispatch("archive", root=self.root, skill="generated-skill",
+                             source=".agents/skills/generated-skill", state_dir=self.state)
+
+    def test_ambiguous_all_selection_remains_reported_but_cannot_be_curated(self):
+        other_root = self.root / ".codex/skills/generated-skill"
+        other_root.mkdir(parents=True)
+        (other_root / "SKILL.md").write_text(
+            "---\nname: generated-skill\ndescription: Another copy.\n---\n", encoding="utf-8")
+        config_dir = self.root / ".skillcraft"
+        config_dir.mkdir()
+        (config_dir / "learning.json").write_text(json.dumps({
+            "schema_version": 1,
+            "enabled": True,
+            "selection": "all",
+            "skills": {},
+        }), encoding="utf-8")
+
+        report = curator.dispatch("report", root=self.root, state_dir=self.state)
+
+        self.assertEqual(len(report["inventory"]), 2)
+        self.assertFalse(any(item["selected_for_learning"] for item in report["inventory"]))
+        self.assertTrue(any(item["signal"] == "same_name" for item in report["duplicates"]))
+        with self.assertRaisesRegex(ValueError, "not_in_local_inventory"):
+            curator.dispatch("archive", root=self.root, skill="generated-skill",
+                             source=".agents/skills/generated-skill", state_dir=self.state)
+
     def test_rejects_linked_source(self):
         linked_parent = self.root / ".agents/skills/linked"
         linked_parent.symlink_to(self.source, target_is_directory=True)

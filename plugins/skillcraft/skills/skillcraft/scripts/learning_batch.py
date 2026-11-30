@@ -692,10 +692,11 @@ def _topic_conflict(config, topic, candidate_name):
 
 def _scope_hash(config):
     automation = config.get("automation")
-    if isinstance(automation, dict) and automation.get('ab_before_apply') is True:
-        # The legacy effective policy already required A/B. Keep its pending
-        # batch signatures valid when the parser starts exposing that default.
-        automation = {key: value for key, value in automation.items() if key != 'ab_before_apply'}
+    if isinstance(automation, dict):
+        # The configuration fingerprint already covers the source of new_skill.
+        # Legacy policies implicitly required A/B, so omit that default as well.
+        automation = {key: value for key, value in automation.items()
+                      if key != 'new_skill' and not (key == 'ab_before_apply' and value is True)}
     value = {"fingerprint": config.get("fingerprint"),
              "automation": automation,
              "automation_inputs": config.get("automation_inputs")}

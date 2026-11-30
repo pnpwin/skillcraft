@@ -1393,7 +1393,7 @@ def write_enrollment(changes, verify):
             temporary.unlink(missing_ok=True)
 
 
-def enroll_automatic_policy(project, harness, model):
+def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
     from scripts.learning_automation import automatic_policy, parse_automation
 
     root = project.resolve(strict=True)
@@ -1401,12 +1401,21 @@ def enroll_automatic_policy(project, harness, model):
         raise ValueError('Enable Learning from a project or home directory')
     scope = 'home' if root == Path.home().resolve() else 'project'
     raw = automatic_policy(scope, harness, model)
+    if harness == 'hermes':
+        from scripts.hermes_runner import selected_profile
+
+        hermes_home = hermes_home.resolve() if hermes_home is not None else selected_profile()
+        raw['automation']['harnesses']['hermes']['home'] = str(hermes_home)
+        if scope == 'home' and hermes_home != root and hermes_home.is_relative_to(root):
+            raw['hermes_skill_home'] = hermes_home.relative_to(root).as_posix()
+    elif hermes_home is not None:
+        raise ValueError('A Hermes profile requires the Hermes harness for automatic enrollment')
     contents = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
     state = learning_state(root)
     config = {
         'root': root, 'scope': scope, 'state': state, 'selection': 'all',
         'fingerprint': sha256(contents).hexdigest(), 'automation': parse_automation(raw),
-        'skills': selected_skills(root, raw, scope, 'all'),
+        'skills': selected_skills(root, raw, scope, 'all', hermes_home=hermes_home),
     }
     approval = (json.dumps(approval_record(config), ensure_ascii=False) + '\n').encode()
 
@@ -1418,16 +1427,25 @@ def enroll_automatic_policy(project, harness, model):
     with enrollment_lock(root):
         verify()
         marker = state / 'enabled'
-        write_enrollment([(root / CONFIG, None, contents), (marker, read_regular(marker), approval)], verify)
-    return {'enabled': str(root), 'journal': str(state)}
+        changes = [(root / CONFIG, None, contents), (marker, read_regular(marker), approval)]
+        result = {'enabled': str(root), 'journal': str(state)}
+        if hermes_home is not None:
+            profile_state = learning_state(root, hermes_home)
+            marker = profile_state / 'enabled'
+            enrollment = {'config_sha256': config['fingerprint'], 'auto_import': True}
+            changes.append((marker, read_regular(marker), (json.dumps(enrollment) + '\n').encode()))
+            result.update(hermes_journal=str(profile_state), auto_import=True)
+        write_enrollment(changes, verify)
+    return result
 
 
 def enable_learning(args, home):
     harness, model = getattr(args, 'harness', None), getattr(args, 'model', None)
     if harness or model:
-        if not (harness and model) or home is not None or args.auto_import or args.preview_linked_roots or args.approve_linked_root or args.linked_roots_preview_sha256:
+        if (not (harness and model) or (home is not None or args.auto_import) and harness != 'hermes'
+                or args.preview_linked_roots or args.approve_linked_root or args.linked_roots_preview_sha256):
             raise ValueError('Use enable PATH --harness HARNESS --model MODEL to enroll a new policy')
-        return enroll_automatic_policy(args.project, harness, model)
+        return enroll_automatic_policy(args.project, harness, model, hermes_home=home)
     config = config_for(args.project, enrolling=True, hermes_home=home)
     if not config:
         raise ValueError('Project learning is not enabled')

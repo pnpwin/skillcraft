@@ -111,8 +111,9 @@ approve its inputs before model-based revision. Automatic promotion requires
 `auto_apply: true`.
 
 Scheduled evaluations of new drafts inherit `defaults.repeats` and
-`defaults.timeout` in `selection: all`. An enrolled skill can override those
-values in its own settings. Each comparison uses the same deadline for all arms.
+`defaults.timeout` in `selection: all`. Reflection uses the same configured
+timeout. An enrolled skill can override those values in its own settings.
+Each comparison uses the same deadline for all arms.
 
 For background runs, set Codex's optional `codex_home` and `binary` paths
 or OpenCode's optional `server` URL in the corresponding runtime settings.
@@ -410,6 +411,7 @@ policy from the selected harness and model:
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" enable "$PWD" \
   --harness codex --model "MODEL#EFFORT"
+hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 ```
 
 The preset selects all eligible skills and enables creation, improvement,
@@ -419,6 +421,12 @@ already exists, edit it explicitly and run plain `enable` again to approve
 the new values. For existing authored
 policies, omitting `ab_before_apply` keeps the mandatory A/B gate.
 
+The Hermes preset enrolls the active profile alongside the shared scope and
+enables automatic import. Select a named profile with `hermes -p PROFILE`
+before `skillcraft enable`. On the shared Python CLI, `--harness hermes`
+selects the profile from `SKILLCRAFT_HERMES_HOME`, `HERMES_HOME` or the default
+Hermes home. Use `$HOME` to enroll the home scope.
+
 Every staged candidate first passes a common deterministic preflight before
 any evaluation call: standard skill format, an in-scope writable target with no
 name collision, an intact snapshot, and a current source/version hash. If any
@@ -426,14 +434,13 @@ check fails, SkillCraft records a preview with the reason and makes zero
 evaluation calls. This preflight applies in both strict A/B mode and the
 no-A/B mode.
 
-With `ab_before_apply: false`, only a confirmed reflection lesson may use the
-no-A/B route, and only when `auto_apply: true`. The check confirms that the
-observations establish a durable correction or verified result, preserves the
-precise teaching details needed to apply it, and restricts the draft to valid
-text-only skill content without sensitive values or unsupported files. If the
-lesson lacks confirmation or required details, or the draft exceeds the text
-restriction, it remains in preview. A revision with protected behavior cases
-also remains in preview and requires an explicit A/B request. When
+With `ab_before_apply: false` and `auto_apply: true`, SkillCraft can publish a
+text-only draft rendered directly from the owner's quoted instruction. For a
+revision, it can append an additive instruction to the exact version used in
+the cited chat. The candidate is compared with the same deterministic rendering
+before writing. A verified outcome without an explicit instruction, a free-form
+model proposal, or a requested replacement stays in preview. Revisions with
+protected behavior cases require A/B. When
 `auto_apply` is false, reflection can prepare a draft but cannot publish it.
 Successful no-A/B publication is recorded as `applied_checked` with A/B skipped.
 

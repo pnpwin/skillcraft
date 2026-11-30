@@ -176,15 +176,18 @@ already exists, edit it explicitly and run plain `enable` to approve the change.
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" enable "$PWD" \
   --harness codex --model "MODEL#EFFORT"
+hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 ```
 
+The Hermes command enrolls its active profile and forwards completed-turn
+evidence to the shared journal. Use `$HOME` as the scope for home Learning.
 The preset selects all eligible skills and enables creation, improvement,
 reflection, and automatic publication on the seven-day schedule, with at most
 three candidates per batch. Every staged candidate gets the same deterministic
 preflight before evaluation. A failure appears in preview with zero evaluation
-calls. Confirmed lessons can publish through the bounded text-check
-path without A/B when no protected behavior cases exist and automatic
-application is enabled. Ordinary scheduled candidates still use the configured
+calls. An explicit owner instruction can publish as a text-only skill without
+A/B when automatic application is enabled and no protected behavior cases exist.
+Ordinary scheduled candidates still use the configured
 A/B gate with independent cases and natural-selection checks on the same
 snapshot. Codex CLI, OpenCode V2, and Hermes share the policy and checks through
 their native event ingress. For a one-off lesson, run `work "$PWD" --reflect-topic

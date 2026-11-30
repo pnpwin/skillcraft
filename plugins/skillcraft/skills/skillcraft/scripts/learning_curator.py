@@ -150,27 +150,36 @@ def _candidate_state(root: Path, state_dir: Path | None) -> Path | None:
         return None
 
 
-def _local_inventory(root: Path) -> dict[str, list[str]]:
-    """Use SkillCraft discovery so plugin-owned, repository, and linked paths are excluded."""
-    from scripts.learning_selection import discover_local_skills
-
-    config = None
+def _learning_config(root: Path) -> dict | None:
+    """Read project learning preferences without requiring an enrollment marker."""
     try:
         from scripts import learning
-        config = learning.config_for(root, enrolling=True)
-        scope = config.get("scope", "project") if config else "project"
-        hermes_home = config.get("hermes_skill_home") if config else None
+        return learning.config_for(root, enrolling=True)
     except (ImportError, OSError, TypeError, ValueError):
-        scope, linked, hermes_home = "project", (), None
-    found = discover_local_skills(root, scope=scope, linked_skill_roots=(), hermes_home=hermes_home)
-    if config:
-        enrolled = {}
-        for name, settings in config.get("skills", {}).items():
-            source = settings.get("source") if isinstance(settings, dict) else None
-            if isinstance(source, str) and source in found.get(name, []):
-                enrolled[name] = [source]
-        return enrolled
-    return found
+        return None
+
+
+def _local_inventory(root: Path) -> dict[str, list[str]]:
+    """Return full local discovery, excluding plugin-owned, repository, and linked paths."""
+    from scripts.learning_selection import discover_local_skills
+
+    config = _learning_config(root)
+    scope = config.get("scope", "project") if config else "project"
+    hermes_home = config.get("hermes_skill_home") if config else None
+    return discover_local_skills(root, scope=scope, linked_skill_roots=(), hermes_home=hermes_home)
+
+
+def _authorized_inventory(root: Path, inventory: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Keep mutations restricted to configured Learning sources when configured."""
+    config = _learning_config(root)
+    if not config:
+        return inventory
+    authorized = {}
+    for name, settings in config.get("skills", {}).items():
+        source = settings.get("source") if isinstance(settings, dict) else None
+        if isinstance(source, str) and source in inventory.get(name, []):
+            authorized[name] = [source]
+    return authorized
 
 
 def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
@@ -387,6 +396,7 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
     root = _root(root)
     _, data = _manifest(root)
     inventory = _local_inventory(root)
+    authorized = _authorized_inventory(root, inventory)
     provenance = _candidate_provenance(root, state_dir)
     usage = _usage(root, state_dir, inventory)
     versions = {key: item["version"] for key, item in usage.items() if item.get("version")}
@@ -400,14 +410,17 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
             evidence = usage.get((name, source), {})
             candidates = provenance_by_source.get(source, [])
             pinned = data["pins"].get(name) == source
+            selected = source in authorized.get(name, [])
             eligible = any(item.get("lineage_eligible")
                            for item in candidates)
             skills.append({"name": name, "source": source, "pinned": pinned,
+                "selected_for_learning": selected,
                 "version": evidence.get("version"), "usage": evidence,
                 "revision_evidence": revisions.get((name, source), []),
                 "provenance": candidates,
-                "archive_eligible": bool(eligible and not pinned),
+                "archive_eligible": bool(eligible and not pinned and selected),
                 "archive_blockers": (["pinned"] if pinned else []) +
+                    ([] if selected else ["not_selected_for_learning"]) +
                     ([] if eligible else ["no_applied_skillcraft_created_package_evidence"])})
     return {"status": "ok", "inventory": skills, "duplicates": _duplicates(root, inventory),
             "archives": sorted(data["archives"].values(), key=lambda item: item["archive_id"]),
@@ -417,7 +430,7 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
 
 def pin(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -> dict:
     root = _root(root)
-    inventory = _local_inventory(root)
+    inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
         raise ValueError("curator_skill_not_in_local_inventory")
     path, data = _manifest(root)
@@ -446,7 +459,7 @@ def _package_hash(path: Path) -> str:
 
 def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -> dict:
     root = _root(root)
-    inventory = _local_inventory(root)
+    inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
         raise ValueError("curator_skill_not_in_local_inventory")
     package = _inside_no_links(root, Path(source))

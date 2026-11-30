@@ -125,7 +125,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` | Review completed turns for durable corrections, user rules, and concrete confirmations. Uses the scheduled worker interval and candidate limit. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | Require scheduled A/B before publication. The common preflight runs before either route. With `false`, a confirmed reflection lesson can publish a text-only draft that preserves its precise teaching details. Protected behavior cases require explicit A/B. Successful no-A/B publication requires `auto_apply: true` and is recorded as `applied_checked`. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | Require scheduled A/B before publication. The common preflight runs before either route. With `false`, SkillCraft can publish a text-only draft rendered from an explicit owner instruction. Revisions require an additive instruction tied to the current version. Protected behavior cases require explicit A/B. Successful no-A/B publication requires `auto_apply: true` and is recorded as `applied_checked`. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. The first eligible completed turn on or after that time can wake the worker. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -150,9 +150,8 @@ appear as suggestions in preview. A finding without an independent case may
 produce a staged text-only draft marked as awaiting checks. Strict automatic
 publication requires `auto_apply: true`, approved independent cases, configured
 natural-selection checks, and native checks, all against the same frozen
-candidate snapshot. With `ab_before_apply: false`, only a confirmed reflection
-lesson with its precise required teaching details preserved can skip A/B, and
-only when the resulting change is text-only. A protected behavior case routes
+candidate snapshot. With `ab_before_apply: false`, only a text-only draft
+rendered directly from an explicit owner instruction can skip A/B. A protected behavior case routes
 the candidate to preview for explicit A/B instead of the no-A/B route. Without
 `auto_apply: true`, the no-A/B route can prepare a reflection draft but cannot
 publish it. The strict path handles other candidates. A due scan with no

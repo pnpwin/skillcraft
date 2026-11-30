@@ -114,7 +114,7 @@ flowchart TD
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview failure reason; zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
-    MODE -->|Yes| QUALIFY{"Confirmed lesson and no protected cases?"}
+    MODE -->|Yes| QUALIFY{"Verbatim owner rule and no protected cases?"}
     MODE -->|No| INDEP["Require approved independent cases and configured natural selection"]
     QUALIFY -->|Yes| CHECKS["Check cited confirmation, precise teaching details, and text-only restriction"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
@@ -173,8 +173,9 @@ protected behavior cases stay in preview until an explicit A/B request. Before
 any A/B dispatch, the common preflight checks standard format, an in-scope
 writable target, name collisions, snapshot integrity, and the current
 version/source hash. Failure reports a preview reason and makes zero evaluation
-calls. The no-A/B path additionally checks cited lesson
-evidence, required teaching details, valid text and file shape, metadata and
+calls. The no-A/B path additionally checks that the snapshot exactly matches
+the owner instruction, that revisions add it to the bound version, and that
+the candidate preserves the required details, valid file shape, metadata and
 mode preservation, current policy and source hashes, and the native catalog
 path/hash. Failure restores the prior content atomically. Existing authored
 policies that omit the field keep mandatory A/B before automatic publication.
@@ -209,7 +210,7 @@ flowchart LR
     PF -->|Yes| REQUEST{"Explicit A/B requested?"}
     REQUEST -->|Yes| H
     REQUEST -->|No| POLICY{"ab_before_apply false?"}
-    POLICY -->|Yes| QUALIFY{"Confirmed reflection lesson and no protected cases?"}
+    POLICY -->|Yes| QUALIFY{"Verbatim owner rule and no protected cases?"}
     POLICY -->|No| H{"Approved independent cases available?"}
     QUALIFY -->|Yes| TEXT["Check precise teaching details and text-only restriction"]
     TEXT -->|Pass and auto_apply true| RECHECK["Recheck approved policy and hashes"]
