@@ -6,19 +6,36 @@ from scripts.learning import SECRET
 from scripts.learning_reflection import _DURABLE_RULE, _evidence, basic_evidence
 from scripts.utils import digest, parse_frontmatter, tree_hash
 
+
 _TEACHING_PREFIX = re.compile(r'^(?:how to do it|correction|remember|save this|'
                               r'делай так|исправление|поправка|запомни|сохрани)\s*:\s*', re.I)
 _ACK_REPLY = re.compile(r'(?:^|\s+)(?:(?:reply|respond)(?:\s+with)?|ответь)\s+`?ack\b`?(?:\s+only)?[.!]?\s*', re.I)
-_ADDITION = re.compile(r'\b(?:also|add|include|keep|preserve|retain|additionally)\b|'
-                       r'\b(?:также|добав\w*|включ\w*|сохран\w*|остав\w*)\b', re.I)
+_CHAT_REPLY = re.compile(
+    r'(?:^|[.!?,;]\s*|\b(?:and|then|also|finally|и|затем|также|потом)\s+)'
+    r'(?:please\s+|пожалуйста,?\s+)?(?:reply|respond|answer|ответь|ответьте)\s+|'
+    r'\b(?:(?:this|the current)\s+(?:reply|response|chat|turn)|'
+    r'(?:этом|текущем)\s+(?:ответе|чате|сообщении))\b', re.I)
+_ADDITION = re.compile(
+    r'^(?:always\s+)?(?:also|additionally)[, ]+(?:add|append|include|keep|preserve|retain)\b|'
+    r'^(?:всегда\s+)?(?:также|дополнительно)[, ]+(?:добав\w*|включ\w*|сохран\w*|остав\w*)\b', re.I)
+_REPLACEMENT = re.compile(
+    r"\b(?:and|or|but|then|never|not|no|only|remove|omit|exclude|drop|replace|instead|overwrite|without|"
+    r"rather than|in place of|in lieu of|stop|unless|don't|change|substitute|"
+    r"и|или|но|затем|не|никогда|только|вместо|взамен|кроме|без|удал\w*|исключ\w*|замен\w*|отмен\w*)\b"
+    r"|[.!?]\s+\S|[,;\u2014]", re.I)
 
 
 def owner_bound_text(rows, lesson, name, *, original=None, version=None):
     """Render only a verbatim owner instruction. Model suggestions remain private."""
     source_ids = set(lesson['source_ids'])
-    cited = [_evidence(row) for row in rows if row['id'] in source_ids]
+    evidence = {row['id']: _evidence(row) for row in rows}
+    cited = [item for row_id, item in evidence.items() if row_id in source_ids]
     if not cited or any(e is None or e['kind'] != 'user_rule' for e in cited):
         raise ValueError('Publication without A/B requires a verbatim owner instruction')
+    cited_feedback = {item['feedback'] for item in cited}
+    if any(item and item['kind'] == 'user_rule' and item['feedback'] not in cited_feedback
+           for item in evidence.values()):
+        raise ValueError('Uncited owner corrections in the same lesson require review before publication')
     rule = None
     for e in cited:
         feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
@@ -28,11 +45,16 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
         if close and (close.end() != len(feedback) or not close.start() or feedback[close.start() - 1] not in '.!?'):
             raise ValueError('The durable instruction cannot be separated from this chat reply')
         instruction = feedback[:close.start()].rstrip() if close else feedback
+        if _CHAT_REPLY.search(instruction):
+            raise ValueError('The owner instruction includes an ambiguous request about this chat reply')
         if (not _DURABLE_RULE.search(instruction) or len(e['feedback']) >= 700
                 or len(instruction) > 360 or any(ord(char) < 32 for char in instruction)):
             raise ValueError('Publication without A/B requires a complete, clear owner instruction')
-        if original is not None and (e['skill'] != name or e['version'] != version or not _ADDITION.search(instruction)):
-            raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
+        if original is not None:
+            exact_source = e['skill'] == name and e['version'] == version
+            addition = _ADDITION.match(instruction)
+            if not exact_source or not addition or _REPLACEMENT.search(instruction[addition.end():]):
+                raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
         if rule is not None and rule != instruction:
             raise ValueError('Conflicting owner instructions require review')
         rule = instruction
@@ -52,6 +74,7 @@ def review(config, db, rows, lesson, record, candidate):
     """Check the stored candidate and bind the result to the approved policy."""
     from scripts.learning_candidates import _mode_map
     from scripts.learning_observations import protected_session_cases
+    from scripts.learning_reflection import _candidate_already_written
     from scripts.learning_worker import protected_success_cases, source_identity
 
     identity = {
@@ -60,7 +83,9 @@ def review(config, db, rows, lesson, record, candidate):
         'binding': 'verbatim_owner_instruction_v2',
     }
     previous = record.get('basic_checks') or {}
-    if record['status'] == 'applying':
+    # A saved receipt can complete a write that already took place. An unwritten
+    # candidate must pass the current rules, including after a package update.
+    if record['status'] == 'applying' and _candidate_already_written(config, record):
         if previous.get('status') != 'passed' or any(previous.get(key) != value for key, value in identity.items()):
             raise ValueError('Interrupted publication has no matching basic review')
         return previous
@@ -99,9 +124,9 @@ def review(config, db, rows, lesson, record, candidate):
     return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
 
 
-def publish(config, db, rows, lesson, record):
+def publish(config, db, rows, lesson, record, *, promotion_guard=None):
     from scripts.learning_batch import publish_creation
-    from scripts.learning_reflection import collision_roots
+    from scripts.learning_reflection import ReviewConflict, collision_roots
     from scripts.runtime import require_model_consent
 
     policy = config['automation']
@@ -119,8 +144,13 @@ def publish(config, db, rows, lesson, record):
             record = publish_creation(
                 config, record, harnesses, collision_roots(config),
                 basic_review=lambda current, snapshot: review(config, db, rows, lesson, current, snapshot),
+                promotion_guard=promotion_guard,
             )
             result['status'] = record['status']
+        except ReviewConflict as error:
+            from scripts.learning import sanitize
+
+            result.update(status='awaiting_review', reason=sanitize(str(error))[:350])
         except (OSError, ValueError, RuntimeError) as error:
             from scripts.learning import sanitize
 

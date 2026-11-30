@@ -7,7 +7,7 @@ Callers provide a skill directory and the scope in which it may be published.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -937,7 +937,8 @@ def _trusted_catalog_executable(value: str | Path, project_root: Path, *, home_i
 def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     manual: bool = False, catalog_probe: Callable | None = None,
                     harness: str | None = None, home_root: Path | None = None,
-                    collision_roots: Sequence[Path] = (), basic_review: Callable | None = None) -> dict:
+                    collision_roots: Sequence[Path] = (), basic_review: Callable | None = None,
+                    promotion_guard: Callable | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     _approved_target_root(Path(record["target_root"]), project_root, home_root,
@@ -960,7 +961,9 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     state.mkdir(parents=True, exist_ok=True)
     candidate_file = _candidate_dir(state_dir, candidate_id) / "candidate.json"
     record_revision = record.get("record_revision", 0)
-    with _candidate_lock(Path(state_dir).absolute()):
+
+    guard = promotion_guard() if promotion_guard else nullcontext()
+    with guard, _candidate_lock(Path(state_dir).absolute()):
         current = _read_json(candidate_file)
         if current.get("record_revision", 0) != record_revision:
             raise ValueError("candidate_state_conflict: state changed before apply")

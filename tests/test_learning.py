@@ -805,6 +805,40 @@ class LearningTest(unittest.TestCase):
         learning_worker.rollback_revision(self.config, revision['id'])
         self.assertEqual(tree_hash(self.source), before)
 
+    def test_scheduled_revision_withholds_notes_from_another_skills_holdout(self):
+        self.configuration['automation'] = {'improve': True, 'reflect': True}
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        hidden = self.project / 'other-holdout.json'
+        write_json(hidden, {'evals': [{'id': 'private-other', 'prompt': 'Other protected request.'}]})
+        self.config['automation_inputs'] = {'cases': {'other': {
+            'holdout': {'path': hidden.name, 'sha256': digest(hidden)},
+        }}}
+        version = tree_hash(self.source)
+        settings = self.config['skills']['demo']
+        with learning.connection(self.config) as db:
+            learning.record(db, 'cross-holdout', 'demo', version, 'session', 'codex', 's', 'hidden',
+                            'cross-family', None, 'correction', 'Protected correction note.', True)
+            db.execute(
+                "INSERT INTO observations(witness,harness,session,turn,kind,topic,independent,case_id,excerpt,details) "
+                "VALUES('observed','codex','s','hidden','correction','summary','cross-family','private-other','', '{}')"
+            )
+            rows = db.execute('SELECT * FROM evidence ORDER BY id').fetchall()
+            with patch.object(learning_worker, 'revise', return_value={'status': 'qualified'}) as revise:
+                result = learning_worker.scheduled_revision(self.config, db, 'demo', settings, rows, 1)
+            self.assertEqual('qualified', result['status'])
+            self.assertEqual(['Retain the date.'], [row['note'] for row in revise.call_args.args[5]])
+
+            saved = db.execute('SELECT * FROM revisions WHERE id=?', (result['revision'],)).fetchone()
+            write_json(Path(saved['path']) / 'report.json', {'status': 'qualified'})
+            db.execute("UPDATE revisions SET status='running' WHERE id=?", (saved['id'],))
+            with patch.object(learning_worker, 'recover_attempt') as recover:
+                resumed = learning_worker.scheduled_revision(self.config, db, 'demo', settings, rows, 1)
+            self.assertEqual('blocked', resumed['status'])
+            recover.assert_not_called()
+            self.assertEqual(version, tree_hash(self.source))
+
     def test_scheduled_revision_uses_automation_binary_with_explicit_datasets(self):
         binary = self.home / 'bin' / 'codex'
         binary.parent.mkdir(parents=True)

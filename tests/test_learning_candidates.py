@@ -1,4 +1,5 @@
 import tempfile
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -84,6 +85,31 @@ class LearningCandidates(unittest.TestCase):
             self.assertEqual(learning_candidates._hash(target), record["candidate_hash"])
             learning_candidates.rollback_candidate(candidate_id=record["id"], state_dir=root / "state")
             self.assertFalse(target.exists())
+
+    def test_promotion_guard_releases_before_native_catalog_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = self.stage(root)
+            events = []
+
+            @contextmanager
+            def guard():
+                events.append('entered')
+                try:
+                    yield
+                finally:
+                    events.append('released')
+
+            def probe(path, *, harness):
+                self.assertEqual(['entered', 'released'], events)
+                return {'harness': harness, 'path': str(path),
+                        'hash': learning_candidates._hash(path)}
+
+            applied = learning_candidates.apply_candidate(
+                candidate_id=record['id'], state_dir=root / 'state', project_root=root / 'project',
+                manual=True, harness='codex', catalog_probe=probe, promotion_guard=guard,
+            )
+            self.assertEqual('applied_manual', applied['status'])
 
     def test_new_publish_recovers_after_crash_immediately_after_atomic_rename(self):
         with tempfile.TemporaryDirectory() as tmp:

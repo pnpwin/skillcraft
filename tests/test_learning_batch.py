@@ -139,6 +139,294 @@ class LearningBatchTests(unittest.TestCase):
         self.assertEqual(report['status'], 'done')
         self.assertEqual(calls, [('new-skill', 'create')])
 
+    def test_scheduled_creation_remains_eligible_with_reflection_and_strict_policy(self):
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_observations import SCHEMA
+
+        self.db.executescript(SCHEMA)
+        self.config['automation'] = parse_automation({
+            'selection': 'all', 'automation': {'create': True, 'reflect': True, 'ab_before_apply': False},
+        })
+        self.add_observation(topic='new-skill', session='chat', independent='case')
+        calls = []
+
+        def evaluate(name, settings, rows, batch_id):
+            calls.append((name, settings['automation_operation']))
+            return {'status': 'qualified'}
+
+        report = run_batch(self.config, self.db, update=evaluate, now=self.now)
+        self.assertEqual(report['status'], 'done')
+        self.assertEqual(calls, [('new-skill', 'create')])
+
+    def test_unapproved_ordinary_revision_does_not_reserve_checked_reflection(self):
+        from scripts.learning import SCHEMA as LEARNING_SCHEMA
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_batch import _ensure_schema, _plan, _scope_hash
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+        from scripts.utils import tree_hash
+
+        self.db.executescript(LEARNING_SCHEMA)
+        self.db.executescript(OBSERVATION_SCHEMA)
+        self.config['selection'] = 'all'
+        self.config['automation'] = parse_automation({
+            'selection': 'all', 'automation': {'improve': True, 'reflect': True, 'auto_apply': True,
+                                               'ab_before_apply': False, 'max_candidates_per_batch': 1,
+                                               'harnesses': {'codex': {'model': 'offline-test-model'}}},
+        })
+        _ensure_schema(self.db)
+        version = tree_hash(self.root / 'skills' / 'demo')
+        self.db.execute(
+            "INSERT INTO evidence(witness,skill,version,origin,harness,session,turn,independent,kind,note,reproducible) "
+            "VALUES('e0','demo',?,'tool_check','codex','s0','t0','family0','failure','not working',1)",
+            (version,),
+        )
+        self.db.execute(
+            "INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,independent,excerpt,details) "
+            "VALUES('w0','codex','s1','t1','correction','demo','demo',?,'family1',?,?)",
+            (version, 'How to do it: Always preserve the owner label in the summary.',
+             json.dumps({'prompt': 'Prepare the independent meeting action list.', 'answer': 'Done.',
+                         'review_turn': 'review-1'})),
+        )
+
+        planned = _plan(self.config, self.db, self.config['automation'], _scope_hash(self.config))
+        self.assertEqual(['reflect'], [item['operation'] for item in planned])
+
+        for index, kind, family in ((1, 'correction', 'family0'), (2, 'success', 'family1')):
+            details = {'prompt': f'Independent verified task {index}.',
+                       'answer': 'The owner label is present.',
+                       'check': {'text': 'owner label present', 'file': 'artifact.txt', 'value': 'Owner: Alice'}}
+            if kind == 'correction':
+                details['review_turn'] = 'review-session'
+            self.db.execute(
+                "INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,independent,excerpt,details) "
+                "VALUES(?,?,?,? ,?, 'demo','demo',?,?,?,?)",
+                (f'w{index}', 'codex', f's{index}', f't{index}', kind, version, family,
+                 'How to do it: Always preserve the owner label in the summary.', json.dumps(details)),
+            )
+
+        session_ready = _plan(self.config, self.db, self.config['automation'], _scope_hash(self.config))
+        self.assertEqual(['improve'], [item['operation'] for item in session_ready])
+
+    def test_reflection_holdouts_are_excluded_from_ordinary_creation_and_recovery(self):
+        from hashlib import sha256
+        from scripts.learning import SCHEMA as LEARNING_SCHEMA
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_batch import _ensure_schema, _plan, _scope_hash
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+
+        self.db.executescript(LEARNING_SCHEMA)
+        self.db.executescript(OBSERVATION_SCHEMA)
+        self.config['selection'] = 'all'
+        self.config['automation'] = parse_automation({
+            'selection': 'all', 'automation': {'create': True, 'reflect': True,
+                                               'ab_before_apply': False, 'max_candidates_per_batch': 3},
+        })
+        prompt = 'Return the protected artifact label exactly.'
+        snapshot = self.root / 'other-skill-holdout.json'
+        payload = json.dumps({'evals': [{'id': 'protected-case', 'prompt': prompt}]}).encode()
+        snapshot.write_bytes(payload)
+        self.config['automation_inputs'] = {'cases': {'other-skill': {
+            'holdout': {'path': snapshot.name, 'sha256': sha256(payload).hexdigest()},
+        }}}
+
+        def add_unbound(topic, session, independent, task):
+            cursor = self.db.execute(
+                "INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,independent,excerpt,details) "
+                "VALUES(?, 'codex', ?, ?, 'success', ?, NULL, NULL, ?, 'confirmed', ?)",
+                (f'w-{session}', session, f't-{session}', topic, independent,
+                 json.dumps({'prompt': task, 'check': {'text': 'label present', 'file': 'out.txt',
+                                                       'value': 'Owner: Alice'}})),
+            )
+            return cursor.lastrowid
+
+        protected_id = add_unbound('protected-topic', 'protected', 'protected-family', prompt)
+        unrelated_id = add_unbound('unrelated-topic', 'unrelated', 'unrelated-family',
+                                   'Create an unrelated status report for the daily handoff.')
+        _ensure_schema(self.db)
+        planned = _plan(self.config, self.db, self.config['automation'], _scope_hash(self.config))
+        self.assertEqual([('create', 'unrelated-topic')],
+                         [(item['operation'], item['name']) for item in planned])
+        self.assertEqual([unrelated_id], [row['id'] for row in planned[0]['rows']])
+
+        from scripts.utils import tree_hash
+
+        version = tree_hash(self.root / 'skills' / 'demo')
+        training_prompt = 'Create an unrelated, verified training artifact.'
+        protected_family = 'protected-bound-family'
+        training_family = 'unrelated-bound-family'
+        for index, kind, family, task in (
+                (0, 'correction', protected_family, prompt),
+                (1, 'correction', training_family, training_prompt),
+                (2, 'success', 'unrelated-holdout-family', 'Create an unrelated verified result.')):
+            details = {'prompt': task,
+                       'check': {'text': 'label present', 'file': 'out.txt', 'value': 'Owner: Alice'}}
+            self.db.execute(
+                "INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,independent,excerpt,details) "
+                "VALUES(?, 'codex', ?, ?, ?, 'demo', 'demo', ?, ?, 'confirmed', ?)",
+                (f'bound-{index}', f'bound-session-{index}', f'bound-turn-{index}', kind,
+                 version, family, json.dumps(details)),
+            )
+            if kind == 'correction':
+                self.db.execute(
+                    "INSERT INTO evidence(witness,skill,version,origin,harness,session,turn,independent,kind,note,reproducible) "
+                    "VALUES(?,?,?,'tool_check','codex',?,?,?,'correction','reproduced',1)",
+                    (f'bound-evidence-{index}', 'demo', version, f'bound-session-{index}',
+                     f'bound-turn-{index}', family),
+                )
+        from scripts.learning_worker import _scheduled_session_inputs
+        evidence_rows = self.db.execute(
+            "SELECT * FROM evidence WHERE skill='demo' AND version=? AND consumed=0", (version,)
+        ).fetchall()
+        session_inputs = _scheduled_session_inputs(
+            self.config, self.db, 'demo', version, evidence_rows,
+        )
+        self.assertIn(training_prompt, [case['prompt'] for case in session_inputs[0]])
+        self.assertNotIn(prompt, [case['prompt'] for case in session_inputs[0]])
+
+        # A durable batch from an older planner may still carry the protected row ID.
+        stamp = '2026-01-01T00:00:00Z'
+        self.db.execute(
+            "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic) VALUES('running',?,?, '{}',NULL)",
+            (stamp, stamp),
+        )
+        batch_id = self.db.execute('SELECT last_insert_rowid()').fetchone()[0]
+        self.db.execute(
+            "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,scope_hash,status,updated_at) "
+            "VALUES(?,0,'create','protected-topic','protected-topic','observations',?,?,'pending',?)",
+            (batch_id, json.dumps([protected_id]), _scope_hash(self.config), stamp),
+        )
+        self.db.commit()
+        calls = []
+        recovered = run_batch(self.config, self.db, update=lambda *args: calls.append(args), now=self.now)
+        self.assertEqual([], calls, 'recovery must reapply the approved holdout filter before model work')
+        self.assertEqual('no_evidence', recovered['items'][0]['result']['status'])
+        self.assertEqual(1, self.db.execute(
+            'SELECT COUNT(*) FROM observations WHERE id=?', (protected_id,)
+        ).fetchone()[0], 'holdout evidence stays in the journal')
+
+        snapshot.write_text('{"evals": []}', encoding='utf-8')
+        invalid_plan = _plan(self.config, self.db, self.config['automation'], _scope_hash(self.config))
+        self.assertNotIn('create', [item['operation'] for item in invalid_plan])
+        self.db.execute(
+            "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic) VALUES('running',?,?, '{}',NULL)",
+            (stamp, stamp),
+        )
+        next_batch = self.db.execute('SELECT last_insert_rowid()').fetchone()[0]
+        self.db.execute(
+            "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,scope_hash,status,updated_at) "
+            "VALUES(?,0,'create','protected-topic','protected-topic','observations',?,?,'pending',?)",
+            (next_batch, json.dumps([protected_id]), _scope_hash(self.config), stamp),
+        )
+        self.db.commit()
+        blocked = run_batch(self.config, self.db, update=lambda *args: calls.append(args), now=self.now)
+        self.assertEqual([], calls)
+        self.assertEqual('blocked', blocked['items'][0]['status'])
+
+    def test_creation_blocks_optimizer_attempt_when_filtered_rows_change(self):
+        from scripts.learning_batch import create_candidate
+        from scripts.utils import write_json
+
+        self.config['automation']['reflect'] = True
+        attempt = self.state / 'batches' / '31' / 'new-skill'
+        (attempt / 'optimizer').mkdir(parents=True)
+        write_json(attempt / 'creation-input.json', {'schema_version': 1, 'row_ids': [4, 5]})
+        write_json(attempt / 'optimizer' / 'run.json', {'status': 'completed'})
+        (attempt / 'optimizer' / 'response.txt').write_text(
+            json.dumps({'skill_md': 'contaminated response'}), encoding='utf-8')
+        self.config['automation']['harnesses'] = {'codex': {'model': 'offline-test-model'}}
+
+        with patch('scripts.runtime.run_model') as run_model:
+            result = create_candidate(
+                self.config, self.db, 'new-skill', {'harnesses': self.config['automation']['harnesses']},
+                [{'id': 5}], 31,
+            )
+
+        self.assertEqual('blocked', result['status'])
+        self.assertIn('inputs changed', result['reason'])
+        run_model.assert_not_called()
+
+    def test_published_creation_intent_recovers_after_filtered_rows_change(self):
+        import shutil
+        from scripts.learning import SCHEMA as LEARNING_SCHEMA
+        from scripts.learning_batch import create_candidate
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+        from scripts.learning_promotion import write_recovery_record
+        from scripts.learning_candidates import stage_candidate
+        from scripts.utils import write_json
+
+        self.db.executescript(LEARNING_SCHEMA)
+        self.db.executescript(OBSERVATION_SCHEMA)
+        content = self.root / 'draft-content'
+        content.mkdir()
+        (content / 'SKILL.md').write_text(
+            '---\nname: recovered-skill\ndescription: Recover this skill.\n---\n\nUse the checked workflow.\n',
+            encoding='utf-8')
+        candidate = stage_candidate(content_path=content, state_dir=self.state,
+                                    project_root=self.root, name='recovered-skill',
+                                    candidate_id='auto-32-test')
+        target = Path(candidate['target_path'])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(candidate['candidate_path'], target)
+        candidate_path = self.state / 'candidates' / candidate['id'] / 'candidate.json'
+        record = json.loads(candidate_path.read_text(encoding='utf-8'))
+        record['status'] = 'applied_verified'
+        candidate_path.write_text(json.dumps(record), encoding='utf-8')
+
+        attempt = self.state / 'batches' / '32' / 'recovered-skill'
+        attempt.mkdir(parents=True)
+        write_json(attempt / 'creation-input.json', {'schema_version': 1, 'row_ids': [9]})
+        protected = {'id': 'protected', 'group': 'family-9', 'protect': True,
+                     'checks': [{'text': 'checked output'}]}
+        write_recovery_record(attempt / 'publication-intent.json', {
+            'schema_version': 1, 'candidate_id': candidate['id'],
+            'candidate_hash': candidate['candidate_hash'], 'passed_ab': True,
+            'protected_cases': [protected],
+        })
+
+        with patch('scripts.runtime.run_model') as run_model:
+            result = create_candidate(self.config, self.db, 'recovered-skill', {}, [], 32)
+
+        self.assertEqual('applied', result['status'])
+        self.assertTrue(result['recovered'])
+        self.assertEqual(1, self.db.execute(
+            'SELECT COUNT(*) FROM protected_session_cases WHERE skill=? AND version=?',
+            ('recovered-skill', candidate['candidate_hash']),
+        ).fetchone()[0])
+        run_model.assert_not_called()
+
+    def test_empty_filtered_creation_rows_still_reach_durable_intent_recovery(self):
+        from scripts.learning_batch import _ensure_schema, _scope_hash
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+
+        self.config['automation']['reflect'] = True
+        self.db.executescript(OBSERVATION_SCHEMA)
+        self.add_observation(topic='protected-topic', session='protected', independent='protected-family')
+        _ensure_schema(self.db)
+        stamp = '2026-01-01T00:00:00Z'
+        self.db.execute(
+            "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic) VALUES('running',?,?, '{}',NULL)",
+            (stamp, stamp),
+        )
+        batch_id = self.db.execute('SELECT last_insert_rowid()').fetchone()[0]
+        row_id = self.db.execute('SELECT id FROM observations').fetchone()[0]
+        self.db.execute(
+            "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,scope_hash,status,updated_at) "
+            "VALUES(?,0,'create','protected-topic','protected-topic','observations',?,?,'pending',?)",
+            (batch_id, json.dumps([row_id]), _scope_hash(self.config), stamp),
+        )
+        attempt = self.state / 'batches' / str(batch_id) / 'protected-topic'
+        attempt.mkdir(parents=True)
+        (attempt / 'publication-intent.json').write_text('{}', encoding='utf-8')
+        calls = []
+
+        with patch('scripts.learning_batch._filter_reflection_holdout', return_value=[]):
+            report = run_batch(self.config, self.db,
+                               update=lambda name, settings, rows, current: calls.append((name, rows)) or {'status': 'applied'},
+                               now=self.now)
+
+        self.assertEqual([('protected-topic', [])], calls)
+        self.assertEqual('applied', report['items'][0]['result']['status'])
+
     def test_existing_topic_is_reported_and_never_reaches_model_callback(self):
         self.db.execute("""CREATE TABLE observations(
             id INTEGER PRIMARY KEY, witness TEXT UNIQUE, harness TEXT, session TEXT, turn TEXT,

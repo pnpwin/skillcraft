@@ -436,12 +436,16 @@ no-A/B mode.
 
 With `ab_before_apply: false` and `auto_apply: true`, SkillCraft can publish a
 text-only draft rendered directly from the owner's complete quoted instruction,
-including its restrictions. Incomplete excerpts stay in preview. For a
-revision, it can append an additive instruction to the exact version used in
-the cited chat. The candidate is compared with the same deterministic rendering
+including its restrictions. Incomplete excerpts and instructions mixed with
+ambiguous requests about the current chat reply stay in preview. For a
+revision, it can append one explicit addition, such as “Also include the
+date”, to the exact version used in the cited chat. Instructions that remove,
+replace, or limit existing behavior, and ambiguous revisions, stay in preview.
+The candidate is compared with the same deterministic rendering
 before writing. A verified outcome without an explicit instruction, a free-form
 model proposal, or a requested replacement stays in preview. Revisions with
-protected behavior cases require A/B. When
+protected behavior cases require A/B. A pending related correction or an
+unresolved contradiction holds publication. When
 `auto_apply` is false, reflection can prepare a draft but cannot publish it.
 Successful no-A/B publication is recorded as `applied_checked` with A/B skipped.
 
@@ -471,8 +475,9 @@ To draft and apply one confirmed lesson immediately, use its topic from
 
 This focused pass reviews one pending topic under the enrolled policy and does
 not move the persisted weekly due time. It applies only when `auto_apply` is
-enabled and the lesson qualifies for the checked path. In other cases the draft
-stays available for review. Find available topics and action history in `status`.
+enabled and the lesson qualifies for the checked path. Under a strict policy it
+saves the draft for the scheduled A/B or a separate `verify-now` request.
+Find available topics and action history in `status`.
 
 Review curator recommendations before changing the active skill set. `curate`
 reports local inventory, duplicate signals, pins, and archive eligibility.

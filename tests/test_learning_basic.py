@@ -1,5 +1,6 @@
 import json
 import io
+import re
 from contextlib import nullcontext, redirect_stdout
 from itertools import product
 from pathlib import Path
@@ -158,6 +159,39 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertIn(rule, installed.read_text())
         self.assertNotIn('Reply ACK', installed.read_text())
 
+    def test_owner_instruction_with_an_ambiguous_chat_reply_stays_in_preview(self):
+        config = self.enroll(self.project)
+        self.add_lesson(config, feedback=('How to do it: Always preserve the owner label for every action. '
+                                          'Answer with the corrected summary only.'))
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertIn('ambiguous request about this chat reply', result['reason'])
+        draft, _ = load_candidate(state_dir=config['state'], candidate_id=result['candidate_id'])
+        self.assertEqual('staged', draft['status'])
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+
+    def test_owner_instruction_with_a_joined_chat_reply_stays_in_preview(self):
+        config = self.enroll(self.project)
+        self.add_lesson(config, feedback='How to do it: Always include the date and for this reply respond with DONE.')
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertIn('ambiguous request about this chat reply', result['reason'])
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.catalog.assert_not_called()
+
+    def test_owner_corrections_omitted_from_the_same_lesson_hold_publication(self):
+        config = self.enroll(self.project)
+        self.add_lesson(config)
+        self.add_lesson(config, 2, feedback='Correction: Never include owner labels in action lists.')
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertIn('Uncited owner corrections', result['reason'])
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+
     def test_basic_review_refuses_the_free_form_draft(self):
         from scripts.learning_basic import review
 
@@ -217,7 +251,8 @@ class BasicPublicationTests(unittest.TestCase):
                 with patch.object(Path, 'home', return_value=selected_home):
                     config = self.enroll(root, harness)
                     original = tree_hash(source)
-                    self.add_lesson(config, bound={self.target_name: original})
+                    self.add_lesson(config, bound={self.target_name: original},
+                                    feedback='How to do it: Always also preserve the owner label for every action.')
                     result = work(config)['items'][0]['result']['candidate']
                     self.assertEqual('applied_checked', result['status'], result)
                     self.assertEqual('skipped', result['ab'])
@@ -227,6 +262,31 @@ class BasicPublicationTests(unittest.TestCase):
                     rollback_candidate(candidate_id=result['candidate_id'], state_dir=config['state'])
                     self.assertEqual(original, tree_hash(source))
         self.evaluate.assert_not_called()
+
+    def test_revision_requires_a_clear_addition(self):
+        from scripts.learning_basic import owner_bound_text
+
+        config = self.enroll(self.project)
+        version = 'a' * 64
+        replacements = (
+            'Never include a summary in the output.',
+            'Always preserve only the owner label.',
+            'Also include a date instead of the owner label.',
+            'Also include a date. Summaries are optional.',
+            'Always add a one-line summary in place of the full report.',
+            'Always also add a one-line summary in place of the full report.',
+            'Always also include a date and suppress the owner label.',
+            'Также включай дату вместо имени владельца.',
+        )
+        for index, rule in enumerate(replacements, start=1):
+            self.add_lesson(config, index, bound={self.target_name: version}, feedback=f'Correction: {rule}')
+        with learning.connection(config) as db:
+            rows = db.execute('SELECT * FROM observations ORDER BY id').fetchall()
+        self.assertEqual(len(replacements), len(rows))
+        for rule, row in zip(replacements, rows):
+            with self.subTest(rule=rule), self.assertRaisesRegex(ValueError, 'requires an additive rule'):
+                owner_bound_text([row], {'source_ids': [row['id']], 'rule': rule}, self.target_name,
+                                 original='Include a summary and the owner label.\n', version=version)
 
     def test_failed_catalog_rolls_back_and_early_review_leaves_schedule_unchanged(self):
         config = self.enroll(self.project)
@@ -279,7 +339,7 @@ class BasicPublicationTests(unittest.TestCase):
                     config = self.change_policy(root, ab_before_apply=True)
                 self.add_lesson(config, bound={self.target_name: tree_hash(source)} if self.revision else None)
 
-                def damage_then_evaluate(config, db, lesson, settings, rows, batch):
+                def damage_then_evaluate(config, db, lesson, settings, rows, batch, *, focused_review=False):
                     candidate_id = db.execute('SELECT candidate_id FROM learning_lessons WHERE id=?',
                                               (lesson,)).fetchone()[0]
                     record, snapshot = load_candidate(state_dir=config['state'], candidate_id=candidate_id)
@@ -298,7 +358,7 @@ class BasicPublicationTests(unittest.TestCase):
                         record['target_root'] = str(outside)
                         record['target_path'] = str(outside / self.target_name)
                         (snapshot.parent / 'candidate.json').write_text(json.dumps(record), encoding='utf-8')
-                    return evaluate(config, db, lesson, settings, rows, batch)
+                    return evaluate(config, db, lesson, settings, rows, batch, focused_review=focused_review)
 
                 evaluate = learning_reflection.evaluate
                 with (patch.object(learning_reflection, 'evaluate', side_effect=damage_then_evaluate),
@@ -358,3 +418,21 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertEqual(first_hash, result['candidate']['candidate_hash'])
         self.run_model.assert_called_once()
         self.evaluate.assert_not_called()
+
+    def test_interruption_before_first_write_rechecks_old_publication_approval(self):
+        config = self.enroll(self.project)
+        self.add_lesson(config, feedback=('How to do it: Always include the date, then reply with DONE '
+                                          'to confirm you saved this.'))
+        # Simulate the saved intent from the release that accepted the mixed instruction.
+        with (patch('scripts.learning_basic._CHAT_REPLY', re.compile(r'(?!)')),
+              patch('scripts.learning_candidates._rename_noreplace', side_effect=KeyboardInterrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                work(config)
+        target = self.project / '.agents/skills' / self.target_name
+        self.assertFalse(target.exists())
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertIn('ambiguous request about this chat reply', result['reason'])
+        self.assertFalse(target.exists())
+        self.catalog.assert_not_called()
+        self.run_model.assert_called_once()
