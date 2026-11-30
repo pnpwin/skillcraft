@@ -108,12 +108,18 @@ def _revision_attempt(item, state, batch_id, db):
 def _item_attempts(item, state, batch_id, db=None):
     result = item.get('result') or {}
     result = result.get('candidate', result) if 'candidate' in result and 'status' in result else result
-    if item['operation'] == 'reflect':
-        yield from _attempts(state / 'batches' / str(batch_id) / item['name'] / 'reflector',
-                             state, 'reflection', None)
-        return
-    if item['operation'] in {'create', 'reflect-verify'}:
-        attempt = state / 'batches' / str(batch_id) / item['name']
+    operation, name = item['operation'], item['name']
+    batch = state / 'batches' / str(batch_id)
+    if operation == 'reflect':
+        yield from _attempts(batch / name / 'reflector', state, 'reflection', None)
+        # Reflection is stored under the topic slot. Evaluation of a draft
+        # staged in this batch is stored under the resulting skill name.
+        candidate = result.get('candidate')
+        name = candidate.get('name') if isinstance(candidate, dict) else None
+        if not isinstance(name, str) or not name or name == '..' or Path(name).name != name:
+            return
+    if operation in {'create', 'reflect', 'reflect-verify'}:
+        attempt = batch / name
         yield from _attempts(attempt / 'optimizer', state, 'optimizer', None)
         for workspace in sorted(attempt.glob('trigger-*')):
             harness = workspace.name.removeprefix('trigger-').split('-')[0]

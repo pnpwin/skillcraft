@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS learning_batches (
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    report TEXT NOT NULL DEFAULT '{}'
+    report TEXT NOT NULL DEFAULT '{}',
+    manual_topic TEXT
 );
 CREATE TABLE IF NOT EXISTS learning_batch_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +95,8 @@ def _ensure_schema(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(learning_batch_items)")}
     if "scope_hash" not in columns:
         db.execute("ALTER TABLE learning_batch_items ADD COLUMN scope_hash TEXT NOT NULL DEFAULT ''")
+    if 'manual_topic' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
+        db.execute('ALTER TABLE learning_batches ADD COLUMN manual_topic TEXT')
 
 
 def due(db, automation, *, now=None):
@@ -128,10 +131,18 @@ def batch_status(config, db):
     batch = db.execute("SELECT * FROM learning_batches ORDER BY id DESC LIMIT 1").fetchone()
     schedule = db.execute("SELECT * FROM learning_automation_schedule WHERE id=1").fetchone()
     report = json.loads(batch["report"]) if batch else None
+    topics = []
+    if config['automation'].get('reflect') and _table_exists(db, 'observations'):
+        from scripts.learning_reflection import plan
+
+        lessons = {row['id']: row['topic'] for row in db.execute(
+            'SELECT id, topic FROM learning_lessons')} if _table_exists(db, 'learning_lessons') else {}
+        topics = sorted({lessons.get(item['topic'], item['topic']) for item in plan(db, config, [])})
     return {
         "batch": dict(batch) if batch else None,
         "report": report,
         "schedule": dict(schedule) if schedule else None,
+        "reflection_topics": topics,
         "pending_items": db.execute(
             "SELECT COUNT(*) FROM learning_batch_items WHERE status IN ('pending','running') "
             "OR result LIKE '%\"status\": \"awaiting_checks\"%'"
@@ -141,15 +152,16 @@ def batch_status(config, db):
     }
 
 
-def publish_creation(config, candidate, harnesses, collision_roots):
+def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import apply_candidate, native_catalog_probe
     from scripts.learning_worker import approved_runner
 
     current = config_for(config['root'], trusted_internal=True)
+    policy = (current or {}).get('automation') or {}
     if (not current or current['fingerprint'] != config['fingerprint']
-            or not current['automation']['auto_apply']
+            or not policy.get('auto_apply') or not harnesses
             or current.get('automation_inputs') != config.get('automation_inputs')
             or automation_approval(current) != current.get('automation_inputs')):
         raise ValueError('Owner approval changed before automatic application')
@@ -158,7 +170,11 @@ def publish_creation(config, candidate, harnesses, collision_roots):
         operation = 'improve' if candidate['kind'] == 'revision' else 'create'
         if not current['automation'].get('reflect') or not current['automation'].get(operation):
             raise ValueError('Reflection publication is no longer approved')
-        approved_cases(current, candidate['name'], candidate)
+        if basic_review is None:
+            approved_cases(current, candidate['name'], candidate)
+    if basic_review is not None and (not candidate.get('lesson') or policy.get('ab_before_apply') is not False):
+        raise ValueError('Publication without A/B is outside the approved policy')
+    approval = {'basic_review': basic_review} if basic_review is not None else {}
 
     def catalog_probe(target_path, *, harness):
         probes = []
@@ -177,7 +193,7 @@ def publish_creation(config, candidate, harnesses, collision_roots):
 
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
-                           catalog_probe=catalog_probe, harness=next(iter(harnesses)))
+                           catalog_probe=catalog_probe, harness=next(iter(harnesses)), **approval)
 
 
 def resume_verified_creation(candidate, attempt, cases, harness, model, settings, models):
@@ -220,9 +236,10 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     cases remain in a separate local eval file until fresh A/B validation.
     """
     from scripts.learning_observations import derived_cases, save_protected_cases
-    from scripts.learning_candidates import load_candidate, stage_candidate, verify_candidate
+    from scripts.learning_candidates import check_automatic_draft, load_candidate, stage_candidate, verify_candidate
     from scripts.learning import dataset_snapshot, local_path, sanitize
     from scripts.inputs import input_specs
+    from scripts.learning_reflection import collision_roots as skill_roots
     from scripts.learning_worker import approved_runner, families
     from scripts.runtime import require_model_consent, run_model
     from scripts.utils import parse_frontmatter, parse_json_response, write_json
@@ -257,17 +274,12 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     except ValueError as error:
         if staged_id or "candidate_not_found" not in str(error):
             raise
-    collision_roots = [Path(config["root"]) / path for path in (
-        ".agents/skills", ".codex/skills", ".opencode/skills", "opencode/skills",
-        ".hermes/skills", ".config/opencode/skills",
-    )]
-    collision_roots.extend(Path(value) for value in config.get("linked_skill_roots", ()))
-    if config.get("hermes_skill_home"):
-        collision_roots.append(Path(config["hermes_skill_home"]) / "skills")
+    collision_roots = skill_roots(config)
     if existing_candidate is not None:
         status = existing_candidate.get('status')
         if staged_id and status in {'applying', 'applied_verified'}:
-            workspace = Path(existing_candidate.get('verification', {}).get('workspace', '')).parent
+            evidence = existing_candidate.get('verification') or {}
+            workspace = Path(evidence.get('workspace', '')).parent
             if workspace.is_relative_to(Path(config['state']) / 'batches'):
                 attempt = workspace
         if status == 'applying':
@@ -390,7 +402,10 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
         "Include the resulting rule and any non-sensitive literal it needs. The installed skill cannot "
         "look up the training checks or infer that the test input contains the expected result. "
         "In the response, provide the complete SKILL.md text with valid frontmatter, a precise description, "
-        "and reusable task steps. Do not use tools or create files. "
+        "and reusable task steps. In the frontmatter description, name what the request must ask for "
+        "and exclude nearby requests that only discuss the subject without asking for the learned workflow. "
+        "Begin with a short clause that names the action and its narrowest prerequisite before any catalog clipping. "
+        "Do not use tools or create files. "
         "Do not include secrets, private identifiers, or facts that are not supported by the training evidence. "
         'Return only a JSON object with the single string field "skill_md", without Markdown fences. '
         "The holdout is intentionally withheld.\n" +
@@ -442,6 +457,12 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
         candidate = stage_candidate(content_path=content, state_dir=config["state"], project_root=config["root"],
                                     name=name, kind="new", candidate_id=candidate_id,
                                     collision_roots=collisions)
+    if not staged_id:
+        try:
+            check_automatic_draft(Path(candidate['candidate_path']), project_root=config['root'],
+                                  collision_roots=collisions, target=Path(candidate['target_path']))
+        except (OSError, ValueError) as error:
+            return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
     if not splits["holdout"]:
         return {"status": "awaiting_checks", "candidate": candidate,
                 "reason": "The draft needs an independent holdout case before automatic publication"}
@@ -487,9 +508,10 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                     for outcomes in protected_matrix.values()))
         if (not verification.get("trusted_pass") or not protected_passed
                 or not (holdout_ids & improved_holdout)):
+            reason = (verification.get("reason") if not verification.get("trusted_pass")
+                      else "protected_holdout_did_not_pass_or_gain")
             return {"status": "blocked", "candidate": candidate,
-                    "verification": verification.get("reason") if not verification.get("trusted_pass")
-                    else "protected_holdout_did_not_pass_or_gain", "verification_results": verification_results}
+                    "reason": reason, "verification": reason, "verification_results": verification_results}
     from scripts.learning_triggers import qualify
 
     triggers = qualify(
@@ -669,16 +691,22 @@ def _topic_conflict(config, topic, candidate_name):
 
 
 def _scope_hash(config):
+    automation = config.get("automation")
+    if isinstance(automation, dict) and automation.get('ab_before_apply') is True:
+        # The legacy effective policy already required A/B. Keep its pending
+        # batch signatures valid when the parser starts exposing that default.
+        automation = {key: value for key, value in automation.items() if key != 'ab_before_apply'}
     value = {"fingerprint": config.get("fingerprint"),
-             "automation": config.get("automation"),
+             "automation": automation,
              "automation_inputs": config.get("automation_inputs")}
     if config.get("approval"):
         value["approval"] = config["approval"]
     return sha256(_json(value).encode()).hexdigest()
 
 
-def _plan(config, db, automation, scope_hash):
-    groups = _create_groups(db, automation) + _improve_groups(config, db, automation)
+def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
+    reflection_only = automation.get('ab_before_apply') is False or reflect_topic is not None
+    groups = [] if reflection_only else _create_groups(db, automation) + _improve_groups(config, db, automation)
     # A topic can be reached through both operation settings only if explicitly
     # enabled; retain each operation but never duplicate its own topic.
     unique = {}
@@ -713,9 +741,14 @@ def _plan(config, db, automation, scope_hash):
     if automation.get('reflect') and _table_exists(db, 'observations'):
         from scripts.learning_reflection import plan
         reflected = unprocessed(plan(db, config, [item for item in candidates if not item.get('skip_reason')]))
+        if reflect_topic is not None:
+            lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
+            reflected = [item for item in reflected if (
+                item['topic'] == reflect_topic or item['topic'] in lesson_ids
+            )]
         verifying = {item['name'] for item in reflected if item['operation'] == 'reflect-verify'}
         candidates = [item for item in candidates if item['name'] not in verifying] + reflected
-    return candidates[:automation.get("max_candidates_per_batch", 3)]
+    return candidates[:limit or automation.get("max_candidates_per_batch", 3)]
 
 
 def _rows_for_item(db, item):
@@ -757,7 +790,7 @@ def _report(batch, items, config=None, db=None):
     return report
 
 
-def run_batch(config, db, *, update=None, reload_config=None, now=None):
+def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None):
     """Run or resume one scheduled batch; `update` performs approved model work.
 
     `update(name, settings, observations, batch_id)` receives only eligible,
@@ -770,20 +803,27 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None):
 
     automation = config.get("automation", {})
     _ensure_schema(db)
-    if not due(db, automation, now=now):
+    if reflect_topic is not None and (not reflect_topic.strip() or not automation.get('reflect')):
+        raise ValueError('Early review needs one topic and an approved reflection policy')
+    if reflect_topic is None and not due(db, automation, now=now):
         return {"status": "not_due", "items": []}
     with _batch_lock(config):
         # Recheck after locking because another hook may have completed the run.
-        if not due(db, automation, now=now):
+        if reflect_topic is None and not due(db, automation, now=now):
             return {"status": "not_due", "items": []}
         stamp = _stamp(now)
         scope_hash = _scope_hash(config)
         batch = db.execute("SELECT * FROM learning_batches WHERE status='running' ORDER BY id LIMIT 1").fetchone()
+        if batch is not None and reflect_topic is not None:
+            return {'status': 'blocked', 'reason': 'Resume the running batch before requesting early review', 'items': []}
         if batch is None:
-            planned = _plan(config, db, automation, scope_hash)
+            planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
+                            limit=1 if reflect_topic is not None else None)
+            if reflect_topic is not None and not planned:
+                return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
-                "INSERT INTO learning_batches(status,created_at,updated_at,report) VALUES('running',?,?, '{}')",
-                (stamp, stamp),
+                "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic) VALUES('running',?,?, '{}',?)",
+                (stamp, stamp, reflect_topic),
             )
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             for ordinal, item in enumerate(planned):
@@ -796,13 +836,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None):
                      _json({"status": item["skip_reason"], "related_skill": item.get("related_skill")})
                      if item.get("skip_reason") else None, stamp),
                 )
-            interval = automation.get("interval_days", 7)
-            next_due = _stamp(_utc(now) + timedelta(days=interval))
-            db.execute(
-                "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) "
-                "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET next_due_at=excluded.next_due_at,last_started_at=excluded.last_started_at,updated_at=excluded.updated_at",
-                (next_due, stamp, stamp),
-            )
+            if reflect_topic is None:
+                interval = automation.get("interval_days", 7)
+                next_due = _stamp(_utc(now) + timedelta(days=interval))
+                db.execute(
+                    "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) "
+                    "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET next_due_at=excluded.next_due_at,last_started_at=excluded.last_started_at,updated_at=excluded.updated_at",
+                    (next_due, stamp, stamp),
+                )
             db.commit()
             batch = db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone()
         else:
@@ -863,7 +904,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None):
                 )
                 db.commit()
                 continue
-            base_settings = automation.get("new_skill", {}) if item_row["operation"] == "create" else config["skills"].get(item_row["name"], {})
+            base_settings = config["skills"].get(item_row["name"], automation.get("new_skill", {}))
             settings = dict(base_settings) if isinstance(base_settings, dict) else {}
             settings["automation_operation"] = item_row["operation"]
             settings["automation_topic"] = item_row["topic"]
@@ -877,10 +918,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None):
             try:
                 with model_consent(require_approval):
                     if operation == 'reflect':
-                        from scripts.learning_reflection import reflect
+                        from scripts.learning_reflection import evaluate, reflect
+
                         result = reflect(config, db, item_row['topic'], rows, batch_id, item_row['name'])
+                        if result.get('candidate_id'):
+                            # Preserve the staged lesson before evaluation or publication can be interrupted.
+                            db.commit()
+                            result = evaluate(config, db, result['lesson_id'], settings, rows, batch_id)
                     elif operation == 'reflect-verify':
                         from scripts.learning_reflection import evaluate
+
                         result = evaluate(config, db, item_row['topic'], settings, rows, batch_id)
                     else:
                         result = update(item_row["name"], settings, rows, batch_id)
@@ -916,7 +963,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None):
         report = _report({**batch_obj, "status": status, "updated_at": _stamp()}, items, config, db)
         db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
                    (status, _stamp(), _json(report), batch_id))
-        if not unfinished:
+        if not unfinished and batch['manual_topic'] is None:
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
         db.commit()

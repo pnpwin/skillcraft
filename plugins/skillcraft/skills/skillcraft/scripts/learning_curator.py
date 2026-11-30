@@ -1,0 +1,539 @@
+"""Deterministic inventory and explicit maintenance for local learned skills.
+
+The curator never invokes a model and never archives as part of ``report``.
+Archive and restore operate on complete, locally managed package directories.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import uuid
+from contextlib import contextmanager
+from contextlib import nullcontext
+
+
+SKILL_ROOTS = (".agents/skills", ".codex/skills", ".hermes/skills",
+               ".opencode/skills", "opencode/skills", ".config/opencode/skills")
+ARCHIVE_SCHEMA = 1
+APPLIED = {"applied_verified", "applied_checked", "applied_manual", "applied_manual_unverified"}
+TOKEN = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.I)
+
+
+def _root(path: Path) -> Path:
+    path = Path(path).expanduser().absolute()
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("curator_root_invalid: expected a real directory")
+    return path.resolve(strict=True)
+
+
+def _inside_no_links(root: Path, path: Path, *, exists: bool = True) -> Path:
+    """Resolve a root-relative path while rejecting symlinked components."""
+    path = Path(path)
+    if path.is_absolute():
+        try:
+            path = path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("curator_path_outside_root") from exc
+    if not path.parts or ".." in path.parts or "." in path.parts:
+        raise ValueError("curator_path_invalid")
+    current = root
+    for part in path.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("curator_symlink_denied")
+    if exists and not current.exists():
+        raise ValueError("curator_path_missing")
+    if exists:
+        try:
+            current.resolve(strict=True).relative_to(root)
+        except (OSError, ValueError) as exc:
+            raise ValueError("curator_path_outside_root") from exc
+    return current
+
+
+def _state(root: Path) -> Path:
+    # Project-local state makes archive and restore independent of profile globals.
+    base = _inside_no_links(root, Path(".skillcraft"), exists=False)
+    if base.exists() and not base.is_dir():
+        raise ValueError("curator_state_invalid")
+    state = base / "curator"
+    if state.is_symlink() or (state.exists() and not state.is_dir()):
+        raise ValueError("curator_state_invalid")
+    return state
+
+
+def _safe_id(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value):
+        raise ValueError("curator_id_invalid")
+    return value
+
+
+def _atomic_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("curator_state_symlink")
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _read_json(path: Path, default: dict) -> dict:
+    if path.is_symlink():
+        raise ValueError("curator_state_symlink")
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("curator_state_invalid") from exc
+    if not isinstance(result, dict):
+        raise ValueError("curator_state_invalid")
+    return result
+
+
+def _manifest(root: Path) -> tuple[Path, dict]:
+    path = _state(root) / "curator.json"
+    data = _read_json(path, {"schema": ARCHIVE_SCHEMA, "pins": {}, "archives": {}})
+    if data.get("schema") != ARCHIVE_SCHEMA or not isinstance(data.get("pins"), dict) \
+            or not isinstance(data.get("archives"), dict):
+        raise ValueError("curator_state_invalid")
+    return path, data
+
+
+@contextmanager
+def _mutation_lock(root: Path):
+    """Serialize curator metadata changes and package moves for this root."""
+    import fcntl
+
+    lock_path = _state(root) / ".curator.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if lock_path.parent.is_symlink() or lock_path.is_symlink():
+        raise ValueError("curator_state_symlink")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _rename_noreplace(source: Path, destination: Path) -> None:
+    """Use the same platform-specific exclusive rename as candidate publication."""
+    from scripts.learning_candidates import _rename_noreplace as candidate_rename_noreplace
+
+    candidate_rename_noreplace(source, destination)
+
+
+def _candidate_state(root: Path, state_dir: Path | None) -> Path | None:
+    if state_dir is not None:
+        return Path(state_dir)
+    try:
+        from scripts import learning
+        candidate_state = Path(learning.learning_state(root))
+        return candidate_state if candidate_state.exists() else None
+    except (ImportError, OSError, TypeError, ValueError):
+        return None
+
+
+def _local_inventory(root: Path) -> dict[str, list[str]]:
+    """Use SkillCraft discovery so plugin-owned, repository, and linked paths are excluded."""
+    from scripts.learning_selection import discover_local_skills
+
+    config = None
+    try:
+        from scripts import learning
+        config = learning.config_for(root, enrolling=True)
+        scope = config.get("scope", "project") if config else "project"
+        hermes_home = config.get("hermes_skill_home") if config else None
+    except (ImportError, OSError, TypeError, ValueError):
+        scope, linked, hermes_home = "project", (), None
+    found = discover_local_skills(root, scope=scope, linked_skill_roots=(), hermes_home=hermes_home)
+    if config:
+        enrolled = {}
+        for name, settings in config.get("skills", {}).items():
+            source = settings.get("source") if isinstance(settings, dict) else None
+            if isinstance(source, str) and source in found.get(name, []):
+                enrolled[name] = [source]
+        return enrolled
+    return found
+
+
+def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
+    if state_dir is None:
+        try:
+            from scripts import learning
+            state_dir = learning.learning_state(root)
+        except (ImportError, OSError, TypeError, ValueError):
+            return []
+    candidates_root = Path(state_dir) / "candidates"
+    if candidates_root.is_symlink() or not candidates_root.is_dir():
+        return []
+    records = []
+    try:
+        children = sorted(candidates_root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return []
+    for child in children:
+        if child.is_symlink() or not child.is_dir():
+            continue
+        record_path = child / "candidate.json"
+        if record_path.is_symlink() or not record_path.is_file():
+            continue
+        try:
+            item = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(item, dict) or item.get("id") != child.name:
+            continue
+        target = item.get("target_path")
+        source = item.get("promotion", {}).get("source") if isinstance(item.get("promotion"), dict) else None
+        if not isinstance(target, str) or not isinstance(source, str):
+            continue
+        try:
+            target_path = Path(target).resolve(strict=False)
+            source_path = Path(source).resolve(strict=False)
+            package = _inside_no_links(root, target_path, exists=False)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if target_path != source_path or package.name != item.get("name"):
+            continue
+        expected_hash = item.get("candidate_hash")
+        try:
+            from scripts.utils import tree_hash
+            current_hash = tree_hash(package) if package.is_dir() and not package.is_symlink() else None
+        except (OSError, ValueError, RuntimeError):
+            current_hash = None
+        records.append({"candidate_id": child.name, "name": item["name"], "kind": item.get("kind"),
+                        "status": item.get("status"), "source": package.relative_to(root).as_posix(),
+                        "applied": item.get("status") in APPLIED,
+                        "created": bool(item.get("promotion", {}).get("created")),
+                        "candidate_hash": item.get("candidate_hash"),
+                        "source_hash": item.get("source_hash"),
+                        "created_at": item.get("created_at"),
+                        "package_hash_matches": isinstance(expected_hash, str) and current_hash == expected_hash,
+                        "revision_evidence": item.get("kind") == "revision"})
+    return _mark_exact_lineage(records)
+
+
+def _mark_exact_lineage(records: list[dict]) -> list[dict]:
+    """Mark created packages whose current bytes follow an unbroken applied chain."""
+    by_source = {}
+    for item in records:
+        by_source.setdefault(item["source"], []).append(item)
+    for items in by_source.values():
+        created = sorted((item for item in items if item["kind"] == "new" and item["created"]
+                          and item["applied"] and isinstance(item["candidate_hash"], str)),
+                         key=lambda item: (item["created_at"] if isinstance(item["created_at"], (int, float)) else 0,
+                                           item["candidate_id"]))
+        for item in items:
+            item["lineage_eligible"] = False
+            item["lineage_candidate_ids"] = []
+        if not created:
+            continue
+        initial = created[0]
+        head = initial["candidate_hash"]
+        lineage = [initial["candidate_id"]]
+        revisions = sorted((item for item in items if item["kind"] == "revision" and item["applied"]
+                            and (not isinstance(item["created_at"], (int, float))
+                                 or not isinstance(initial["created_at"], (int, float))
+                                 or item["created_at"] >= initial["created_at"])),
+                           key=lambda item: (item["created_at"] if isinstance(item["created_at"], (int, float)) else 0,
+                                             item["candidate_id"]))
+        exact = True
+        for revision in revisions:
+            if (not isinstance(revision["source_hash"], str) or revision["source_hash"] != head
+                    or not isinstance(revision["candidate_hash"], str)):
+                exact = False
+                break
+            head = revision["candidate_hash"]
+            lineage.append(revision["candidate_id"])
+        # Every applied creation/revision must be represented in the exact chain.
+        if exact:
+            exact = all(item["candidate_id"] in lineage for item in created)
+        if exact and revisions:
+            exact = all(item["candidate_id"] in lineage for item in revisions)
+        if exact:
+            exact = any(item["package_hash_matches"] for item in items
+                        if item["candidate_id"] == lineage[-1])
+        if exact:
+            for item in items:
+                item["lineage_eligible"] = True
+                item["lineage_candidate_ids"] = lineage
+    return records
+
+
+def _usage(root: Path, state_dir: Path | None, inventory: dict[str, list[str]]) -> dict[tuple[str, str], dict]:
+    """Count journal evidence only when its version matches the current tree hash."""
+    if state_dir is None:
+        try:
+            from scripts import learning
+            state_dir = learning.learning_state(root)
+        except (ImportError, OSError, TypeError, ValueError):
+            return {}
+    db_path = Path(state_dir) / "journal.sqlite"
+    if db_path.is_symlink() or not db_path.is_file():
+        return {}
+    import sqlite3
+    from scripts.utils import tree_hash
+
+    result = {}
+    try:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "evidence" not in tables:
+            db.close()
+            return result
+        rows = db.execute("SELECT skill,version,kind,consumed,reproducible FROM evidence ORDER BY id").fetchall()
+        db.close()
+    except sqlite3.Error:
+        return result
+    for name, sources in inventory.items():
+        for source in sources:
+            try:
+                version = tree_hash(_inside_no_links(root, Path(source)))
+            except (OSError, ValueError):
+                continue
+            matching = [row for row in rows if row["skill"] == name and row["version"] == version]
+            if matching:
+                result[(name, source)] = {"version": version, "evidence_count": len(matching),
+                    "consumed_count": sum(bool(row["consumed"]) for row in matching),
+                    "reproducible_count": sum(bool(row["reproducible"]) for row in matching),
+                    "verdicts": {kind: sum(row["kind"] == kind for row in matching)
+                                 for kind in sorted({row["kind"] for row in matching})}}
+    return result
+
+
+def _revision_evidence(state_dir: Path | None,
+                       versions: dict[tuple[str, str], str]) -> dict[tuple[str, str], list[dict]]:
+    if state_dir is None:
+        return {}
+    db_path = Path(state_dir) / "journal.sqlite"
+    if db_path.is_symlink() or not db_path.is_file():
+        return {}
+    import sqlite3
+
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "revisions" not in tables:
+                return {}
+            rows = db.execute("SELECT id,skill,version,status FROM revisions ORDER BY id").fetchall()
+    except sqlite3.Error:
+        return {}
+    result = {}
+    for revision_id, name, version, status in rows:
+        for key, current in versions.items():
+            if key[0] == name and current == version:
+                result.setdefault(key, []).append({"revision_id": revision_id,
+                                                   "version": version, "status": status})
+    return result
+
+
+def _similarity(path_a: Path, path_b: Path) -> tuple[str | None, float]:
+    try:
+        text_a = (path_a / "SKILL.md").read_text(encoding="utf-8-sig")
+        text_b = (path_b / "SKILL.md").read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return None, 0.0
+    tokens_a, tokens_b = set(TOKEN.findall(text_a.casefold())), set(TOKEN.findall(text_b.casefold()))
+    if not tokens_a or not tokens_b:
+        return None, 0.0
+    score = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+    if tokens_a == tokens_b:
+        return "normalized_content_match", 1.0
+    if len(tokens_a | tokens_b) >= 20 and score >= 0.9:
+        return "high_content_similarity", score
+    return None, score
+
+
+def _duplicates(root: Path, inventory: dict[str, list[str]]) -> list[dict]:
+    entries = [(name, source, _inside_no_links(root, Path(source)))
+               for name, sources in inventory.items() for source in sources]
+    out = []
+    for index, (name_a, source_a, path_a) in enumerate(entries):
+        for name_b, source_b, path_b in entries[index + 1:]:
+            if source_a == source_b:
+                continue
+            if name_a == name_b:
+                out.append({"left": {"name": name_a, "source": source_a},
+                            "right": {"name": name_b, "source": source_b},
+                            "signal": "same_name", "confidence": 1.0})
+                continue
+            signal, score = _similarity(path_a, path_b)
+            if signal:
+                out.append({"left": {"name": name_a, "source": source_a},
+                            "right": {"name": name_b, "source": source_b},
+                            "signal": signal, "confidence": round(score, 4)})
+    return out
+
+
+def report(*, root: Path, state_dir: Path | None = None) -> dict:
+    root = _root(root)
+    _, data = _manifest(root)
+    inventory = _local_inventory(root)
+    provenance = _candidate_provenance(root, state_dir)
+    usage = _usage(root, state_dir, inventory)
+    versions = {key: item["version"] for key, item in usage.items() if item.get("version")}
+    revisions = _revision_evidence(state_dir, versions)
+    provenance_by_source = {}
+    for item in provenance:
+        provenance_by_source.setdefault(item["source"], []).append(item)
+    skills = []
+    for name, sources in inventory.items():
+        for source in sources:
+            evidence = usage.get((name, source), {})
+            candidates = provenance_by_source.get(source, [])
+            pinned = data["pins"].get(name) == source
+            eligible = any(item.get("lineage_eligible")
+                           for item in candidates)
+            skills.append({"name": name, "source": source, "pinned": pinned,
+                "version": evidence.get("version"), "usage": evidence,
+                "revision_evidence": revisions.get((name, source), []),
+                "provenance": candidates,
+                "archive_eligible": bool(eligible and not pinned),
+                "archive_blockers": (["pinned"] if pinned else []) +
+                    ([] if eligible else ["no_applied_skillcraft_created_package_evidence"])})
+    return {"status": "ok", "inventory": skills, "duplicates": _duplicates(root, inventory),
+            "archives": sorted(data["archives"].values(), key=lambda item: item["archive_id"]),
+            "policy": {"automatic_archival": False,
+                       "similarity_rule": "same exact name or SKILL.md token Jaccard >= 0.90 with >=20 unique tokens"}}
+
+
+def pin(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -> dict:
+    root = _root(root)
+    inventory = _local_inventory(root)
+    if source not in inventory.get(skill, []):
+        raise ValueError("curator_skill_not_in_local_inventory")
+    path, data = _manifest(root)
+    data["pins"][skill] = source
+    _atomic_json(path, data)
+    return {"status": "pinned", "name": skill, "source": source}
+
+
+def unpin(*, root: Path, skill: str, state_dir: Path | None = None) -> dict:
+    root = _root(root)
+    path, data = _manifest(root)
+    source = data["pins"].pop(skill, None)
+    _atomic_json(path, data)
+    return {"status": "unpinned" if source else "not_pinned", "name": skill, "source": source}
+
+
+def _package_hash(path: Path) -> str:
+    from scripts.utils import tree_hash
+    for item in path.rglob("*"):
+        if item.is_symlink():
+            raise ValueError("curator_package_symlink_denied")
+        if not (item.is_dir() or item.is_file()):
+            raise ValueError("curator_package_entry_unsupported")
+    return tree_hash(path)
+
+
+def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -> dict:
+    root = _root(root)
+    inventory = _local_inventory(root)
+    if source not in inventory.get(skill, []):
+        raise ValueError("curator_skill_not_in_local_inventory")
+    package = _inside_no_links(root, Path(source))
+    if package.name != skill or package.parent.relative_to(root).as_posix() not in SKILL_ROOTS:
+        raise ValueError("curator_archive_scope_denied")
+    data_path, data = _manifest(root)
+    if data["pins"].get(skill) == source:
+        raise ValueError("curator_pinned_skill")
+    provenance = _candidate_provenance(root, state_dir)
+    owned = [item for item in provenance if item["source"] == source and item.get("lineage_eligible")]
+    if not owned:
+        raise ValueError("curator_archive_requires_applied_created_candidate")
+    package_hash = _package_hash(package)
+    archive_id = uuid.uuid4().hex
+    state = _state(root)
+    archive_dir = _inside_no_links(root, Path(".skillcraft/curator/archives") / archive_id, exists=False)
+    target = archive_dir / skill
+    if target.exists() or target.is_symlink():
+        raise ValueError("curator_archive_collision")
+    archive_dir.mkdir(parents=True, mode=0o700)
+    entry = {"archive_id": archive_id, "name": skill, "source": source,
+             "archived_path": target.relative_to(root).as_posix(), "sha256": package_hash,
+             "candidate_ids": sorted({candidate_id for item in owned
+                                      for candidate_id in item["lineage_candidate_ids"]}),
+             "status": "prepared"}
+    data["archives"][archive_id] = entry
+    _atomic_json(data_path, data)
+    try:
+        _rename_noreplace(package, target)
+    except Exception:
+        data["archives"].pop(archive_id, None)
+        _atomic_json(data_path, data)
+        shutil.rmtree(archive_dir, ignore_errors=True)
+        raise
+    entry["status"] = "archived"
+    _atomic_json(data_path, data)
+    return {"status": "archived", **entry}
+
+
+def restore(*, root: Path, archive_id: str, state_dir: Path | None = None) -> dict:
+    root = _root(root)
+    archive_id = _safe_id(archive_id)
+    data_path, data = _manifest(root)
+    entry = data["archives"].get(archive_id)
+    if not isinstance(entry, dict) or entry.get("status") not in {"prepared", "archived"}:
+        raise ValueError("curator_archive_not_found")
+    source = _inside_no_links(root, Path(entry.get("source", "")), exists=False)
+    archived = _inside_no_links(root, Path(entry.get("archived_path", "")))
+    if source.exists() or source.is_symlink():
+        raise ValueError("curator_restore_conflict_destination_exists")
+    if _package_hash(archived) != entry.get("sha256"):
+        raise ValueError("curator_archive_hash_mismatch")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    _inside_no_links(root, source.parent)
+    _rename_noreplace(archived, source)
+    entry["status"] = "restored"
+    _atomic_json(data_path, data)
+    return {"status": "restored", "archive_id": archive_id,
+            "name": entry["name"], "source": entry["source"]}
+
+
+def dispatch(action: str, *, root: Path, skill: str | None = None,
+             source: str | None = None, archive_id: str | None = None,
+             state_dir: Path | None = None) -> dict:
+    """Public action dispatcher: report, pin, unpin, archive, or restore."""
+    if action == "report":
+        return report(root=root, state_dir=state_dir)
+    root = _root(root)
+    if not ((action == "pin" and skill and source)
+            or (action == "unpin" and skill)
+            or (action == "archive" and skill and source)
+            or (action == "restore" and archive_id)):
+        raise ValueError("curator_action_arguments_invalid")
+    with _mutation_lock(root):
+        candidate_guard = nullcontext()
+        if action in {"archive", "restore"}:
+            from scripts.learning_candidates import _candidate_lock
+            candidate_state = _candidate_state(root, state_dir)
+            if candidate_state is not None:
+                candidate_guard = _candidate_lock(candidate_state.absolute())
+        with candidate_guard:
+            if action == "pin" and skill and source:
+                return pin(root=root, skill=skill, source=source, state_dir=state_dir)
+            if action == "unpin" and skill:
+                return unpin(root=root, skill=skill, state_dir=state_dir)
+            if action == "archive" and skill and source:
+                return archive(root=root, skill=skill, source=source, state_dir=state_dir)
+            if action == "restore" and archive_id:
+                return restore(root=root, archive_id=archive_id, state_dir=state_dir)
+    raise ValueError("curator_action_arguments_invalid")

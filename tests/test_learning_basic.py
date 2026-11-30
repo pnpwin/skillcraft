@@ -1,0 +1,279 @@
+import json
+import io
+from contextlib import nullcontext, redirect_stdout
+from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from plugins import skillcraft
+from scripts import learning, learning_batch, learning_reflection
+from scripts.learning_automation import parse_automation
+from scripts.learning_candidates import load_candidate, rollback_candidate
+from scripts.learning_observations import save_protected_cases, write_observation
+from scripts.learning_worker import work
+from scripts.utils import tree_hash
+
+
+class BasicPublicationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.home = tmp / 'home'
+        self.project = self.home / 'project'
+        self.project.mkdir(parents=True)
+        (self.project / '.git').mkdir()
+        self.enterContext(patch.object(Path, 'home', return_value=self.home))
+        self.run_model = self.enterContext(patch('scripts.runtime.run_model', side_effect=self.reflect))
+        self.enterContext(patch('scripts.learning_worker.approved_runner', return_value=nullcontext()))
+        self.evaluate = self.enterContext(patch('scripts.learning_candidates.verify_candidate',
+                                               side_effect=AssertionError('Unexpected A/B')))
+        self.catalog = self.enterContext(patch('scripts.learning_candidates.native_catalog_probe',
+                                              return_value=self.native_probe))
+        self.target_name = 'meeting-actions'
+        self.suffix = 'preserve the owner label'
+        self.old_line = 'List each action.'
+        self.revision = False
+
+    def enroll(self, root, harness='codex'):
+        model = {'codex': 'fixture-model', 'opencode': 'test/model', 'hermes': 'test:model'}[harness]
+        learning.enroll_automatic_policy(root, harness, model)
+        return learning.config_for(root)
+
+    def change_policy(self, root, **changes):
+        config_path = root / learning.CONFIG
+        policy = json.loads(config_path.read_text(encoding='utf-8'))
+        policy['automation'].update(changes)
+        config_path.write_text(json.dumps(policy), encoding='utf-8')
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(0, learning.main(['enable', str(root)]))
+        return learning.config_for(root)
+
+    def add_lesson(self, config, index=1, *, topic=None, bound=None):
+        with learning.connection(config) as db:
+            return write_observation(
+                db, next(iter(config['automation']['harnesses'])), 'chat', f'turn-{index}', f'review-{index}',
+                'correction', topic or self.target_name, f'case-{index}', bindings=bound,
+                excerpt='How to do it: always preserve the owner label for every action.',
+                details={'prompt': 'Create an action list for these meeting notes.',
+                         'answer': 'The action list is ready.', 'review_turn': f'review-{index}'})
+
+    def reflect(self, prompt, output, model, **kwargs):
+        evidence = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])[0]['turns']
+        text = ('---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
+                f'For every action, {self.suffix}.\n')
+        proposal = {'decision': 'draft', 'reason': 'The user taught a recurring requirement.',
+                    'rule': 'Preserve the owner label.', 'applies_when': 'When creating the meeting action list.',
+                    'source_ids': [evidence[0]['id']], 'matches': [self.target_name] if self.revision else [],
+                    'name': '' if self.revision else self.target_name, 'skill_md': '' if self.revision else text,
+                    'old_text': self.old_line if self.revision else '',
+                    'new_text': f'For every action, {self.suffix}.' if self.revision else ''}
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'response.txt').write_text(json.dumps(proposal), encoding='utf-8')
+        return {'status': 'completed'}
+
+    @staticmethod
+    def native_probe(target, *, harness):
+        return {'harness': harness, 'path': str(target), 'hash': tree_hash(target), 'enabled': True}
+
+    def test_new_policy_improves_by_default_and_old_policy_requires_ab(self):
+        config = self.enroll(self.project)
+        self.assertEqual('all', config['selection'])
+        for name in ('improve', 'reflect', 'create', 'auto_apply'):
+            self.assertIs(config['automation'][name], True)
+        self.assertIs(config['automation']['ab_before_apply'], False)
+        self.assertIs(parse_automation({'automation': {'improve': False}})['ab_before_apply'], True)
+        with self.assertRaisesRegex(ValueError, 'existing Learning policy'):
+            self.enroll(self.project)
+        original = {'fingerprint': 'same-policy', 'automation': {'reflect': True}}
+        strict = {**original, 'automation': {'reflect': True, 'ab_before_apply': True}}
+        basic = {**original, 'automation': {'reflect': True, 'ab_before_apply': False}}
+        self.assertEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(strict))
+        self.assertNotEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(basic))
+
+    def test_publish_and_rollback_in_each_scope_and_native_adapter(self):
+        for harness, scope in product(('codex', 'opencode', 'hermes'), ('home', 'project')):
+            with self.subTest(harness=harness, scope=scope):
+                selected_home = self.home / harness
+                selected_home.mkdir(exist_ok=True)
+                if scope == 'home':
+                    root = selected_home
+                else:
+                    root = selected_home / 'project'
+                    root.mkdir()
+                    (root / '.git').mkdir()
+                with patch.object(Path, 'home', return_value=selected_home):
+                    config = self.enroll(root, harness)
+                    self.add_lesson(config)
+                    result = work(config)['items'][0]['result']['candidate']
+                    self.assertEqual('applied_checked', result['status'], result)
+                    self.assertEqual('skipped', result['ab'])
+                    target = root / '.agents/skills' / self.target_name
+                    candidate = result['candidate']
+                    self.assertEqual(tree_hash(target), candidate['candidate_hash'])
+                    self.assertEqual(harness, candidate['catalog']['native_probes'][0]['harness'])
+                    rollback_candidate(candidate_id=candidate['id'], state_dir=config['state'])
+                    self.assertFalse(target.exists())
+                    self.assertEqual('not_due', work(config)['status'])
+        self.evaluate.assert_not_called()
+        self.assertEqual(6, self.run_model.call_count)
+
+    def test_revision_preserves_resources_and_rolls_back_original_hash(self):
+        self.revision = True
+        for harness, scope in product(('codex', 'opencode', 'hermes'), ('home', 'project')):
+            with self.subTest(harness=harness, scope=scope):
+                selected_home = self.home / f'{harness}-{scope}'
+                root = selected_home if scope == 'home' else selected_home / 'project'
+                source = root / '.agents/skills' / self.target_name
+                (source / 'references').mkdir(parents=True)
+                if scope == 'project':
+                    (root / '.git').mkdir()
+                resource = source / 'references/example.txt'
+                resource.write_text('A protected resource.\n', encoding='utf-8')
+                (source / 'SKILL.md').write_text(
+                    '---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
+                    f'{self.old_line}\n', encoding='utf-8')
+                with patch.object(Path, 'home', return_value=selected_home):
+                    config = self.enroll(root, harness)
+                    original = tree_hash(source)
+                    self.add_lesson(config, bound={self.target_name: original})
+                    result = work(config)['items'][0]['result']['candidate']
+                    self.assertEqual('applied_checked', result['status'], result)
+                    self.assertEqual('skipped', result['ab'])
+                    self.assertNotEqual(original, tree_hash(source))
+                    self.assertEqual('A protected resource.\n', resource.read_text(encoding='utf-8'))
+                    self.assertEqual(harness, result['candidate']['catalog']['native_probes'][0]['harness'])
+                    rollback_candidate(candidate_id=result['candidate_id'], state_dir=config['state'])
+                    self.assertEqual(original, tree_hash(source))
+        self.evaluate.assert_not_called()
+
+    def test_failed_catalog_rolls_back_and_early_review_leaves_schedule_unchanged(self):
+        config = self.enroll(self.project)
+        self.assertEqual([], work(config)['items'])
+        self.run_model.assert_not_called()
+        with learning.connection(config) as db:
+            before = learning_batch.batch_status(config, db)['schedule']
+        self.assertEqual(1, self.add_lesson(config))
+        self.assertEqual(0, self.add_lesson(config))
+        self.catalog.return_value = lambda *args, **kwargs: {'harness': 'codex', 'hash': 'wrong'}
+        result = work(config, reflect_topic=self.target_name)['items'][0]['result']['candidate']
+        self.assertEqual('needs_review', result['status'], result)
+        record, _ = load_candidate(state_dir=config['state'], candidate_id=result['candidate_id'])
+        self.assertEqual('rolled_back', record['status'])
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        with learning.connection(config) as db:
+            self.assertEqual(before, learning_batch.batch_status(config, db)['schedule'])
+
+    def test_home_learning_does_not_capture_an_unenrolled_project(self):
+        self.enroll(self.home)
+        self.assertIsNone(learning.config_for(self.project))
+
+    def test_no_auto_apply_keeps_draft_without_catalog_or_evaluation(self):
+        self.enroll(self.project)
+        config = self.change_policy(self.project, auto_apply=False)
+        self.add_lesson(config)
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('awaiting_checks', result['status'])
+        record, _ = load_candidate(state_dir=config['state'], candidate_id=result['candidate_id'])
+        self.assertEqual('staged', record['status'])
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+
+    def test_invalid_staged_drafts_stop_both_routes_before_evaluation(self):
+        for strict, defect in product((False, True), ('snapshot', 'collision', 'source', 'scope')):
+            with self.subTest(ab_before_apply=strict, defect=defect):
+                root = self.project / f'{strict}-{defect}'
+                root.mkdir()
+                (root / '.git').mkdir()
+                source = root / '.agents/skills' / self.target_name
+                self.revision = defect == 'source'
+                if self.revision:
+                    source.mkdir(parents=True)
+                    (source / 'SKILL.md').write_text(
+                        '---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
+                        f'{self.old_line}\n', encoding='utf-8')
+                config = self.enroll(root)
+                if strict:
+                    config = self.change_policy(root, ab_before_apply=True)
+                self.add_lesson(config, bound={self.target_name: tree_hash(source)} if self.revision else None)
+
+                def damage_then_evaluate(config, db, lesson, settings, rows, batch):
+                    candidate_id = db.execute('SELECT candidate_id FROM learning_lessons WHERE id=?',
+                                              (lesson,)).fetchone()[0]
+                    record, snapshot = load_candidate(state_dir=config['state'], candidate_id=candidate_id)
+                    if defect == 'snapshot':
+                        skill = snapshot / 'SKILL.md'
+                        skill.chmod(0o600)
+                        skill.write_text('corrupted', encoding='utf-8')
+                    elif defect == 'collision':
+                        source.mkdir(parents=True)
+                    elif defect == 'source':
+                        with (source / 'SKILL.md').open('a', encoding='utf-8') as stream:
+                            stream.write('User changed the source.\n')
+                    else:
+                        outside = root.parent / '.agents/skills'
+                        outside.mkdir(parents=True, exist_ok=True)
+                        record['target_root'] = str(outside)
+                        record['target_path'] = str(outside / self.target_name)
+                        (snapshot.parent / 'candidate.json').write_text(json.dumps(record), encoding='utf-8')
+                    return evaluate(config, db, lesson, settings, rows, batch)
+
+                evaluate = learning_reflection.evaluate
+                with (patch.object(learning_reflection, 'evaluate', side_effect=damage_then_evaluate),
+                      patch('scripts.learning_batch.create_candidate') as ab_route,
+                      patch('scripts.learning_basic.publish') as basic_route):
+                    result = work(config)['items'][0]['result']['candidate']
+                self.assertEqual('needs_review', result['status'], result)
+                expected = {'snapshot': 'candidate_hash_mismatch', 'collision': 'candidate_collision',
+                            'source': 'candidate_source_hash_mismatch', 'scope': 'candidate_scope_denied'}
+                self.assertIn(expected[defect], result['reason'])
+                with learning.connection(config) as db:
+                    lesson = learning_reflection.lesson_view(config, db)[0]
+                self.assertEqual(result['reason'], lesson['verification_reason'])
+                ab_route.assert_not_called()
+                basic_route.assert_not_called()
+        self.evaluate.assert_not_called()
+        self.catalog.assert_not_called()
+
+    def test_protected_revision_reaches_only_the_ab_route(self):
+        source = self.project / '.agents/skills' / self.target_name
+        source.mkdir(parents=True)
+        (source / 'SKILL.md').write_text(
+            '---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
+            f'{self.old_line}\n', encoding='utf-8')
+        version = tree_hash(source)
+        self.revision = True
+        config = self.enroll(self.project)
+        self.add_lesson(config, bound={self.target_name: version})
+        with learning.connection(config) as db:
+            save_protected_cases(db, self.target_name, version, [
+                {'id': 'holdout', 'group': 'holdout', 'protect': True, 'prompt': 'Check a held-out meeting.'},
+            ])
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertIn('Protected behavior checks require an A/B run', result['reason'])
+        self.assertEqual(version, tree_hash(source))
+        self.evaluate.assert_not_called()
+        self.catalog.assert_not_called()
+
+        config['automation']['ab_before_apply'] = True
+        with (learning.connection(config) as db,
+              patch('scripts.learning_batch.create_candidate', return_value={'status': 'awaiting_checks'}) as ab_route):
+            rows = db.execute('SELECT * FROM observations').fetchall()
+            learning_reflection.evaluate(config, db, result['lesson_id'], {}, rows, 2)
+        self.assertEqual(result['candidate_id'], ab_route.call_args.kwargs['staged_id'])
+
+    def test_catalog_interruption_resumes_same_candidate_without_another_model_call(self):
+        config = self.enroll(self.project)
+        self.add_lesson(config)
+        with patch('scripts.learning_candidates.verify_catalog', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                work(config)
+        target = self.project / '.agents/skills' / self.target_name
+        first_hash = tree_hash(target)
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('applied_checked', result['status'], result)
+        self.assertEqual(first_hash, result['candidate']['candidate_hash'])
+        self.run_model.assert_called_once()
+        self.evaluate.assert_not_called()

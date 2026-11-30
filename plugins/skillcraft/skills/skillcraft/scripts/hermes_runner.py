@@ -326,13 +326,42 @@ def binary():
     return str(Path(value).resolve())
 
 
-def provider_config(source, home, provider):
-    source_config = source / 'config.yaml'
+def selected_profile():
+    return Path(os.environ.get('SKILLCRAFT_HERMES_HOME', os.environ.get('HERMES_HOME', '~/.hermes'))).expanduser().resolve()
+
+
+def read_profile_config(source):
     import yaml
-    selected = (yaml.safe_load(source_config.read_text()) or {}) if source_config.is_file() else {}
-    agent = selected.get('agent') or {}
-    settings = {key: agent[key] for key in ('reasoning_effort', 'service_tier')
-                if isinstance(agent.get(key), str) and agent[key]}
+    path = source / 'config.yaml'
+    return (yaml.safe_load(path.read_text()) or {}) if path.is_file() else {}
+
+
+def profile_model_settings(config):
+    agent = config.get('agent') or {}
+    return {key: agent[key] for key in ('reasoning_effort', 'service_tier')
+            if isinstance(agent.get(key), str) and agent[key]}
+
+
+def profile_catalog_settings(config):
+    skills = config.get('skills')
+    limit = skills.get('index_desc_limit') if isinstance(skills, dict) else None
+    if isinstance(limit, str):
+        try:
+            limit = int(limit.strip())
+        except ValueError:
+            return {}
+    # Pass the configured width to Hermes and let that release apply its native bounds.
+    return {'index_desc_limit': limit} if type(limit) is int else {}
+
+
+def trigger_profile_settings():
+    config = read_profile_config(selected_profile())
+    return {'catalog': profile_catalog_settings(config), 'model': profile_model_settings(config)}
+
+
+def provider_config(source, home, provider, *, selected=None):
+    selected = read_profile_config(source) if selected is None else selected
+    settings = profile_model_settings(selected)
     if provider == 'openai-codex':
         auth = read_json(source / 'auth.json')
         data = {key: {provider: value[provider]} for key in ('providers', 'credential_pool')
@@ -410,18 +439,25 @@ def sandbox_test(request, outside):
 
 
 def invoke(command, cwd, env, timeout):
-    proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout, stderr
-    except BaseException:
-        worker.stop_process(proc)
-        proc.communicate()
-        raise
-    finally:
-        proc.stdout.close()
-        proc.stderr.close()
+    # A detached gateway may inherit a descriptor even after the CLI exits.
+    # Spool to private files so its lifetime cannot keep the CLI wait open.
+    with tempfile.TemporaryDirectory(prefix='skillcraft-hermes-cli-') as capture:
+        stdout, stderr = Path(capture) / 'stdout', Path(capture) / 'stderr'
+        with stdout.open('wb') as out, stderr.open('wb') as err:
+            proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=err, start_new_session=True)
+        try:
+            proc.wait(timeout=timeout)
+        except BaseException as failure:
+            try:
+                worker.stop_process(proc)
+            except (OSError, subprocess.SubprocessError) as cleanup:
+                failure.add_note(f'Native CLI process cleanup failed: {cleanup}')
+            if isinstance(failure, subprocess.TimeoutExpired):
+                failure.output = stdout.read_text(encoding='utf-8', errors='replace')
+            raise
+        return (proc.returncode, stdout.read_text(encoding='utf-8', errors='replace'),
+                stderr.read_text(encoding='utf-8', errors='replace'))
 
 
 @contextmanager
@@ -529,7 +565,7 @@ def run(request):
         raise ValueError('Hermes trigger evaluation must use natural skill selection')
     block = worker.sha(worker.native_block(request).encode()) if request.get('skill_path') and not natural else None
     write_json(output / 'request.json', {**request, 'preload_block_sha256': block})
-    source = Path(os.environ.get('SKILLCRAFT_HERMES_HOME', os.environ.get('HERMES_HOME', '~/.hermes'))).expanduser().resolve()
+    source = selected_profile()
     provider, model = request['model']['provider'], request['model']['id']
     (directory / '.tool-tmp').mkdir(mode=0o700)
     with private_profile(directory.parent) as private:
@@ -545,7 +581,9 @@ def run(request):
         outside = private / 'outside'
         outside.write_text('sandbox canary')
         sandbox = sandbox_test(request, outside)
-        provider_args, model_settings = provider_config(source, home, provider)
+        source_config = read_profile_config(source)
+        provider_args, model_settings = provider_config(source, home, provider, selected=source_config)
+        catalog_settings = profile_catalog_settings(source_config)
         seed_dependencies(source, home)
         config = {
             'model': {'provider': provider, 'default': model},
@@ -556,6 +594,7 @@ def run(request):
             'memory': {'memory_enabled': False, 'user_profile_enabled': False},
             'security': {'allow_lazy_installs': False},
             'skills': {'template_vars': False, 'inline_shell': False, 'auto_load': [],
+                       **catalog_settings,
                        'external_dirs': [str(Path(request['skill_path']).parent.parent)] if request.get('skill_path') else []},
         }
         if provider_args:
@@ -581,8 +620,14 @@ def run(request):
                        '--toolsets', 'file,terminal,skills' if request.get('mode') == 'trigger' else 'file,terminal', *provider_args]
             if request.get('skill_path') and request.get('mode') != 'trigger' and request.get('attach_skill', True):
                 command += ['--skills', request['skill_id']]
-            code, stdout, stderr = invoke(command, directory, env, request['timeout_seconds'])
             events = output / 'events.jsonl'
+            try:
+                code, stdout, _ = invoke(command, directory, env, request['timeout_seconds'])
+            except subprocess.TimeoutExpired as error:
+                complete, newline, _ = (error.stdout or '').rpartition('\n')
+                if newline:
+                    events.write_text(complete + newline, encoding='utf-8')
+                raise
             events.write_text(stdout, encoding='utf-8')
             if code != 0:
                 # CLI failures can carry credential/provider details in stderr.
@@ -615,9 +660,11 @@ def run(request):
             write_json(output / 'hermes-proof.json', proof)
             environment = {'server_version': match[1], 'candidate': {'id': request['skill_id'], 'path': request['skill_path']}
                            if request.get('skill_path') else None, 'background': False, 'plugins': [PLUGIN],
-                           'controlled': True, 'model_settings': model_settings, 'configuration_fingerprint': worker.sha(json.dumps({
+                           'controlled': True, 'model_settings': model_settings, 'catalog_settings': catalog_settings,
+                           'configuration_fingerprint': worker.sha(json.dumps({
                                'terminal': worker.BACKEND, 'provider': provider, 'model': model,
                                'base_url': config['model'].get('base_url'), 'model_settings': model_settings,
+                               'catalog_settings': catalog_settings,
                                'toolsets': ['file', 'terminal', 'skills'] if request.get('mode') == 'trigger' else ['file', 'terminal'],
                                'timeout': request['timeout_seconds']}, sort_keys=True).encode())}
             write_json(output / 'environment.json', environment)

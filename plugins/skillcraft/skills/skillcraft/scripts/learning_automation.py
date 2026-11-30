@@ -10,6 +10,21 @@ from scripts.utils import digest
 SKILL_NAME = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
 
+def automatic_policy(scope, harness, model):
+    from scripts.harness import model_ref
+
+    model_ref(model, harness)
+    return {
+        'schema_version': 1, 'enabled': True, 'scope': scope, 'selection': 'all',
+        'sources': ['sessions', 'evals'],
+        'automation': {
+            'reflect': True, 'create': True, 'improve': True, 'auto_apply': True,
+            'ab_before_apply': False, 'interval_days': 7, 'max_candidates_per_batch': 3,
+            'harnesses': {harness: {'model': model}},
+        },
+    }
+
+
 def parse_automation(raw):
     if 'automation' not in raw:
         return None
@@ -17,15 +32,16 @@ def parse_automation(raw):
     defaults = raw.get('defaults', {})
     if not isinstance(value, dict) or not isinstance(defaults, dict):
         raise ValueError('automation must be an object')
-    accepted = {'create', 'improve', 'auto_apply', 'reflect', 'interval_days', 'max_candidates_per_batch',
+    flags = {'create', 'improve', 'auto_apply', 'reflect', 'ab_before_apply'}
+    accepted = flags | {'interval_days', 'max_candidates_per_batch',
                 'cases', 'harnesses'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')
-    policy = {'create': False, 'improve': False, 'auto_apply': False, 'interval_days': 7,
+    policy = {'create': False, 'improve': False, 'auto_apply': False, 'ab_before_apply': True, 'interval_days': 7,
               'max_candidates_per_batch': 3, 'cases': {}, 'harnesses': defaults.get('harnesses', {}),
               **value}
-    if any(type(policy[key]) is not bool for key in ('create', 'improve', 'auto_apply', 'reflect') if key in policy):
-        raise ValueError('automation.create, improve, auto_apply and reflect must be booleans')
+    if any(type(policy[key]) is not bool for key in flags if key in policy):
+        raise ValueError('automation.create, improve, auto_apply, reflect and ab_before_apply must be booleans')
     if policy.get('reflect') and not (policy['create'] or policy['improve']):
         raise ValueError('automation.reflect requires create or improve')
     if any(type(policy[key]) is not int or policy[key] < 1
@@ -33,6 +49,8 @@ def parse_automation(raw):
         raise ValueError('automation interval and candidate limit must be positive integers')
     if policy['create'] and raw.get('selection') != 'all':
         raise ValueError('Automatic creation requires selection all')
+    # Before installation a draft has no per-skill settings to inherit from.
+    policy['new_skill'] = {key: defaults[key] for key in ('repeats', 'timeout') if key in defaults}
     if policy['auto_apply'] and not (policy['create'] or policy['improve']):
         raise ValueError('automation.auto_apply requires create or improve')
     if not isinstance(policy['harnesses'], dict) or set(policy['harnesses']) - {'codex', 'opencode', 'hermes'}:

@@ -108,7 +108,7 @@ def _real_directory(path: Path, label: str, *, exists: bool = True) -> Path:
     path = Path(path).expanduser().absolute()
     if path.is_symlink():
         raise ValueError(f"{label}_symlink: {path}")
-    if exists and not path.is_dir():
+    if (exists or path.exists()) and not path.is_dir():
         raise ValueError(f"{label}_missing: {path}")
     return path.resolve(strict=True) if exists else path
 
@@ -160,8 +160,10 @@ def _approved_target_root(target_root: Path, project_root: Path, home_root: Path
         raise ValueError(f"candidate_scope_symlink: {ancestor}")
     for part in relative.parts:
         ancestor = ancestor / part
-        if ancestor.exists() and ancestor.is_symlink():
+        if ancestor.is_symlink():
             raise ValueError(f"candidate_scope_symlink: {ancestor}")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"candidate_scope_denied: {ancestor} is not a directory")
     return root
 
 
@@ -386,6 +388,23 @@ def load_candidate(*, candidate_id: str, state_dir: Path) -> tuple[dict, Path]:
             learning_promotion.tree_modes(skill) != record.get("staged_modes")):
         raise ValueError("candidate_hash_mismatch: staged candidate changed")
     return record, skill
+
+
+def check_automatic_draft(candidate: Path, *, project_root: Path, collision_roots: Sequence[Path],
+                          target: Path, source: Path | None = None, source_hash: str | None = None) -> None:
+    """Check a private draft and its publication target before spending on evaluation."""
+    from scripts.compliance import require_standard
+
+    require_standard(candidate)
+    if target.name != candidate.name or (source is not None and target != source):
+        raise ValueError("candidate_target_mismatch")
+    _approved_target_root(target.parent, project_root, None, revision_source=source)
+    _check_collisions(candidate.name, collision_roots, allowed_source=source)
+    if source is None:
+        if target.exists() or target.is_symlink():
+            raise ValueError("candidate_collision: target already exists")
+    elif _hash(source) != source_hash:
+        raise ValueError("candidate_source_hash_mismatch: source changed since staging")
 
 
 def _check_matrix(report: dict, workspace: Path, baseline: str) -> tuple[dict, str | None]:
@@ -695,7 +714,8 @@ def _probe_opencode(root: Path, target: Path, models: dict) -> dict:
                                      stderr=subprocess.PIPE, text=True, timeout=15, check=False)
         if initialized.returncode:
             raise RuntimeError("opencode_native_catalog_probe_unavailable: isolated project init failed")
-        native_target = project / relative_target
+        home_scope = root.resolve() == Path.home().resolve()
+        native_target = (home if home_scope else project) / relative_target
         native_target.parent.mkdir(parents=True)
         native_target.symlink_to(target.resolve(), target_is_directory=True)
         version = subprocess.run([str(cli_path), "--version"], cwd=Path("/"), env=isolated,
@@ -761,7 +781,8 @@ def _probe_opencode(root: Path, target: Path, models: dict) -> dict:
                     "native_catalog_realpath": candidate.get("realpath"),
                     "plugins": environment.get("plugins"),
                     "catalog_source": "/".join(source_prefix),
-                    "catalog_scope": "native project discovery at the target's original relative path; disposable symlink must resolve to installed target",
+                    "catalog_scope": ("native home discovery" if home_scope else "native project discovery")
+                                     + " at the target's original relative path; disposable symlink must resolve to installed target",
                     "project_plugins_absent": True, "builtin_plugins_allowlisted": True}
         finally:
             if service.poll() is None:
@@ -916,8 +937,8 @@ def _trusted_catalog_executable(value: str | Path, project_root: Path, *, home_i
 def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     manual: bool = False, catalog_probe: Callable | None = None,
                     harness: str | None = None, home_root: Path | None = None,
-                    collision_roots: Sequence[Path] = ()) -> dict:
-    """Publish a staged candidate after trusted A/B or an explicit manual action."""
+                    collision_roots: Sequence[Path] = (), basic_review: Callable | None = None) -> dict:
+    """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     _approved_target_root(Path(record["target_root"]), project_root, home_root,
                           revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None)
@@ -928,7 +949,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     verified = (verification.get("trusted_pass") is True and
                 verification.get("candidate_hash") == record.get("candidate_hash") and
                 verification.get("source_hash") == record.get("source_hash") and report_hash_matches)
-    if not verified and not manual:
+    if not verified and not manual and basic_review is None:
         raise ValueError("candidate_verification_required: use verify-now or explicit manual apply")
     if not manual and (catalog_probe is None or not harness):
         raise ValueError("catalog_verification_required: automatic apply needs a native catalog probe")
@@ -944,6 +965,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if current.get("record_revision", 0) != record_revision:
             raise ValueError("candidate_state_conflict: state changed before apply")
         record = current
+        if basic_review is not None:
+            record["basic_checks"] = basic_review(record, candidate)
         pending = record.get("promotion") if record.get("status") == "applying" else None
         allowed_source = record.get("source_path") if record["kind"] == "revision" else None
         if pending and record["kind"] == "new":
@@ -1097,7 +1120,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             raise ValueError("catalog_verification_failed: promotion rolled back")
     else:
         record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
-    record["status"] = ("applied_verified" if verified else
+    record["status"] = ("applied_checked" if basic_review is not None else
+                        "applied_verified" if verified else
                         "applied_manual" if record["catalog"].get("verified") else
                         "applied_manual_unverified")
     try:

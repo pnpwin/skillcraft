@@ -846,6 +846,14 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         candidate_hash = tree_hash(candidate)
         candidate_modes = tree_modes(candidate)
         report['candidate_hash'] = candidate_hash
+        if scheduled:
+            from scripts.compliance import require_standard
+
+            # Explicitly enrolled legacy sources use their approved path, which
+            # can be outside the standard staging roots.
+            require_standard(candidate)
+            if tree_hash(source) != version or tree_modes(source) != source_modes:
+                raise ValueError('The opted-in skill changed before evaluation')
         verify_code(original, candidate, settings.get('tests', []), attempt / 'code-tests')
         if scheduled and not holdout:
             report.update(status='awaiting_checks', reason='The draft needs an independent holdout case before automatic publication')
@@ -1253,9 +1261,11 @@ def scheduled_candidate(config, db, name, settings, rows, batch_id):
     return scheduled_revision(config, db, name, settings, rows, batch_id)
 
 
-def work(config, *, lock_fd=None):
+def work(config, *, lock_fd=None, reflect_topic=None):
     if config.get('automation_needs_approval'):
         return AUTOMATION_APPROVAL_REQUIRED.copy()
+    if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
+        raise ValueError('Early review needs an approved reflection policy')
     previous = os.environ.get(INTERNAL)
     os.environ[INTERNAL] = '1'
     try:
@@ -1267,7 +1277,8 @@ def work(config, *, lock_fd=None):
                 db.execute("UPDATE checkpoints SET status='done' WHERE status!='done'")
                 db.commit()
                 return run_batch(
-                    config, db, reload_config=lambda: config_for(config['root'], trusted_internal=True),
+                    config, db, reflect_topic=reflect_topic,
+                    reload_config=lambda: config_for(config['root'], trusted_internal=True),
                     update=lambda name, settings, rows, batch_id:
                     scheduled_candidate(config, db, name, settings, rows, batch_id),
                 )

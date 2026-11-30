@@ -598,6 +598,7 @@ def learning_view(config):
             rows_by_skill.setdefault((group['skill'], group['version']), []).append(group)
 
         preview = []
+        policy = config.get('automation') or {}
         pending = [row['witness'] for row in db.execute("SELECT witness FROM checkpoints WHERE status != 'done'")]
         for name, settings in config['skills'].items():
             version = current[name]
@@ -608,6 +609,16 @@ def learning_view(config):
                 continue
             selected = db.execute('SELECT * FROM evidence WHERE skill=? AND version=? AND consumed=0 ORDER BY id',
                                   (name, version)).fetchall()
+            if policy.get('reflect') and policy.get('ab_before_apply') is False:
+                improve = policy.get('improve') is True
+                preview.append({'skill': name, 'version': version, 'state': 'scheduled' if improve else 'capture_only',
+                                'reason': ('Eligible lessons use scheduled reflection' if improve
+                                           else 'Automatic improvement is disabled'),
+                                'next_action': 'review_learning_status',
+                                'evidence_count': len(selected),
+                                'independent_cases': len({row['independent'] for row in selected}),
+                                'groups': rows_by_skill.get((name, version), [])})
+                continue
             reason = None
             if not all(key in settings for key in ('train', 'holdout')):
                 reason = 'Capture only until train and holdout data are configured'
@@ -1382,7 +1393,41 @@ def write_enrollment(changes, verify):
             temporary.unlink(missing_ok=True)
 
 
+def enroll_automatic_policy(project, harness, model):
+    from scripts.learning_automation import automatic_policy, parse_automation
+
+    root = project.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError('Enable Learning from a project or home directory')
+    scope = 'home' if root == Path.home().resolve() else 'project'
+    raw = automatic_policy(scope, harness, model)
+    contents = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
+    state = learning_state(root)
+    config = {
+        'root': root, 'scope': scope, 'state': state, 'selection': 'all',
+        'fingerprint': sha256(contents).hexdigest(), 'automation': parse_automation(raw),
+        'skills': selected_skills(root, raw, scope, 'all'),
+    }
+    approval = (json.dumps(approval_record(config), ensure_ascii=False) + '\n').encode()
+
+    def verify():
+        if read_learning_config(root) is not None:
+            raise ValueError('An existing Learning policy must be edited explicitly, then re-enabled')
+
+    (root / CONFIG.parent).mkdir(mode=0o700, exist_ok=True)
+    with enrollment_lock(root):
+        verify()
+        marker = state / 'enabled'
+        write_enrollment([(root / CONFIG, None, contents), (marker, read_regular(marker), approval)], verify)
+    return {'enabled': str(root), 'journal': str(state)}
+
+
 def enable_learning(args, home):
+    harness, model = getattr(args, 'harness', None), getattr(args, 'model', None)
+    if harness or model:
+        if not (harness and model) or home is not None or args.auto_import or args.preview_linked_roots or args.approve_linked_root or args.linked_roots_preview_sha256:
+            raise ValueError('Use enable PATH --harness HARNESS --model MODEL to enroll a new policy')
+        return enroll_automatic_policy(args.project, harness, model)
     config = config_for(args.project, enrolling=True, hermes_home=home)
     if not config:
         raise ValueError('Project learning is not enabled')
@@ -1554,6 +1599,8 @@ def staged_candidates(state, *, limit=20):
                 continue
             details = {key: record.get(key) for key in
                        ('id', 'name', 'kind', 'status', 'candidate_hash', 'source_hash', 'created_at', 'catalog')}
+            if record.get('basic_checks'):
+                details['basic_checks'] = record['basic_checks']
             if record.get('lesson'):
                 details['lesson'] = record['lesson']
                 diff = directory / 'lesson-diff.json'
@@ -1589,6 +1636,8 @@ def main(argv=None):
         parser = sub.add_parser(verb)
         parser.add_argument('project', type=Path)
         if verb == 'enable':
+            parser.add_argument('--harness', choices=HARNESSES, help='Runner for a new automatic Learning policy')
+            parser.add_argument('--model', help='Model for a new automatic Learning policy')
             parser.add_argument('--auto-import', action='store_true',
                                 help='Forward completed experience from this enrolled Hermes profile')
             linking = parser.add_mutually_exclusive_group()
@@ -1603,8 +1652,18 @@ def main(argv=None):
             parser.add_argument('--candidate', help='Undo a staged candidate that has been applied')
         if verb == 'work':
             parser.add_argument('--lock-fd', type=int, help=argparse.SUPPRESS)
-            parser.add_argument('--retry-blocked', action='store_true',
-                                help='Queue one validation-only retry for checkpoint-based Learning')
+            mode = parser.add_mutually_exclusive_group()
+            mode.add_argument('--retry-blocked', action='store_true',
+                              help='Queue one validation-only retry for checkpoint-based Learning')
+            mode.add_argument('--reflect-topic', help='Review one pending topic without advancing the schedule')
+    for verb in ('curate', 'pin', 'unpin', 'archive', 'restore'):
+        parser = sub.add_parser(verb, help='Review or explicitly maintain local SkillCraft skills')
+        parser.add_argument('project', type=Path)
+        if verb in {'pin', 'unpin', 'archive'}:
+            parser.add_argument('skill')
+            parser.add_argument('--source', type=Path)
+        if verb == 'restore':
+            parser.add_argument('archive_id')
     for verb, description in (
         ('stage', 'Save a prepared skill folder as a separate candidate'),
         ('verify-now', 'Run a fresh A/B for a staged candidate without applying it'),
@@ -1690,6 +1749,22 @@ def main(argv=None):
             raise ValueError('Project learning is not enabled')
         if home is not None and 'sessions' not in config['sources']:
             raise ValueError('Hermes requires sessions in the learning sources')
+        if args.command in {'curate', 'pin', 'unpin', 'archive', 'restore'}:
+            from scripts.learning_curator import dispatch
+            if args.project.resolve() != config['root']:
+                raise ValueError('Run Curator from the enrolled scope root')
+            source = getattr(args, 'source', None)
+            if source is not None:
+                source = source.expanduser()
+                if source.is_absolute():
+                    source = source.relative_to(config['root'])
+                source = source.as_posix()
+            result = dispatch('report' if args.command == 'curate' else args.command,
+                              root=config['root'], state_dir=config['state'],
+                              skill=getattr(args, 'skill', None), source=source,
+                              archive_id=getattr(args, 'archive_id', None))
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         if args.command == 'inventory':
             versions = source_inventory(config, hermes=home is not None)
             print(json.dumps({'root': str(config['root']), 'versions': versions,
@@ -1703,7 +1778,7 @@ def main(argv=None):
                                      'For scheduled Learning, use work without this flag to check or resume the batch.')
                 with connection(config) as db:
                     queue(db, f'manual-retry:{secrets.token_hex(16)}')
-            report = work(config, lock_fd=args.lock_fd)
+            report = work(config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic)
             if report is not None and args.lock_fd is None:
                 print(json.dumps(report, ensure_ascii=False))
         elif args.command == 'repair-exchanges':
@@ -1735,7 +1810,11 @@ def main(argv=None):
                         from scripts.learning_reflection import lesson_view
                         summary['lessons'] = lesson_view(config, db)
             if home is None:
-                summary['candidates'] = staged_candidates(config['state'])
+                records = staged_candidates(config['state'], limit=None)
+                summary['candidates'] = records[:20]
+                publication_states = {'applied_checked', 'applied_verified', 'applied_manual',
+                                      'applied_manual_unverified', 'rolled_back'}
+                summary['publications'] = [record for record in records if record['status'] in publication_states][:20]
             view = learning_view(config)
             summary.update(evidence_groups=view['groups'], history=view['history'], next_actions=view['preview'])
             if args.command == 'preview':
