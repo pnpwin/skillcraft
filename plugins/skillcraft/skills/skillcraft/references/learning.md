@@ -435,7 +435,8 @@ evaluation calls. This preflight applies in both strict A/B mode and the
 no-A/B mode.
 
 With `ab_before_apply: false` and `auto_apply: true`, SkillCraft can publish a
-text-only draft rendered directly from the owner's quoted instruction. For a
+text-only draft rendered directly from the owner's complete quoted instruction,
+including its restrictions. Incomplete excerpts stay in preview. For a
 revision, it can append an additive instruction to the exact version used in
 the cited chat. The candidate is compared with the same deterministic rendering
 before writing. A verified outcome without an explicit instruction, a free-form

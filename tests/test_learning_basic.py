@@ -50,12 +50,12 @@ class BasicPublicationTests(unittest.TestCase):
             self.assertEqual(0, learning.main(['enable', str(root)]))
         return learning.config_for(root)
 
-    def add_lesson(self, config, index=1, *, topic=None, bound=None):
+    def add_lesson(self, config, index=1, *, topic=None, bound=None, feedback=None):
         with learning.connection(config) as db:
             return write_observation(
                 db, next(iter(config['automation']['harnesses'])), 'chat', f'turn-{index}', f'review-{index}',
                 'correction', topic or self.target_name, f'case-{index}', bindings=bound,
-                excerpt='How to do it: always preserve the owner label for every action.',
+                excerpt=feedback or 'How to do it: always preserve the owner label for every action.',
                 details={'prompt': 'Create an action list for these meeting notes.',
                          'answer': 'The action list is ready.', 'review_turn': f'review-{index}'})
 
@@ -146,6 +146,17 @@ class BasicPublicationTests(unittest.TestCase):
         installed = Path(result['candidate']['target_path']) / 'SKILL.md'
         self.assertIn('always preserve the owner label for every action.', installed.read_text())
         self.assertNotIn('change the action identifiers', installed.read_text())
+
+    def test_owner_instruction_keeps_later_conditions_and_excludes_terminal_ack(self):
+        config = self.enroll(self.project)
+        rule = ('always preserve the owner label for every action. '
+                'Do this only for internal action lists. Leave owner labels out of public action lists.')
+        self.add_lesson(config, feedback=f'How to do it: {rule} Reply ACK only.')
+        result = work(config)['items'][0]['result']['candidate']
+        self.assertEqual('applied_checked', result['status'])
+        installed = Path(result['candidate']['target_path']) / 'SKILL.md'
+        self.assertIn(rule, installed.read_text())
+        self.assertNotIn('Reply ACK', installed.read_text())
 
     def test_basic_review_refuses_the_free_form_draft(self):
         from scripts.learning_basic import review

@@ -554,8 +554,8 @@ def reflect(config, db, topic, rows, batch_id, slot):
         prompt += ('\nIn "matches", list only existing skill names copied verbatim from "catalog". '
                    'Use "matches": [] if none covers the task.')
     if config['automation'].get('ab_before_apply') is False:
-        prompt += ('\nWhen the user gives a durable instruction, copy the first complete directive in '
-                   'their feedback verbatim into "rule", without the correction or remember prefix. '
+        prompt += ('\nWhen the user gives a durable instruction, copy the complete directive and all its '
+                   'conditions in their feedback verbatim into "rule", without the correction or remember prefix. '
                    'Leave meta-instructions about replying to this chat out of the rule.')
     if harness == 'hermes':
         prompt += ('\nReturn exactly one JSON object matching this schema. Do not use YAML, Markdown fences, '

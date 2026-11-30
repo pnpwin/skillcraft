@@ -8,6 +8,7 @@ from scripts.utils import digest, parse_frontmatter, tree_hash
 
 _TEACHING_PREFIX = re.compile(r'^(?:how to do it|correction|remember|save this|'
                               r'делай так|исправление|поправка|запомни|сохрани)\s*:\s*', re.I)
+_ACK_REPLY = re.compile(r'(?:^|\s+)(?:(?:reply|respond)(?:\s+with)?|ответь)\s+`?ack\b`?(?:\s+only)?[.!]?\s*', re.I)
 _ADDITION = re.compile(r'\b(?:also|add|include|keep|preserve|retain|additionally)\b|'
                        r'\b(?:также|добав\w*|включ\w*|сохран\w*|остав\w*)\b', re.I)
 
@@ -21,14 +22,20 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
     rule = None
     for e in cited:
         feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
-        first = re.split(r'(?<=[.!?])\s+|\n', feedback, maxsplit=1)[0].strip()
-        if (not _DURABLE_RULE.search(first) or len(first) > 360 or any(ord(char) < 32 for char in first)):
-            raise ValueError('Publication without A/B requires a clear first owner instruction')
-        if original is not None and (e['skill'] != name or e['version'] != version or not _ADDITION.search(first)):
+        # A standalone ACK request belongs to this chat. Keep all other
+        # sentences together so later conditions cannot disappear.
+        close = _ACK_REPLY.search(feedback)
+        if close and (close.end() != len(feedback) or not close.start() or feedback[close.start() - 1] not in '.!?'):
+            raise ValueError('The durable instruction cannot be separated from this chat reply')
+        instruction = feedback[:close.start()].rstrip() if close else feedback
+        if (not _DURABLE_RULE.search(instruction) or len(e['feedback']) >= 700
+                or len(instruction) > 360 or any(ord(char) < 32 for char in instruction)):
+            raise ValueError('Publication without A/B requires a complete, clear owner instruction')
+        if original is not None and (e['skill'] != name or e['version'] != version or not _ADDITION.search(instruction)):
             raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
-        if rule is not None and rule != first:
+        if rule is not None and rule != instruction:
             raise ValueError('Conflicting owner instructions require review')
-        rule = first
+        rule = instruction
     proof = basic_evidence(rows, lesson, rule)
     proof['instruction'] = rule
     if original is not None:
@@ -50,7 +57,7 @@ def review(config, db, rows, lesson, record, candidate):
     identity = {
         'policy_hash': config['fingerprint'], 'candidate_hash': record['candidate_hash'],
         'source_hash': record['source_hash'], 'lesson_id': lesson['lesson_id'],
-        'binding': 'verbatim_owner_instruction_v1',
+        'binding': 'verbatim_owner_instruction_v2',
     }
     previous = record.get('basic_checks') or {}
     if record['status'] == 'applying':
