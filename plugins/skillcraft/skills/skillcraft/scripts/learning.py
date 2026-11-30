@@ -197,13 +197,22 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
             raise ValueError('Learning requires explicitly selected skills')
         if 'exclude' in raw or 'defaults' in raw:
             raise ValueError('exclude and defaults require selection all')
+        active = {}
         for name, settings in overrides.items():
-            source = local_path(root, settings.get('source'), directory=True)
+            source = local_path(root, settings.get('source'))
+            if source.name == name and not source.exists():
+                from scripts.learning_curator import archived_skill_source
+
+                if archived_skill_source(root, name, source.relative_to(root).as_posix()):
+                    continue
+            if not source.is_dir():
+                raise ValueError(f"Missing skill directory: {settings.get('source')}")
             if source.name != name or not (source / 'SKILL.md').is_file() or (source / 'SKILL.md').is_symlink():
                 raise ValueError(f'Invalid source for {name}')
             if source == Path(__file__).resolve().parents[1]:
                 raise ValueError('The running SkillCraft installation cannot be its own update target')
-        return overrides
+            active[name] = settings
+        return active
 
     from scripts.learning_selection import discover_local_skills
 

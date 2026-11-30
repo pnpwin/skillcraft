@@ -479,7 +479,8 @@ reports local inventory, duplicate signals, pins, and archive eligibility.
 Use `pin` and `unpin` to manage archive eligibility. Archiving requires an
 explicit command and accepts only unpinned, non-symlinked
 packages in supported local skill roots with provenance showing that SkillCraft
-created and applied the skill. Restore a prior archive by its ID:
+created and applied the skill. An explicitly enrolled skill stays in the policy
+while its package is archived. Restore it by archive ID to make it available again:
 
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" curate "$PWD"

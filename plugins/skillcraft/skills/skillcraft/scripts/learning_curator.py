@@ -114,6 +114,21 @@ def _manifest(root: Path) -> tuple[Path, dict]:
     return path, data
 
 
+def archived_skill_source(root: Path, name: str, source: str) -> bool:
+    """Recognize a missing explicit source only when Curator still holds its package."""
+    _, data = _manifest(root)
+    for archive_id, entry in data['archives'].items():
+        if (not isinstance(entry, dict) or entry.get('name') != name or entry.get('source') != source
+                or entry.get('status') not in {'archived', 'prepared'}):
+            continue
+        relative = Path('.skillcraft/curator/archives') / _safe_id(archive_id) / name
+        if entry.get('archived_path') == relative.as_posix():
+            archive = _inside_no_links(root, relative, exists=False)
+            if archive.is_dir():
+                return True
+    return False
+
+
 @contextmanager
 def _mutation_lock(root: Path):
     """Serialize curator metadata changes and package moves for this root."""
@@ -508,6 +523,9 @@ def restore(*, root: Path, archive_id: str, state_dir: Path | None = None) -> di
         raise ValueError("curator_archive_not_found")
     source = _inside_no_links(root, Path(entry.get("source", "")), exists=False)
     archived = _inside_no_links(root, Path(entry.get("archived_path", "")))
+    if (source.name != entry.get('name') or source.parent.relative_to(root).as_posix() not in SKILL_ROOTS
+            or archived != _state(root) / 'archives' / archive_id / source.name):
+        raise ValueError('curator_restore_scope_denied')
     if source.exists() or source.is_symlink():
         raise ValueError("curator_restore_conflict_destination_exists")
     if _package_hash(archived) != entry.get("sha256"):

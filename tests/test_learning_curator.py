@@ -1,8 +1,11 @@
 import json
+import io
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT_ROOT = REPO / "plugins/skillcraft/skills/skillcraft"
@@ -68,6 +71,32 @@ class LearningCuratorTest(unittest.TestCase):
         self.assertEqual(restored["status"], "restored")
         self.assertEqual((self.source / "SKILL.md").read_text(encoding="utf-8").splitlines()[1],
                          "name: generated-skill")
+
+    def test_explicit_enrollment_can_restore_an_archived_source_from_the_cli(self):
+        from scripts import learning
+
+        self.applied_candidate()
+        path = self.root / learning.CONFIG
+        path.parent.mkdir()
+        path.write_text(json.dumps({'schema_version': 1, 'enabled': True, 'selection': 'explicit',
+                                    'skills': {'generated-skill': {'source': '.agents/skills/generated-skill'}}}))
+        expected = tree_hash(self.source)
+
+        def command(*args):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(0, learning.main(args))
+            return json.loads(output.getvalue())
+
+        with patch.object(learning, 'learning_state', return_value=self.state):
+            command('enable', str(self.root))
+            archived = command('archive', str(self.root), 'generated-skill',
+                               '--source', '.agents/skills/generated-skill')
+            self.assertFalse(self.source.exists())
+            self.assertEqual({}, learning.config_for(self.root)['skills'])
+            restored = command('restore', str(self.root), archived['archive_id'])
+            self.assertEqual('restored', restored['status'])
+            self.assertEqual(expected, tree_hash(self.source))
+            self.assertIn('generated-skill', learning.config_for(self.root)['skills'])
 
     def test_archive_requires_skillcraft_created_provenance(self):
         with self.assertRaisesRegex(ValueError, "requires_applied_created"):
