@@ -170,12 +170,29 @@ the native JSONL events and request receipts for diagnosis. The runner keeps
 execution directories to support review and recovery; remove only experiment
 directories you own after retaining required evidence.
 
+If the native CLI reports a gateway connection failure before creating a
+session, and no provider request was recorded, the runner can reconnect once
+within the original deadline. `gateway-startup-failure.jsonl` preserves that
+attempt. Failures after session creation still make the run incomplete.
+
 ## Natural skill selection
 
 Use `run_eval.py --harness hermes` with positive and close negative requests.
 The same isolated macOS profile advertises the candidate in the native skill
 catalog. A verified native `skill_view` load counts as a trigger. Compare these
 results separately from the file-quality benchmark.
+
+Trigger runs leave selection to the native Hermes instructions and send only
+the user task and workspace instructions.
+
+Hermes sees the frontmatter description in the catalog before it reads the
+skill body. Start with a concise clause that identifies the operation and its
+narrowest prerequisite, then describe important exclusions. The native catalog
+can shorten long descriptions. When the selected Hermes profile explicitly sets
+`skills.index_desc_limit`, SkillCraft uses that width in the disposable profile
+and records it in `environment.json`. Otherwise Hermes uses its own default.
+If a close negative still loads the skill, revise the description and repeat
+the same positive and negative probes.
 
 ## Failure interpretation
 
@@ -196,7 +213,9 @@ results separately from the file-quality benchmark.
   Do not include it as a quality verdict.
 - **Timeout or provider error:** distinguish runner/CLI failure from a completed
   turn that failed a deterministic expectation. Only completed, verified runs
-  have usable quality verdicts.
+  have usable quality verdicts. The runner preserves complete native JSONL
+  lines available at the chat deadline and keeps the selection outcome unknown.
+  CLI startup, chat, and gateway shutdown can fail independently.
 
 The runner does not change the user's Hermes profile, sign-in, configuration,
 or installed plugins. It reads the source profile and builds a temporary

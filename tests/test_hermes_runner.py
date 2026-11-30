@@ -365,15 +365,94 @@ class HermesRunnerTest(unittest.TestCase):
         self.assertEqual(isolated, {'version': 1, 'active_provider': 'openai-codex',
                                     'providers': {'openai-codex': {'token': 'test-codex'}}})
 
+    def test_trigger_profile_preserves_catalog_width_without_importing_other_skills_settings(self):
+        from unittest.mock import patch
+
+        self.profile.mkdir(mode=0o700)
+        config = self.profile / 'config.yaml'
+        with patch.dict(os.environ, {'SKILLCRAFT_HERMES_HOME': str(self.profile)}):
+            self.assertEqual(hermes_runner.trigger_profile_settings(), {'catalog': {}, 'model': {}})
+            for width, expected in [(300, {'index_desc_limit': 300}), (' 256 ', {'index_desc_limit': 256}),
+                                    (None, {}), (True, {}), ('invalid', {})]:
+                with self.subTest(width=width):
+                    write_json(config, {'skills': {'index_desc_limit': width, 'auto_load': ['other'],
+                                                   'inline_shell': True},
+                                        'agent': {'reasoning_effort': 'medium', 'max_turns': 100}})
+                    self.assertEqual(hermes_runner.trigger_profile_settings(),
+                                     {'catalog': expected, 'model': {'reasoning_effort': 'medium'}})
+
+    def test_chat_reconnects_only_before_native_session_or_provider_request(self):
+        from unittest.mock import patch
+
+        self.profile.mkdir()
+        command = ['hermes', 'chat']
+        init = {'type': 'system', 'subtype': 'init', 'session_id': ''}
+        result = {'type': 'result', 'session_id': '', 'exit_code': 1, 'tokens': {'total': 0},
+                  'error': 'Gateway connection failed; no local fallback'}
+
+        def stream(final):
+            return '\n'.join(map(json.dumps, (init, final))) + '\n'
+
+        initial = (1, stream(result), '')
+        completed = (0, 'completed', '')
+        with (patch.object(hermes_runner, 'invoke', side_effect=[initial, completed]) as invoke,
+              patch.object(hermes_runner.time, 'monotonic', side_effect=[20, 25])):
+            run = hermes_runner.invoke_chat(command, self.root, {}, 60, self.root, self.profile)
+        self.assertEqual(completed, run)
+        self.assertEqual(55, invoke.call_args.args[-1])
+        self.assertEqual(initial[1], (self.root / 'gateway-startup-failure.jsonl').read_text())
+
+        for final in ({**result, 'session_id': 'native-session'}, {**result, 'tokens': {'total': 1}}):
+            failure = (1, stream(final), '')
+            with patch.object(hermes_runner, 'invoke', return_value=failure) as invoke:
+                self.assertEqual(failure, hermes_runner.invoke_chat(
+                    command, self.root, {}, 60, self.root, self.profile))
+            invoke.assert_called_once()
+        (self.profile / 'requests.jsonl').touch()
+        with patch.object(hermes_runner, 'invoke', return_value=initial) as invoke:
+            self.assertEqual(initial, hermes_runner.invoke_chat(
+                command, self.root, {}, 60, self.root, self.profile))
+        invoke.assert_called_once()
+
     def test_child_timeout_and_cancel(self):
         from unittest.mock import patch
-        launcher = [sys.executable, '-c', 'import time; time.sleep(60)']
-        with self.assertRaises(subprocess.TimeoutExpired):
-            hermes_runner.invoke(launcher, self.root, {}, 0.05)
-        with patch.object(subprocess.Popen, 'communicate',
-                          side_effect=[KeyboardInterrupt, ('', '')]):
+        launcher = [sys.executable, '-c', 'import time; print("started", flush=True); time.sleep(60)']
+        with self.assertRaises(subprocess.TimeoutExpired) as failure:
+            hermes_runner.invoke(launcher, self.root, {}, 1)
+        self.assertEqual(failure.exception.stdout, 'started\n')
+        with (patch.object(subprocess, 'Popen') as launch,
+              patch.object(hermes_worker, 'stop_process') as stop):
+            launch.return_value.wait.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
                 hermes_runner.invoke(launcher, self.root, {}, 10)
+            stop.assert_called_once_with(launch.return_value)
+
+    def test_cli_exit_does_not_wait_for_a_detached_child_holding_output(self):
+        script = ('import subprocess, sys; '
+                  'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"], '
+                  'start_new_session=True); print("completed CLI", flush=True)')
+        self.assertEqual((0, 'completed CLI\n', ''),
+                         hermes_runner.invoke([sys.executable, '-c', script], self.root, {}, 1))
+
+    def test_trigger_request_leaves_skill_selection_to_hermes(self):
+        from unittest.mock import patch
+        from scripts.runtime import run_model
+
+        skill = self.root / 'briefing'
+        skill.mkdir()
+        (skill / 'SKILL.md').write_text(
+            '---\nname: briefing\ndescription: Write a briefing from supplied meeting notes.\n---\nReview the notes.\n',
+            encoding='utf-8')
+        for mode in ('trigger', 'quality'):
+            with self.subTest(mode=mode), patch.dict(os.environ, {'SKILLCRAFT_TEMP': str(self.root)}):
+                output = self.root / mode
+                with (patch('scripts.runtime.subprocess.Popen', side_effect=RuntimeError('stop before model')),
+                      self.assertRaisesRegex(RuntimeError, 'stop before model')):
+                    run_model('What is a briefing?', output, 'openai-codex:example',
+                              mode=mode, skill=skill, attach=mode == 'quality', harness='hermes')
+                instructions = read_json(output / 'request.json')['instructions']
+                self.assertIn('Write requested deliverables under outputs/.', instructions)
+                self.assertEqual('using the available tools and skills' in instructions, mode == 'quality')
 
     def test_gateway_stop_race_requires_release_of_owned_runtime_lock(self):
         from unittest.mock import patch

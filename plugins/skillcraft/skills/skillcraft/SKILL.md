@@ -18,6 +18,7 @@ already establishes. Ask only about gaps that affect the result.
 | Evaluate an artifact, check a candidate now, or review a report | Read [evaluation and iteration](references/evaluation-and-iteration.md) for the selected evaluation, then follow the [evaluation commands](references/run-evaluations.md). |
 | Improve an existing skill | Reproduce the problem before proposing a small change. Compare the candidate with the current version and protect successful cases. |
 | Review completed turns for durable corrections or rules | Use opt-in scheduled reflection for the enrolled project or home scope, or review selected turns in the current chat on request. Route evidence to a proven skill, a matching skill in scope, or a new skill when its name is available. |
+| Enroll automatic Learning or curate local skills | Use the automatic enrollment preset for a new scope, inspect `status` and `curate`, then use explicit pin, unpin, archive, or restore actions as needed. |
 
 ## Create
 
@@ -89,3 +90,17 @@ in the manual workflow. A verification request ends with the report. Use the
 separate apply action when the user requests publication. Read
 [scheduled Learning](references/learning.md#scheduled-learning) before enabling
 automatic creation, updates, or session reflection.
+
+The automatic enrollment preset can publish a text-only skill rendered from
+an explicit owner instruction when `auto_apply` is enabled. A revision must
+add that instruction to the exact skill version used in the cited turn. A
+common deterministic preflight checks format, scope,
+write access, name collisions, snapshot integrity, and current hashes before
+any evaluation. On failure, show the reason in preview and skip evaluation. Existing
+authored policies keep mandatory A/B when `ab_before_apply` is omitted.
+Strict A/B uses approved independent cases and natural-selection checks on the
+same snapshot. Use
+`work --reflect-topic TOPIC` for one immediate lesson without advancing the
+weekly schedule. See [automatic enrollment and curation](references/learning.md#automatic-enrollment-and-curation)
+for the shared Codex CLI, OpenCode V2, and Hermes policy, rollback behavior,
+and curator commands.

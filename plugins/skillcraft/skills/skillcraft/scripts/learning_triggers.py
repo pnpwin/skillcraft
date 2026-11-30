@@ -34,16 +34,22 @@ def qualify(skill, holdout, attempt, harnesses, *, repeats, timeout, runner):
     candidate = tree_hash(skill)
     reports = {}
     for harness, settings in harnesses.items():
-        key = sha256(json.dumps([candidate, probes, repeats, settings['model'], timeout, runner_hash(harness)],
-                                sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
-        workspace = attempt / f'trigger-{harness}-{key}'
-        result = workspace / 'trigger-results.json'
-        html = workspace / 'report.html'
-        if result.is_file() and html.is_file():
-            evaluation = read_json(result)
-        else:
-            require_model_consent()
-            with runner(harness, settings):
+        with runner(harness, settings):
+            profile = None
+            if harness == 'hermes':
+                from scripts.hermes_runner import trigger_profile_settings
+                profile = trigger_profile_settings()
+            key_parts = [candidate, probes, repeats, settings['model'], timeout, runner_hash(harness)]
+            if profile is not None:
+                key_parts.append(profile)
+            key = sha256(json.dumps(key_parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+            workspace = attempt / f'trigger-{harness}-{key}'
+            result = workspace / 'trigger-results.json'
+            html = workspace / 'report.html'
+            if result.is_file() and html.is_file():
+                evaluation = read_json(result)
+            else:
+                require_model_consent()
                 evaluation = run_eval(skill, document, workspace, settings['model'],
                                       repeats=repeats, timeout=timeout, harness=harness)
         summary = evaluation.get('summary', {})

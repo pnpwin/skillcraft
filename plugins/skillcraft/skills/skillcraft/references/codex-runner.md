@@ -48,7 +48,8 @@ what else was available or used. Quality runs attach the exact skill with a
 native App Server input. Independent graders use structured output and read-only access.
 The SkillCraft permission profile gives the executor read access to the staged
 workspace and write access to `outputs/`. The model's tools run without network
-access. The App Server still sends model requests through the selected
+access. Their shell receives the platform's standard command path without
+inheriting the parent shell environment. The App Server still sends model requests through the selected
 provider, so use fixtures and skill content approved for that connection.
 OpenCode `--profile` files are specific to that adapter.
 

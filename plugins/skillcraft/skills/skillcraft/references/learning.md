@@ -110,6 +110,11 @@ settings by ID. Run `enable` after preparing a new skill's evaluation data to
 approve its inputs before model-based revision. Automatic promotion requires
 `auto_apply: true`.
 
+Scheduled evaluations of new drafts inherit `defaults.repeats` and
+`defaults.timeout` in `selection: all`. Reflection uses the same configured
+timeout. An enrolled skill can override those values in its own settings.
+Each comparison uses the same deadline for all arms.
+
 For background runs, set Codex's optional `codex_home` and `binary` paths
 or OpenCode's optional `server` URL in the corresponding runtime settings.
 If `codex.binary` is configured, enable records its executable identity and
@@ -392,6 +397,98 @@ original skill as `--source`, then run `verify-now` and `apply` on the returned
 candidate ID. A scheduled new-skill report already has a staged candidate ID.
 
 ## Scheduled Learning
+
+### Automatic enrollment and curation
+
+Codex CLI, OpenCode V2, and Hermes use the same enrolled Learning policy,
+journal, eligibility rules, and publication checks. Their native event ingress
+submits completed-turn evidence to the shared workflow. The selected harness
+controls model execution under the shared policy.
+
+For a new project or home scope, `enable` can create an automatic Learning
+policy from the selected harness and model:
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" enable "$PWD" \
+  --harness codex --model "MODEL#EFFORT"
+hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
+```
+
+The preset selects all eligible skills and enables creation, improvement,
+reflection, and automatic publication. It sets `ab_before_apply: false`, a
+seven-day interval, and a maximum of three candidates per batch. If the policy
+already exists, edit it explicitly and run plain `enable` again to approve
+the new values. For existing authored
+policies, omitting `ab_before_apply` keeps the mandatory A/B gate.
+
+The Hermes preset enrolls the active profile alongside the shared scope and
+enables automatic import. Select a named profile with `hermes -p PROFILE`
+before `skillcraft enable`. On the shared Python CLI, `--harness hermes`
+selects the profile from `SKILLCRAFT_HERMES_HOME`, `HERMES_HOME` or the default
+Hermes home. Use `$HOME` to enroll the home scope.
+
+Every staged candidate first passes a common deterministic preflight before
+any evaluation call: standard skill format, an in-scope writable target with no
+name collision, an intact snapshot, and a current source/version hash. If any
+check fails, SkillCraft records a preview with the reason and makes zero
+evaluation calls. This preflight applies in both strict A/B mode and the
+no-A/B mode.
+
+With `ab_before_apply: false` and `auto_apply: true`, SkillCraft can publish a
+text-only draft rendered directly from the owner's complete quoted instruction,
+including its restrictions. Incomplete excerpts stay in preview. For a
+revision, it can append an additive instruction to the exact version used in
+the cited chat. The candidate is compared with the same deterministic rendering
+before writing. A verified outcome without an explicit instruction, a free-form
+model proposal, or a requested replacement stays in preview. Revisions with
+protected behavior cases require A/B. When
+`auto_apply` is false, reflection can prepare a draft but cannot publish it.
+Successful no-A/B publication is recorded as `applied_checked` with A/B skipped.
+
+Strict mode (`ab_before_apply: true`, including existing authored policies that
+omit the field) requires approved independent cases and configured natural
+selection checks. A/B and selection checks use the same frozen candidate
+snapshot. Publication also requires `auto_apply: true`. Before writing,
+SkillCraft rechecks the approved policy and current hashes, then writes to the
+exact native skill catalog path and verifies that path and content hash. A
+mismatch restores the previous content atomically. Rollback data is retained
+for interrupted publication recovery. The worker reports the candidate as active
+after confirming the native path and hash. Other scheduled candidates use
+this strict path.
+
+An already loaded OpenCode Location can retain its previous skill catalog
+after publication. If a new chat reports that the skill is missing, reload
+the Location when appropriate and wait for its catalog to show the expected
+path before retrying the chat.
+
+To draft and apply one confirmed lesson immediately, use its topic from
+`status`:
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" work "$PWD" \
+  --reflect-topic TOPIC
+```
+
+This focused pass reviews one pending topic under the enrolled policy and does
+not move the persisted weekly due time. It applies only when `auto_apply` is
+enabled and the lesson qualifies for the checked path. In other cases the draft
+stays available for review. Find available topics and action history in `status`.
+
+Review curator recommendations before changing the active skill set. `curate`
+reports local inventory, duplicate signals, pins, and archive eligibility.
+Use `pin` and `unpin` to manage archive eligibility. Archiving requires an
+explicit command and accepts only unpinned, non-symlinked
+packages in supported local skill roots with provenance showing that SkillCraft
+created and applied the skill. An explicitly enrolled skill stays in the policy
+while its package is archived. Restore it by archive ID to make it available again:
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" curate "$PWD"
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" pin "$PWD" SKILL_ID --source .agents/skills/SKILL_ID
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" unpin "$PWD" SKILL_ID
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" archive "$PWD" SKILL_ID --source .agents/skills/SKILL_ID
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" restore "$PWD" ARCHIVE_ID
+```
 
 Add an `automation` block to the enrolled Learning policy. For example, this
 project discovers eligible skills, drafts new skills or revisions, and prepares

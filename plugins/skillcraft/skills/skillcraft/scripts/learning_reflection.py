@@ -10,6 +10,20 @@ POLICY = 8
 MAX_TURNS = 6
 MAX_CATALOG = 80
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
+_DURABLE_RULE = re.compile(
+    r'\b(?:always|never|must|should|required|from now on|going forward|every time|'
+    r'preserve|keep|retain|include|exclude|avoid|ensure|use)\b|'
+    r'(?:всегда|никогда|в дальнейшем|в будущем|каждый раз|должн\w*|нужн\w*|необходим\w*|'
+    r'обязательн\w*|сохран\w*|остав\w*|включ\w*|исключ\w*|избег\w*|использ\w*|обеспеч\w*)', re.I)
+_HEDGE = re.compile(r'\b(?:maybe|perhaps|possibly|if possible|i think|might|could)\b|'
+                    r'(?:может быть|возможно|по возможности|я думаю)', re.I)
+_REPO_PATH = re.compile(r'(?<![\w:/.-])(?:\.{1,2}/)?(?:[\w.-]+/)+[\w.-]+(?![\w./-])')
+_QUOTED_LITERAL = re.compile(r'`([^`\n]{1,160})`|"([^"\n]{1,160})"|'
+                             r"'([^'\n]{1,160})'|“([^”\n]{1,160})”|‘([^’\n]{1,160})’")
+_LITERAL_CUE = re.compile(r'\b(?:exact(?:ly)?|verbatim|literal(?:ly)?|must|mandatory|required|'
+                          r'preserve|keep|retain|use)\b|'
+                          r'(?:точно|дословно|буквально|обязательно|должн\w*|сохран\w*|'
+                          r'остав\w*|использ\w*|именно)', re.I)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS learning_lessons (
     id TEXT PRIMARY KEY,
@@ -71,6 +85,84 @@ def _evidence(row):
     return evidence
 
 
+def _required_teaching_details(evidence):
+    """Return explicit repo-relative paths and mandated quoted literals."""
+    required = set()
+    for item in evidence:
+        if item.get('kind') != 'user_rule':
+            continue
+        snippet = item.get('feedback', '')
+        required.update(match.group(0).rstrip('.,;:!?') for match in _REPO_PATH.finditer(snippet))
+        for match in _QUOTED_LITERAL.finditer(snippet):
+            before = snippet[max(0, match.start() - 100):match.start()]
+            if _LITERAL_CUE.search(before):
+                literal = next((value for value in match.groups() if value is not None), '').strip()
+                if literal:
+                    required.add(literal)
+    return sorted(required)
+
+
+def basic_evidence(rows, lesson, candidate_text):
+    """Build a conservative, model-free proof from the lesson's cited observations.
+
+    Intended for the new no-A/B-before-apply route only. Legacy reflection and
+    verification keep their existing qualification policy.
+    """
+    from scripts.learning import sanitize
+
+    source_ids = lesson.get('source_ids') if isinstance(lesson, dict) else None
+    if (not isinstance(source_ids, list) or not source_ids
+            or any(type(source_id) is not int for source_id in source_ids)
+            or len(set(source_ids)) != len(source_ids)):
+        raise ValueError('Basic evidence needs explicit cited source IDs')
+    cited = set(source_ids)
+    by_id = {row['id']: row for row in rows}
+    if not cited <= by_id.keys():
+        raise ValueError('Basic evidence cites observations that are not available')
+    evidence = [_evidence(by_id[source_id]) for source_id in sorted(cited)]
+    if any(item is None or item['ambiguous_use'] for item in evidence):
+        raise ValueError('Basic evidence includes an ineligible or ambiguous source')
+
+    corrections = [item for item in evidence if item['kind'] == 'user_rule'
+                   and len(item['feedback'].split()) >= 4
+                   and _DURABLE_RULE.search(item['feedback'])
+                   and not _HEDGE.search(item['feedback'])]
+    verified = []
+    for item in evidence:
+        if item['kind'] != 'verified_result' or not item.get('verified_expectations') or not item['answer']:
+            continue
+        detail = json.loads(by_id[item['id']]['details'])
+        proof = detail.get('proof') if isinstance(detail, dict) else None
+        if (isinstance(proof, dict) and proof.get('provenance') == 'native'
+                and isinstance(proof.get('case_id'), str) and proof.get('case_id')
+                and isinstance(proof.get('input_hash'), str) and proof.get('input_hash')
+                and isinstance(proof.get('artifacts'), list) and proof['artifacts']):
+            verified.append(item)
+    if corrections and len(corrections) == len(evidence):
+        kind, qualified = 'explicit_durable_correction', corrections
+    elif verified and len(verified) == len(evidence):
+        kind, qualified = 'concrete_verified_result', verified
+    else:
+        raise ValueError('Cited evidence does not prove a clear durable correction or verified result')
+
+    required = _required_teaching_details(qualified)
+    if not isinstance(candidate_text, str):
+        raise ValueError('Candidate instruction text is unavailable')
+    missing = [value for value in required if not re.search(
+        r'(?<![\w./-])' + re.escape(value) + r'(?![\w/-]|\.[\w/])', candidate_text,
+    )]
+    if missing:
+        raise ValueError('Candidate instruction dropped required teaching details: ' + ', '.join(missing))
+    return {
+        'kind': kind,
+        'source_ids': sorted(item['id'] for item in qualified),
+        'signals': [{'source_id': item['id'],
+                     'signal': sanitize(item['feedback'] if item['kind'] == 'user_rule' else item['answer'])[:350],
+                     'expectations': item.get('verified_expectations', [])} for item in qualified],
+        'required_details': required,
+    }
+
+
 def _holdout_cases(config, db):
     from scripts.learning import dataset_snapshot, local_path
 
@@ -129,6 +221,7 @@ def plan(db, config, existing):
     """Use the existing batch budget. Keep saved drafts ready for later A/B."""
     db.execute(SCHEMA)
     automation = config['automation']
+    cheap_autogate = automation.get('ab_before_apply') is False and automation.get('auto_apply') is True
     occupied = {name for item in existing for name in (item['name'], item['topic'])}
     rows = db.execute(
         "SELECT * FROM observations WHERE kind IN ('success','correction') AND topic <> '' ORDER BY id"
@@ -147,6 +240,13 @@ def plan(db, config, existing):
         except (OSError, KeyError, TypeError, ValueError):
             # The queued item reports the approval failure before sending any evidence.
             pass
+    pending_topics, pending_skills = set(), set()
+    for row in eligible:
+        if _key(row) in seen or _evidence(row) is None:
+            continue
+        pending_topics.add(row['topic'])
+        if row['skill']:
+            pending_skills.add(row['skill'])
     for row in eligible:
         if row['topic'] in occupied or row['skill'] in occupied:
             continue
@@ -160,19 +260,33 @@ def plan(db, config, existing):
     conflicts = [item for lesson in lessons if (item := json.loads(lesson['lesson'])).get('contradiction')]
     for lesson in lessons:
         draft = candidates.get(lesson['candidate_id'])
-        if not draft or draft['status'] not in {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}:
+        if not draft:
+            continue
+        outcome = json.loads(lesson['lesson'])
+        if cheap_autogate and outcome.get('verification_status') == 'needs_review':
+            continue
+        statuses = {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}
+        if cheap_autogate:
+            statuses.add('applied_checked')
+        if draft['status'] not in statuses:
             continue
         name = draft['name']
         operation = 'create' if draft['kind'] == 'new' else 'improve'
         approved = (config.get('automation_inputs') or {}).get('cases', {}).get(name)
         per_skill = (config.get('approval') or {}).get(name, {}).get('datasets', {})
-        if not automation.get(operation) or not (approved or {'train', 'holdout'} <= per_skill.keys()):
+        has_eval_pair = bool(approved or {'train', 'holdout'} <= per_skill.keys())
+        if not automation.get(operation) or (not has_eval_pair and not cheap_autogate):
             continue
-        if draft['status'] == 'applied_verified':
-            outcome = json.loads(lesson['lesson'])
-            if outcome.get('applied_version') or not _pending_publication(config, draft['id']):
+        if draft['status'] in {'applied_verified', 'applied_checked'}:
+            pending = _pending_publication(config, draft['id'])
+            if draft['status'] == 'applied_verified':
+                if outcome.get('applied_version') or not pending:
+                    continue
+            elif outcome.get('applied_version') and not pending:
                 continue
-        elif draft['status'] != 'applying' and (lesson['topic'] in groups or name in groups
+        elif (draft['status'] != 'applying' or cheap_autogate) and (
+                lesson['topic'] in groups or name in groups
+                or (cheap_autogate and (lesson['topic'] in pending_topics or name in pending_skills))
                 or any(item['topic'] == lesson['topic'] or name in item['targets'] for item in conflicts)):
             # A fresh or unresolved correction gets reviewed before publishing a related draft.
             continue
@@ -269,7 +383,7 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
                 json.dumps([row['id'] for row in rows]), json.dumps(lesson, ensure_ascii=False), candidate_id))
 
 
-def _draft(config, name, target, proposal, candidate_id, lesson):
+def _draft(config, name, target, proposal, candidate_id, lesson, rows):
     from scripts.learning import SECRET
     from scripts.learning_candidates import load_candidate, stage_candidate
     from scripts.learning_promotion import write_recovery_record
@@ -285,10 +399,23 @@ def _draft(config, name, target, proposal, candidate_id, lesson):
         if 'candidate_not_found' not in str(error):
             raise
     source, version = target or (None, None)
+    original = None
     if source:
         if tree_hash(source) != version:
             raise ValueError('Skill changed during reflection')
         original = (source / 'SKILL.md').read_text(encoding='utf-8')
+    grounded = None
+    if config['automation'].get('ab_before_apply') is False and config['automation'].get('auto_apply'):
+        from scripts.learning_basic import owner_bound_text
+
+        try:
+            grounded, proof = owner_bound_text(rows, lesson, name, original=original, version=version)
+            lesson['rule'] = proof['instruction']
+        except ValueError:
+            pass  # Keep the proposed draft for preview; basic review will refuse publication.
+    if grounded is not None:
+        text = grounded
+    elif source:
         old, new = proposal['old_text'], proposal['new_text']
         if not old or original.count(old) != 1 or old == new:
             raise ValueError('A reflected patch must uniquely match text in the current skill')
@@ -298,7 +425,6 @@ def _draft(config, name, target, proposal, candidate_id, lesson):
         if before != after or max(len(old), len(new)) > 2400 or SECRET.search(new):
             raise ValueError('A reflected patch must be small, redacted, and leave frontmatter intact')
     else:
-        original = ''
         text = proposal['skill_md']
         metadata, _ = parse_frontmatter(text, required=True)
         if (set(metadata) - {'name', 'description', 'license', 'compatibility'} or metadata.get('name') != name
@@ -315,7 +441,7 @@ def _draft(config, name, target, proposal, candidate_id, lesson):
                                  name=name, kind='revision' if source else 'new', source_path=source,
                                  candidate_id=candidate_id, expected_source_hash=version, lesson=lesson,
                                  collision_roots=collision_roots(config))
-    diff = ''.join(unified_diff(original.splitlines(keepends=True), text.splitlines(keepends=True),
+    diff = ''.join(unified_diff((original or '').splitlines(keepends=True), text.splitlines(keepends=True),
                                 'before/SKILL.md', 'after/SKILL.md'))
     write_recovery_record(state / 'candidates' / candidate_id / 'lesson-diff.json', {'diff': diff})
     return record
@@ -378,6 +504,7 @@ def reflect(config, db, topic, rows, batch_id, slot):
             prior.append({key: entry[key] for key in ('rule', 'applies_when')})
     skill_name = next(iter(bound), None)
     skill_settings = config.get('skills', {}).get(skill_name, {})
+    timeout = skill_settings.get('timeout', config['automation'].get('new_skill', {}).get('timeout', 180))
     harnesses = skill_settings.get('harnesses') or config['automation'].get('harnesses', {})
     override = skill_settings.get('optimizer')
     if not harnesses and override is None:
@@ -397,8 +524,10 @@ def reflect(config, db, topic, rows, batch_id, slot):
         'replacement in the SKILL.md body, preserving all other behavior. If the excerpt is unavailable, '
         'leave old_text empty and provide the suggested new_text. Only when no skill covers the task, return '
         'a descriptive lowercase hyphenated name and full skill_md with name and description frontmatter, '
-        'when to use it, steps, a sanitized example, and the expected result. Exclude secrets, paths, '
-        'personal identifiers, invented commands and unobserved rules. Use empty strings for unused fields.\n'
+        'when to use it, steps, a sanitized example, and the expected result. Exclude secrets, '
+        'machine-specific paths, personal identifiers, invented commands and unobserved rules. '
+        'Keep explicitly required non-sensitive repository-relative paths and literals verbatim. '
+        'Use empty strings for unused fields.\n'
         + json.dumps({'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior},
                      ensure_ascii=False)
     )
@@ -410,8 +539,11 @@ def reflect(config, db, topic, rows, batch_id, slot):
         'In its frontmatter description, state the exact operation, the concrete material the user must '
         'supply, and the requested deliverable. Use explicit positive prerequisites in the description, '
         'such as requiring source material to be supplied and a deliverable to be requested. '
-        'Put nearby exclusions in the skill body, including questions that only discuss the deliverable '
-        'or its fields. Keep the description and skill body consistent.'
+        'Start with a short, self-contained clause naming the action and its narrowest prerequisite '
+        'so a runtime that clips the catalog description still sees when to use the skill. '
+        'Put important nearby exclusions in the frontmatter description so they are visible before loading. '
+        'For example, exclude questions that only ask for a definition or discuss the deliverable. '
+        'Keep these boundaries grounded in the evidence and consistent with the skill body.'
     )
     if catalog_is_empty:
         prompt += '\nThe catalog is empty. Omit "matches".'
@@ -421,6 +553,10 @@ def reflect(config, db, topic, rows, batch_id, slot):
     else:
         prompt += ('\nIn "matches", list only existing skill names copied verbatim from "catalog". '
                    'Use "matches": [] if none covers the task.')
+    if config['automation'].get('ab_before_apply') is False:
+        prompt += ('\nWhen the user gives a durable instruction, copy the complete directive and all its '
+                   'conditions in their feedback verbatim into "rule", without the correction or remember prefix. '
+                   'Leave meta-instructions about replying to this chat out of the rule.')
     if harness == 'hermes':
         prompt += ('\nReturn exactly one JSON object matching this schema. Do not use YAML, Markdown fences, '
                    'or explanatory text outside the object.\n' + json.dumps(output_schema, separators=(',', ':')))
@@ -439,7 +575,7 @@ def reflect(config, db, topic, rows, batch_id, slot):
     else:
         with approved_runner(config, harness, optimizer_settings, skill_name=skill_name):
             run = run_model(prompt, attempt, optimizer_model,
-                            mode='optimizer', harness=harness, output_schema=output_schema)
+                            mode='optimizer', harness=harness, timeout=timeout, output_schema=output_schema)
     if run.get('status') == 'preflight_error':
         return {'status': 'reflection_preflight_error', 'lesson_id': identity,
                 'reason': 'Reflection did not start; check the approved model profile'}
@@ -514,7 +650,7 @@ def reflect(config, db, topic, rows, batch_id, slot):
         else:
             require_model_consent()
             try:
-                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson)
+                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows)
                 status = 'awaiting_checks'
             except (OSError, ValueError) as error:
                 status = 'needs_review'
@@ -585,20 +721,57 @@ def independent_checks(db, candidate, observations, splits):
 
 
 def evaluate(config, db, lesson_id, settings, rows, batch_id):
+    from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
-    from scripts.learning_candidates import load_candidate
+    from scripts.learning_candidates import check_automatic_draft, load_candidate
+    from scripts.learning_worker import EDITABLE, editable_path, source_identity
 
     row = db.execute('SELECT * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
     if row is None or not row['candidate_id']:
         return {'status': 'blocked', 'reason': 'The staged lesson does not exist'}
-    candidate, _ = load_candidate(candidate_id=row['candidate_id'], state_dir=config['state'])
-    settings = {**settings, 'automation_topic': row['topic']}
-    result = create_candidate(config, db, candidate['name'], settings, rows, batch_id,
-                              staged_id=candidate['id'])
     lesson = json.loads(row['lesson'])
+    candidate_id = row['candidate_id']
+    source_rows = set(json.loads(row['source_rows']))
+    rows = [item for item in rows if item['id'] in source_rows]
+    result = {'candidate_id': candidate_id, 'lesson_id': lesson_id}
+    try:
+        candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
+        skill = config.get('skills', {}).get(candidate['name'])
+        # Recovery verifies the saved publication intent. The active tree can
+        # already carry the new hash at this point.
+        if candidate['status'] not in {'applying', 'applied_checked', 'applied_verified',
+                                      'applied_manual', 'applied_manual_unverified', 'rolled_back'}:
+            target = Path(candidate['target_path'])
+            source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
+            if target.parent != Path(candidate['target_root']):
+                raise ValueError('candidate_target_mismatch')
+            if source is not None:
+                canonical, linked = source_identity(config, skill) if skill else (None, False)
+                if linked or canonical != source:
+                    raise ValueError('Reflected revision no longer targets an editable enrolled skill')
+                editable_path(source, 'SKILL.md', skill.get('editable', EDITABLE))
+            check_automatic_draft(snapshot, project_root=config['root'], collision_roots=collision_roots(config),
+                                  target=target, source=source, source_hash=candidate['source_hash'])
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        result.update(status='needs_review', reason=sanitize(str(error))[:350])
+    else:
+        if config['automation'].get('ab_before_apply') is False:
+            from scripts.learning_basic import publish
+
+            result.update(publish(config, db, rows, lesson, candidate))
+        else:
+            settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
+            result.update(create_candidate(config, db, candidate['name'], settings, rows, batch_id,
+                                           staged_id=candidate_id))
     lesson['verification_status'] = result['status']
     lesson['verification_batch'] = batch_id
-    if result['status'] == 'applied':
+    lesson.pop('verification_reason', None)
+    lesson.pop('ab', None)
+    if 'reason' in result:
+        lesson['verification_reason'] = result['reason']
+    if 'ab' in result:
+        lesson['ab'] = result['ab']
+    if result['status'] in {'applied', 'applied_checked'}:
         lesson['applied_version'] = candidate['candidate_hash']
     db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
                (json.dumps(lesson, ensure_ascii=False), lesson_id))

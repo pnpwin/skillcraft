@@ -100,6 +100,45 @@ class LearningBatchTests(unittest.TestCase):
         self.assertEqual(6, len({name for name, _ in calls}))
         self.assertEqual(7, self.config["automation"]["interval_days"])
 
+    def test_scheduled_creation_uses_scope_evaluation_defaults(self):
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_observations import SCHEMA
+
+        self.db.executescript(SCHEMA)
+        self.config['automation'] = parse_automation({
+            'selection': 'all', 'automation': {'create': True},
+            'defaults': {'repeats': 3, 'timeout': 360, 'train': 'unused.json'},
+        })
+        self.add_observation(topic='new-skill', session='chat', independent='case')
+        calls = []
+
+        def evaluate(name, settings, rows, batch_id):
+            calls.append((name, settings.get('repeats'), settings.get('timeout'), settings.get('train')))
+            return {'status': 'qualified'}
+
+        report = run_batch(self.config, self.db, update=evaluate, now=self.now)
+        self.assertEqual(report['status'], 'done')
+        self.assertEqual(calls, [('new-skill', 3, 360, None)])
+
+    def test_scheduled_creation_is_kept_when_reflection_is_disabled(self):
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_observations import SCHEMA
+
+        self.db.executescript(SCHEMA)
+        self.config['automation'] = parse_automation({
+            'selection': 'all', 'automation': {'create': True, 'ab_before_apply': False},
+        })
+        self.add_observation(topic='new-skill', session='chat', independent='case')
+        calls = []
+
+        def evaluate(name, settings, rows, batch_id):
+            calls.append((name, settings['automation_operation']))
+            return {'status': 'qualified'}
+
+        report = run_batch(self.config, self.db, update=evaluate, now=self.now)
+        self.assertEqual(report['status'], 'done')
+        self.assertEqual(calls, [('new-skill', 'create')])
+
     def test_existing_topic_is_reported_and_never_reaches_model_callback(self):
         self.db.execute("""CREATE TABLE observations(
             id INTEGER PRIMARY KEY, witness TEXT UNIQUE, harness TEXT, session TEXT, turn TEXT,
@@ -273,17 +312,12 @@ class LearningBatchTests(unittest.TestCase):
             }), encoding="utf-8")
             return {"status": "completed"}
 
-        staged_path = self.state / "candidate" / "draft-demo"
-        staged_path.mkdir(parents=True)
-        (staged_path / "SKILL.md").write_text("draft", encoding="utf-8")
-        stage_result = {"id": "candidate-1", "candidate_path": str(staged_path), "status": "staged"}
         failed_verification = {
             "trusted_pass": False,
             "reason": "candidate_did_not_pass_ab_no_regression_gate",
             "candidate": {"verification": {"quality_evidence": {"improved": []}}},
         }
         with (patch("scripts.runtime.run_model", side_effect=fake_model),
-              patch("scripts.learning_candidates.stage_candidate", return_value=stage_result),
               patch("scripts.learning_candidates.verify_candidate", return_value=failed_verification),
               patch("scripts.learning_candidates.apply_candidate") as apply):
             result = create_candidate(self.config, self.db, "draft-demo", settings, rows, 9)
@@ -308,9 +342,6 @@ class LearningBatchTests(unittest.TestCase):
                          "details": json.dumps({"prompt": train["prompt"]})}]
         counts = {"tp": 3, "fp": 1, "tn": 5, "fn": 0, "valid": 9, "errors": 0}
         quality = {"improved": [{"case_id": "holdout"}]}
-        staged_path = self.state / "candidate" / "receipt"
-        staged_path.mkdir(parents=True)
-        (staged_path / "SKILL.md").write_text("draft", encoding="utf-8")
 
         def draft(_prompt, output, _model, **_kwargs):
             output.mkdir()
@@ -331,9 +362,6 @@ class LearningBatchTests(unittest.TestCase):
 
         with (patch("scripts.learning_observations.derived_cases", return_value=([train], [holdout])),
               patch("scripts.runtime.run_model", side_effect=draft),
-              patch("scripts.learning_candidates.stage_candidate", return_value={
-                  "id": "draft", "candidate_path": str(staged_path),
-              }),
               patch("scripts.learning_candidates.verify_candidate", return_value={
                   "trusted_pass": True, "candidate": {"verification": {"quality_evidence": quality}},
               }),
@@ -464,13 +492,12 @@ class LearningBatchTests(unittest.TestCase):
             return {"status": "completed"}
 
         with (patch("scripts.runtime.run_model", side_effect=generate),
-              patch("scripts.learning_candidates.stage_candidate", return_value={"id": "draft"}) as stage,
               patch("scripts.learning_candidates.verify_candidate") as verify,
               patch("scripts.learning_batch.publish_creation") as publish):
             result = create_candidate(self.config, self.db, "draft-demo", settings, rows, 1)
         self.assertEqual("awaiting_checks", result["status"])
-        self.assertEqual("draft", result["candidate"]["id"])
-        stage.assert_called_once()
+        self.assertEqual("staged", result["candidate"]["status"])
+        self.assertTrue((Path(result["candidate"]["candidate_path"]) / "SKILL.md").is_file())
         verify.assert_not_called()
         publish.assert_not_called()
 

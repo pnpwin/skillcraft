@@ -101,6 +101,8 @@ flowchart TD
     M --> AUTO{"Scheduled automation configured?"}
     N --> AUTO
     WORK["Explicit work command"] --> AUTO
+    TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
+    FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
     AUTO -->|Yes| DUE{"Interval due or a batch is resuming?"}
     DUE -->|No| WAIT["Keep evidence; no scheduled batch model calls"]
@@ -109,7 +111,25 @@ flowchart TD
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT --> DRAFT["Stage a private text draft or report a review decision"]
-    DRAFT -->|Approved independent cases| READY
+    DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
+    PREFLIGHT -->|No| PREVIEW["Preview failure reason; zero evaluation calls"]
+    PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
+    MODE -->|Yes| QUALIFY{"Verbatim owner rule and no protected cases?"}
+    MODE -->|No| INDEP["Require approved independent cases and configured natural selection"]
+    QUALIFY -->|Yes| CHECKS["Check cited confirmation, precise teaching details, and text-only restriction"]
+    QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
+    CHECKS -->|Pass and auto_apply true| RECHECK["Recheck approved policy and current hashes"]
+    CHECKS -->|Fail or auto_apply false| PREVIEW
+    INDEP --> AB["Run A/B and selection checks on the same frozen snapshot"]
+    AB -->|Pass and auto_apply true| RECHECK
+    AB -->|Fail or auto_apply false| PREVIEW
+    RECHECK -->|Match| NATIVE["Write exact native catalog path and verify path and content hash"]
+    RECHECK -->|Mismatch| PREVIEW
+    NATIVE -->|Match; A/B skipped| CHECKED["Record applied_checked"]
+    NATIVE -->|Match; A/B passed| VERIFIED["Record verified publication"]
+    NATIVE -->|Mismatch| RESTORE["Restore prior content from rollback data"]
+    NATIVE -->|Interrupted| RECOVER["Resume from saved publication intent and hashes"]
+    RECOVER --> NATIVE
     ANY -->|Yes, existing evaluation path| READY{"Training evidence, approved inputs, models, and approval ready?"}
     READY -->|No| WAIT
     READY -->|Yes| BATCH["Run the due batch"]
@@ -146,8 +166,23 @@ One reproducible defect can queue a revision. In `selection: all`, discovered
 skills are observational for ordinary per-skill revisions until approved
 datasets, fixtures, complete harness settings, and current approval are present.
 Scheduled creation can use approved deterministic cases and save a draft before
-an independent holdout exists. The optimizer sees approved training evidence
-only. A/B validation withholds the independent holdout and protects
+an independent holdout exists. The automatic enrollment preset sets
+`ab_before_apply: false`, but only confirmed reflection lessons can use the
+deterministic-check publication path shown above. Revisions with existing
+protected behavior cases stay in preview until an explicit A/B request. Before
+any A/B dispatch, the common preflight checks standard format, an in-scope
+writable target, name collisions, snapshot integrity, and the current
+version/source hash. Failure reports a preview reason and makes zero evaluation
+calls. The no-A/B path additionally checks that the snapshot exactly matches
+the owner instruction, that revisions add it to the bound version, and that
+the candidate preserves the required details, valid file shape, metadata and
+mode preservation, current policy and source hashes, and the native catalog
+path/hash. Failure restores the prior content atomically. Existing authored
+policies that omit the field keep mandatory A/B before automatic publication.
+Strict A/B uses approved independent cases and configured natural-selection
+checks on the same frozen candidate snapshot, then rechecks policy and hashes
+before publication. The optimizer sees approved training evidence only. A/B
+validation withholds the independent holdout and protects
 previously confirmed behavior across configured runtimes. Executable changes
 also require owner-provided tests in the configured offline validation
 environment. Scheduled auto-publication additionally requires `auto_apply:
@@ -169,17 +204,28 @@ flowchart LR
     REF -->|Suitable target or uncovered task| ST["Stage a private text draft"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST
-    ST -->|Scheduled Learning candidate| H{"Approved independent cases available?"}
-    GEN --> H
+    ST -->|Scheduled candidate or verify-now| PF{"Common preflight passes?"}
+    GEN --> PF
+    PF -->|No| PFF["Preview failure reason; zero evaluation calls"]
+    PF -->|Yes| REQUEST{"Explicit A/B requested?"}
+    REQUEST -->|Yes| H
+    REQUEST -->|No| POLICY{"ab_before_apply false?"}
+    POLICY -->|Yes| QUALIFY{"Verbatim owner rule and no protected cases?"}
+    POLICY -->|No| H{"Approved independent cases available?"}
+    QUALIFY -->|Yes| TEXT["Check precise teaching details and text-only restriction"]
+    TEXT -->|Pass and auto_apply true| RECHECK["Recheck approved policy and hashes"]
+    TEXT -->|Fail or auto_apply false| RPT["Keep the candidate in preview"]
+    QUALIFY -->|No| EXPLICIT["Preview; require explicit A/B"]
     H -->|No| W["Keep the draft and await checks"]
     W -->|Approve cases and resume| H
-    H -->|Yes| E["Evaluate the saved candidate"]
-    ST -->|Optional verify-now| AB["Run A/B and show the report"]
+    H -->|Yes| E["Run A/B and configured natural selection on the same snapshot"]
     ST -->|Explicit apply, A/B optional| MA["Publish by owner action"]
-    AB -->|Explicit apply| MA
-    E --> G{"Quality, applicable trigger checks, and auto-apply pass?"}
+    E -->|Explicit apply after report| MA
+    E --> G{"Quality, configured trigger checks, and auto_apply pass?"}
     G -->|No| RPT["Keep the candidate and report"]
-    G -->|Yes| AC["Recheck approval and hashes, then publish and probe the native catalog"]
+    G -->|Yes| RECHECK
+    RECHECK -->|Match| AC["Write exact native path and verify path and content hash"]
+    RECHECK -->|Mismatch| RPT
     AC -->|Exact version discovered| Q["Record active hash and rollback history"]
     AC -->|Native check fails| V["Restore previous version or remove the new skill"]
     Q --> RB["Rollback checks the active hash"]
@@ -191,3 +237,9 @@ draft without a passing verification. Scheduled auto-apply requires a passing
 evaluation and rechecks approval, hashes, and the native catalog. A revision
 from the existing Learning worker may need to be staged with `--source` to get
 an ID for manual verification or apply. Reflected drafts already have an ID.
+
+Curator operations are separate from Learning publication: `curate` reports
+local skills, duplicate signals, pins, and archive eligibility. Use `pin` and
+`unpin` to manage archive eligibility. `archive` requires an explicit command and
+an unpinned, non-symlinked skill created and applied by SkillCraft in a
+supported local skill root. `restore` names the resulting archive ID.

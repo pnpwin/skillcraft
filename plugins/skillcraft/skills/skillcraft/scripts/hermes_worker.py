@@ -49,7 +49,11 @@ def stop_process(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    proc.wait()
+    except PermissionError:
+        # Some parent sandboxes allow stopping the direct child only.
+        if proc.poll() is None:
+            proc.kill()
+    proc.wait(timeout=5)
 
 
 class Environment:

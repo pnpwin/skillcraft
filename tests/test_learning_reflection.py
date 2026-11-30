@@ -292,6 +292,77 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual("no_evidence", no_signal["status"])
         self.assertEqual([], calls)
 
+    def test_basic_evidence_requires_a_cited_durable_rule_and_preserves_required_literals(self):
+        row = self.add_turn(excerpt=("Always preserve the exact `--source-date` flag in "
+                                     "plugins/skillcraft/scripts/run.py."))
+        proof = learning_reflection.basic_evidence(
+            [row], {"source_ids": [row["id"]]},
+            "Always preserve the `--source-date` flag in plugins/skillcraft/scripts/run.py.",
+        )
+        self.assertEqual("explicit_durable_correction", proof["kind"])
+        self.assertEqual([row["id"]], proof["source_ids"])
+        self.assertEqual(["--source-date", "plugins/skillcraft/scripts/run.py"], proof["required_details"])
+
+        with self.assertRaisesRegex(ValueError, "dropped required teaching details"):
+            learning_reflection.basic_evidence(
+                [row], {"source_ids": [row["id"]]}, "Preserve the source date flag."
+            )
+
+    def test_basic_evidence_uses_only_cited_signals_and_rejects_generic_feedback(self):
+        explicit = self.add_turn(index=1, excerpt="Always keep the owner label on each action.")
+        generic = self.add_turn(index=2, excerpt="Thanks, this is helpful.")
+        proof = learning_reflection.basic_evidence(
+            [explicit, generic], {"source_ids": [explicit["id"]]},
+            "Always keep the owner label on each action.",
+        )
+        self.assertEqual([explicit["id"]], proof["source_ids"])
+        with self.assertRaisesRegex(ValueError, "does not prove"):
+            learning_reflection.basic_evidence(
+                [generic], {"source_ids": [generic["id"]]}, "Thanks, this is helpful."
+            )
+
+    def test_basic_evidence_recognizes_russian_durable_corrections(self):
+        signal = "Всегда сохраняй метку владельца для каждого действия."
+        row = self.add_turn(excerpt=signal)
+        proof = learning_reflection.basic_evidence([row], {"source_ids": [row["id"]]}, signal)
+        self.assertEqual("explicit_durable_correction", proof["kind"])
+
+    def test_basic_evidence_accepts_a_concrete_native_verified_result(self):
+        row = self.add_turn(kind="success", reviewed=False, excerpt="The approved result passed.")
+        details = json.loads(row["details"])
+        details.update({
+            "proof": {"provenance": "native", "case_id": "case-1", "input_hash": "hash-1",
+                      "artifacts": ["artifact-1"]},
+            "case": {"expectations": ["owner present"]},
+        })
+        self.db.execute("UPDATE observations SET details=? WHERE id=?", (json.dumps(details), row["id"]))
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM observations WHERE id=?", (row["id"],)).fetchone()
+
+        proof = learning_reflection.basic_evidence(
+            [row], {"source_ids": [row["id"]]}, "Owner is present in the result."
+        )
+        self.assertEqual("concrete_verified_result", proof["kind"])
+        self.assertEqual(["owner present"], proof["signals"][0]["expectations"])
+
+    def test_cheap_autogate_resumes_staged_lessons_without_a_b_cases_and_stops_after_review(self):
+        row = self.add_turn()
+        calls = []
+        result = self.reflect_with_model(row, self.proposal(row), calls)
+        self.config["automation"].update({"ab_before_apply": False, "auto_apply": True})
+
+        planned = learning_reflection.plan(self.db, self.config, existing=[])
+        self.assertEqual(["reflect-verify"], [item["operation"] for item in planned])
+        self.assertEqual(result["lesson_id"], planned[0]["topic"])
+
+        lesson = self.db.execute("SELECT lesson FROM learning_lessons WHERE id=?", (result["lesson_id"],)).fetchone()
+        outcome = json.loads(lesson["lesson"])
+        outcome["verification_status"] = "needs_review"
+        self.db.execute("UPDATE learning_lessons SET lesson=? WHERE id=?",
+                        (json.dumps(outcome), result["lesson_id"]))
+        self.db.commit()
+        self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
+
     def test_new_skill_catalog_stays_inside_project_and_home_scope(self):
         personal = self.home / ".agents/skills/private-guide"
         personal.mkdir(parents=True)

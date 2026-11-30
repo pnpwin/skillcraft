@@ -125,10 +125,17 @@ Set these fields inside `automation`.
 | `reflect` | `false` | Review completed turns for durable corrections, user rules, and concrete confirmations. Uses the scheduled worker interval and candidate limit. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | Require scheduled A/B before publication. The common preflight runs before either route. With `false`, SkillCraft can publish a text-only draft rendered from an explicit owner instruction. Revisions require an additive instruction tied to the current version. Protected behavior cases require explicit A/B. Successful no-A/B publication requires `auto_apply: true` and is recorded as `applied_checked`. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. The first eligible completed turn on or after that time can wake the worker. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
 | `cases` | `{}` | Map from new-skill topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. |
+
+Before A/B dispatch, every staged candidate passes the same deterministic
+preflight: standard skill format, a writable in-scope target with no name
+collision, an intact staged snapshot, and a current version/source hash. A
+failed preflight leaves a preview with the reason and dispatches zero evaluation
+calls. This check is shared by strict A/B and the reflection no-A/B route.
 
 Re-enroll after enabling the policy or changing approved datasets, fixtures or
 executables. When an existing skill has both per-skill datasets, scheduled
@@ -140,9 +147,15 @@ confirmations are reviewed on the scheduled interval, up to the existing
 in the turn, then to a matching existing skill in scope, then to a new skill
 when its name has no collision. Ambiguous attribution and read-only targets
 appear as suggestions in preview. A finding without an independent case may
-produce a staged text-only draft marked as awaiting checks. Automatic publication
-requires verified independent cases, trigger and native checks, and
-`auto_apply: true`. A due scan with no eligible model work makes zero model calls.
+produce a staged text-only draft marked as awaiting checks. Strict automatic
+publication requires `auto_apply: true`, approved independent cases, configured
+natural-selection checks, and native checks, all against the same frozen
+candidate snapshot. With `ab_before_apply: false`, only a text-only draft
+rendered directly from an explicit owner instruction can skip A/B. A protected behavior case routes
+the candidate to preview for explicit A/B instead of the no-A/B route. Without
+`auto_apply: true`, the no-A/B route can prepare a reflection draft but cannot
+publish it. The strict path handles other candidates. A due scan with no
+eligible model work makes zero model calls.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
 
 ### Per-skill settings
@@ -214,6 +227,20 @@ forwarding completed feedback to the shared journal. See [Local Hermes chats](le
 `--approve-linked-root ABSOLUTE_ROOT` together with
 `--linked-roots-preview-sha256 DIGEST`. Preview mode and approval mode are
 mutually exclusive.
+
+For a new scope, `learning.py enable PATH --harness HARNESS --model MODEL`
+creates the automatic Learning policy. `HARNESS` is `codex`, `opencode`, or
+`hermes`. The generated policy uses
+`selection: all`, enables `create`, `improve`, `reflect`, and `auto_apply`, sets
+`ab_before_apply: false`, and uses the seven-day/three-candidate defaults. If a
+policy already exists, edit it explicitly and run plain `enable PATH` to approve
+the new settings. Existing authored
+policies that omit `ab_before_apply` retain mandatory A/B before automatic
+publication.
+
+The same Learning policy, journal, checks, and schedule apply across Codex CLI,
+OpenCode V2, and Hermes. Each runtime uses native events to submit
+completed-turn evidence to that shared workflow.
 
 Per-harness profile values in `harnesses` take precedence over their matching
 process environment settings for background runs. The Codex `binary` option
@@ -333,6 +360,11 @@ for the full current option list.
 | `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history. |
 | `learning.py repair-exchanges` | Enrolled project path | Archives verified exchange copies from previous releases outside the native skill catalog. Reports unverified matches. |
 | `learning.py work` | Project path | Checks the due time in scheduled mode. In the checkpoint workflow, `--retry-blocked` queues validation of a saved proposal. |
+| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It applies only when policy and lesson checks allow it. `status` lists topics. |
+| `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |
+| `learning.py pin`, `unpin` | Project path and exact skill ID | `pin` also takes `--source PATH` for a discovered local skill. |
+| `learning.py archive` | Project path, exact skill ID and `--source PATH` | Explicitly archive an unpinned SkillCraft-created package already applied in an eligible local skill root. |
+| `learning.py restore` | Project path and archive ID | Restore an explicitly archived skill. |
 | `run_quality_eval.py` | `--evals`, `--workspace`, `--model`, and either `--skill` or both `--instruction-a` and `--instruction-b` | Paired quality runs. `--repeats` (3), `--workers` (1), `--judge-model`, `--judge-profile`, repeated `--pilot-case` (defaults to first case), `--previous` (skill mode), `--stop-threshold` (2), `--json`, `--timeout` (180), `--profile`, `--harness`. |
 | `run_eval.py` | `--skill`, `--evals`, `--workspace`, `--model` | Trigger runs. `--repeats` (3), `--workers` (1), optional independent `--judge-model` and `--judge-profile`, `--timeout` (180), `--profile`, `--harness`. |
 | `run_loop.py` | `--skill`, `--evals` (trigger set), `--quality-evals`, `--workspace`, `--model`, `--optimizer-model` | Trigger-based description optimization plus quality regression with Codex or OpenCode. Optional `--judge-model`, `--profile`, `--judge-profile`, `--optimizer-profile`, `--iterations` (3), `--repeats` (3), `--workers` (1), `--timeout` (180), `--seed` (42), `--harness`. |

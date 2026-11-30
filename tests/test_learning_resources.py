@@ -81,6 +81,30 @@ class LearningResourceTests(unittest.TestCase):
         self.assertEqual(10, report["phases"]["main_ab"]["tokens"]["total"])
         self.assertEqual(16, report["harnesses"]["hermes"]["tokens"]["total"])
 
+    def test_reflection_and_evaluation_in_the_same_item_count_each_attempt_once(self):
+        batch = self.state / "batches/5"
+        staged = batch / "demo"
+        phases = {
+            "reflection": (batch / "topic-slot/reflector", 5),
+            "pilot": (staged / "verification-opencode/pilot/eval-case/without_skill/run-001", 7),
+            "main_ab": (staged / "verification-opencode/eval-case/with_skill/run-001", 11),
+            "trigger": (staged / "trigger-opencode/eval-case/natural/run-001", 13),
+        }
+        for path, tokens in phases.values():
+            self.write_json(path / "run.json", {"harness": "opencode", "status": "completed"})
+            self.write_json(path / "usage.json", {"executor": {"total_tokens": tokens}})
+        report = aggregate_batch_resources(self.config, 5, [
+            {"operation": "reflect", "name": "topic-slot", "result": {
+                "status": "applied", "candidate": {"status": "applied", "candidate": {"name": "demo"}},
+            }},
+            {"operation": "reflect-verify", "name": "demo"},
+        ])
+        self.assertEqual(4, report["summary"]["model_runs"])
+        self.assertEqual(36, report["summary"]["tokens"]["total"])
+        self.assertEqual([4, 0], [item["summary"]["model_runs"] for item in report["candidates"]])
+        self.assertEqual({phase: tokens for phase, (_, tokens) in phases.items()},
+                         {phase: values["tokens"]["total"] for phase, values in report["phases"].items()})
+
     def test_report_path_outside_state_and_empty_batch_count_no_model_work(self):
         outside = self.write_json(Path(self.temp.name) / "outside.json", {})
         self.write_json(outside.parent / "optimizer/usage.json", {"executor": {"total_tokens": 999}})

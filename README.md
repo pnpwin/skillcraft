@@ -169,14 +169,49 @@ or home turn on or after the stored due time can wake the worker. The default
 interval is seven days, with up to three candidates across that scope per
 batch. An empty batch requires zero model calls.
 
+To enroll with the automatic Learning preset, run `learning.py enable` with a
+harness and model. It creates a policy only when one is missing. If a policy
+already exists, edit it explicitly and run plain `enable` to approve the change.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" enable "$PWD" \
+  --harness codex --model "MODEL#EFFORT"
+hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
+```
+
+The Hermes command enrolls its active profile and forwards completed-turn
+evidence to the shared journal. Use `$HOME` as the scope for home Learning.
+The preset selects all eligible skills and enables creation, improvement,
+reflection, and automatic publication on the seven-day schedule, with at most
+three candidates per batch. Every staged candidate gets the same deterministic
+preflight before evaluation. A failure appears in preview with zero evaluation
+calls. An explicit owner instruction can publish as a text-only skill without
+A/B when automatic application is enabled and no protected behavior cases exist.
+Ordinary scheduled candidates still use the configured
+A/B gate with independent cases and natural-selection checks on the same
+snapshot. Codex CLI, OpenCode V2, and Hermes share the policy and checks through
+their native event ingress. For a one-off lesson, run `work "$PWD" --reflect-topic
+TOPIC`. Find available topics in `status`. This on-demand pass preserves the
+weekly schedule and applies only when the enrolled policy and lesson checks
+allow it. See [automatic enrollment and curation](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-enrollment-and-curation).
+
+Use `curate`, `pin`, `unpin`, `archive`, and `restore` to manage eligible skills
+in the enrolled scope. Archive is explicit and only accepts packages that meet
+the curator's eligibility rules. Review those rules in `status` before archiving.
+
 Opt in to session reflection with `automation.reflect: true`. A single
 reusable rule from a completed conversation can produce a private draft before
 independent checks exist. For example, “Remember: keep duplicate rows” is a
 signal to review, while a request to save an output file is part of the current
 task. Reflection prefers improving the relevant skill before creating a new
 one. Ambiguous attribution and read-only targets are shown in preview.
-Automatic publication requires verified independent cases, applicable trigger
-and native checks, and `auto_apply: true`.
+Automatic publication requires `auto_apply: true` and native catalog checks.
+When `ab_before_apply` is false, only a confirmed reflection lesson with its
+precise teaching details preserved can publish without A/B. Protected behavior
+cases require explicit A/B. When the setting is true or omitted in an older
+policy, strict A/B uses approved independent cases and configured natural
+selection checks. Both modes recheck policy and hashes before writing and
+verify the exact native path and content hash.
 `learning.py status` shows the schedule, queue and batch resource report.
 [Configuration and examples](plugins/skillcraft/skills/skillcraft/references/learning.md#scheduled-learning)
 
@@ -185,10 +220,12 @@ Manual request → draft now → optional A/B → explicit apply
 
 Completed turns and A/B feedback → journal → due batch
   Verified experience → existing Learning evaluation
-  Reusable chat lesson + reflect enabled → private text draft
-    → approved independent cases → evaluate the same draft
-
-Passing evaluation + automatic publication gates → apply and record rollback
+  Reusable chat lesson → find matching skill → private text draft → common preflight
+    Preflight failure → preview and zero evaluation calls
+    A/B off + confirmed lesson + auto-apply → text checks → publish → applied_checked
+    A/B on → independent cases + natural selection → same-snapshot evaluation
+      → recheck policy/hashes → exact native path/hash → publish or rollback
+    Lesson checks blocked, protected case, or auto-apply off → preview
 ```
 
 ## Validate and evaluate

@@ -13,6 +13,7 @@ def cli_arguments(parser):
         command = commands.add_parser(name)
         command.add_argument('project', type=Path)
         if name == 'enable':
+            command.add_argument('--model', help='Enroll a new automatic policy using this Hermes profile')
             command.add_argument('--auto-import', action='store_true',
                                  help='Forward completed experience to the project learning journal')
             command.add_argument('--preview-linked-roots', action='store_true',
@@ -54,7 +55,9 @@ def journal_command(args):
                     options.extend(('--approve-linked-root', root))
                 if args.linked_roots_preview_sha256:
                     options.extend(('--linked-roots-preview-sha256', args.linked_roots_preview_sha256))
-                interactive = (not args.preview_linked_roots and not args.approve_linked_root
+                if args.model:
+                    options.extend(('--harness', 'hermes', '--model', args.model))
+                interactive = (not args.model and not args.preview_linked_roots and not args.approve_linked_root
                                and sys.stdin.isatty() and sys.stderr.isatty())
             result = run_learning(home, args.learning_command, str(project), *options,
                                   interactive=interactive)

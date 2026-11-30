@@ -267,7 +267,8 @@ def _environment(candidate, skills, controlled, version, mode="quality"):
     profile = {"permissions": "skillcraft", "minimal": "read",
                "workspace_roots": "read", "outputs": "read" if mode in {"judge", "optimizer"} else "write",
                "isolated_codex_home": "deny", "network": False,
-               "shell_environment_inherit": "none", "otel": "otlp-http-json-loopback"}
+               "shell_environment_inherit": "none", "shell_path": os.defpath,
+               "otel": "otlp-http-json-loopback"}
     fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
     return {"kind": "codex-app-server", "harness": "codex", "server_version": version,
             "controlled": bool(controlled), "candidate": candidate,
@@ -302,6 +303,7 @@ def _configure_home(home: Path, workspace: Path, collector_port: int, mode: str,
         'default_permissions = "skillcraft"',
         "", "[analytics]", "enabled = false", "",
         "[shell_environment_policy]", 'inherit = "none"', "",
+        "[shell_environment_policy.set]", f"PATH = {json.dumps(os.defpath)}", "",
         "[permissions.skillcraft.filesystem]",
         '":minimal" = "read"',
         '":workspace_roots" = "read"',
