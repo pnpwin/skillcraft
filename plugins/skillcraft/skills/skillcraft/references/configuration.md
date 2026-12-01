@@ -360,7 +360,7 @@ for the full current option list.
 | `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history. |
 | `learning.py repair-exchanges` | Enrolled project path | Archives verified exchange copies from previous releases outside the native skill catalog. Reports unverified matches. |
 | `learning.py work` | Project path | Checks the due time in scheduled mode. In the checkpoint workflow, `--retry-blocked` queues validation of a saved proposal. |
-| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It applies only when policy and lesson checks allow it. `status` lists topics. |
+| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path. Strict policies retain the draft for A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |
 | `learning.py pin`, `unpin` | Project path and exact skill ID | `pin` also takes `--source PATH` for a discovered local skill. |
 | `learning.py archive` | Project path, exact skill ID and `--source PATH` | Explicitly archive an unpinned SkillCraft-created package already applied in an eligible local skill root. |

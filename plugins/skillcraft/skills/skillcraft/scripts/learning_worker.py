@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -544,13 +545,13 @@ def automatic_selection(config):
     return config.get('selection') == 'all'
 
 
-def model_eligible(config, name, settings):
+def model_eligible(config, name, settings, *, harnesses_ready=False):
     """Automatic discovery is observational until this skill has approved inputs."""
     if not automatic_selection(config):
         return True
     if not all(key in settings for key in ('train', 'holdout')):
         return False
-    if not complete_harness_settings(settings):
+    if not harnesses_ready and not complete_harness_settings(settings):
         return False
     try:
         approved = require_model_approval(config, name=name)
@@ -592,6 +593,71 @@ def complete_harness_settings(settings):
     except (KeyError, TypeError, ValueError):
         return False
     return True
+
+
+def _scheduled_training_evidence(config, db, rows):
+    """Keep approved holdouts out of revision notes as well as derived cases."""
+    if not rows or (config.get('automation') or {}).get('reflect') is not True:
+        return rows
+    from scripts.learning_reflection import _holdout_cases, _without_holdout
+
+    holdout = _holdout_cases(config, db)
+    if not holdout:
+        return rows
+    eligible_turns = {}
+    projected = []
+    for row in rows:
+        turn = row['harness'], row['session'], row['turn']
+        if turn not in eligible_turns:
+            observations = db.execute(
+                'SELECT * FROM observations WHERE harness=? AND session=? AND turn=?', turn,
+            ).fetchall()
+            eligible_turns[turn] = len(_without_holdout(db, observations, holdout)) == len(observations)
+        if eligible_turns[turn]:
+            projected.append({**dict(row), 'excerpt': row['note'], 'details': '{}'})
+    eligible = {row['id'] for row in _without_holdout(db, projected, holdout)}
+    return [row for row in rows if row['id'] in eligible]
+
+
+def _scheduled_session_inputs(config, db, name, version, rows):
+    """Build the same checked session split used by scheduled_revision."""
+    from scripts.learning_observations import derived_cases, protected_session_cases
+
+    observed = db.execute(
+        "SELECT * FROM observations WHERE skill=? AND version=? "
+        "AND kind IN ('success','failure','correction') ORDER BY id",
+        (name, version),
+    ).fetchall()
+    if (config.get('automation') or {}).get('reflect') is True:
+        from scripts.learning_reflection import _holdout_cases, _without_holdout
+
+        observed = _without_holdout(db, observed, _holdout_cases(config, db))
+    cases = [case for split in derived_cases(observed) for case in split]
+    defects = {row['independent'] for row in rows
+               if row['reproducible'] and row['kind'] in {'failure', 'correction'}}
+    inherited = protected_session_cases(db, name, version)
+    train = [case for case in cases
+             if case['group'] in defects and not families([case]) & families(inherited)]
+    holdout = [*inherited, *(case for case in cases
+                             if case.get('protect') and not families([case]) & families(train + inherited))]
+    return (train, holdout) if train else None
+
+
+def scheduled_revision_ready(config, db, name, settings, rows, version):
+    """Whether the ordinary scheduled revision can start from approved or session cases."""
+    options = settings.get('harnesses') or config['automation'].get('harnesses', {})
+    prepared = {**settings, 'harnesses': options}
+    if not complete_harness_settings(prepared):
+        return False
+    try:
+        rows = _scheduled_training_evidence(config, db, rows)
+        if not unique_batch(rows):
+            return False
+        if all(key in settings for key in ('train', 'holdout')):
+            return model_eligible(config, name, prepared, harnesses_ready=True)
+        return _scheduled_session_inputs(config, db, name, version, rows) is not None
+    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return False
 
 
 def source_matches_report(source, report):
@@ -1191,8 +1257,6 @@ def drain(config, db):
 
 
 def scheduled_revision(config, db, name, settings, rows, batch_id):
-    from scripts.learning_observations import derived_cases, protected_session_cases
-
     source, is_linked = source_identity(config, settings)
     version = tree_hash(source)
     options = settings.get('harnesses') or config['automation']['harnesses']
@@ -1208,9 +1272,17 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
         report = {}
         status = existing['status']
         if status == 'running':
-            status = recover_attempt(attempt, source, config['state'], linked=is_linked,
-                                     config=config, settings=settings, db=db, name=name)
-            report = read_json(report_path) if report_path.is_file() else {}
+            # An unchanged source has not yet been replaced. Do not recover a
+            # pre-filter optimizer proposal from an attempt that used holdout notes.
+            if version == existing['version'] and len(_scheduled_training_evidence(config, db, rows)) != len(rows):
+                status = 'blocked'
+                report = read_json(report_path) if report_path.is_file() else {}
+                report.update(status=status, reason='Approved holdouts changed the evidence for this revision')
+                write_recovery_record(report_path, report)
+            else:
+                status = recover_attempt(attempt, source, config['state'], linked=is_linked,
+                                         config=config, settings=settings, db=db, name=name)
+                report = read_json(report_path) if report_path.is_file() else {}
             record_revision_outcome(db, existing['id'], status, report)
         result = {'status': status, 'revision': existing['id']}
         if report_path.is_file():
@@ -1222,23 +1294,16 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
     if not complete_harness_settings(settings):
         return {'status': 'blocked', 'reason': 'Configure a model for scheduled revisions'}
 
+    eligible = _scheduled_training_evidence(config, db, rows)
+    if len(eligible) != len(rows) and not unique_batch(eligible):
+        return {'status': 'awaiting_checks', 'reason': 'Need one training defect outside approved holdouts'}
+    rows = eligible
+
     session_inputs = None
     if not all(key in settings for key in ('train', 'holdout')):
-        observed = db.execute(
-            "SELECT * FROM observations WHERE skill=? AND version=? AND kind IN ('success','failure','correction') ORDER BY id",
-            (name, version),
-        ).fetchall()
-        cases = [case for split in derived_cases(observed) for case in split]
-        defects = {row['independent'] for row in rows
-                   if row['reproducible'] and row['kind'] in {'failure', 'correction'}}
-        inherited = protected_session_cases(db, name, version)
-        train = [case for case in cases
-                 if case['group'] in defects and not families([case]) & families(inherited)]
-        holdout = [*inherited, *(case for case in cases
-                                 if case.get('protect') and not families([case]) & families(train + inherited))]
-        if not train:
+        session_inputs = _scheduled_session_inputs(config, db, name, version, rows)
+        if session_inputs is None:
             return {'status': 'awaiting_checks', 'reason': 'Need one verified training case'}
-        session_inputs = (train, holdout)
 
     if any(row['version'] != version for row in rows):
         return {'status': 'blocked', 'reason': 'Skill changed before the batch started'}

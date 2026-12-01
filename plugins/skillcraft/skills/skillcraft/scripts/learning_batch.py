@@ -152,7 +152,8 @@ def batch_status(config, db):
     }
 
 
-def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None):
+def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
+                     promotion_guard=None):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import apply_candidate, native_catalog_probe
@@ -193,7 +194,8 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
 
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
-                           catalog_probe=catalog_probe, harness=next(iter(harnesses)), **approval)
+                           catalog_probe=catalog_probe, harness=next(iter(harnesses)),
+                           promotion_guard=promotion_guard, **approval)
 
 
 def resume_verified_creation(candidate, attempt, cases, harness, model, settings, models):
@@ -244,9 +246,6 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     from scripts.runtime import require_model_consent, run_model
     from scripts.utils import parse_frontmatter, parse_json_response, write_json
 
-    harnesses = settings.get("harnesses") or config.get("automation", {}).get("harnesses", {})
-    if not isinstance(harnesses, dict) or not harnesses:
-        return {"status": "blocked", "reason": "Configure an approved model harness"}
     topic = settings.get("automation_topic", name)
     identity = _json([config.get("fingerprint"), name, _row_ids(observations)])
     candidate_id = staged_id or f"auto-{batch_id}-{sha256(identity.encode()).hexdigest()[:16]}"
@@ -267,6 +266,60 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
             raise ValueError("Published candidate hash changed before protected cases were committed")
         # run_batch commits this write together with the item outcome.
         save_protected_cases(db, name, intent["candidate_hash"], intent["protected_cases"])
+
+    # A publication intent is durable across changes to the currently eligible
+    # row set. Finish bookkeeping for an already-written candidate before
+    # comparing the attempt manifest or requiring model configuration.
+    intent_path = attempt / "publication-intent.json"
+    if not staged_id and intent_path.is_file():
+        intent = read_json(intent_path)
+        intent_id = intent.get("candidate_id")
+        if isinstance(intent_id, str) and intent_id:
+            try:
+                intended_candidate, _ = load_candidate(candidate_id=intent_id, state_dir=config["state"])
+            except ValueError as error:
+                if "candidate_not_found" not in str(error):
+                    raise
+            else:
+                expected_target = Path(config["root"]).resolve() / ".agents" / "skills" / name
+                if (intended_candidate.get("id", "").startswith(f"auto-{batch_id}-") is False
+                        or intended_candidate.get("name") != name
+                        or intended_candidate.get("kind") != "new"
+                        or Path(intended_candidate.get("target_path", "")).absolute() != expected_target
+                        or intent.get("candidate_hash") != intended_candidate.get("candidate_hash")
+                        or intent.get("passed_ab") is not True):
+                    return {"status": "blocked", "reason": "Creation publication intent is invalid"}
+                if intended_candidate.get("status") == "applied_verified":
+                    finish_creation_recovery(intended_candidate)
+                    return {"status": "applied", "candidate": intended_candidate, "recovered": True}
+                if intended_candidate.get("status") == "applying":
+                    target = Path(intended_candidate.get("target_path", ""))
+                    if target.is_dir() and tree_hash(target) == intent.get("candidate_hash"):
+                        harnesses = settings.get("harnesses") or config.get("automation", {}).get("harnesses", {})
+                        if not isinstance(harnesses, dict) or not harnesses:
+                            return {"status": "blocked", "reason": "Configure an approved model harness to finish publication recovery"}
+                        applied = publish_creation(config, intended_candidate, harnesses, skill_roots(config))
+                        finish_creation_recovery(applied)
+                        return {"status": "applied", "candidate": applied, "recovered": True}
+
+    attempt.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not staged_id and config.get("automation", {}).get("reflect") is True:
+        input_ids = _row_ids(observations)
+        input_manifest = attempt / "creation-input.json"
+        if input_manifest.is_file():
+            saved = read_json(input_manifest)
+            if saved.get("schema_version") != 1 or saved.get("row_ids") != input_ids:
+                return {"status": "blocked", "reason": "Creation attempt inputs changed; wait for a fresh scheduled batch"}
+        elif any(attempt.iterdir()):
+            # Legacy optimizer/evaluation artifacts have no evidence binding
+            # and must never be replayed against a newly filtered row set.
+            return {"status": "blocked", "reason": "An unbound creation attempt exists; wait for a fresh scheduled batch"}
+        else:
+            write_recovery_record(input_manifest, {"schema_version": 1, "row_ids": input_ids})
+
+    harnesses = settings.get("harnesses") or config.get("automation", {}).get("harnesses", {})
+    if not isinstance(harnesses, dict) or not harnesses:
+        return {"status": "blocked", "reason": "Configure an approved model harness"}
 
     existing_candidate = None
     try:
@@ -335,7 +388,6 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     if ({row["id"] for row in splits["train"]} & {row["id"] for row in splits["holdout"]}
             or families(splits["train"]) & families(splits["holdout"])):
         return {"status": "blocked", "reason": "Training and holdout cases overlap"}
-    attempt.mkdir(parents=True, exist_ok=True, mode=0o700)
     frozen_expected = {}
     # Copy only owner-approved fixtures into a fixed batch snapshot. Holdout
     # fixture bytes are never added to the optimizer request.
@@ -588,7 +640,7 @@ def creation_evidence(row):
     return bool(details.get("proof") or (row["kind"] == "success" and details.get("check")))
 
 
-def _create_groups(db, automation):
+def _create_groups(db, automation, *, config=None):
     if automation.get("create") is not True or not _table_exists(db, "observations"):
         return []
     cols = {row[1] for row in db.execute("PRAGMA table_info(observations)")}
@@ -598,6 +650,8 @@ def _create_groups(db, automation):
         "SELECT * FROM observations WHERE skill IS NULL AND kind IN ('success','failure','correction') "
         "AND topic IS NOT NULL AND trim(topic)<>'' ORDER BY id"
     ).fetchall()
+    if config is not None and automation.get('reflect') is True:
+        rows = _filter_reflection_holdout(config, db, rows)
     groups = {}
     for row in rows:
         topic = _topic(row["topic"])
@@ -627,6 +681,16 @@ def _create_groups(db, automation):
     return result
 
 
+def _filter_reflection_holdout(config, db, observations):
+    """Apply reflection's approved-holdout exclusion before ordinary training."""
+    from scripts.learning_reflection import _holdout_cases, _without_holdout
+
+    try:
+        return _without_holdout(db, observations, _holdout_cases(config, db))
+    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
+        raise ValueError('Unable to verify approved reflection holdouts') from error
+
+
 def _improve_groups(config, db, automation):
     from scripts.learning_worker import unique_batch
 
@@ -654,7 +718,7 @@ def _improve_groups(config, db, automation):
         # applies the approved holdout split after receiving the whole evidence set.
         result.append({
             "operation": "improve", "name": name, "topic": name,
-            "source_table": "evidence", "rows": rows,
+            "source_table": "evidence", "rows": rows, "version": version,
             "settings": settings,
         })
     return result
@@ -706,12 +770,19 @@ def _scope_hash(config):
 
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
-    reflection_only = reflect_topic is not None or (
-        automation.get('reflect') is True and automation.get('ab_before_apply') is False
-    )
-    groups = [] if reflection_only else _create_groups(db, automation) + _improve_groups(config, db, automation)
-    # A topic can be reached through both operation settings only if explicitly
-    # enabled; retain each operation but never duplicate its own topic.
+    reflection_only = reflect_topic is not None
+    if reflection_only:
+        groups = []
+    else:
+        try:
+            create_groups = _create_groups(db, automation,
+                                           config=config if automation.get('reflect') is True else None)
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            # Invalid or stale holdout approval must never fall back to raw rows.
+            create_groups = []
+        groups = create_groups + _improve_groups(config, db, automation)
+    # Keep each enabled operation distinct until processed items and conflicts
+    # are removed; the final pass deduplicates only the actionable pair.
     unique = {}
     for item in groups:
         unique[(item["operation"], item["name"], item["topic"])] = item
@@ -732,8 +803,8 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
         (row["operation"], row["name"], row["topic"], row["row_ids"])
         for row in db.execute("SELECT operation,name,topic,row_ids,result FROM learning_batch_items "
                               "WHERE status='done' AND scope_hash=?", (scope_hash,))
-        if not (row['operation'] == 'reflect' and row['result'] and
-                json.loads(row['result']).get('status') == 'reflection_preflight_error')
+        if not (row['operation'] in {'reflect', 'reflect-verify'} and row['result'] and
+                json.loads(row['result']).get('status') in {'reflection_preflight_error', 'awaiting_review'})
     }
     def unprocessed(items):
         return [item for item in items if (
@@ -743,7 +814,23 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
     candidates = unprocessed(candidates)
     if automation.get('reflect') and _table_exists(db, 'observations'):
         from scripts.learning_reflection import plan
-        reflected = unprocessed(plan(db, config, [item for item in candidates if not item.get('skip_reason')]))
+        reflection_occupants = [item for item in candidates if not item.get('skip_reason')]
+        if automation.get('ab_before_apply') is False:
+            from scripts.learning_worker import scheduled_revision_ready
+
+            # An automatic revision without its approved inputs cannot proceed.
+            # Use the same session-derived checks as scheduled_revision before it
+            # reserves that skill's correction from checked reflection.
+            candidates = [item for item in candidates if not (
+                item['operation'] == 'improve'
+                and not scheduled_revision_ready(
+                    config, db, item['name'],
+                    item.get('settings') or config.get('skills', {}).get(item['name'], {}),
+                    item['rows'], item['version'],
+                )
+            )]
+            reflection_occupants = [item for item in candidates if not item.get('skip_reason')]
+        reflected = unprocessed(plan(db, config, reflection_occupants))
         if reflect_topic is not None:
             lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
             reflected = [item for item in reflected if (
@@ -751,6 +838,13 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
             )]
         verifying = {item['name'] for item in reflected if item['operation'] == 'reflect-verify'}
         candidates = [item for item in candidates if item['name'] not in verifying] + reflected
+    unique = {}
+    for item in candidates:
+        key = (item['name'], item['topic'])
+        previous = unique.get(key)
+        if previous is None or (previous.get('skip_reason') and not item.get('skip_reason')):
+            unique[key] = item
+    candidates = list(unique.values())
     return candidates[:limit or automation.get("max_candidates_per_batch", 3)]
 
 
@@ -851,6 +945,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             batch = db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone()
         else:
             batch_id = batch["id"]
+        focused_review = batch["manual_topic"] is not None
 
         # Mappings are rebuilt from durable row IDs so interrupted runs resume
         # the same evidence set even if newer observations arrived meanwhile.
@@ -927,13 +1022,28 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                         if result.get('candidate_id'):
                             # Preserve the staged lesson before evaluation or publication can be interrupted.
                             db.commit()
-                            result = evaluate(config, db, result['lesson_id'], settings, rows, batch_id)
+                            result = evaluate(config, db, result['lesson_id'], settings, rows, batch_id,
+                                              focused_review=focused_review)
                     elif operation == 'reflect-verify':
                         from scripts.learning_reflection import evaluate
 
-                        result = evaluate(config, db, item_row['topic'], settings, rows, batch_id)
+                        result = evaluate(config, db, item_row['topic'], settings, rows, batch_id,
+                                          focused_review=focused_review)
                     else:
-                        result = update(item_row["name"], settings, rows, batch_id)
+                        if operation == 'create' and automation.get('reflect') is True:
+                            rows = _filter_reflection_holdout(config, db, rows)
+                        if operation == 'create' and not rows:
+                            attempt = Path(config['state']) / 'batches' / str(batch_id) / item_row['name']
+                            intent = attempt / 'publication-intent.json'
+                            if intent.is_file():
+                                # A durable intent may finish already-written
+                                # publication bookkeeping without training data.
+                                result = update(item_row["name"], settings, rows, batch_id)
+                            else:
+                                result = {'status': 'no_evidence',
+                                          'reason': 'All creation observations match approved holdout cases'}
+                        else:
+                            result = update(item_row["name"], settings, rows, batch_id)
                 status = result.get("status", "candidate_created") if isinstance(result, dict) else "candidate_created"
                 db.execute(
                     "UPDATE learning_batch_items SET status='done',result=?,updated_at=? WHERE id=?",

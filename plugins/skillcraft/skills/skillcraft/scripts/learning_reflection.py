@@ -9,6 +9,12 @@ import tempfile
 POLICY = 8
 MAX_TURNS = 6
 MAX_CATALOG = 80
+
+
+class ReviewConflict(ValueError):
+    """A related correction must be reviewed before this candidate can publish."""
+
+
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 _DURABLE_RULE = re.compile(
     r'\b(?:always|never|must|should|required|from now on|going forward|every time|'
@@ -284,7 +290,8 @@ def plan(db, config, existing):
                     continue
             elif outcome.get('applied_version') and not pending:
                 continue
-        elif (draft['status'] != 'applying' or cheap_autogate) and (
+        already_written = _candidate_already_written(config, draft)
+        if (draft['status'] != 'applying' or cheap_autogate) and not already_written and (
                 lesson['topic'] in groups or name in groups
                 or (cheap_autogate and (lesson['topic'] in pending_topics or name in pending_skills))
                 or any(item['topic'] == lesson['topic'] or name in item['targets'] for item in conflicts)):
@@ -312,6 +319,23 @@ def _pending_publication(config, candidate_id):
         return False
     attempt = Path(verification['workspace']).parent
     return attempt.is_relative_to(config['state'] / 'batches') and (attempt / 'publication-intent.json').is_file()
+
+
+def _candidate_already_written(config, candidate):
+    """Distinguish a new write from recovery of an existing publication."""
+    status = candidate.get('status')
+    if status in {'applied_checked', 'applied_manual', 'applied_manual_unverified', 'applied_verified'}:
+        return True
+    if status != 'applying':
+        return False
+    from scripts.learning_candidates import load_candidate
+    from scripts.utils import tree_hash
+
+    try:
+        record, _ = load_candidate(candidate_id=candidate['id'], state_dir=config['state'])
+        return tree_hash(Path(record['target_path'])) == record['candidate_hash']
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
 
 
 def _catalog(config, bound, evidence):
@@ -720,11 +744,35 @@ def independent_checks(db, candidate, observations, splits):
     return None
 
 
-def evaluate(config, db, lesson_id, settings, rows, batch_id):
+def _publication_conflict(db, config, lesson):
+    """Return a reason when related evidence or an unresolved rule is still pending."""
+    lessons = db.execute('SELECT policy,source_keys,lesson FROM learning_lessons').fetchall()
+    seen = {key for row in lessons if row['policy'] == POLICY for key in json.loads(row['source_keys'])}
+    observations = db.execute(
+        "SELECT * FROM observations WHERE kind IN ('success','correction') AND topic <> '' ORDER BY id"
+    ).fetchall()
+    try:
+        eligible = _without_holdout(db, observations, _holdout_cases(config, db))
+    except (OSError, KeyError, TypeError, ValueError):
+        return 'Approved reflection holdout could not be checked before publication'
+    for row in eligible:
+        if (_key(row) not in seen and _evidence(row) is not None
+                and (row['topic'] == lesson['topic'] or row['skill'] == lesson.get('name'))):
+            return 'A related correction or result is still waiting for reflection'
+    for row in lessons:
+        outcome = json.loads(row['lesson'])
+        if outcome.get('contradiction') and (
+                outcome.get('topic') == lesson['topic'] or lesson.get('name') in outcome.get('targets', [])):
+            return 'A related contradictory rule still needs review'
+    return None
+
+
+def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False):
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
+    from scripts.utils import tree_hash
 
     row = db.execute('SELECT * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
     if row is None or not row['candidate_id']:
@@ -755,10 +803,36 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id):
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if config['automation'].get('ab_before_apply') is False:
+        if focused_review and config['automation'].get('ab_before_apply') is not False:
+            result.update(status='awaiting_review', reason='Focused review staged a draft; scheduled checks can verify it')
+        elif config['automation'].get('ab_before_apply') is False:
             from scripts.learning_basic import publish
 
-            result.update(publish(config, db, rows, lesson, candidate))
+            if _candidate_already_written(config, candidate):
+                result.update(publish(config, db, rows, lesson, candidate))
+            else:
+                from contextlib import contextmanager
+
+                @contextmanager
+                def publication_guard():
+                    # apply_candidate releases this lock after the tree swap and
+                    # before its native catalog probes, so hooks are not blocked by
+                    # those potentially slow runtime checks.
+                    db.commit()
+                    db.execute('BEGIN IMMEDIATE')
+                    try:
+                        conflict = _publication_conflict(db, config, lesson)
+                        if conflict:
+                            raise ReviewConflict(conflict)
+                        yield
+                    except BaseException:
+                        db.rollback()
+                        raise
+                    else:
+                        db.commit()
+
+                result.update(publish(config, db, rows, lesson, candidate,
+                                      promotion_guard=publication_guard))
         else:
             settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
             result.update(create_candidate(config, db, candidate['name'], settings, rows, batch_id,

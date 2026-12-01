@@ -363,6 +363,178 @@ class LearningReflectionTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
 
+    def test_immediate_checked_publication_waits_for_related_pending_correction(self):
+        self.config['automation'].update({'ab_before_apply': False, 'auto_apply': True})
+        rows = [self.add_turn(index=index) for index in range(6)]
+        reversing = self.add_turn(index=6, excerpt='Never preserve the owner label; leave it blank.')
+        proposal = self.proposal(rows[0])
+        proposal['source_ids'] = [row['id'] for row in rows]
+        calls = []
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.runtime.run_model', side_effect=self.fake_model(proposal, calls)),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext())):
+            result = learning_reflection.reflect(self.config, self.db, rows[0]['topic'], rows, 17, 'item-1')
+        self.assertEqual('awaiting_checks', result['status'])
+        self.assertEqual(['reflect'], [item['operation'] for item in
+                         learning_reflection.plan(self.db, self.config, existing=[])])
+
+        publication = []
+        def checked_publish(*args, promotion_guard):
+            try:
+                with promotion_guard():
+                    publication.append(args)
+            except learning_reflection.ReviewConflict as error:
+                return {'status': 'awaiting_review', 'reason': str(error)}
+            return {'status': 'applied_checked'}
+
+        with patch('scripts.learning_basic.publish', side_effect=checked_publish):
+            evaluated = learning_reflection.evaluate(
+                self.config, self.db, result['lesson_id'], {}, rows, 19,
+            )
+
+        self.assertEqual([], publication, f'pending correction {reversing["id"]} must prevent initial publication')
+        self.assertEqual('awaiting_review', evaluated['status'])
+
+    def test_scheduled_batch_recovers_applying_candidate_with_related_correction(self):
+        import shutil
+        from scripts.learning_batch import run_batch
+        from scripts.learning_candidates import _save_candidate
+
+        self.config['automation'].update({'ab_before_apply': False, 'auto_apply': True,
+                                          'max_candidates_per_batch': 1})
+        row = self.add_turn(index=0)
+        calls = []
+        reflected = self.reflect_with_model(row, self.proposal(row), calls)
+        pending = self.add_turn(index=1, excerpt='Never preserve the owner label; leave it blank.')
+        candidate, staged = load_candidate(candidate_id=reflected['candidate_id'], state_dir=self.state)
+        target = Path(candidate['target_path'])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(staged, target)
+        candidate['status'] = 'applying'
+        _save_candidate(self.state, candidate['id'], candidate, candidate['record_revision'])
+
+        lesson_sources = json.loads(self.db.execute(
+            'SELECT source_rows FROM learning_lessons WHERE id=?', (reflected['lesson_id'],)
+        ).fetchone()['source_rows'])
+        self.assertNotIn(pending['id'], lesson_sources)
+        planned = learning_reflection.plan(self.db, self.config, existing=[])
+        self.assertEqual('reflect-verify', planned[0]['operation'])
+
+        with patch('scripts.learning_reflection.evaluate', return_value={'status': 'applied_checked'}) as evaluate:
+            report = run_batch(self.config, self.db, update=self.fail,
+                               now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        evaluate.assert_called_once()
+        self.assertEqual('reflect-verify', report['items'][0]['operation'])
+        self.assertEqual('applied_checked', report['items'][0]['result']['status'])
+
+    def test_scheduled_batch_records_finalized_publication_with_related_correction(self):
+        import shutil
+        from scripts.learning_batch import run_batch
+        from scripts.learning_candidates import _save_candidate
+
+        self.config['automation'].update({'ab_before_apply': False, 'auto_apply': True,
+                                          'max_candidates_per_batch': 1})
+        row = self.add_turn()
+        reflected = self.reflect_with_model(row, self.proposal(row), [])
+        self.add_turn(index=1, excerpt='Never preserve the owner label; leave it blank.')
+        candidate, staged = load_candidate(candidate_id=reflected['candidate_id'], state_dir=self.state)
+        target = Path(candidate['target_path'])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(staged, target)
+        candidate['status'] = 'applied_checked'
+        _save_candidate(self.state, candidate['id'], candidate, candidate['record_revision'])
+
+        with patch.object(learning_reflection, '_publication_conflict', side_effect=AssertionError('Already published')):
+            report = run_batch(self.config, self.db, update=self.fail,
+                               now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual('reflect-verify', report['items'][0]['operation'])
+        saved = self.db.execute('SELECT lesson FROM learning_lessons WHERE id=?', (reflected['lesson_id'],)).fetchone()
+        self.assertEqual(candidate['candidate_hash'], json.loads(saved['lesson'])['applied_version'])
+
+    def test_publication_guard_honors_a_contradiction_from_a_previous_policy(self):
+        self.config['automation'].update({'ab_before_apply': False, 'auto_apply': True})
+        row = self.add_turn()
+        reflected = self.reflect_with_model(row, self.proposal(row), [])
+        self.db.execute('INSERT INTO learning_lessons VALUES (?,?,?,?,?,?,?)',
+                        ('older-conflict', learning_reflection.POLICY - 1, row['topic'], '[]', '[]',
+                         json.dumps({'topic': row['topic'], 'contradiction': True, 'targets': []}), None))
+        self.assertEqual('A related contradictory rule still needs review',
+                         learning_reflection._publication_conflict(self.db, self.config, reflected))
+
+    def test_focused_strict_review_drafts_without_ab_or_publication(self):
+        from scripts.learning_batch import run_batch
+
+        self.config['automation'].update({'ab_before_apply': True, 'auto_apply': True})
+        approved = {
+            'train': self.approve_holdout('train.json', [{'id': 'train', 'prompt': 'Independent training prompt.'}]),
+            'holdout': self.approve_holdout('holdout.json', [{'id': 'holdout', 'prompt': 'Independent holdout prompt.'}]),
+        }
+        self.config['automation_inputs'] = {'cases': {'meeting-actions': approved}}
+        row = self.add_turn()
+        model_calls = []
+        create_calls = []
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.runtime.run_model', side_effect=self.fake_model(self.proposal(row), model_calls)),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.learning_batch.create_candidate', side_effect=lambda *args, **kwargs:
+                    create_calls.append((args, kwargs)) or {'status': 'qualified'})):
+            report = run_batch(self.config, self.db, update=self.fail, now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                               reflect_topic=row['topic'])
+
+        self.assertEqual(1, len(model_calls), 'focused review should still draft the reflection')
+        self.assertEqual([], create_calls, 'focused review must not start strict A/B')
+        self.assertEqual('awaiting_review', report['items'][0]['result']['status'])
+
+        # A worker restart loses the CLI argument, so the persisted manual topic
+        # must continue to keep this unfinished focused item in draft-only mode.
+        self.db.execute("UPDATE learning_batches SET status='running'")
+        self.db.execute("UPDATE learning_batch_items SET status='pending',result=NULL")
+        self.db.commit()
+        resumed = run_batch(self.config, self.db, update=self.fail,
+                            now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual([], create_calls, 'resumed focused work must remain draft-only')
+        self.assertEqual('awaiting_review', resumed['items'][0]['result']['status'])
+        with patch('scripts.learning_batch.create_candidate', side_effect=lambda *args, **kwargs:
+                   create_calls.append((args, kwargs)) or {'status': 'qualified'}):
+            scheduled = run_batch(self.config, self.db, update=self.fail,
+                                  now=datetime(2026, 1, 9, tzinfo=timezone.utc))
+        self.assertEqual(1, len(create_calls), 'the next scheduled batch may run strict A/B')
+        self.assertEqual('qualified', scheduled['items'][0]['result']['status'])
+
+    def test_existing_focused_draft_remains_eligible_for_scheduled_ab(self):
+        from scripts.learning_batch import run_batch
+
+        self.config['automation'].update({'ab_before_apply': True, 'auto_apply': True})
+        approved = {
+            'train': self.approve_holdout('existing-train.json', [
+                {'id': 'train', 'prompt': 'Independent training request.'},
+            ]),
+            'holdout': self.approve_holdout('existing-holdout.json', [
+                {'id': 'holdout', 'prompt': 'Independent holdout request.'},
+            ]),
+        }
+        self.config['automation_inputs'] = {'cases': {'meeting-actions': approved}}
+        row = self.add_turn()
+        draft = self.reflect_with_model(row, self.proposal(row), [])
+        self.assertEqual('awaiting_checks', draft['status'])
+
+        create_calls = []
+        with patch('scripts.learning_batch.create_candidate', side_effect=lambda *args, **kwargs:
+                   create_calls.append((args, kwargs)) or {'status': 'qualified'}):
+            focused = run_batch(self.config, self.db, update=self.fail,
+                                now=datetime(2026, 1, 1, tzinfo=timezone.utc), reflect_topic=row['topic'])
+        self.assertEqual('reflect-verify', focused['items'][0]['operation'])
+        self.assertEqual('awaiting_review', focused['items'][0]['result']['status'])
+        self.assertEqual([], create_calls, 'focused review must leave an existing strict draft for later A/B')
+
+        with patch('scripts.learning_batch.create_candidate', side_effect=lambda *args, **kwargs:
+                   create_calls.append((args, kwargs)) or {'status': 'qualified'}):
+            scheduled = run_batch(self.config, self.db, update=self.fail,
+                                  now=datetime(2026, 1, 9, tzinfo=timezone.utc))
+        self.assertEqual(1, len(create_calls), 'scheduled verification must not be hidden by focused await state')
+        self.assertEqual('reflect-verify', scheduled['items'][0]['operation'])
+        self.assertEqual('qualified', scheduled['items'][0]['result']['status'])
+
     def test_new_skill_catalog_stays_inside_project_and_home_scope(self):
         personal = self.home / ".agents/skills/private-guide"
         personal.mkdir(parents=True)

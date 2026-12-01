@@ -114,12 +114,16 @@ flowchart TD
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview failure reason; zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
-    MODE -->|Yes| QUALIFY{"Verbatim owner rule and no protected cases?"}
-    MODE -->|No| INDEP["Require approved independent cases and configured natural selection"]
+    MODE -->|Yes| QUALIFY{"Verbatim owner rule, additive revision, and no protected cases?"}
+    MODE -->|No| FOCUSED{"Focused review?"}
+    FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
+    FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
     QUALIFY -->|Yes| CHECKS["Check cited confirmation, precise teaching details, and text-only restriction"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
-    CHECKS -->|Pass and auto_apply true| RECHECK["Recheck approved policy and current hashes"]
+    CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW
+    RELATED -->|Yes| PREVIEW2
+    RELATED -->|No| RECHECK["Recheck approved policy and current hashes"]
     INDEP --> AB["Run A/B and selection checks on the same frozen snapshot"]
     AB -->|Pass and auto_apply true| RECHECK
     AB -->|Fail or auto_apply false| PREVIEW
@@ -167,9 +171,11 @@ skills are observational for ordinary per-skill revisions until approved
 datasets, fixtures, complete harness settings, and current approval are present.
 Scheduled creation can use approved deterministic cases and save a draft before
 an independent holdout exists. The automatic enrollment preset sets
-`ab_before_apply: false`, but only confirmed reflection lessons can use the
-deterministic-check publication path shown above. Revisions with existing
-protected behavior cases stay in preview until an explicit A/B request. Before
+`ab_before_apply: false`. Confirmed reflection lessons can use the
+deterministic-check publication path shown above. Other scheduled candidates
+with approved cases still use A/B. A focused review in strict mode keeps a
+draft for scheduled or explicit evaluation. Revisions with existing protected
+behavior cases stay in preview until an explicit A/B request. Before
 any A/B dispatch, the common preflight checks standard format, an in-scope
 writable target, name collisions, snapshot integrity, and the current
 version/source hash. Failure reports a preview reason and makes zero evaluation
