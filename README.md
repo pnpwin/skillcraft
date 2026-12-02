@@ -33,7 +33,8 @@ the versions it observes and checks the runtime interfaces it uses.
 
 The Git plugin contains the same `skillcraft` skill for all three harnesses.
 Choose the installer for your harness. Authoring is available once the skill is
-discovered. Set up a runner when you want to run an evaluation, and enroll your
+discovered. The standard Git installation follows the latest revision of
+`main`. Set up a runner when you want to run an evaluation, and enroll your
 project separately when you want Learning to collect feedback.
 
 **Codex CLI or local Codex in ChatGPT desktop**
@@ -43,14 +44,24 @@ codex plugin marketplace add pnpwin/skillcraft --ref main
 codex plugin add skillcraft@pnpwin
 ```
 
+Update with `codex plugin marketplace upgrade pnpwin`.
+
 **OpenCode V2**
 
 ```sh
 opencode plugin add 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'
 ```
 
-Use a release tag or commit for a reproducible installation. The OpenCode
-package registers the same skill directory used by the Codex plugin.
+Update with:
+
+```sh
+opencode plugin update 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'
+```
+
+When switching an existing installation from a pinned commit, set its Git
+source to `#main::path:plugins/skillcraft` before running the update command.
+
+The OpenCode package registers the same skill directory used by the Codex plugin.
 The shared package declares Codex hooks in `.codex-plugin/plugin.json` and
 the OpenCode entry point in `package.json`.
 
@@ -61,10 +72,42 @@ hermes plugins install 'pnpwin/skillcraft#plugins/skillcraft'
 hermes plugins enable skillcraft
 ```
 
+For an installation that follows the default Git branch, run
+`hermes plugins update skillcraft`. Hermes reuses the recorded source,
+including the plugin subdirectory.
+
+To repair a branch-following installation made from the repository root:
+
+```sh
+hermes plugins install 'pnpwin/skillcraft#plugins/skillcraft' --force
+hermes plugins doctor skillcraft
+```
+
+Keep the quoted `#plugins/skillcraft` fragment. It selects the directory with
+`plugin.yaml`. Using `pnpwin/skillcraft` alone installs the repository root.
+
+Run the update in the same Hermes profile. Its Learning journal lives outside
+the plugin directory. If Learning is enrolled in the project, check it from
+the project root with `hermes skillcraft status "$PWD"` before and after.
+
+To return a pinned Hermes installation to branch updates, run
+`hermes plugins remove skillcraft`, then use the installation and enable
+commands above in the same profile.
+
 Open the shared skill with `skill_view("skillcraft:skillcraft")`. Hermes supports
 skill authoring and an [opt-in learning journal](plugins/skillcraft/skills/skillcraft/references/learning.md#local-hermes-chats).
 For file-based quality A/B on macOS, install and sign in to the native Hermes
 Chat CLI, then follow the [Hermes runner guide](plugins/skillcraft/skills/skillcraft/references/hermes-runner.md).
+
+**Optional commit pins**
+
+To reproduce a specific Git snapshot, use its full commit SHA when installing:
+
+- Codex accepts `--ref COMMIT_SHA` on `codex plugin marketplace add`.
+- OpenCode accepts `#COMMIT_SHA::path:plugins/skillcraft` in the Git source.
+- Hermes accepts `--ref COMMIT_SHA` on
+  `hermes plugins install 'pnpwin/skillcraft#plugins/skillcraft'`. Add
+  `--force` when replacing an installed revision.
 
 **Verify discovery**
 

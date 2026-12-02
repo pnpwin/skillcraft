@@ -206,7 +206,10 @@ the tool result. A reference-page read or an unchanged-result stub is
 insufficient on its own.
 
 The Hermes journal lives under `$HERMES_HOME/skillcraft/learning/` in that
-profile. To forward evidence automatically, first enable regular SkillCraft
+profile. When updating the package in the same profile, keep the Git source
+fragment `#plugins/skillcraft` and follow the
+[installation and update steps](https://github.com/pnpwin/skillcraft#install-and-configure).
+To forward evidence automatically, first enable regular SkillCraft
 Learning for the same project, then run this command from the project root in
 the Hermes profile that owns the chats:
 
