@@ -25,6 +25,7 @@ from base64 import b64encode
 from typing import Callable, Sequence
 
 from scripts import learning_promotion
+from scripts import learning_publications
 
 
 def _hash(path: Path) -> str:
@@ -939,9 +940,17 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     harness: str | None = None, home_root: Path | None = None,
                     collision_roots: Sequence[Path] = (), basic_review: Callable | None = None,
                     promotion_guard: Callable | None = None,
-                    allowed_tests: list[list[str]] | None = None) -> dict:
+                    allowed_tests: list[list[str]] | None = None,
+                    origin: str | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+    prior_publication = record.get("publication") or {}
+    if (str(record.get("status", "")).startswith("applied_")
+            and prior_publication.get("active") is True
+            and prior_publication.get("after_hash") == record.get("candidate_hash")
+            and Path(record["target_path"]).is_dir()
+            and _hash(Path(record["target_path"])) == record.get("candidate_hash")):
+        return record
     _approved_target_root(Path(record["target_root"]), project_root, home_root,
                           revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None)
     verification = record.get("verification") or {}
@@ -1142,6 +1151,16 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         "applied_manual" if record["catalog"].get("verified") else
                         "applied_manual_unverified")
     try:
+        learning_publications.record_publication(
+            Path(state_dir), record,
+            origin=origin or ("manual" if manual else "scheduled"),
+        )
+    except Exception:
+        # Do not leave a promoted tree in the crash-recovery `applying` state if
+        # the required history snapshot cannot be made durable.
+        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir)
+        raise
+    try:
         record = _save_candidate(state_dir, candidate_id, record, record_revision)
     except ValueError:
         # A concurrent verify/retry may have updated state while the native
@@ -1200,6 +1219,9 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path) -> dict:
                                                  Path(state_dir).absolute() / "promotion" / candidate_id)
         record["rollback"] = result
         record["status"] = "rolled_back"
+        publication = record.get("publication")
+        if isinstance(publication, dict):
+            publication["active"] = False
         record = _save_candidate_unlocked(state_dir, candidate_id, record, revision)
         if promotion.get("created"):
             shutil.rmtree(archive, ignore_errors=True)

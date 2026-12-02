@@ -15,6 +15,7 @@ import yaml
 
 from plugins import skillcraft
 from plugins.skillcraft.src.hermes import hermes_learning
+from plugins.skillcraft.src.hermes.hermes_learning import Learning, Turn
 from scripts import learning
 from scripts.utils import tree_hash, write_json
 
@@ -99,6 +100,48 @@ class HermesLearningTest(unittest.TestCase):
         self.assertEqual([tuple(row) for row in rows], [
             ('demo', tree_hash(self.source), 'success', 'hermes', 'session', 'minutes'),
         ])
+
+    def test_periodic_dispatch_follows_hermes_auto_import(self):
+        for auto_import, expected in (
+            (True, ['observe', 'sync-hermes', 'periodic-turn']),
+            (False, ['observe', 'periodic-turn']),
+        ):
+            with self.subTest(auto_import=auto_import):
+                learner = Learning(self.context, lambda: self.home)
+                learner.sessions[(self.home.resolve(), 'session')] = Turn(
+                    'turn', self.project, {}, auto_import=auto_import,
+                )
+                calls = []
+                def fake_run_learning(home, verb, *args, payload=None, interactive=False):
+                    calls.append(verb)
+                    if verb == 'observe':
+                        return {'inserted': True}
+                    return {'scheduled': True}
+                with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning',
+                           side_effect=fake_run_learning):
+                    learner.finish(
+                        session_id='session', turn_id='turn', assistant_response='Finished.',
+                        conversation_history=[{'role': 'assistant', 'content': 'Finished.'}],
+                    )
+                self.assertEqual(expected, calls)
+
+        learner = Learning(self.context, lambda: self.home)
+        learner.sessions[(self.home.resolve(), 'session')] = Turn(
+            'turn', self.project, {}, auto_import=True,
+        )
+        calls = []
+        def failed_import(home, verb, *args, payload=None, interactive=False):
+            calls.append(verb)
+            if verb == 'sync-hermes':
+                raise RuntimeError('sync failed')
+            return {'inserted': True}
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=failed_import):
+            with self.assertLogs(hermes_learning.LOG, level='WARNING'):
+                learner.finish(
+                    session_id='session', turn_id='turn', assistant_response='Finished.',
+                    conversation_history=[{'role': 'assistant', 'content': 'Finished.'}],
+                )
+        self.assertEqual(['observe', 'sync-hermes'], calls)
 
     def test_missing_consent_and_other_profile_leave_no_journal(self):
         self.start('without-consent')

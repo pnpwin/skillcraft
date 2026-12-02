@@ -360,6 +360,36 @@ time or resume an interrupted batch; the scheduled worker clears
 for new evidence or a changed optimizer request.
 
 
+## Periodic review
+
+An optional `automation.periodic_review` policy reviews SkillCraft publications
+in the enrolled project or home scope. It groups pending publications by target;
+manual filesystem edits outside SkillCraft publication are not a publication
+history. For a revision, the comparison includes the active version, the version
+before the first pending publication, and a clean no-skill baseline. For a new
+skill it compares the active version with the clean baseline. A missing predecessor
+is recorded rather than silently treated as a successful comparison.
+
+Set `mode` to `audit` or `improve`; `interval_days` defaults to 7 and
+`max_skills_per_batch` to 3. The separate deadline is stored in the Learning
+SQLite journal. The first completed turn from an enrolled harness after the
+deadline wakes the existing worker; there is no background service requirement.
+Use `work "$PWD" --periodic-review-now` to request a review immediately without
+moving that deadline. Configure and approve the policy as described in the
+[configuration reference](configuration.md#periodic-review).
+
+Review uses approved per-skill train and holdout datasets or
+`automation.cases.<skill>`. Configure evaluation harnesses and their profiles
+separately from the optimizer route and profile. Audit records the comparison
+before any editing. Improve mode may propose a revision only with a reproduced
+training failure tied to the comparison or a new approved training case witness.
+Holdout cases are withheld from the optimizer. Acceptance requires a holdout gain
+and protected checks across configured targets; publication also requires
+`auto_apply` and the existing publication checks. This A/B process runs regardless
+of `ab_before_apply`. Inspect the review HTML report under
+`state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
+reports for outcomes and incomplete checks.
+
 ## Session candidates
 
 Ask SkillCraft in the current chat to review selected turns immediately, or to
