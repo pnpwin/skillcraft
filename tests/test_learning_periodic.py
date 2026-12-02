@@ -205,6 +205,30 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(len(self.quality_calls), 3)
         self.assertEqual(len(self.optimizer_calls), 1)
 
+    def test_improve_retains_the_predecessor_of_a_multi_publication_audit(self):
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        passing = self.publish('Use the word correct.')
+        self.review(1)
+        self.publish('Use the word incorrect.')
+        newest = self.publish('Still use the wrong word.')
+
+        audited = self.review(2)['items'][0]
+        self.assertEqual(len(audited['publications']), 2)
+        self.assertEqual(len(audited['regressions']), 2)
+        self.assertEqual(audited['previous_hash'], passing['candidate_hash'])
+        self.assertEqual(self.optimizer_calls, [])
+
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+        improved = self.review(3)['items'][0]
+        self.assertEqual(improved['previous_hash'], passing['candidate_hash'])
+        self.assertEqual(self.quality_calls[-2], (newest['candidate_hash'], passing['candidate_hash']))
+        self.assertEqual(improved['status'], 'applied', improved.get('reason'))
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertEqual(tree_hash(self.live), improved['published_hash'])
+        self.assertEqual(self.review(4)['status'], 'empty')
+
     def test_multiple_publications_compare_the_entire_window(self):
         older = self.publish('Use the word correct.')
         self.review(1)

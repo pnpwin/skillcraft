@@ -267,12 +267,15 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
 def _ensure_review_state(db):
     db.execute('''CREATE TABLE IF NOT EXISTS learning_periodic_seen (
         event_id TEXT PRIMARY KEY, evidence_hash TEXT NOT NULL, regressed INTEGER NOT NULL,
-        completed INTEGER NOT NULL DEFAULT 1, considered_improvement INTEGER NOT NULL DEFAULT 0
+        completed INTEGER NOT NULL DEFAULT 1, considered_improvement INTEGER NOT NULL DEFAULT 0,
+        audit_start_event_id TEXT
     )''')
     columns = {row['name'] for row in db.execute('PRAGMA table_info(learning_periodic_seen)')}
     for column, default in [('completed', 1), ('considered_improvement', 0)]:
         if column not in columns:
             db.execute(f'ALTER TABLE learning_periodic_seen ADD COLUMN {column} INTEGER NOT NULL DEFAULT {default}')
+    if 'audit_start_event_id' not in columns:
+        db.execute('ALTER TABLE learning_periodic_seen ADD COLUMN audit_start_event_id TEXT')
 
 
 def _plans(config, db, policy):
@@ -299,6 +302,10 @@ def _plans(config, db, policy):
                             or not (new_signal or unaddressed_regression)):
             continue
         start = pending[0] if pending else latest
+        if unaddressed_regression and (audit_start := last_seen['audit_start_event_id']):
+            # The event before the latest publication may already be regressed.
+            # Reuse the comparison window that actually exposed the regression.
+            start = next((event for event in events if event['event_id'] == audit_start), start)
         approved = (config.get('automation_inputs') or {}).get('cases', {})
         selectable = name in approved or {'train', 'holdout'} <= config['skills'][name].keys()
         priority = (not selectable, not bool(last_seen and last_seen['regressed']), not evidence,
@@ -503,10 +510,13 @@ def run_review(config, db, review_id, *, reload_config=None):
             retry = True
         if not retry or entry.get('regressions'):
             considered = policy['mode'] == 'improve' and config['automation']['improve'] and not retry
+            regressed = bool(entry.get('regressions'))
             db.executemany(
-                'INSERT OR REPLACE INTO learning_periodic_seen VALUES (?,?,?,?,?)',
-                [(event, plan['evidence_hash'], bool(entry.get('regressions')), not retry, considered)
-                 for event in plan['events']],
+                '''INSERT OR REPLACE INTO learning_periodic_seen
+                   (event_id, evidence_hash, regressed, completed, considered_improvement, audit_start_event_id)
+                   VALUES (?, ?, ?, ?, ?, ?)''',
+                [(event, plan['evidence_hash'], regressed, not retry, considered,
+                  start['event_id'] if regressed else None) for event in plan['events']],
             )
         db.commit()
         entry['finished'] = True
