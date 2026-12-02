@@ -278,8 +278,37 @@ def _ensure_review_state(db):
         db.execute('ALTER TABLE learning_periodic_seen ADD COLUMN audit_start_event_id TEXT')
 
 
+def _legacy_audit_starts(state, seen):
+    """Recover the saved comparison window of audits written before the journal stored it."""
+    unresolved = {event_id for event_id, row in seen.items()
+                  if row['regressed'] and not row['considered_improvement'] and not row['audit_start_event_id']}
+    starts = {}
+    root = state / 'periodic-reviews'
+    cohorts = (path for path in root.glob('*/cohort.json') if path.parent.name.isdecimal())
+    for path in sorted(cohorts, key=lambda path: int(path.parent.name), reverse=True):
+        report = path.with_name('report.json')
+        if path.parent.is_symlink() or path.is_symlink() or report.is_symlink():
+            continue
+        try:
+            for plan, item in zip(read_json(path)['plans'], read_json(report)['items']):
+                latest, start = plan['latest'], plan['start']
+                event_id = latest['event_id']
+                if (event_id in unresolved and item.get('regressions')
+                        and item.get('target') == plan['target']
+                        and item.get('active_hash') == latest['after_hash']
+                        and item.get('previous_hash') == start['before_hash']):
+                    starts.setdefault(event_id, {'event_id': start['event_id'], 'before_hash': start['before_hash'],
+                                                 'target': plan['target'], 'active_hash': latest['after_hash']})
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if unresolved <= starts.keys():
+            break
+    return starts
+
+
 def _plans(config, db, policy):
     seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
+    legacy_starts = None
     ranked = []
     for group in list_pending_publications(config['state']):
         events = group['events']
@@ -297,21 +326,42 @@ def _plans(config, db, policy):
         if latest['origin'] == 'periodic':
             pending = []
         new_signal = evidence and (last_seen is None or last_seen['evidence_hash'] != evidence_hash)
-        unaddressed_regression = last_seen and last_seen['regressed'] and not last_seen['considered_improvement']
+        audited = latest
+        if last_seen is None and latest['origin'] != 'periodic':
+            audited = next((event for event in reversed(events[:-1]) if event['event_id'] in seen), latest)
+        audited_state = seen.get(audited['event_id'])
+        unaddressed_regression = (audited_state and audited_state['regressed']
+                                  and not audited_state['considered_improvement'])
         if not pending and (policy['mode'] != 'improve' or not config['automation']['improve']
                             or not (new_signal or unaddressed_regression)):
             continue
         start = pending[0] if pending else latest
-        if unaddressed_regression and (audit_start := last_seen['audit_start_event_id']):
-            # The event before the latest publication may already be regressed.
-            # Reuse the comparison window that actually exposed the regression.
-            start = next((event for event in events if event['event_id'] == audit_start), start)
+        blocked_reason = None
+        if unaddressed_regression:
+            anchor = audited_state['audit_start_event_id']
+            recovered = None
+            if not anchor:
+                if legacy_starts is None:
+                    legacy_starts = _legacy_audit_starts(config['state'], seen)
+                recovered = legacy_starts.get(audited['event_id'])
+                if (recovered and recovered['target'] == group['target']
+                        and recovered['active_hash'] == audited['after_hash']):
+                    anchor = recovered['event_id']
+            audited_window = events[:events.index(audited) + 1]
+            original = next((event for event in audited_window if event['event_id'] == anchor), None)
+            if (not original or not original['before_hash']
+                    or (recovered and original['before_hash'] != recovered['before_hash'])
+                    or (original['before_hash'] != latest['after_hash'] and not original['before_path'])):
+                blocked_reason = 'The baseline of the unresolved periodic regression is unavailable'
+            else:
+                start = original
         approved = (config.get('automation_inputs') or {}).get('cases', {})
         selectable = name in approved or {'train', 'holdout'} <= config['skills'][name].keys()
-        priority = (not selectable, not bool(last_seen and last_seen['regressed']), not evidence,
+        priority = (blocked_reason is not None, not selectable, not bool(unaddressed_regression), not evidence,
                     start['created_at'], group['target'])
         ranked.append((priority, {'target': group['target'], 'name': name, 'latest': latest, 'start': start,
                                   'events': [event['event_id'] for event in pending] or [latest['event_id']],
+                                  'blocked_reason': blocked_reason,
                                   'evidence': evidence, 'evidence_hash': evidence_hash}))
     return [plan for _, plan in sorted(ranked, key=lambda row: row[0])[:policy['max_skills_per_batch']]]
 
@@ -379,6 +429,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         _require_current(config, publish=True, reload_config=reload_config)
 
     guard()
+    if reason := plan.get('blocked_reason'):
+        raise ValueError(reason)
     state = config['state']
     latest, start = plan['latest'], plan['start']
     name = plan['name']
@@ -499,7 +551,8 @@ def run_review(config, db, review_id, *, reload_config=None):
         item_directory = directory / sha256(plan['target'].encode()).hexdigest()[:16]
         item_directory.mkdir(exist_ok=True, mode=0o700)
         entry = {'name': plan['name'], 'target': plan['target'], 'active_hash': latest['after_hash'],
-                 'previous_hash': start['before_hash'], 'publications': plan['events'],
+                 'previous_hash': None if plan.get('blocked_reason') else start['before_hash'],
+                 'publications': plan['events'],
                  'status': 'checking', 'audit': {}}
         report['items'][index:index + 1] = [entry]
         try:

@@ -205,7 +205,7 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(len(self.quality_calls), 3)
         self.assertEqual(len(self.optimizer_calls), 1)
 
-    def test_improve_retains_the_predecessor_of_a_multi_publication_audit(self):
+    def audit_multi_publication_regression(self):
         self.policy['automation']['periodic_review']['mode'] = 'audit'
         self.enroll()
         passing = self.publish('Use the word correct.')
@@ -218,7 +218,10 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(len(audited['regressions']), 2)
         self.assertEqual(audited['previous_hash'], passing['candidate_hash'])
         self.assertEqual(self.optimizer_calls, [])
+        return passing, newest
 
+    def test_improve_retains_the_predecessor_of_a_multi_publication_audit(self):
+        passing, newest = self.audit_multi_publication_regression()
         self.policy['automation']['periodic_review']['mode'] = 'improve'
         self.enroll()
         improved = self.review(3)['items'][0]
@@ -228,6 +231,89 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(len(self.optimizer_calls), 1)
         self.assertEqual(tree_hash(self.live), improved['published_hash'])
         self.assertEqual(self.review(4)['status'], 'empty')
+
+    def test_improve_recovers_the_predecessor_from_a_legacy_audit(self):
+        passing, _ = self.audit_multi_publication_regression()
+        with learning.connection(learning.config_for(self.project)) as db:
+            db.execute('UPDATE learning_periodic_seen SET audit_start_event_id = NULL')
+
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+        improved = self.review(3)['items'][0]
+        self.assertEqual(improved['previous_hash'], passing['candidate_hash'])
+        self.assertEqual(improved['status'], 'applied', improved.get('reason'))
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_improve_carries_a_regression_across_a_new_publication(self):
+        passing, _ = self.audit_multi_publication_regression()
+        newest = self.publish('Keep using the wrong word.')
+
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+        improved = self.review(3)['items'][0]
+        self.assertEqual(improved['previous_hash'], passing['candidate_hash'])
+        self.assertEqual(self.quality_calls[-2], (newest['candidate_hash'], passing['candidate_hash']))
+        self.assertEqual(improved['status'], 'applied', improved.get('reason'))
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertEqual(self.review(4)['status'], 'empty')
+
+    def test_missing_legacy_audit_does_not_consume_the_regression(self):
+        passing, _ = self.audit_multi_publication_regression()
+        config = learning.config_for(self.project)
+        report_path = config['state'] / 'periodic-reviews' / '2' / 'report.json'
+        report = report_path.read_bytes()
+        report_path.unlink()
+        with learning.connection(config) as db:
+            db.execute('UPDATE learning_periodic_seen SET audit_start_event_id = NULL')
+        called = len(self.quality_calls)
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+
+        blocked = self.review(3)['items'][0]
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('baseline', blocked['reason'])
+        self.assertEqual(len(self.quality_calls), called)
+        self.assertEqual(self.optimizer_calls, [])
+
+        config = learning.config_for(self.project)
+        config['skills']['next-skill'] = {'train': 'train.json', 'holdout': 'holdout.json'}
+        groups = periodic.list_pending_publications(config['state'])
+        other_event = {**groups[0]['events'][-1], 'event_id': 'next-event', 'name': 'next-skill'}
+        groups.append({'target': str(self.live.with_name('next-skill')), 'events': [other_event]})
+        policy = {**config['automation']['periodic_review'], 'max_skills_per_batch': 1}
+        with (learning.connection(config) as db,
+              patch('scripts.learning_periodic.list_pending_publications', return_value=groups)):
+            self.assertEqual([plan['name'] for plan in periodic._plans(config, db, policy)], ['next-skill'])
+
+        report_path.write_bytes(report)
+        improved = self.review(4)['items'][0]
+        self.assertEqual(improved['previous_hash'], passing['candidate_hash'])
+        self.assertEqual(improved['status'], 'applied', improved.get('reason'))
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_owner_fix_after_audit_clears_the_regression(self):
+        passing, _ = self.audit_multi_publication_regression()
+        self.publish('Use the word correct after the owner fixed the task.')
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+
+        checked = self.review(3)['items'][0]
+        self.assertEqual(checked['previous_hash'], passing['candidate_hash'])
+        self.assertEqual(checked['regressions'], [])
+        self.assertEqual(self.optimizer_calls, [])
+        self.assertEqual(self.review(4)['status'], 'empty')
+
+    def test_periodic_successor_does_not_inherit_an_older_regression(self):
+        self.audit_multi_publication_regression()
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+        self.assertEqual(self.review(3)['items'][0]['status'], 'applied')
+        # A recovered publication can become visible before its old review is marked considered.
+        with learning.connection(learning.config_for(self.project)) as db:
+            db.execute('UPDATE learning_periodic_seen SET considered_improvement = 0')
+
+        self.assertEqual(self.review(4)['status'], 'empty')
+        self.assertEqual(len(self.optimizer_calls), 1)
 
     def test_multiple_publications_compare_the_entire_window(self):
         older = self.publish('Use the word correct.')
