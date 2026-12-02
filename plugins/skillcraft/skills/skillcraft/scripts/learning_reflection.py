@@ -548,6 +548,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     if not evidence:
         return {'status': 'no_evidence'}
     identity = sha256(json.dumps(sorted(_key(row) for row in rows)).encode()).hexdigest()
+    # After-turn work can reach reflection before the first scheduled plan.
+    db.execute(SCHEMA)
     previous = db.execute('SELECT lesson, candidate_id FROM learning_lessons WHERE id=?', (identity,)).fetchone()
     if previous:
         return {'status': 'already_reflected', 'lesson_id': identity, 'candidate_id': previous['candidate_id']}

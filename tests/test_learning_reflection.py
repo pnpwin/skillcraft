@@ -160,6 +160,36 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual(learning_reflection.MAX_TURNS, len(planned[0]["rows"]))
         self.assertEqual(list(range(1, 7)), [row["id"] for row in planned[0]["rows"]])
 
+    def test_after_turn_initializes_lessons_in_existing_journal_before_due_date(self):
+        from scripts.learning_after_turn import enqueue_observations
+        from scripts.learning_batch import _ensure_schema, run_batch
+
+        self.db.execute("DROP TABLE learning_lessons")
+        _ensure_schema(self.db)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        due_at = "2026-01-08T00:00:00Z"
+        self.db.execute(
+            "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) VALUES(1,?,?,?)",
+            (due_at, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+        self.config["automation"]["ab_before_apply"] = True
+        row = self.add_turn(excerpt="Correction: Always preserve the unresolved owner in the checklist.")
+        queued, = enqueue_observations(self.db, [row], now=now)
+        calls = []
+
+        with (patch("scripts.runtime.run_model", side_effect=self.fake_model(self.proposal(row), calls)),
+              patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
+            result = run_batch(self.config, self.db, after_turn_id=queued["id"],
+                               update=lambda *_: self.fail("Early Reflect must not run a scheduled update"), now=now)
+
+        self.assertEqual("done", result["status"], result["items"])
+        self.assertEqual("awaiting_review", result["items"][0]["result"]["status"])
+        self.assertEqual(1, len(calls))
+        lesson = self.db.execute("SELECT source_rows,candidate_id FROM learning_lessons").fetchone()
+        self.assertEqual([row["id"]], json.loads(lesson["source_rows"]))
+        self.assertEqual(result["items"][0]["result"]["candidate"]["candidate_id"], lesson["candidate_id"])
+        self.assertEqual(due_at, self.db.execute("SELECT next_due_at FROM learning_automation_schedule").fetchone()[0])
+
     def approve_holdout(self, filename, cases):
         dataset = self.root / filename
         dataset.write_text(json.dumps({"evals": cases}), encoding="utf-8")
