@@ -193,6 +193,15 @@ OpenCode v2, and Hermes after native event capture. `work "$PWD" --reflect-topic
 TOPIC` reviews one pending lesson without moving the next batch date. Find topics
 and remaining checks in `status` and `preview`.
 
+Optional periodic review checks SkillCraft publications on a separate schedule. Add
+`periodic_review` inside `automation`, re-run `enable` to approve the policy, and
+choose `"mode": "audit"` for reports or `"mode": "improve"` to allow eligible
+improvements. Its default interval is seven days and batch limit is three skills.
+The first completed turn after the deadline wakes the existing worker; no background
+service is required. `work "$PWD" --periodic-review-now` requests a review now
+without moving the regular deadline. See [periodic review](plugins/skillcraft/skills/skillcraft/references/learning.md#periodic-review)
+for scope, evaluation, reports, and configuration.
+
 Use `curate`, `pin`, `unpin`, `archive`, and `restore` to manage eligible skills
 in the enrolled scope. Archive is explicit and only accepts packages that meet
 the curator's eligibility rules. Review those rules in `status` before archiving.

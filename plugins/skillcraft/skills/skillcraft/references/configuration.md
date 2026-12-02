@@ -161,6 +161,34 @@ application disabled in preview. An explicit `verify-now` remains available.
 An empty due scan makes zero model calls.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
 
+### Periodic review
+
+Add an optional `periodic_review` object inside `automation` and re-run `enable`
+to approve the changed policy. Omit the object to disable periodic review.
+
+```json
+{
+  "periodic_review": {
+    "mode": "audit",
+    "interval_days": 7,
+    "max_skills_per_batch": 3,
+    "harnesses": {"codex": {"model": "MODEL#EFFORT"}}
+  }
+}
+```
+
+This fragment is added inside the `automation` object.
+`mode` defaults to `audit` and can be set to `improve`. The positive integers
+`interval_days` and `max_skills_per_batch` default to 7 and 3. An interval change
+takes effect when the next scheduled review finishes.
+`harnesses` uses the existing runtime settings and inherits `automation.harnesses`
+when omitted. An optional `optimizer` selects a separate route with `harness`,
+`model`, and the matching profile fields: `codex_home` for Codex, `server` for
+OpenCode, or `home` and `python` for Hermes. For an on-prem route, use a configured
+provider in the OpenCode server or a supported local endpoint in the Hermes profile.
+See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
+The periodic schedule and A/B are independent of `ab_before_apply`.
+
 ### Per-skill settings
 
 Use these settings in a `skills` entry or in `defaults`, except `source`, which

@@ -201,6 +201,28 @@ native catalog check; a failed check rolls back the change. The ordinary
 per-skill revision worker promotes atomically with recovery data but does not
 run this scheduled catalog probe.
 
+### Periodic review of publications
+
+```mermaid
+flowchart TD
+    T["Completed turn or periodic-review-now"] --> D{"Periodic deadline due or forced?"}
+    D -->|No| W["Keep the deadline"]
+    D -->|Yes| P["Group pending SkillCraft publications by target"]
+    P --> A["Compare active version, predecessor when available, and clean baseline"]
+    A --> R["Record audit and per-harness reports"]
+    R --> M{"Improve mode and eligible training evidence?"}
+    M -->|No| END["Keep the report"]
+    M -->|Yes| O["Optimize on approved training evidence"]
+    O --> H["Check withheld holdout and protected cases across targets"]
+    H --> G{"Gain, auto-apply, and publication checks pass?"}
+    G -->|No| END
+    G -->|Yes| PUB["Publish with native checks and rollback protection"]
+```
+
+The periodic deadline is separate from the ordinary batch and a forced review
+preserves it. See [periodic review](learning.md#periodic-review) for scope,
+configuration, and reports.
+
 ### From a conversation or verified evidence to publication
 
 ```mermaid

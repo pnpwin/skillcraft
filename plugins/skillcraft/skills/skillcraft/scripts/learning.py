@@ -402,7 +402,9 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
             and not (isinstance(automation_inputs, dict)
                      and isinstance(automation_inputs.get('cases'), dict)
                      and 'binary' in automation_inputs
-                     and (automation_inputs['binary'] is None or isinstance(automation_inputs['binary'], dict)))
+                     and (automation_inputs['binary'] is None or isinstance(automation_inputs['binary'], dict))
+                     and ('periodic_review' not in raw.get('automation', {})
+                          or isinstance(automation_inputs.get('periodic_review'), dict)))
         )
         automation = None if needs_automation_approval else parse_automation(raw)
         if (activity_v1 is True
@@ -625,6 +627,9 @@ def connection(config):
         if config.get('automation') is not None:
             from scripts.learning_observations import SCHEMA as OBSERVATIONS
             db.executescript(OBSERVATIONS)
+            if config['automation'].get('periodic_review') is not None and not config.get('hermes'):
+                from scripts.learning_periodic_schedule import ensure_schema
+                ensure_schema(db)
         if config.get('hermes'):
             db.execute("""CREATE TABLE IF NOT EXISTS hermes_replies (
                 session TEXT NOT NULL, turn TEXT NOT NULL, uid TEXT NOT NULL,
@@ -935,6 +940,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     case_key = prompt_key(text) if role == 'user' else None
     excerpt = retained_text(text) if auto else (sanitize(text)[:500] if role == 'assistant' and labels else None)
     after_turn_pending = False
+    periodic_pending = False
     paired = False
     with connection(config) as db:
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
@@ -1007,6 +1013,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             if model_steps and paired:
                 add_model_steps(db, harness, session, turn, model_steps,
                                 schedule=hermes_home is None and config.get('activity_v1') is None)
+            periodic = (config.get('automation') or {}).get('periodic_review')
+            if periodic is not None and hermes_home is None and paired:
+                from scripts.learning_periodic_schedule import enqueue_completed_turn
+                periodic_pending = enqueue_completed_turn(db, config, harness, session, turn)
         elif inserted and role == 'user' and activity_enabled:
             activity_checkpoint(db, harness, session, turn, message_added=True, turn_added=False,
                                 tool_calls_added=0, check_threshold=False)
@@ -1015,7 +1025,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             queue_message_checkpoint(db, at_boundary=role == 'user')
         legacy_pending = hermes_home is None and db.execute(
             "SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone()
-        pending = bool(legacy_pending) or after_turn_pending
+        pending = bool(legacy_pending) or after_turn_pending or periodic_pending
         if auto and inserted and role == 'assistant' and hermes_home is None and (paired or not activity_enabled):
             from scripts.learning_batch import due
             pending = bool(pending) or due(db, config['automation'])
@@ -1884,6 +1894,8 @@ def main(argv=None):
             mode.add_argument('--retry-blocked', action='store_true',
                               help='Queue one validation-only retry for checkpoint-based Learning')
             mode.add_argument('--reflect-topic', help='Review one pending topic without advancing the schedule')
+            mode.add_argument('--periodic-review-now', action='store_true',
+                              help='Run one periodic review now without changing its deadline')
     for verb in ('curate', 'pin', 'unpin', 'archive', 'restore'):
         parser = sub.add_parser(verb, help='Review or explicitly maintain local SkillCraft skills')
         parser.add_argument('project', type=Path)
@@ -1915,6 +1927,10 @@ def main(argv=None):
     hermes_import = sub.add_parser('import-hermes', help='Import verified conversations from an enrolled Hermes profile')
     hermes_import.add_argument('project', type=Path)
     hermes_import.add_argument('--from-profile', type=Path, required=True, help='Hermes profile home directory')
+    periodic_turn = sub.add_parser('periodic-turn', help=argparse.SUPPRESS)
+    periodic_turn.add_argument('project', type=Path)
+    periodic_turn.add_argument('session')
+    periodic_turn.add_argument('turn')
     ingest = sub.add_parser('ingest', help='Import a completed A/B or an explicit feedback file')
     ingest.add_argument('workspace', type=Path)
     ingest.add_argument('--project', type=Path)
@@ -1924,7 +1940,8 @@ def main(argv=None):
     try:
         home = args.hermes_home
         if home is not None:
-            journal_commands = {'enable', 'inventory', 'observe', 'status', 'preview', 'sync-hermes', 'recover-hermes'}
+            journal_commands = {'enable', 'inventory', 'observe', 'status', 'preview', 'sync-hermes',
+                                'recover-hermes', 'periodic-turn'}
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
         if args.command == 'observe':
@@ -1961,6 +1978,21 @@ def main(argv=None):
             return 0
         if args.command == 'enable':
             print(json.dumps(enable_learning(args, home), ensure_ascii=False))
+            return 0
+        if args.command == 'periodic-turn':
+            if home is None:
+                raise ValueError('Periodic Hermes dispatch requires its profile')
+            config = config_for(args.project)
+            if (not config or config.get('automation_needs_approval')
+                    or (config.get('automation') or {}).get('periodic_review') is None):
+                print(json.dumps({'scheduled': False}))
+                return 0
+            from scripts.learning_periodic_schedule import enqueue_completed_turn
+            with connection(config) as db:
+                scheduled = enqueue_completed_turn(db, config, 'hermes', args.session, args.turn)
+            if scheduled:
+                wake(config)
+            print(json.dumps({'scheduled': scheduled}))
             return 0
         config = config_for(args.project, hermes_home=home)
         if args.command == 'rollback' and (args.revision is None) == (args.candidate is None):
@@ -2006,7 +2038,9 @@ def main(argv=None):
                                      'For scheduled Learning, use work without this flag to check or resume the batch.')
                 with connection(config) as db:
                     queue(db, f'manual-retry:{secrets.token_hex(16)}')
-            report = work(config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic)
+            report = work(config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic,
+                          periodic_review_now=args.periodic_review_now,
+                          retry_blocked=args.retry_blocked)
             if report is not None and args.lock_fd is None:
                 print(json.dumps(report, ensure_ascii=False))
         elif args.command == 'repair-exchanges':
@@ -2031,6 +2065,14 @@ def main(argv=None):
                 }
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
+                periodic_config = config_for(args.project) if config.get('hermes') else config
+                if ((periodic_config or {}).get('automation') or {}).get('periodic_review') is not None:
+                    from scripts.learning_periodic_schedule import status as periodic_status
+                    if periodic_config is config:
+                        summary['periodic_review'] = periodic_status(db, config)
+                    else:
+                        with connection(periodic_config) as periodic_db:
+                            summary['periodic_review'] = periodic_status(periodic_db, periodic_config)
                 if config.get('automation_needs_approval'):
                     summary['automation'] = AUTOMATION_APPROVAL_REQUIRED.copy()
                 elif config.get('automation') is not None and home is None:

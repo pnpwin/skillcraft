@@ -109,6 +109,11 @@ separate apply action when the user requests publication. Read
 [scheduled Learning](references/learning.md#scheduled-learning) before enabling
 automatic creation, updates, or session reflection.
 
+Optional [periodic review](references/learning.md#periodic-review) audits
+SkillCraft publications on a separate schedule. Audit mode reports results;
+improve mode can prepare eligible revisions under the configured evaluation and
+publication gates. It is independent of `ab_before_apply`.
+
 An enrolled Reflect policy can draft one newly confirmed lesson after a
 completed turn. The due batch takes precedence and ranks accumulated evidence
 and staged candidates. Every draft gets checks for format, scope, collisions,

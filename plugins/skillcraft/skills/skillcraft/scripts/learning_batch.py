@@ -162,7 +162,7 @@ def batch_status(config, db):
 
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
-                     promotion_guard=None):
+                     promotion_guard=None, origin=None):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import apply_candidate, native_catalog_probe
@@ -184,14 +184,19 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
             approved_cases(current, candidate['name'], candidate)
     if basic_review is not None and (not candidate.get('lesson') or policy.get('ab_before_apply') is not False):
         raise ValueError('Publication without A/B is outside the approved policy')
+    if origin == 'periodic' and (not policy.get('improve')
+                                 or (policy.get('periodic_review') or {}).get('mode') != 'improve'):
+        raise ValueError('Periodic publication is outside the approved policy')
     approval = {'basic_review': basic_review} if basic_review is not None else {}
+    approval['origin'] = origin or (
+        'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
+    skill_name = candidate['name'] if origin == 'periodic' or candidate.get('lesson') else None
 
     def catalog_probe(target_path, *, harness):
         probes = []
         target_hash = tree_hash(target_path)
         for name, settings in harnesses.items():
-            with approved_runner(config, name, settings,
-                                 skill_name=candidate['name'] if candidate.get('lesson') else None):
+            with approved_runner(config, name, settings, skill_name=skill_name):
                 probe = native_catalog_probe(config['root'], name, {name: settings['model']})
                 evidence = probe(target_path, harness=name)
             if (evidence.get('path') != str(Path(target_path).resolve()) or evidence.get('hash') != target_hash

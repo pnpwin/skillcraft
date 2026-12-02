@@ -231,8 +231,15 @@ class Learning:
             except (OSError, RuntimeError, ValueError, KeyError):
                 LOG.debug('Could not record the Hermes reply in SkillCraft', exc_info=True)
                 return
+        imported = not turn.auto_import
         if turn.auto_import:
             try:
                 run_learning(key[0], 'sync-hermes', str(turn.project), key[1])
+                imported = True
             except (OSError, RuntimeError, ValueError, KeyError):
                 LOG.warning('Could not synchronize completed Hermes experience in SkillCraft', exc_info=True)
+        if imported:
+            try:
+                run_learning(key[0], 'periodic-turn', str(turn.project), key[1], turn.id)
+            except (OSError, RuntimeError, ValueError, KeyError):
+                LOG.debug('Could not dispatch a due periodic SkillCraft review', exc_info=True)

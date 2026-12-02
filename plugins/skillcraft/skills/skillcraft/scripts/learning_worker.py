@@ -303,7 +303,7 @@ def selected_files(original, patterns, excluded, *, limits=None):
     return snippets
 
 
-def apply_replacements(original, candidate, proposal, patterns, *, limits=None):
+def apply_replacements(original, candidate, proposal, patterns, *, limits=None, allow_description=False):
     if not isinstance(proposal, dict) or not isinstance(proposal.get('changes'), list):
         raise ValueError('Expected a list of candidate file replacements')
     if len(proposal['changes']) > 8:
@@ -343,6 +343,9 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None):
         return None
     source_metadata, _ = frontmatter(original / 'SKILL.md', required=True)
     target_metadata, _ = frontmatter(candidate / 'SKILL.md', required=True)
+    if allow_description:
+        source_metadata = {key: value for key, value in source_metadata.items() if key != 'description'}
+        target_metadata = {key: value for key, value in target_metadata.items() if key != 'description'}
     if source_metadata != target_metadata:
         raise ValueError('The experience worker edits the skill body and resources; frontmatter is fixed')
     require_standard(candidate)
@@ -1339,7 +1342,7 @@ def scheduled_candidate(config, db, name, settings, rows, batch_id):
     return scheduled_revision(config, db, name, settings, rows, batch_id)
 
 
-def work(config, *, lock_fd=None, reflect_topic=None):
+def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False):
     if config.get('automation_needs_approval'):
         return AUTOMATION_APPROVAL_REQUIRED.copy()
     if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
@@ -1349,7 +1352,30 @@ def work(config, *, lock_fd=None, reflect_topic=None):
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(config, lock_fd), connection(config) as db:
-            if config.get('automation') is not None:
+            periodic_policy = (config.get('automation') or {}).get('periodic_review')
+            if periodic_review_now and periodic_policy is None:
+                raise ValueError('Periodic review is not enabled for this project')
+
+            def run_periodic(*, force=False):
+                from scripts.learning_periodic_schedule import mark_handled, mark_running, prepare
+                from scripts.learning import config_for
+                from scripts.learning_periodic import run_review
+
+                periodic_batch = prepare(db, config, force=force)
+                if periodic_batch is None:
+                    return None
+                review_id = int(periodic_batch['id'])
+                mark_running(db, review_id)
+                db.commit()
+                reload_config = lambda: config_for(config['root'], trusted_internal=True)
+                periodic_report = run_review(config, db, review_id, reload_config=reload_config)
+                mark_handled(db, review_id, config, periodic_report)
+                db.commit()
+                return periodic_report
+
+            if periodic_review_now:
+                report = {'periodic_review': run_periodic(force=True)}
+            if config.get('automation') is not None and report is None:
                 from scripts.learning import config_for
                 from scripts.learning_batch import run_batch
                 # Message/step checkpoints keep their accounting, while only the batch may call models.
@@ -1372,6 +1398,15 @@ def work(config, *, lock_fd=None, reflect_topic=None):
                     if queued and (queued['status'] == 'running' or budget_available(db)):
                         report = run_batch(config, db, after_turn_id=queued['id'],
                                            reload_config=reload_config, update=update)
+            # Keep the existing Learning batch first in a normal worker pass.
+            # An explicit reflection/retry owns the pass; periodic review waits
+            # for a later ordinary completion turn instead of delaying it.
+            if (periodic_policy is not None and not periodic_review_now
+                    and reflect_topic is None and not retry_blocked):
+                periodic_report = run_periodic()
+                if periodic_report is not None:
+                    report = ({'periodic_review': periodic_report} if report is None else
+                              {'learning': report, 'periodic_review': periodic_report})
             while True:
                 if report is not None:
                     break
@@ -1389,6 +1424,11 @@ def work(config, *, lock_fd=None, reflect_topic=None):
     # A hook can enqueue between the last empty query and closing the lock.
     with connection(config) as db:
         pending = bool(db.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone())
+        if ((config.get('automation') or {}).get('periodic_review') is not None
+                and not periodic_review_now and reflect_topic is None and not retry_blocked):
+            from scripts.learning_periodic_schedule import active_batch, ensure_schema
+            ensure_schema(db)
+            pending = pending or active_batch(db) is not None
         if report is not None and config.get('activity_v1') is True:
             from scripts.learning_after_turn import budget_available, ensure_schema
             from scripts.learning_batch import due

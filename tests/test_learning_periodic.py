@@ -1,0 +1,239 @@
+"""Periodic Learning integrates approved inputs, publication history and a guarded successor."""
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import learning, learning_candidates as candidates, learning_periodic as periodic
+from scripts.learning_periodic_evaluation import evaluate
+from scripts.utils import load_evals, tree_hash, write_json
+
+
+class PeriodicReviewTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        stack.enter_context(patch.dict(os.environ, {'HOME': str(self.home)}))
+        self.project = self.home / 'project'
+        self.project.mkdir()
+        self.live = self.project / '.agents' / 'skills' / 'fixture-skill'
+        self.live.parent.mkdir(parents=True)
+        for scenario in ('train', 'holdout'):
+            write_json(self.project / f'{scenario}.json', {'evals': [{
+                'id': scenario, 'prompt': f'Complete the separate {scenario} fixture.',
+                'checks': [{'type': 'contains', 'text': 'Contains required literal', 'file': '_response.txt',
+                            'value': 'correct'}],
+            }]})
+        self.policy = {
+            'schema_version': 1, 'enabled': True, 'selection': 'all',
+            'defaults': {'repeats': 1},
+            'automation': {
+                'create': True, 'improve': True, 'auto_apply': True, 'ab_before_apply': False,
+                'harnesses': {'codex': {'model': 'executor'}},
+                'cases': {'fixture-skill': {'train': 'train.json', 'holdout': 'holdout.json'}},
+                'periodic_review': {'mode': 'improve'},
+            },
+        }
+        self.enroll()
+        self.quality_calls = []
+        self.optimizer_calls = []
+        self.fail_holdout = False
+        self.change_during_verification = False
+
+    def enroll(self):
+        write_json(self.project / learning.CONFIG, self.policy)
+        self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+
+    def skill(self, path, body):
+        path.mkdir(parents=True, exist_ok=True)
+        text = f'---\nname: fixture-skill\ndescription: Help with synthetic validation fixtures.\n---\n\n{body}\n'
+        (path / 'SKILL.md').write_text(text, encoding='utf-8')
+        return path
+
+    def publish(self, body):
+        config = learning.config_for(self.project)
+        proposal = self.skill(self.home / 'proposal', body)
+        cid = candidates.stage_candidate(
+            content_path=proposal, state_dir=config['state'], project_root=self.project, name='fixture-skill',
+            kind='revision' if self.live.exists() else 'new', source_path=self.live if self.live.exists() else None,
+        )['id']
+        return candidates.apply_candidate(candidate_id=cid, state_dir=config['state'], project_root=self.project,
+                                          manual=True)
+
+    def quality(self, skill, evals, workspace, model, *, previous=None, repeats=1, **kwargs):
+        self.quality_calls.append((tree_hash(skill), tree_hash(previous) if previous else None))
+        cases = load_evals(evals)
+        arms = {'without_skill': None, 'with_skill': skill}
+        if previous:
+            arms['previous_skill'] = previous
+        runs = []
+        for arm, path in arms.items():
+            text = (path / 'SKILL.md').read_text(encoding='utf-8') if path else ''
+            for case in cases:
+                for repeat in range(1, repeats + 1):
+                    run = workspace / f'eval-{case["id"]}' / arm / f'run-{repeat:03d}'
+                    passed = 'Use the word correct' in text
+                    if self.fail_holdout and 'verify-' in workspace.name and arm == 'with_skill':
+                        passed &= case['id'] != 'holdout'
+                    grade = {'evaluation_complete': True, 'expectations': [
+                        {'text': 'Contains required literal', 'passed': passed, 'source': 'deterministic'},
+                    ]}
+                    rubric = {key: None for key in
+                              ('expectations', 'assertions', 'checks', 'expected_output', 'required_evidence')}
+                    write_json(run / 'grading.json', grade)
+                    write_json(run / 'rubric.json', rubric)
+                    write_json(run / 'grading-manifest.json', {
+                        'status': 'completed', 'result_sha256': sha256((run / 'grading.json').read_bytes()).hexdigest(),
+                        'rubric_hash': sha256(json.dumps(rubric, sort_keys=True, ensure_ascii=False,
+                                                         separators=(',', ':')).encode()).hexdigest(),
+                    })
+                    runs.append({'configuration': arm, 'included': True, 'status': 'completed', 'quality_complete': True})
+        report = {'errors': 0, 'validation_errors': [], 'runs': runs, 'metadata': {
+            'controlled_requested': True, 'environment_consistent': True, 'repeats': repeats, 'evals': cases,
+            'candidate_hash': candidates._evaluation_hash(skill),
+            'configurations': {name: {'snapshot_hash': candidates._evaluation_hash(path) if path else None}
+                               for name, path in arms.items()},
+        }, 'deltas': {arm: {'paired_pass_rate': {'n': len(cases) * repeats}, 'excluded_pairs': []}
+                      for arm in arms.keys() - {'with_skill'}}}
+        write_json(workspace / 'benchmark.json', report)
+        if self.change_during_verification and 'verify-' in workspace.name:
+            self.skill(self.live, 'The owner changed the installed skill.')
+        return report
+
+    def optimize(self, prompt, output, model, **kwargs):
+        self.optimizer_calls.append(prompt)
+        self.assertNotIn('Complete the separate holdout fixture', prompt)
+        draft = (self.live / 'SKILL.md').read_text(encoding='utf-8')
+        write_json(output / 'response.txt', {'rationale': 'Restore the required literal.',
+                                             'changes': [{'path': 'SKILL.md', 'content': draft + '\nUse the word correct.\n'}]})
+        return {'status': 'completed'}
+
+    def review(self, review_id, *, approved_binary=None):
+        config = learning.config_for(self.project)
+        self.assertIsNotNone(config)
+        def html(workspace):
+            path = workspace / 'review.html'
+            path.write_text('<p>Fixture audit</p>')
+            return path
+
+        def catalog_probe(*_args):
+            if approved_binary is not None:
+                staged = Path(os.environ['SKILLCRAFT_CODEX'])
+                self.assertNotEqual(staged, approved_binary)
+                self.assertEqual(staged.read_bytes(), approved_binary.read_bytes())
+            return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
+
+        with (learning.connection(config) as db,
+              patch('scripts.learning_periodic_evaluation.require_model_consent'),
+              patch('scripts.learning_periodic.require_model_consent'),
+              patch('scripts.learning_periodic_evaluation.run_quality', side_effect=self.quality),
+              patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=html),
+              patch('scripts.learning_periodic.run_model', side_effect=self.optimize),
+              patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
+            return periodic.run_review(config, db, review_id)
+
+    def test_audit_and_automatic_successor_without_pre_apply_ab(self):
+        prior = self.publish('Use the word correct.')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        broken = self.publish('Use the word incorrect.')
+        report = self.review(2)
+        self.assertEqual(report['items'][0]['status'], 'applied', report['items'][0].get('reason'))
+        self.assertEqual(self.quality_calls[1], (broken['candidate_hash'], prior['candidate_hash']))
+        self.assertEqual(len(self.quality_calls), 3)
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertEqual(tree_hash(self.live), report['items'][0]['published_hash'])
+        self.assertTrue(Path(report['report_html']).exists())
+        self.assertEqual(self.review(2)['items'][0]['status'], 'applied')
+        self.assertEqual(self.review(3)['status'], 'empty')
+        self.assertEqual(len(self.quality_calls), 3)
+
+    def test_strict_pre_apply_setting_does_not_change_audit(self):
+        self.policy['automation']['ab_before_apply'] = True
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        published = self.publish('Use the word correct.')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.quality_calls, [(published['candidate_hash'], None)])
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_periodic_publication_uses_skill_specific_codex_approval(self):
+        self.publish('Use the word correct.')
+        binary = self.home / 'codex'
+        binary.write_bytes(b'\x7fELF synthetic preview executable')
+        binary.chmod(0o700)
+        del self.policy['automation']['harnesses']
+        self.policy['skills'] = {
+            'fixture-skill': {'harnesses': {'codex': {'model': 'executor', 'binary': str(binary)}}},
+        }
+        self.enroll()
+        config = learning.config_for(self.project)
+        self.assertIn('binary', config['approval']['fixture-skill'])
+        self.assertIsNone(config['automation_inputs']['binary'])
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+
+        self.publish('Use the word incorrect.')
+        item = self.review(2, approved_binary=binary)['items'][0]
+        self.assertEqual(item['status'], 'applied', item.get('reason'))
+        self.assertEqual(tree_hash(self.live), item['published_hash'])
+
+    def test_missing_approved_cases_does_not_invoke_a_model(self):
+        self.policy['automation'].pop('cases')
+        self.enroll()
+        self.publish('Use the word correct.')
+        item = self.review(1)['items'][0]
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('Approve train and independent holdout', item['reason'])
+        self.assertEqual(self.quality_calls, [])
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_improve_can_use_a_regression_from_an_earlier_audit(self):
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        self.publish('Use the word correct.')
+        self.review(1)
+        self.publish('Use the word incorrect.')
+        self.assertEqual(len(self.review(2)['items'][0]['regressions']), 2)
+        self.assertEqual(self.optimizer_calls, [])
+        self.policy['automation']['periodic_review']['mode'] = 'improve'
+        self.enroll()
+        self.assertEqual(self.review(3)['items'][0]['status'], 'applied')
+        self.assertEqual(len(self.quality_calls), 3)
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_multiple_publications_compare_the_entire_window(self):
+        older = self.publish('Use the word correct.')
+        self.review(1)
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        self.publish('Make no change to the result.')
+        newest = self.publish('Use the word incorrect.')
+        item = self.review(2)['items'][0]
+        self.assertEqual(len(item['publications']), 2)
+        self.assertEqual(self.quality_calls[-1], (newest['candidate_hash'], older['candidate_hash']))
+
+    def test_holdout_and_concurrent_edit_block_publication(self):
+        holdout = self.project / 'holdout.json'
+        data = json.loads(holdout.read_text(encoding='utf-8'))
+        data['evals'][0]['protect'] = True
+        write_json(holdout, data)
+        self.enroll()
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+        self.fail_holdout = True
+        item = self.review(2)['items'][0]
+        self.assertEqual(item['status'], 'regressed_candidate')
+        self.assertEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.publish('Use the word correct again.')
+        self.review(3)
+        self.publish('Use the word incorrect twice.')
+        self.fail_holdout = False
+        self.change_during_verification = True
+        item = self.review(4)['items'][0]
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('The owner changed', (self.live / 'SKILL.md').read_text(encoding='utf-8'))
