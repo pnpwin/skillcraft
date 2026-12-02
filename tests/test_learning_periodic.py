@@ -113,7 +113,7 @@ class PeriodicReviewTest(unittest.TestCase):
                                              'changes': [{'path': 'SKILL.md', 'content': draft + '\nUse the word correct.\n'}]})
         return {'status': 'completed'}
 
-    def review(self, review_id):
+    def review(self, review_id, *, approved_binary=None):
         config = learning.config_for(self.project)
         self.assertIsNotNone(config)
         def html(workspace):
@@ -121,14 +121,20 @@ class PeriodicReviewTest(unittest.TestCase):
             path.write_text('<p>Fixture audit</p>')
             return path
 
+        def catalog_probe(*_args):
+            if approved_binary is not None:
+                staged = Path(os.environ['SKILLCRAFT_CODEX'])
+                self.assertNotEqual(staged, approved_binary)
+                self.assertEqual(staged.read_bytes(), approved_binary.read_bytes())
+            return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
+
         with (learning.connection(config) as db,
               patch('scripts.learning_periodic_evaluation.require_model_consent'),
               patch('scripts.learning_periodic.require_model_consent'),
               patch('scripts.learning_periodic_evaluation.run_quality', side_effect=self.quality),
               patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=html),
               patch('scripts.learning_periodic.run_model', side_effect=self.optimize),
-              patch('scripts.learning_candidates.native_catalog_probe', return_value=(
-                    lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}))):
+              patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             return periodic.run_review(config, db, review_id)
 
     def test_audit_and_automatic_successor_without_pre_apply_ab(self):
@@ -154,6 +160,26 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
         self.assertEqual(self.quality_calls, [(published['candidate_hash'], None)])
         self.assertEqual(self.optimizer_calls, [])
+
+    def test_periodic_publication_uses_skill_specific_codex_approval(self):
+        self.publish('Use the word correct.')
+        binary = self.home / 'codex'
+        binary.write_bytes(b'\x7fELF synthetic preview executable')
+        binary.chmod(0o700)
+        del self.policy['automation']['harnesses']
+        self.policy['skills'] = {
+            'fixture-skill': {'harnesses': {'codex': {'model': 'executor', 'binary': str(binary)}}},
+        }
+        self.enroll()
+        config = learning.config_for(self.project)
+        self.assertIn('binary', config['approval']['fixture-skill'])
+        self.assertIsNone(config['automation_inputs']['binary'])
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+
+        self.publish('Use the word incorrect.')
+        item = self.review(2, approved_binary=binary)['items'][0]
+        self.assertEqual(item['status'], 'applied', item.get('reason'))
+        self.assertEqual(tree_hash(self.live), item['published_hash'])
 
     def test_missing_approved_cases_does_not_invoke_a_model(self):
         self.policy['automation'].pop('cases')

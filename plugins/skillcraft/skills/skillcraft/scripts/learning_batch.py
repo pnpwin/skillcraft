@@ -190,13 +190,13 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     approval = {'basic_review': basic_review} if basic_review is not None else {}
     approval['origin'] = origin or (
         'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
+    skill_name = candidate['name'] if origin == 'periodic' or candidate.get('lesson') else None
 
     def catalog_probe(target_path, *, harness):
         probes = []
         target_hash = tree_hash(target_path)
         for name, settings in harnesses.items():
-            with approved_runner(config, name, settings,
-                                 skill_name=candidate['name'] if candidate.get('lesson') else None):
+            with approved_runner(config, name, settings, skill_name=skill_name):
                 probe = native_catalog_probe(config['root'], name, {name: settings['model']})
                 evidence = probe(target_path, harness=name)
             if (evidence.get('path') != str(Path(target_path).resolve()) or evidence.get('hash') != target_hash
