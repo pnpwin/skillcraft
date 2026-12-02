@@ -381,6 +381,26 @@ class HermesRunnerTest(unittest.TestCase):
                     self.assertEqual(hermes_runner.trigger_profile_settings(),
                                      {'catalog': expected, 'model': {'reasoning_effort': 'medium'}})
 
+    def test_version_probe_retries_once_on_timeout_within_budget(self):
+        from unittest.mock import patch
+
+        command = ['hermes', '--version']
+        failure = subprocess.TimeoutExpired(command, 30)
+        completed = (0, 'Hermes Agent v0.23.5', '')
+        with (patch.object(hermes_runner, 'invoke', side_effect=[failure, completed]) as invoke,
+              patch.object(hermes_runner.time, 'monotonic', side_effect=[100, 133])):
+            self.assertEqual(completed, hermes_runner.invoke_version('hermes', self.root, {}, 60))
+        self.assertEqual([30, 27], [call.args[-1] for call in invoke.call_args_list])
+        self.assertTrue(all(call.args[0] == command for call in invoke.call_args_list))
+
+        for timeout, elapsed, attempts in ((60, 30, 2), (25, 25, 1)):
+            with (self.subTest(timeout=timeout),
+                  patch.object(hermes_runner, 'invoke', side_effect=failure) as invoke,
+                  patch.object(hermes_runner.time, 'monotonic', side_effect=[100, 100 + elapsed])):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    hermes_runner.invoke_version('hermes', self.root, {}, timeout)
+                self.assertEqual(attempts, invoke.call_count)
+
     def test_chat_reconnects_only_before_native_session_or_provider_request(self):
         from unittest.mock import patch
 

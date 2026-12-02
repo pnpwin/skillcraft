@@ -158,7 +158,7 @@ class LearningBatchTests(unittest.TestCase):
         self.assertEqual(report['status'], 'done')
         self.assertEqual(calls, [('new-skill', 'create')])
 
-    def test_unapproved_ordinary_revision_does_not_reserve_checked_reflection(self):
+    def test_ordinary_revision_does_not_preempt_checked_reflection_without_ab(self):
         from scripts.learning import SCHEMA as LEARNING_SCHEMA
         from scripts.learning_automation import parse_automation
         from scripts.learning_batch import _ensure_schema, _plan, _scope_hash
@@ -205,7 +205,7 @@ class LearningBatchTests(unittest.TestCase):
             )
 
         session_ready = _plan(self.config, self.db, self.config['automation'], _scope_hash(self.config))
-        self.assertEqual(['improve'], [item['operation'] for item in session_ready])
+        self.assertEqual(['reflect'], [item['operation'] for item in session_ready])
 
     def test_reflection_holdouts_are_excluded_from_ordinary_creation_and_recovery(self):
         from hashlib import sha256

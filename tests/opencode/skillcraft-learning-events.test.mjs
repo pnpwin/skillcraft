@@ -59,14 +59,17 @@ test('captures minimal OpenCode tool outcomes once per native call ID', () => {
       { type: 'tool', id: 'call-1', name: 'bash', state: { status: 'completed' } },
       { type: 'tool', id: 'call-2', name: 'read', state: { status: 'error', error: 'private error' } },
       { type: 'tool', name: 'unknown', state: { status: 'running' } },
+      { type: 'tool', name: 'no-native-id', state: { status: 'completed' } },
     ] },
     { type: 'assistant', id: 'assistant-2', content: [
       { type: 'tool', id: 'call-3', name: 'mcp', state: { status: 'running' } },
+      { type: 'tool', id: 'call-3', name: 'mcp', state: { status: 'completed' } },
+      { type: 'tool', id: 'call-4', name: 'mcp', state: { status: 'running' } },
     ] },
   ]), [
-    { id: 'call-1', tool: 'bash', status: 'ok' },
-    { id: 'call-2', tool: 'read', status: 'error' },
-    { id: 'assistant-1:3', tool: 'unknown', status: 'unknown' },
-    { id: 'call-3', tool: 'mcp', status: 'unknown' },
+    { id: 'call-1', tool: 'bash', status: 'ok', completed: true },
+    { id: 'call-2', tool: 'read', status: 'error', completed: true },
+    { id: 'call-3', tool: 'mcp', status: 'ok', completed: true },
+    { id: 'call-4', tool: 'mcp', status: 'unknown', completed: false },
   ]);
 });

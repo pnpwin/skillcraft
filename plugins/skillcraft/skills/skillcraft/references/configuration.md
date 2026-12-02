@@ -67,7 +67,7 @@ This project configuration enables capture for one skill.
 | `enabled` | Must be `true` to collect. Absent behaves as disabled | Set false to suspend collection. |
 | `scope` | `project` (default) or `home` | `home` is valid only in the home configuration. |
 | `sources` | List of `sessions` and `evals`. Default both. | `["evals"]` collects evaluation evidence only. An empty list collects neither. Hermes enrollment requires `sessions`. |
-| `automation` | Optional scheduled Learning object. | When present and approved, replaces checkpoint-based model work with the [batch policy](#scheduled-automation). |
+| `automation` | Optional Learning automation object. | Approves [early reflection and scheduled batches](#scheduled-automation) for the enrolled scope. |
 | `selection` | `explicit` (default) or `all` | `explicit` requires at least one `skills` entry. `all` discovers eligible local skills on each call. |
 | `skills` | Object keyed by exact skill ID. Default `{}` | Pins/overrides settings for IDs. With `selection: explicit`, each entry needs `source`. With `all`, `source` pins a duplicate ID to one discovered path, including an approved symlink. |
 | `exclude` | List of exact skill IDs. Default `[]` | Only valid with `selection: all`. |
@@ -122,11 +122,11 @@ Set these fields inside `automation`.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `create` | `false` | Prepare a new skill from qualifying topic evidence. Requires `selection: all`. |
-| `reflect` | `false` | Review completed turns for durable corrections, user rules, and concrete confirmations. Uses the scheduled worker interval and candidate limit. Requires `create` or `improve`. |
+| `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | Require scheduled A/B before publication. The common preflight runs before either route. With `false`, SkillCraft can publish a text-only draft rendered from an explicit owner instruction. Revisions require an additive instruction tied to the current version. Protected behavior cases require explicit A/B. Successful no-A/B publication requires `auto_apply: true` and is recorded as `applied_checked`. |
-| `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. The first eligible completed turn on or after that time can wake the worker. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | With `true`, early drafts await the due batch, where independent A/B and native selection precede automatic publication. With `false`, automatic A/B is skipped. A checked text-only addition from an explicit owner rule can publish as `applied_checked` when `auto_apply` is enabled. Protected cases can require explicit A/B. |
+| `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
 | `cases` | `{}` | Map from new-skill topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. |
@@ -137,25 +137,28 @@ collision, an intact staged snapshot, and a current version/source hash. A
 failed preflight leaves a preview with the reason and dispatches zero evaluation
 calls. This check is shared by strict A/B and the reflection no-A/B route.
 
-Re-enroll after enabling the policy or changing approved datasets, fixtures or
-executables. When an existing skill has both per-skill datasets, scheduled
+Re-enroll to activate event-driven Reflect after an upgrade and after changing
+approved datasets, fixtures or executables. Re-enrollment preserves the journal
+and schedule. In Hermes, renew the shared and active profile enrollments. When an
+existing skill has both per-skill datasets, scheduled
 revisions use those datasets. Otherwise, the worker looks for qualifying
 verified session cases and protected checks. One verifiable case can support
-a draft. With `reflect: true`, completed corrections, user rules, and concrete
-confirmations are reviewed on the scheduled interval, up to the existing
-`max_candidates_per_batch` limit. Findings route first to a proven skill used
+a draft. `reflect: true` gives one early model attempt to each eligible new lesson,
+up to 10 attempts per enrolled scope per rolling 24 hours. Overflow remains
+available to the due batch. Scheduled evaluation follows the configured candidate
+limit and prioritizes reproducible defects with independent checks. Findings
+route first to a proven skill used
 in the turn, then to a matching existing skill in scope, then to a new skill
 when its name has no collision. Ambiguous attribution and read-only targets
 appear as suggestions in preview. A finding without an independent case may
 produce a staged text-only draft marked as awaiting checks. Strict automatic
 publication requires `auto_apply: true`, approved independent cases, configured
 natural-selection checks, and native checks, all against the same frozen
-candidate snapshot. With `ab_before_apply: false`, only a text-only draft
-rendered directly from an explicit owner instruction can skip A/B. A protected behavior case routes
-the candidate to preview for explicit A/B instead of the no-A/B route. Without
-`auto_apply: true`, the no-A/B route can prepare a reflection draft but cannot
-publish it. The strict path handles other candidates. A due scan with no
-eligible model work makes zero model calls.
+candidate snapshot. With `ab_before_apply: false`, an eligible confirmed rule can
+publish without A/B as a text-only change. The worker keeps ordinary optimization
+drafts, protected changes awaiting evaluation, and candidates with automatic
+application disabled in preview. An explicit `verify-now` remains available.
+An empty due scan makes zero model calls.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
 
 ### Per-skill settings
@@ -179,7 +182,7 @@ belongs in `skills` only.
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
 | `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources force false. |
 | `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. |
-| `tests` | List of argv arrays. Default `[]` | Commands for the checkpoint workflow's deterministic validation, for example `["python3", "-m", "unittest", "discover", "-s", "tests"]`. Scheduled revisions are restricted to supported text files. |
+| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests of executable changes before explicit publication. Scheduled revisions are restricted to supported text files. |
 | `repeats` | Positive integer. Default `3` | Number of repeated quality runs per candidate. |
 | `timeout` | Positive number of seconds. Default `180` | Per-run limit. |
 

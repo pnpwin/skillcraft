@@ -1,0 +1,154 @@
+"""Private queue and durable model-attempt budget for after-turn Reflect."""
+from datetime import timedelta
+import hashlib
+import json
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS after_turn_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    witness TEXT NOT NULL UNIQUE,
+    topic TEXT NOT NULL,
+    row_ids TEXT NOT NULL,
+    source_harness TEXT NOT NULL,
+    source_session TEXT NOT NULL,
+    source_turn TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','running','done')),
+    batch_id INTEGER,
+    attempt_batch_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS after_turn_attempts (
+    witness TEXT PRIMARY KEY,
+    reserved_at TEXT NOT NULL,
+    batch_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS after_turn_attempts_reserved_at ON after_turn_attempts(reserved_at);
+"""
+
+MAX_ATTEMPTS_PER_WINDOW = 10
+WINDOW_SECONDS = 24 * 60 * 60
+
+
+def ensure_schema(db):
+    for statement in SCHEMA.split(';'):
+        if statement.strip():
+            db.execute(statement)
+    columns = {row[1] for row in db.execute('PRAGMA table_info(after_turn_queue)')}
+    if 'attempt_batch_id' not in columns:
+        db.execute('ALTER TABLE after_turn_queue ADD COLUMN attempt_batch_id INTEGER')
+
+
+def _stamp(value):
+    from scripts.learning_batch import _stamp as stamp
+
+    return stamp(value)
+
+
+def witness_key(row):
+    """Use lesson content, not event identity/version, to collapse repeats."""
+    from scripts.learning import prompt_key
+    from scripts.learning_reflection import early_evidence
+
+    try:
+        details = json.loads(row['details'] or '{}')
+    except (KeyError, TypeError, ValueError):
+        details = {}
+    details = details if isinstance(details, dict) else {}
+    proof = details.get('proof') if isinstance(details.get('proof'), dict) else {}
+    evidence = early_evidence(row) or {}
+    authority = evidence.get('kind')
+    proof_identity = [proof.get(key) for key in ('case_id', 'input_hash', 'artifacts')]
+    # A stand-alone rule is explicitly trigger-independent; repeated teaching
+    # of the same rule for the same topic/target is one lesson.
+    prompt_identity = '' if authority == 'user_rule' else prompt_key(details.get('prompt', ''))
+    feedback_identity = prompt_key(row['excerpt'] or '')
+    value = [row['kind'], str(row['topic'] or '').casefold().strip(), row['skill'], authority,
+             prompt_identity, feedback_identity, proof_identity]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None):
+    """Queue newly created eligible observations; callers own the journal transaction."""
+    from scripts.learning_reflection import early_evidence
+
+    ensure_schema(db)
+    queued = []
+    allowed_hermes_turns = allowed_hermes_turns or set()
+    stamp = _stamp(now)
+    for row in rows:
+        try:
+            if not early_evidence(row):
+                continue
+            detail = json.loads(row['details'] or '{}')
+            trigger_turn = (detail.get('review_turn') or row['turn']) if isinstance(detail, dict) else row['turn']
+            if row['harness'] == 'hermes':
+                if trigger_turn not in allowed_hermes_turns:
+                    continue
+            witness = witness_key(row)
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO after_turn_queue"
+                "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,'pending',?,?)",
+                (witness, row['topic'], json.dumps([int(row['id'])]), row['harness'], row['session'],
+                 trigger_turn, stamp, stamp),
+            ).rowcount
+            if inserted:
+                queued.append(db.execute('SELECT * FROM after_turn_queue WHERE witness=?', (witness,)).fetchone())
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return queued
+
+
+def pending(db):
+    ensure_schema(db)
+    return db.execute("SELECT 1 FROM after_turn_queue WHERE status='pending' LIMIT 1").fetchone() is not None
+
+
+def budget_available(db, *, now=None):
+    ensure_schema(db)
+    from datetime import datetime
+    current = datetime.fromisoformat(_stamp(now).replace('Z', '+00:00'))
+    cutoff = _stamp(current - timedelta(seconds=WINDOW_SECONDS))
+    return db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?',
+                      (cutoff,)).fetchone()[0] < MAX_ATTEMPTS_PER_WINDOW
+
+
+def reserve_attempt(db, witness, batch_id, *, now=None):
+    """Commit a single witness reservation before its model process can start."""
+    ensure_schema(db)
+    stamp = _stamp(now)
+    from datetime import datetime
+    current = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    cutoff = _stamp(current - timedelta(seconds=WINDOW_SECONDS))
+    # This transaction also serializes concurrent reservations from other hooks.
+    if db.in_transaction:
+        db.commit()
+    db.execute('BEGIN IMMEDIATE')
+    existing = db.execute('SELECT 1 FROM after_turn_attempts WHERE witness=?', (witness,)).fetchone()
+    if existing:
+        db.commit()
+        return 'already_reserved'
+    count = db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?', (cutoff,)).fetchone()[0]
+    if count >= MAX_ATTEMPTS_PER_WINDOW:
+        db.commit()
+        return 'limit'
+    db.execute('INSERT INTO after_turn_attempts(witness,reserved_at,batch_id) VALUES(?,?,?)',
+               (witness, stamp, batch_id))
+    db.commit()
+    return 'reserved'
+
+
+def status(db, *, now=None):
+    ensure_schema(db)
+    from datetime import datetime, timezone
+    current = datetime.fromisoformat(_stamp(now).replace('Z', '+00:00'))
+    cutoff = _stamp(current - timedelta(seconds=WINDOW_SECONDS))
+    return {
+        'pending': db.execute("SELECT COUNT(*) FROM after_turn_queue WHERE status='pending'").fetchone()[0],
+        'attempts_24h': db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?',
+                                   (cutoff,)).fetchone()[0],
+        'attempt_limit_24h': MAX_ATTEMPTS_PER_WINDOW,
+        'queue_ids': [row[0] for row in db.execute(
+            "SELECT id FROM after_turn_queue WHERE status='pending' ORDER BY id LIMIT 20")],
+    }

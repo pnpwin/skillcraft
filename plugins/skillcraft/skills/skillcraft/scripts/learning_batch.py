@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS learning_batches (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     report TEXT NOT NULL DEFAULT '{}',
-    manual_topic TEXT
+    manual_topic TEXT,
+    after_turn_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS learning_batch_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,6 +98,8 @@ def _ensure_schema(db):
         db.execute("ALTER TABLE learning_batch_items ADD COLUMN scope_hash TEXT NOT NULL DEFAULT ''")
     if 'manual_topic' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
         db.execute('ALTER TABLE learning_batches ADD COLUMN manual_topic TEXT')
+    if 'after_turn_id' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
+        db.execute('ALTER TABLE learning_batches ADD COLUMN after_turn_id INTEGER')
 
 
 def due(db, automation, *, now=None):
@@ -113,7 +116,7 @@ def due(db, automation, *, now=None):
         )
         return True
     # An interrupted batch is resumable immediately, regardless of interval.
-    if db.execute("SELECT 1 FROM learning_batches WHERE status='running' LIMIT 1").fetchone():
+    if db.execute("SELECT 1 FROM learning_batches WHERE status='running' AND manual_topic IS NULL LIMIT 1").fetchone():
         return True
     next_due, last_started = row[1], row[2]
     if last_started:
@@ -138,7 +141,7 @@ def batch_status(config, db):
         lessons = {row['id']: row['topic'] for row in db.execute(
             'SELECT id, topic FROM learning_lessons')} if _table_exists(db, 'learning_lessons') else {}
         topics = sorted({lessons.get(item['topic'], item['topic']) for item in plan(db, config, [])})
-    return {
+    result = {
         "batch": dict(batch) if batch else None,
         "report": report,
         "schedule": dict(schedule) if schedule else None,
@@ -150,6 +153,12 @@ def batch_status(config, db):
         "resources": (report or {}).get("resources") if report else None,
         "resource_report_html": (report or {}).get("resource_report_html") if report else None,
     }
+    try:
+        from scripts.learning_after_turn import status as after_turn_status
+        result['after_turn'] = after_turn_status(db)
+    except sqlite3.Error:
+        result['after_turn'] = None
+    return result
 
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
@@ -515,6 +524,9 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                   collision_roots=collisions, target=Path(candidate['target_path']))
         except (OSError, ValueError) as error:
             return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
+    if (config.get('automation') or {}).get('ab_before_apply') is False:
+        return {'status': 'awaiting_checks', 'candidate': candidate, 'ab': 'skipped',
+                'reason': 'Automatic A/B is disabled. The staged draft is available for manual verification.'}
     if not splits["holdout"]:
         return {"status": "awaiting_checks", "candidate": candidate,
                 "reason": "The draft needs an independent holdout case before automatic publication"}
@@ -769,6 +781,255 @@ def _scope_hash(config):
     return sha256(_json(value).encode()).hexdigest()
 
 
+def _rank_skill(item):
+    """Resolve a queued Reflect item to the skill it may create or revise."""
+    if item['operation'] == 'reflect':
+        bound = {row['skill'] for row in item['rows'] if row['skill']}
+        if len(bound) == 1:
+            return next(iter(bound))
+        return _skill_id(item['topic']) or item['name']
+    return item['name']
+
+
+def _lesson_candidate(config, db, item):
+    if item['operation'] != 'reflect-verify':
+        return None, None
+    from scripts.learning_candidates import load_candidate
+
+    lesson = db.execute('SELECT candidate_id,lesson FROM learning_lessons WHERE id=?',
+                        (item['topic'],)).fetchone()
+    if not lesson or not lesson['candidate_id']:
+        return None, None
+    try:
+        candidate, _ = load_candidate(candidate_id=lesson['candidate_id'], state_dir=config['state'])
+        return candidate, json.loads(lesson['lesson'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None, None
+
+
+def _load_approved_splits(config, approved):
+    from hashlib import sha256
+
+    from scripts.learning import dataset_snapshot, local_path
+
+    if not isinstance(approved, dict) or not {'train', 'holdout'} <= approved.keys():
+        return None
+    splits = {}
+    for split in ('train', 'holdout'):
+        snapshot = approved[split]
+        path = local_path(config['root'], snapshot.get('path'))
+        raw, cases = dataset_snapshot(path)
+        if sha256(raw).hexdigest() != snapshot.get('sha256') or not cases:
+            return None
+        splits[split] = cases
+    return splits
+
+
+def _splits_are_independent(db, splits, evidence_rows, *, candidate=None):
+    from scripts.learning_reflection import independent_checks
+    from scripts.learning_worker import families
+
+    train, holdout = splits['train'], splits['holdout']
+    if ({row['id'] for row in train} & {row['id'] for row in holdout}
+            or families(train) & families(holdout)):
+        return False
+    # Session observations can be matched against a holdout case; evidence rows
+    # from an approved evaluation already have a separate checked provenance.
+    if candidate is not None or any('details' in row.keys() for row in evidence_rows):
+        return independent_checks(db, candidate or {}, evidence_rows, splits) is None
+    return True
+
+
+def _has_independent_pair(config, db, name, rows, *, candidate=None):
+    """Check that the exact approved train/holdout pair can be used without a model call."""
+    from scripts.learning_observations import derived_cases
+    from scripts.learning_reflection import approved_cases
+
+    try:
+        if candidate is not None:
+            approved, _ = approved_cases(config, name, candidate)
+        elif name in config.get('skills', {}):
+            from scripts.learning_worker import source_identity
+            from scripts.utils import tree_hash
+
+            source, linked = source_identity(config, config['skills'][name])
+            if linked:
+                return False
+            approved, _ = approved_cases(
+                config, name, {'source_path': str(source), 'source_hash': tree_hash(source), 'kind': 'revision'})
+        else:
+            approved = (config.get('automation_inputs') or {}).get('cases', {}).get(name)
+        if isinstance(approved, dict) and {'train', 'holdout'} <= approved.keys():
+            splits = _load_approved_splits(config, approved)
+            if not splits:
+                return False
+        elif candidate is None or candidate.get('kind') == 'new':
+            splits = dict(zip(('train', 'holdout'), derived_cases(rows)))
+        else:
+            return False
+        return bool(splits['train'] and splits['holdout']
+                    and _splits_are_independent(db, splits, rows, candidate=candidate))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
+        return False
+
+
+def _revision_has_independent_holdout(config, db, item):
+    from scripts.learning import approval_still_current, local_path, require_model_approval
+    from scripts.learning_worker import scheduled_revision_ready, _scheduled_session_inputs
+
+    if not scheduled_revision_ready(config, db, item['name'], item['settings'],
+                                    item['rows'], item.get('version')):
+        return False
+    if all(key in item['settings'] for key in ('train', 'holdout')):
+        try:
+            approved = require_model_approval(config, name=item['name'])
+            if not approval_still_current(config, approved, name=item['name']):
+                return False
+            for split in ('train', 'holdout'):
+                path = local_path(config['root'], item['settings'][split])
+                if approved[item['name']]['datasets'][split].get('path') != path.relative_to(config['root']).as_posix():
+                    return False
+            splits = _load_approved_splits(config, approved[item['name']]['datasets'])
+            if not splits:
+                return False
+            return _splits_are_independent(db, splits, item['rows'])
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            return False
+    try:
+        splits = _scheduled_session_inputs(config, db, item['name'], item['version'], item['rows'])
+        if not splits or not splits[0] or not splits[1]:
+            return False
+        return _splits_are_independent(db, {'train': splits[0], 'holdout': splits[1]}, item['rows'])
+    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
+def _staged_revision_matches_reproducible_evidence(config, db, candidate, lesson):
+    """Prefer a saved revision only for its still-current source and approved training signal."""
+    if not candidate or candidate.get('kind') != 'revision':
+        return False
+    name = candidate.get('name')
+    settings = config.get('skills', {}).get(name)
+    if not isinstance(settings, dict) or 'linked_target' in settings:
+        return False
+    try:
+        from scripts.learning_worker import source_identity
+        from scripts.utils import tree_hash
+
+        source, linked = source_identity(config, settings)
+        current = tree_hash(source)
+        if linked or candidate.get('source_hash') != current:
+            return False
+        ids = lesson.get('source_ids', [])
+        if not ids:
+            return False
+        marks = ','.join('?' for _ in ids)
+        observations = db.execute(
+            f"SELECT * FROM observations WHERE id IN ({marks}) ORDER BY id", ids,
+        ).fetchall()
+        if not observations or any(row['skill'] != name or row['version'] != current for row in observations):
+            return False
+        source_families = {row['independent'] for row in observations if row['independent']}
+        source_cases = {row['case_id'] for row in observations if row['case_id']}
+        evidence = db.execute(
+            "SELECT * FROM evidence WHERE skill=? AND version=? AND consumed=0 "
+            "AND kind IN ('failure','correction') AND reproducible=1 ORDER BY id",
+            (name, current),
+        ).fetchall()
+        evidence = [row for row in evidence if (
+            (source_cases and row['case_id'] in source_cases)
+            or (not source_cases and row['independent'] in source_families)
+        )]
+        if not evidence:
+            return False
+        revision_item = {'operation': 'improve', 'name': name, 'settings': settings,
+                         'rows': evidence, 'version': current, 'source_table': 'evidence'}
+        return _revision_has_independent_holdout(config, db, revision_item)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
+        return False
+
+
+def _ranking_priority(config, db, item):
+    """Lower values run first; unready work remains discoverable at the bottom."""
+    operation = item['operation']
+    rows = item['rows']
+    candidate, lesson = _lesson_candidate(config, db, item)
+    if operation == 'reflect-verify' and candidate:
+        status = candidate.get('status')
+        if status == 'applying' or (status in {'applied_checked', 'applied_verified'}
+                                    and not (lesson or {}).get('applied_version')):
+            return 0
+        ready = _has_independent_pair(config, db, item['name'], rows, candidate=candidate)
+        if (ready and _staged_revision_matches_reproducible_evidence(
+                config, db, candidate, lesson or {})):
+            return 1
+        return 3 if ready else 5
+    if operation == 'improve':
+        ready = _revision_has_independent_holdout(config, db, item)
+        reproducible = any(row['kind'] in {'failure', 'correction'} and row['reproducible'] for row in rows)
+        if ready and reproducible:
+            return 2
+        return 4 if ready else 5
+    name = _rank_skill(item)
+    if not _has_independent_pair(config, db, name, rows):
+        return 5
+    if operation == 'create' and any(creation_evidence(row) for row in rows):
+        return 4
+    if operation == 'reflect':
+        from scripts.learning_reflection import early_evidence
+        if any(early_evidence(row) for row in rows):
+            return 4
+    return 4
+
+
+def _candidate_age(db, item):
+    """Use shared message sequence when available; legacy rows get stable source-local ordering."""
+    sequences = []
+    for row in item['rows']:
+        if not {'harness', 'session', 'turn'} <= set(row.keys()):
+            continue
+        message = db.execute(
+            "SELECT MIN(seq) FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
+            (row['harness'], row['session'], row['turn']),
+        ).fetchone()
+        if message and message[0] is not None:
+            sequences.append(message[0])
+    if sequences:
+        return (0, min(sequences), 0, 0)
+    if item['source_table'] == 'observations' and _table_exists(db, 'after_turn_queue'):
+        ids = _row_ids(item['rows'])
+        if ids:
+            marks = ','.join('?' for _ in ids)
+            queued = db.execute(
+                f"SELECT MIN(q.created_at) FROM after_turn_queue q,json_each(q.row_ids) r "
+                f"WHERE CAST(r.value AS INTEGER) IN ({marks})", ids,
+            ).fetchone()
+            if queued and queued[0]:
+                return (1, queued[0], 0, min(ids))
+    # Evidence and observation IDs are independent sequences, not a shared clock.
+    source_order = {'evidence': 0, 'observations': 1}.get(item['source_table'], 2)
+    return (2, source_order, min(_row_ids(item['rows']), default=0), 0)
+
+
+def _rank_scheduled_candidates(config, db, candidates):
+    """Rank the scheduled A/B plan and admit at most one candidate per skill."""
+    ranked = []
+    for item in candidates:
+        skill = _rank_skill(item)
+        priority = 100 if item.get('skip_reason') else _ranking_priority(config, db, item)
+        age = _candidate_age(db, item)
+        ranked.append(((priority, age,
+                        skill, item['operation'], item['topic']), item, skill))
+    ranked.sort(key=lambda entry: entry[0])
+    selected, occupied = [], set()
+    for _, item, skill in ranked:
+        if skill in occupied:
+            continue
+        occupied.add(skill)
+        selected.append(item)
+    return selected
+
+
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
     reflection_only = reflect_topic is not None
     if reflection_only:
@@ -814,30 +1075,25 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
     candidates = unprocessed(candidates)
     if automation.get('reflect') and _table_exists(db, 'observations'):
         from scripts.learning_reflection import plan
-        reflection_occupants = [item for item in candidates if not item.get('skip_reason')]
-        if automation.get('ab_before_apply') is False:
-            from scripts.learning_worker import scheduled_revision_ready
-
-            # An automatic revision without its approved inputs cannot proceed.
-            # Use the same session-derived checks as scheduled_revision before it
-            # reserves that skill's correction from checked reflection.
-            candidates = [item for item in candidates if not (
-                item['operation'] == 'improve'
-                and not scheduled_revision_ready(
-                    config, db, item['name'],
-                    item.get('settings') or config.get('skills', {}).get(item['name'], {}),
-                    item['rows'], item['version'],
-                )
-            )]
-            reflection_occupants = [item for item in candidates if not item.get('skip_reason')]
+        no_ab = automation.get('ab_before_apply') is False
+        reflection_occupants = [] if no_ab else [item for item in candidates if not item.get('skip_reason')]
         reflected = unprocessed(plan(db, config, reflection_occupants))
         if reflect_topic is not None:
             lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
             reflected = [item for item in reflected if (
                 item['topic'] == reflect_topic or item['topic'] in lesson_ids
             )]
-        verifying = {item['name'] for item in reflected if item['operation'] == 'reflect-verify'}
-        candidates = [item for item in candidates if item['name'] not in verifying] + reflected
+        ranked_strict = (reflect_topic is None and config.get('activity_v1') is True
+                         and automation.get('ab_before_apply') is True)
+        if no_ab:
+            # Checked reflection can publish a clear rule without A/B. The
+            # ordinary algorithms only stage in this policy and must not preempt it.
+            covered = {_rank_skill(item) for item in reflected}
+            candidates = reflected + [item for item in candidates if _rank_skill(item) not in covered]
+        else:
+            verifying = ({item['name'] for item in reflected if item['operation'] == 'reflect-verify'}
+                         if not ranked_strict else set())
+            candidates = [item for item in candidates if item['name'] not in verifying] + reflected
     unique = {}
     for item in candidates:
         key = (item['name'], item['topic'])
@@ -845,6 +1101,9 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
         if previous is None or (previous.get('skip_reason') and not item.get('skip_reason')):
             unique[key] = item
     candidates = list(unique.values())
+    if (reflect_topic is None and config.get('activity_v1') is True
+            and automation.get('ab_before_apply') is True):
+        candidates = _rank_scheduled_candidates(config, db, candidates)
     return candidates[:limit or automation.get("max_candidates_per_batch", 3)]
 
 
@@ -887,7 +1146,8 @@ def _report(batch, items, config=None, db=None):
     return report
 
 
-def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None):
+def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
+              after_turn_id=None):
     """Run or resume one scheduled batch; `update` performs approved model work.
 
     `update(name, settings, observations, batch_id)` receives only eligible,
@@ -900,27 +1160,74 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
 
     automation = config.get("automation", {})
     _ensure_schema(db)
+    if after_turn_id is not None:
+        from scripts.learning_after_turn import ensure_schema
+        ensure_schema(db)
+        queued = db.execute('SELECT * FROM after_turn_queue WHERE id=?', (after_turn_id,)).fetchone()
+        if queued is None or queued['status'] == 'done':
+            return {'status': 'no_evidence', 'reason': 'After-turn reflection is already complete', 'items': []}
+        if reflect_topic is not None and reflect_topic != queued['topic']:
+            raise ValueError('Early review topic does not match the persisted lesson')
+        reflect_topic = queued['topic']
     if reflect_topic is not None and (not reflect_topic.strip() or not automation.get('reflect')):
         raise ValueError('Early review needs one topic and an approved reflection policy')
-    if reflect_topic is None and not due(db, automation, now=now):
+    legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
+                                        "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
+                             if reflect_topic is None else None)
+    if after_turn_id is not None and due(db, automation, now=now):
+        return {'status': 'scheduled_due', 'items': []}
+    if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now):
         return {"status": "not_due", "items": []}
     with _batch_lock(config):
         # Recheck after locking because another hook may have completed the run.
-        if reflect_topic is None and not due(db, automation, now=now):
+        legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
+                                            "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
+                                 if reflect_topic is None else None)
+        if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now):
             return {"status": "not_due", "items": []}
         stamp = _stamp(now)
         scope_hash = _scope_hash(config)
-        batch = db.execute("SELECT * FROM learning_batches WHERE status='running' ORDER BY id LIMIT 1").fetchone()
-        if batch is not None and reflect_topic is not None:
+        if reflect_topic is None:
+            # A scheduled batch can take over a recovered early batch when its
+            # due time arrives; the queued lesson remains available to that batch.
+            early = db.execute("SELECT * FROM learning_batches WHERE status='running' AND after_turn_id IS NOT NULL "
+                               "ORDER BY id LIMIT 1").fetchone()
+            if early is not None:
+                db.execute("UPDATE learning_batch_items SET status='done',result=?,updated_at=? "
+                           "WHERE batch_id=? AND status!='done'",
+                           (_json({'status': 'scheduled_precedence'}), stamp, early['id']))
+                db.execute("UPDATE learning_batches SET status='interrupted',updated_at=? WHERE id=?",
+                           (stamp, early['id']))
+                if early['after_turn_id'] is not None:
+                    db.execute("UPDATE after_turn_queue SET status='pending',updated_at=? WHERE id=?",
+                               (stamp, early['after_turn_id']))
+                db.commit()
+        batch_clause = "AND after_turn_id=?" if after_turn_id is not None else (
+            "AND after_turn_id IS NULL AND manual_topic IS NOT NULL" if legacy_manual_running else
+            "AND after_turn_id IS NULL" if reflect_topic is not None else "AND manual_topic IS NULL")
+        batch_args = (after_turn_id,) if after_turn_id is not None else ()
+        batch = db.execute(f"SELECT * FROM learning_batches WHERE status='running' {batch_clause} ORDER BY id LIMIT 1",
+                           batch_args).fetchone()
+        if batch is not None and reflect_topic is not None and after_turn_id is None:
             return {'status': 'blocked', 'reason': 'Resume the running batch before requesting early review', 'items': []}
         if batch is None:
-            planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
-                            limit=1 if reflect_topic is not None else None)
+            if after_turn_id is not None:
+                queued = db.execute('SELECT * FROM after_turn_queue WHERE id=?', (after_turn_id,)).fetchone()
+                row_ids = json.loads(queued['row_ids']) if queued else []
+                rows = _rows_for_item(db, {'row_ids': _json(row_ids), 'source_table': 'observations'})
+                from scripts.learning_reflection import POLICY
+                slot = sha256(f'{POLICY}:{queued["topic"]}'.encode()).hexdigest()[:20]
+                planned = ([{'operation': 'reflect', 'name': slot, 'topic': queued['topic'],
+                             'source_table': 'observations', 'rows': rows}] if rows else [])
+            else:
+                planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
+                                limit=1 if reflect_topic is not None else None)
             if reflect_topic is not None and not planned:
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
-                "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic) VALUES('running',?,?, '{}',?)",
-                (stamp, stamp, reflect_topic),
+                "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic,after_turn_id) "
+                "VALUES('running',?,?, '{}',?,?)",
+                (stamp, stamp, reflect_topic, after_turn_id),
             )
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             for ordinal, item in enumerate(planned):
@@ -933,6 +1240,11 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                      _json({"status": item["skip_reason"], "related_skill": item.get("related_skill")})
                      if item.get("skip_reason") else None, stamp),
                 )
+            if after_turn_id is not None:
+                db.execute("UPDATE after_turn_queue SET status='running',batch_id=?,updated_at=? WHERE id=?",
+                           (batch_id, stamp, after_turn_id))
+                db.execute("UPDATE after_turn_queue SET attempt_batch_id=COALESCE(attempt_batch_id,?) WHERE id=?",
+                           (batch_id, after_turn_id))
             if reflect_topic is None:
                 interval = automation.get("interval_days", 7)
                 next_due = _stamp(_utc(now) + timedelta(days=interval))
@@ -1018,7 +1330,28 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     if operation == 'reflect':
                         from scripts.learning_reflection import evaluate, reflect
 
-                        result = reflect(config, db, item_row['topic'], rows, batch_id, item_row['name'])
+                        early_witness = None
+                        early_attempt_batch_id = None
+                        if batch['after_turn_id'] is not None:
+                            early_row = db.execute('SELECT witness,attempt_batch_id FROM after_turn_queue WHERE id=?',
+                                                   (batch['after_turn_id'],)).fetchone()
+                            early_witness = early_row['witness']
+                            early_attempt_batch_id = early_row['attempt_batch_id'] or batch_id
+                        elif not focused_review and _table_exists(db, 'after_turn_queue'):
+                            exact_ids = _json(_row_ids(rows))
+                            if len(rows) == 1:
+                                queued = db.execute("SELECT witness,attempt_batch_id FROM after_turn_queue WHERE row_ids=? "
+                                                    "ORDER BY id LIMIT 1", (exact_ids,)).fetchone()
+                                if queued and queued['attempt_batch_id']:
+                                    saved_attempt = (Path(config['state']) / 'batches' /
+                                                     str(queued['attempt_batch_id']) / item_row['name'] / 'reflector')
+                                    saved_run = saved_attempt / 'run.json'
+                                    if saved_run.is_file() and read_json(saved_run).get('status') == 'completed':
+                                        early_witness = queued['witness']
+                                        early_attempt_batch_id = queued['attempt_batch_id']
+                        result = reflect(config, db, item_row['topic'], rows, batch_id, item_row['name'],
+                                         early_witness=early_witness,
+                                         early_attempt_batch_id=early_attempt_batch_id, now=now)
                         if result.get('candidate_id'):
                             # Preserve the staged lesson before evaluation or publication can be interrupted.
                             db.commit()
@@ -1079,5 +1412,22 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if not unfinished and batch['manual_topic'] is None:
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
+        if not unfinished and batch['after_turn_id'] is not None:
+            budget_deferred = any(row['result'] and json.loads(row['result']).get('status') == 'deferred_budget'
+                                  for row in items)
+            db.execute("UPDATE after_turn_queue SET status=?,updated_at=? WHERE id=?",
+                       ('pending' if budget_deferred else 'done', _stamp(), batch['after_turn_id']))
+        if (not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
+                and _table_exists(db, 'after_turn_queue')):
+            # A due batch that has now distilled a queued lesson owns its reuse;
+            # mark the early row consumed so the event path cannot regenerate it.
+            for queued in db.execute("SELECT id,row_ids FROM after_turn_queue WHERE status='pending'").fetchall():
+                ids = json.loads(queued['row_ids'])
+                if not ids:
+                    continue
+                if db.execute("SELECT 1 FROM learning_lessons l,json_each(l.source_rows) s "
+                              "WHERE CAST(s.value AS INTEGER)=? LIMIT 1", (ids[0],)).fetchone():
+                    db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?",
+                               (_stamp(), queued['id']))
         db.commit()
         return report

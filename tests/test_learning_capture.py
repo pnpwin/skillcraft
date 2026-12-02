@@ -187,13 +187,15 @@ class LearningCaptureTests(unittest.TestCase):
                  'item': {'type': 'CommandExecution', 'id': 'cmd-1', 'status': 'completed', 'exit_code': 0}}},
                 {'type': 'event_msg', 'payload': {'type': 'item_completed', 'thread_id': 's', 'turn_id': 't',
                  'item': {'type': 'McpToolCall', 'id': 'mcp-1', 'status': 'failed', 'name': 'private/tool'}}},
+                {'type': 'event_msg', 'payload': {'type': 'item_completed', 'thread_id': 's', 'turn_id': 't',
+                 'item': {'type': 'McpToolCall', 'status': 'failed'}}},
                 {'type': 'event_msg', 'payload': {'type': 'item_completed', 'thread_id': 's', 'turn_id': 'other',
                  'item': {'type': 'CommandExecution', 'id': 'other', 'status': 'failed'}}},
             ]
             transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
             self.assertEqual(capture.completed_tool_events(str(transcript), 's', 't'), [
-                {'id': 'cmd-1', 'tool': 'command', 'status': 'unknown'},
-                {'id': 'mcp-1', 'tool': 'mcp', 'status': 'error'},
+                {'id': 'cmd-1', 'tool': 'command', 'status': 'unknown', 'completed': True},
+                {'id': 'mcp-1', 'tool': 'mcp', 'status': 'error', 'completed': True},
             ])
 
     def test_codex_stop_observation_includes_tool_events(self):
@@ -215,7 +217,9 @@ class LearningCaptureTests(unittest.TestCase):
                 self.invoke({**base, 'hook_event_name': 'Stop', 'turn_id': 'turn',
                              'transcript_path': str(rollout), 'last_assistant_message': 'answer'})
             assistant = next(call.args[2] for call in observe.call_args_list if call.args[2]['role'] == 'assistant')
-            self.assertEqual(assistant['tool_events'], [{'id': 'command-1', 'tool': 'command', 'status': 'unknown'}])
+            self.assertEqual(assistant['tool_events'], [
+                {'id': 'command-1', 'tool': 'command', 'status': 'unknown', 'completed': True},
+            ])
 
     def test_aborted_codex_stop_does_not_send_an_assistant_completion(self):
         with tempfile.TemporaryDirectory() as directory:

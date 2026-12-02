@@ -116,6 +116,29 @@ class HermesLearningTest(unittest.TestCase):
         self.start('subagent', parent_session_id='parent')
         self.assertEqual(self.command('status')['messages'], 0)
 
+    def test_completed_native_tool_ids_export_completion_separately_from_outcome(self):
+        self.command('enable')
+        original = hermes_learning.run_learning
+        payloads = []
+
+        def capture(home, verb, *args, payload=None, **kwargs):
+            if verb == 'observe':
+                payloads.append(payload)
+                return {'inserted': True}
+            return original(home, verb, *args, payload=payload, **kwargs)
+
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.start('native-tools')
+            self.emit('post_tool_call', 'native-tools', tool_name='future_tool', status='future-outcome',
+                      tool_call_id='stable-native-id')
+            self.emit('post_tool_call', 'native-tools', tool_name='missing_id', status='ok')
+            self.finish('native-tools')
+
+        assistant = next(payload for payload in payloads if payload['role'] == 'assistant')
+        by_tool = {event['tool']: event for event in assistant['tool_events']}
+        self.assertEqual(('unknown', True), (by_tool['future_tool']['status'], by_tool['future_tool']['completed']))
+        self.assertEqual(('unknown', False), (by_tool['missing_id']['status'], by_tool['missing_id']['completed']))
+
     def test_journal_child_can_use_hermes_managed_yaml(self):
         # The Hermes launcher can add its managed packages only to the host process.
         bare = self.home.with_name('bare-python')
@@ -293,8 +316,9 @@ class HermesLearningTest(unittest.TestCase):
         with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture_payload):
             self.finish('tools')
         self.assertEqual(captured[-1]['tool_events'], [
-            {'id': 'call-1', 'tool': 'shell', 'status': 'ok'},
-            {'id': 'call-2', 'tool': 'read', 'status': 'error'},
-            {'id': 'unknown:shell', 'tool': 'shell', 'status': 'unknown'},
+            {'id': 'call-1', 'tool': 'shell', 'status': 'ok', 'completed': True},
+            {'id': 'call-2', 'tool': 'read', 'status': 'error', 'completed': True},
+            {'id': 'unknown:shell', 'tool': 'shell', 'status': 'unknown', 'completed': False},
         ])
-        self.assertTrue(all(set(event) == {'id', 'tool', 'status'} for event in captured[-1]['tool_events']))
+        self.assertTrue(all(set(event) == {'id', 'tool', 'status', 'completed'}
+                            for event in captured[-1]['tool_events']))

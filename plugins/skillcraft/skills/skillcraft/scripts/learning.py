@@ -22,6 +22,7 @@ INTERNAL = 'SKILLCRAFT_LEARNING_INTERNAL'
 PROJECT_MARKERS = ('.git', '.hg', '.svn', 'AGENTS.md')
 MESSAGE_INTERVAL = 15
 MODEL_STEP_INTERVAL = 15
+ACTIVITY_INTERVAL = 10
 VERDICTS = {'success', 'failure', 'correction'}
 AUTOMATION_APPROVAL_REQUIRED = {
     'status': 'approval_required',
@@ -58,6 +59,21 @@ CREATE TABLE IF NOT EXISTS baseline_feedback (
 CREATE TABLE IF NOT EXISTS checkpoints (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     witness TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE TABLE IF NOT EXISTS activity_checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, witness TEXT NOT NULL UNIQUE,
+    messages INTEGER NOT NULL, completed_turns INTEGER NOT NULL, tool_calls INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS activity_state (
+    id INTEGER PRIMARY KEY CHECK(id=1), messages INTEGER NOT NULL DEFAULT 0,
+    completed_turns INTEGER NOT NULL DEFAULT 0, tool_calls INTEGER NOT NULL DEFAULT 0,
+    checkpoint_messages INTEGER NOT NULL DEFAULT 0,
+    checkpoint_turns INTEGER NOT NULL DEFAULT 0,
+    checkpoint_tools INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS hermes_activity_turns (
+    session TEXT NOT NULL, turn TEXT NOT NULL, tool_calls INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(session,turn)
 );
 CREATE TABLE IF NOT EXISTS revisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, checkpoint INTEGER NOT NULL,
@@ -361,6 +377,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         state = learning_state(root, hermes_home)
         approval = None
         automation_inputs = None
+        activity_v1 = None
         auto_import = False
         if not enrolling:
             try:
@@ -371,6 +388,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 return None
             approval = marker.get('validation')
             automation_inputs = marker.get('automation')
+            activity_v1 = True if marker.get('activity_v1') is True else None
             auto_import = hermes_home is not None and marker.get('auto_import') is True
         selection = raw.get('selection', 'explicit')
         linked_roots = configured_linked_roots(raw, selection)
@@ -387,11 +405,15 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                      and (automation_inputs['binary'] is None or isinstance(automation_inputs['binary'], dict)))
         )
         automation = None if needs_automation_approval else parse_automation(raw)
+        if (activity_v1 is True
+                and (automation is None or automation.get('reflect') is not True)):
+            activity_v1 = None
         return {'root': root, 'state': state, 'skills': skills, 'sources': sources,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
                 'automation': automation, 'automation_inputs': automation_inputs,
+                'activity_v1': activity_v1,
                 'automation_needs_approval': needs_automation_approval,
                 'excluded_skills': raw.get('exclude', [])}
     return None
@@ -460,7 +482,48 @@ def approval_record(config):
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
+        if config['automation'].get('reflect') is True:
+            with connection(config) as db:
+                db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')
+            record['activity_v1'] = True
     return record
+
+
+def activity_checkpoint(db, harness, session, turn, *, message_added, turn_added, tool_calls_added,
+                        check_threshold=True):
+    """Persist one cheap local checkpoint when any independent counter reaches 10."""
+    db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')
+    db.execute('UPDATE activity_state SET messages=messages+?, completed_turns=completed_turns+?, '
+               'tool_calls=tool_calls+? WHERE id=1', (int(message_added), int(turn_added), tool_calls_added))
+    if not check_threshold:
+        return False
+    state = db.execute('SELECT * FROM activity_state WHERE id=1').fetchone()
+    current = {'messages': state['messages'], 'completed_turns': state['completed_turns'],
+               'tool_calls': state['tool_calls']}
+    previous = {'messages': state['checkpoint_messages'], 'completed_turns': state['checkpoint_turns'],
+                'tool_calls': state['checkpoint_tools']}
+    buckets = {name: count // ACTIVITY_INTERVAL for name, count in current.items()}
+    previous_buckets = {name: count // ACTIVITY_INTERVAL for name, count in previous.items()}
+    if not any(buckets[name] > previous_buckets[name] for name in buckets):
+        return False
+    witness = json.dumps(['activity-v1', harness, session, turn], ensure_ascii=False)
+    inserted = db.execute('INSERT OR IGNORE INTO activity_checkpoints(witness,messages,completed_turns,tool_calls) '
+                          'VALUES (?,?,?,?)', (witness, current['messages'], current['completed_turns'],
+                                              current['tool_calls'])).rowcount != 0
+    if inserted:
+        db.execute('UPDATE activity_state SET checkpoint_messages=?,checkpoint_turns=?,checkpoint_tools=? '
+                   'WHERE id=1', (current['messages'], current['completed_turns'], current['tool_calls']))
+    return inserted
+
+
+def activity_status(db):
+    db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')
+    state = db.execute('SELECT messages,completed_turns,tool_calls FROM activity_state WHERE id=1').fetchone()
+    rows = db.execute('SELECT id FROM activity_checkpoints ORDER BY id DESC LIMIT 20').fetchall()
+    return {'counts': {'messages': state['messages'], 'completed_turns': state['completed_turns'],
+                       'tool_calls': state['tool_calls']}, 'threshold': ACTIVITY_INTERVAL,
+            'checkpoint_count': db.execute('SELECT COUNT(*) FROM activity_checkpoints').fetchone()[0],
+            'checkpoint_ids': [row['id'] for row in reversed(rows)]}
 
 
 def same_approved_source(settings, approval):
@@ -863,9 +926,16 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                                                save_completed_turn, save_feedback)
 
     auto = config.get('automation') is not None
+    activity_enabled = (config.get('activity_v1') is True and auto
+                        and (config.get('automation') or {}).get('reflect') is True and hermes_home is None)
+    hermes_activity_enabled = (config.get('activity_v1') is True and auto
+                               and (config.get('automation') or {}).get('reflect') is True
+                               and config.get('auto_import') is True and hermes_home is not None)
     labels = binding(config, loaded)
     case_key = prompt_key(text) if role == 'user' else None
     excerpt = retained_text(text) if auto else (sanitize(text)[:500] if role == 'assistant' and labels else None)
+    after_turn_pending = False
+    paired = False
     with connection(config) as db:
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
         if uid and role == 'user':
@@ -898,8 +968,20 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             else:
                 record_feedback(db, harness, session, turn, target_turn, text)
         if inserted and role == 'assistant':
+            paired = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
+                                (harness, session, turn)).fetchone() is not None
+            observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
+                                 if activity_enabled or hermes_activity_enabled else 0)
+            tool_calls_added = 0
             if auto:
-                save_completed_turn(db, harness, session, turn, text, labels, tool_events, config=config)
+                tool_calls_added = save_completed_turn(db, harness, session, turn, text, labels, tool_events,
+                                                      config=config) or 0
+            if activity_enabled:
+                activity_checkpoint(db, harness, session, turn, message_added=True,
+                                    turn_added=paired, tool_calls_added=tool_calls_added)
+            elif hermes_activity_enabled and paired:
+                db.execute('INSERT OR IGNORE INTO hermes_activity_turns(session,turn,tool_calls) VALUES (?,?,?)',
+                           (session, turn, tool_calls_added))
             feedback = db.execute(
                 'DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=? RETURNING target,text',
                 (harness, session, turn),
@@ -910,16 +992,31 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                 if auto and kind:
                     save_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind,
                                   reflect=config['automation'].get('reflect') is True)
-            if model_steps and db.execute(
-                "SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
-                (harness, session, turn),
-            ).fetchone():
-                add_model_steps(db, harness, session, turn, model_steps, schedule=hermes_home is None)
-        if inserted and hermes_home is None and (role == 'assistant' or not defer_feedback):
+            if paired and (activity_enabled or hermes_activity_enabled) and not defer_feedback:
+                if not feedback:
+                    from scripts.learning_observations import save_standalone_rule
+                    save_standalone_rule(db, harness, session, turn)
+                if activity_enabled:
+                    from scripts.learning_after_turn import enqueue_observations
+                    fresh = db.execute("SELECT * FROM observations WHERE id>? AND harness=? AND session=? "
+                                       "ORDER BY id", (observation_start, harness, session)).fetchall()
+                    queued = enqueue_observations(db, fresh)
+                    if queued:
+                        from scripts.learning_after_turn import budget_available
+                        after_turn_pending = budget_available(db)
+            if model_steps and paired:
+                add_model_steps(db, harness, session, turn, model_steps,
+                                schedule=hermes_home is None and config.get('activity_v1') is None)
+        elif inserted and role == 'user' and activity_enabled:
+            activity_checkpoint(db, harness, session, turn, message_added=True, turn_added=False,
+                                tool_calls_added=0, check_threshold=False)
+        if (inserted and hermes_home is None and config.get('activity_v1') is None
+                and (role == 'assistant' or not defer_feedback)):
             queue_message_checkpoint(db, at_boundary=role == 'user')
-        pending = hermes_home is None and db.execute(
+        legacy_pending = hermes_home is None and db.execute(
             "SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone()
-        if auto and inserted and role == 'assistant' and hermes_home is None:
+        pending = bool(legacy_pending) or after_turn_pending
+        if auto and inserted and role == 'assistant' and hermes_home is None and (paired or not activity_enabled):
             from scripts.learning_batch import due
             pending = bool(pending) or due(db, config['automation'])
     if pending:
@@ -996,6 +1093,15 @@ def reproducible_failure(checks):
     return bool(checks and any(x['source'] == 'deterministic' and not x['passed'] for x in checks))
 
 
+def evaluation_checkpoint(db, config, witness):
+    if config.get('activity_v1') is True:
+        from scripts.learning_batch import due
+
+        return due(db, config['automation'])
+    queue(db, witness)
+    return True
+
+
 def notify_eval(workspace, *, project=None):
     from scripts.grading_store import read_grading
 
@@ -1008,7 +1114,7 @@ def notify_eval(workspace, *, project=None):
     if (report.get('errors') != 0 or report.get('validation_errors') or not manifest.get('controlled')
             or not manifest.get('environment_consistent')):
         return False
-    added = False
+    added = pending = False
     with connection(config) as db:
         for path, run, meta in observed_runs(workspace, variants):
             if run.get('installed_hash') != meta.get('snapshot_hash'):
@@ -1026,8 +1132,8 @@ def notify_eval(workspace, *, project=None):
                             reproducible_failure(checks))
         if added:
             last_id = db.execute('SELECT MAX(id) FROM evidence').fetchone()[0]
-            queue(db, f'ab:{workspace}:{last_id}')
-    if added:
+            pending = evaluation_checkpoint(db, config, f'ab:{workspace}:{last_id}')
+    if pending:
         wake(config)
     return added
 
@@ -1075,6 +1181,7 @@ def ingest_feedback(workspace, feedback_path, *, project=None, selection=None):
             if selected is not None:
                 view_id = f'{view_id}@{provenance["attempt_id"] if provenance else "legacy"}'
         runs[view_id] = (run, meta, checks, is_baseline)
+    pending = False
     with connection(config) as db:
         for entry in feedback['reviews']:
             review_id = entry.get('run_id')
@@ -1103,9 +1210,9 @@ def ingest_feedback(workspace, feedback_path, *, project=None, selection=None):
                 manifest['harness'], str(workspace), run['run_id'], independence(meta), case_id, kind,
                 note or f'Explicit reviewer verdict: {kind}', reproducible,
             )
-        if result['new_evidence']:
-            queue(db, 'feedback:' + digest(feedback_path))
-    if result['new_evidence']:
+        if result['new_evidence'] or (config.get('activity_v1') is True and result['new_baseline_feedback']):
+            pending = evaluation_checkpoint(db, config, 'feedback:' + digest(feedback_path))
+    if pending:
         wake(config)
     return result
 
@@ -1147,11 +1254,34 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             ORDER BY e.id
         """, (completed_session, completed_session))
         with connection(target) as db:
+            activity_enabled = (automatic and target.get('activity_v1') is True
+                                and source.get('activity_v1') is True and source.get('auto_import') is True
+                                and (target.get('automation') or {}).get('reflect') is True
+                                and (source.get('automation') or {}).get('reflect') is True
+                                and 'hermes_activity_turns' in source_tables)
+            if activity_enabled:
+                db.execute('BEGIN IMMEDIATE')
+            has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                               "AND name='observations'").fetchone())
+            new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
+                                     if has_observations else 0)
             if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
                 from scripts.learning_batch import due
                 from scripts.learning_observations import import_observations
                 counts['observations'] = import_observations(db, hermes, completed_session, target)
-                checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
+                if not activity_enabled:
+                    checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
+                if activity_enabled:
+                    allowed_turns = {row[0] for row in hermes.execute(
+                        'SELECT turn FROM hermes_activity_turns WHERE session=?', (completed_session,))}
+                    from scripts.learning_after_turn import enqueue_observations
+                    imported_rows = db.execute("SELECT * FROM observations WHERE id>? AND harness='hermes' "
+                                               "AND session=? ORDER BY id",
+                                               (new_observation_start, completed_session)).fetchall()
+                    queued = enqueue_observations(db, imported_rows, allowed_hermes_turns=allowed_turns)
+                    if queued:
+                        from scripts.learning_after_turn import budget_available
+                        checkpoint |= budget_available(db)
             for entry in rows:
                 try:
                     witness = json.loads(entry['witness'])
@@ -1201,22 +1331,59 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     imported.update(identity.encode())
                 else:
                     counts['duplicates'] += 1
-            if counts['imported']:
-                checkpoint = queue(db, 'hermes-import:' + imported.hexdigest())
+            if counts['imported'] and not activity_enabled:
+                checkpoint |= queue(db, 'hermes-import:' + imported.hexdigest())
             if automatic:
-                pairs = hermes.execute("""
-                    SELECT a.turn FROM messages a
-                    JOIN messages u ON u.harness=a.harness AND u.session=a.session
-                                   AND u.turn=a.turn AND u.role='user'
-                    WHERE a.harness='hermes' AND a.session=? AND a.role='assistant'
-                    ORDER BY a.seq
-                """, (completed_session,))
-                inserted = db.executemany(
-                    "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) VALUES ('hermes',?,?,?,'{}')",
-                    ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
-                ).rowcount
-                if inserted:
+                if activity_enabled:
+                    pairs = hermes.execute("""
+                        SELECT a.turn, h.tool_calls FROM messages a
+                        JOIN messages u ON u.harness=a.harness AND u.session=a.session
+                                       AND u.turn=a.turn AND u.role='user'
+                        LEFT JOIN hermes_activity_turns h ON h.session=a.session AND h.turn=a.turn
+                        WHERE a.harness='hermes' AND a.session=? AND a.role='assistant'
+                        ORDER BY a.seq
+                    """, (completed_session,))
+                else:
+                    pairs = hermes.execute("""
+                        SELECT a.turn FROM messages a
+                        JOIN messages u ON u.harness=a.harness AND u.session=a.session
+                                       AND u.turn=a.turn AND u.role='user'
+                        WHERE a.harness='hermes' AND a.session=? AND a.role='assistant'
+                        ORDER BY a.seq
+                    """, (completed_session,))
+                inserted_messages = 0
+                fresh_turn = False
+                if activity_enabled:
+                    for pair in pairs:
+                        user_inserted = db.execute(
+                            "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                            "VALUES ('hermes',?,?, 'user','{}')", (completed_session, pair['turn']),
+                        ).rowcount
+                        assistant_inserted = db.execute(
+                            "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                            "VALUES ('hermes',?,?, 'assistant','{}')", (completed_session, pair['turn']),
+                        ).rowcount
+                        inserted_messages += user_inserted + assistant_inserted
+                        calls = pair['tool_calls']
+                        if (user_inserted and assistant_inserted and type(calls) is int
+                                and 0 <= calls <= 2**31 - 1):
+                            fresh_turn = True
+                            activity_checkpoint(
+                                db, 'hermes', completed_session, pair['turn'], message_added=2,
+                                turn_added=True, tool_calls_added=calls,
+                            )
+                elif pairs:
+                    inserted_messages = db.executemany(
+                        "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                        "VALUES ('hermes',?,?,?,'{}')",
+                        ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
+                    ).rowcount
+                if inserted_messages and target.get('activity_v1') is None:
                     checkpoint |= queue_message_checkpoint(db)
+                if fresh_turn:
+                    from scripts.learning_batch import due
+
+                    checkpoint |= due(db, target['automation'])
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s
@@ -1229,7 +1396,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                 for entry in completed_steps:
                     if type(entry['steps']) is int and 0 < entry['steps'] <= 2**31 - 1:
                         checkpoint |= add_model_steps(db, 'hermes', completed_session, entry['turn'],
-                                                      entry['steps'], schedule=True)
+                                                      entry['steps'], schedule=target.get('activity_v1') is None)
     if checkpoint:
         wake(target)
     return counts
@@ -1532,8 +1699,14 @@ def enable_learning(args, home):
                 changes.append((shared_path, shared_original, (json.dumps(refreshed) + '\n').encode()))
 
         marker = config['state'] / 'enabled'
-        approval = (approval_record(config) if home is None
-                    else {'config_sha256': config['fingerprint'], 'auto_import': args.auto_import})
+        if home is None:
+            approval = approval_record(config)
+        else:
+            approval = {'config_sha256': config['fingerprint'], 'auto_import': args.auto_import}
+            if (args.auto_import and shared is not None and shared.get('activity_v1') is True
+                    and config.get('automation') is not None
+                    and config['automation'].get('reflect') is True):
+                approval['activity_v1'] = True
         changes.append((marker, read_regular(marker), (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
         write_enrollment(changes, verify)
     return {'enabled': str(root), 'journal': str(config['state'])}
@@ -1541,7 +1714,9 @@ def enable_learning(args, home):
 
 def candidate_action(args, config):
     from scripts.harness import resolve_harness
-    from scripts.learning_candidates import apply_candidate, load_candidate, rollback_candidate, stage_candidate, verify_candidate
+    from scripts.learning_candidates import (
+        apply_candidate, load_candidate, native_catalog_probe, rollback_candidate, stage_candidate, verify_candidate,
+    )
 
     root = config['root']
     state = config['state']
@@ -1580,8 +1755,32 @@ def candidate_action(args, config):
                 os.environ[INTERNAL] = previous
         return {key: result[key] for key in ('candidate', 'trusted_pass', 'reason')}
     if args.command == 'apply':
+        from scripts.learning_worker import approved_runner
+
+        candidate, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
+        settings = config.get('skills', {}).get(candidate['name'], {})
+        tests = []
+        snapshot = read_learning_config(root) if config.get('fingerprint') else None
+        if snapshot is not None and sha256(snapshot[0]).hexdigest() == config['fingerprint']:
+            policy = json.loads(snapshot[0])
+            # A new skill is not yet discoverable by selection=all. Its approved
+            # defaults and same-name override are already bound to this policy.
+            if candidate['kind'] == 'new' and config.get('selection') == 'all':
+                settings = {**policy.get('defaults', {}), **policy.get('skills', {}).get(candidate['name'], {})}
+            tests = settings.get('tests', [])
+        harness = resolve_harness(required=False)
+        probe = None
+        if harness:
+            runtime = settings.get('harnesses', {}).get(harness) or (
+                config.get('automation') or {}).get('harnesses', {}).get(harness, {})
+
+            def probe(target, *, harness):
+                with approved_runner(config, harness, runtime, skill_name=candidate['name']):
+                    return native_catalog_probe(root, harness)(target, harness=harness)
+
         return apply_candidate(candidate_id=candidate_id, state_dir=state, project_root=root, manual=True,
-                               home_root=home_root, collision_roots=collision_roots)
+                               home_root=home_root, collision_roots=collision_roots, allowed_tests=tests,
+                               catalog_probe=probe, harness=harness)
     return rollback_candidate(candidate_id=candidate_id, state_dir=state)
 
 
@@ -1628,6 +1827,8 @@ def staged_candidates(state, *, limit=20):
                        ('id', 'name', 'kind', 'status', 'candidate_hash', 'source_hash', 'created_at', 'catalog')}
             if record.get('basic_checks'):
                 details['basic_checks'] = record['basic_checks']
+            if record.get('code_verification'):
+                details['code_verification'] = record['code_verification']
             if record.get('lesson'):
                 details['lesson'] = record['lesson']
                 diff = directory / 'lesson-diff.json'
@@ -1828,6 +2029,8 @@ def main(argv=None):
                     'checkpoints': {r[0]: r[1] for r in db.execute('SELECT status,COUNT(*) FROM checkpoints GROUP BY status')},
                     'revisions': [dict(r) for r in db.execute('SELECT * FROM revisions ORDER BY id DESC LIMIT 20')],
                 }
+                if config.get('activity_v1') is not None:
+                    summary['activity'] = activity_status(db)
                 if config.get('automation_needs_approval'):
                     summary['automation'] = AUTOMATION_APPROVAL_REQUIRED.copy()
                 elif config.get('automation') is not None and home is None:

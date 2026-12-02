@@ -252,16 +252,17 @@ verifiable version binding.
 
 ## Collection and promotion
 
-The observer queues a journal checkpoint every 15th observed message (a user
-prompt or final answer), or each 15th completed model step in the selected
-scope's journal. Counts are cumulative; one user turn can contain multiple
-model steps. Step counts use runtime event identifiers, not reasoning text.
-Messages are counted when observed, while attributed feedback and model-step
-counts are committed only for a completed turn. Intermediate tool messages, subagent
-activity, interrupted turns, and learning-generated evaluations do not
-contribute model steps. A/B imports and new feedback can also queue a checkpoint.
-A checkpoint records work for the worker; it does not by itself authorize
-model calls. Scheduled model calls require due automation, current owner
+After enrollment in event-driven Reflect, the shared journal tracks three
+independent thresholds. A local checkpoint is recorded for every 10 user messages
+or final replies, every 10 completed user/assistant pairs, or every 10 unique
+completed tool calls. Thresholds crossed during one completed turn share a single
+checkpoint. Each tool call needs a native identity and completion evidence.
+Errors can count as completed calls. Only verified outcomes and owner feedback
+qualify as lessons. Intermediate tool traffic, subagents, and SkillCraft's own
+evaluation runs stay out of these counts. Checkpoints alone use zero model calls.
+Older enrollments and the per-skill checkpoint workflow retain their cumulative
+15-message and 15-model-step thresholds. Model-step history remains available
+for diagnostics. Scheduled model calls require due automation, current owner
 approval, valid model and input settings, and eligible training evidence. For
 `selection: all`, ordinary per-skill revisions also require current approved
 train/holdout datasets and fixtures. Scheduled creation can use approved
@@ -306,9 +307,12 @@ Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The
 worker uses an already-present local image and runs the command vectors in
 `tests` without network access or host credentials. The candidate is at
 `/candidate`, and tests can refer to the frozen original at `/verification`.
-The configured commands should exercise the candidate and come from the
-owner, not the proposal. A missing runner, validation image or tests leaves
-the candidate with a blocked report.
+The owner's commands should exercise the candidate. A missing runner,
+validation image, or approved test leaves the candidate with a blocked report.
+Apply executable changes explicitly after validation. The `apply` command
+runs the isolated tests on the staged package before writing. A new skill can
+use existing `defaults.tests` or a same-name `skills` override with
+`selection: "all"`.
 
 ## Inspect and recover
 
@@ -368,10 +372,13 @@ skills are suggestions in preview. Keep a new draft outside the runtime's skill
 catalog and give it the same name as its frontmatter. A finding without an
 independent case can only produce a staged text-only draft awaiting checks.
 
-Use the existing `stage`, `verify-now`, and `apply` commands below to stage,
-check, and publish a selected draft. `apply` remains a separate owner action;
-without verified independent cases, trigger checks, and native checks, a draft
-is not eligible for automatic publication.
+Use the existing `stage`, `verify-now`, and `apply` commands below to save,
+check, and publish a selected draft. A manual creation or revision uses the
+task, inputs, positive and close negative triggers, and expected result from
+the chat. Ask about consequential gaps before writing the draft. An explicit
+request to install authorizes `apply` on that exact staged snapshot after its
+checks. Include every linked resource in the package and report the candidate
+ID, scope, and check status.
 
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" stage "$PWD" /path/to/drafts/meeting-actions
@@ -384,12 +391,14 @@ is not eligible for automatic publication.
 For a revision, add `--source .agents/skills/meeting-actions` to the stage
 command. The stage result contains the candidate ID, source and candidate hashes.
 Verification writes the usual paired reports, including `report.html`, and
-returns their location. `apply` is an explicit action that can publish even
-without a trusted verification; inspect its result for
-`applied_manual_unverified`. Run `verify-now` first when you want a fresh A/B.
-Manual apply does not run the native catalog probe used by scheduled
-auto-apply. Candidate rollback checks the published hash before restoring a
-revision or removing a newly created skill.
+returns their location. An explicit `apply` can publish without a trusted A/B.
+Executable changes also require approved isolated tests. Run `verify-now`
+first when you want a fresh A/B.
+Inside a recognized harness, `apply` verifies the published path and hash in
+the native catalog and rolls back if that check fails. From a standalone
+terminal, check the installed version in a fresh harness session. Candidate
+rollback checks the published hash before restoring a revision or removing a
+newly created skill.
 
 A scheduled revision report's `candidate` path is a working tree, not a staged
 candidate ID. To publish it manually, pass that path to `stage` with the
@@ -416,10 +425,11 @@ hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 
 The preset selects all eligible skills and enables creation, improvement,
 reflection, and automatic publication. It sets `ab_before_apply: false`, a
-seven-day interval, and a maximum of three candidates per batch. If the policy
-already exists, edit it explicitly and run plain `enable` again to approve
-the new values. For existing authored
-policies, omitting `ab_before_apply` keeps the mandatory A/B gate.
+seven-day interval, and a maximum of three candidates per batch. Run plain
+`enable` again to activate event-driven Reflect on an existing scope after
+upgrading. Existing policy and journal records are retained. Run `enable` after
+editing an authored policy to approve its new values. Omitting `ab_before_apply`
+in an authored policy keeps the mandatory A/B gate.
 
 The Hermes preset enrolls the active profile alongside the shared scope and
 enables automatic import. Select a named profile with `hermes -p PROFILE`
@@ -449,16 +459,17 @@ unresolved contradiction holds publication. When
 `auto_apply` is false, reflection can prepare a draft but cannot publish it.
 Successful no-A/B publication is recorded as `applied_checked` with A/B skipped.
 
-Strict mode (`ab_before_apply: true`, including existing authored policies that
-omit the field) requires approved independent cases and configured natural
-selection checks. A/B and selection checks use the same frozen candidate
-snapshot. Publication also requires `auto_apply: true`. Before writing,
+Strict mode (`ab_before_apply: true`, including authored policies that omit the
+field) stages an early lesson and waits for the due batch. Scheduled evaluation
+requires approved independent cases and configured natural selection checks.
+A/B and selection checks use the same frozen candidate snapshot. Publication
+also requires `auto_apply: true`. Before writing,
 SkillCraft rechecks the approved policy and current hashes, then writes to the
 exact native skill catalog path and verifies that path and content hash. A
 mismatch restores the previous content atomically. Rollback data is retained
 for interrupted publication recovery. The worker reports the candidate as active
-after confirming the native path and hash. Other scheduled candidates use
-this strict path.
+after confirming the native path and hash. When `ab_before_apply` is false,
+ordinary scheduled creation and revision save drafts with `A/B: skipped`.
 
 An already loaded OpenCode Location can retain its previous skill catalog
 after publication. If a new chat reports that the skill is missing, reload
@@ -527,25 +538,27 @@ enroll the local profile and enable its shared-journal auto-import. Trust the
 project in Hermes, or configure the profile to discover `~/.agents/skills` for
 home. Use the existing harness and project permission settings.
 
-Set `automation.reflect` to `true` to opt in to completed-turn reflection for
-the enrolled project or home scope. The default is `false`. Enable either
-`create` or `improve` to allow the corresponding drafts. The scheduled worker
-uses the existing `interval_days` and `max_candidates_per_batch` settings. It
-reviews eligible completed corrections, explicit user rules, and concrete
-confirmations, and routes each finding to a proven skill used in the turn, a
-matching existing skill in scope, or a new skill when its name is available.
+Set `automation.reflect` to `true` in an authored policy to review completed
+turns in the enrolled project or home scope. The automatic preset enables it.
+Enable `create` or `improve` to allow the corresponding drafts. When the batch
+is due it takes precedence. Otherwise a new eligible correction, explicit
+user rule, or verified concrete outcome can wake the worker for one lesson.
+A scope can start 10 early attempts in a rolling 24-hour window. Each lesson
+uses at most one early attempt and excess lessons stay available to the batch.
+SkillCraft routes a finding to a skill proven in the turn, a matching skill in
+scope, or a new skill when its name is available.
 Before sending evidence, the worker excludes observations matching approved
 holdout cases by ID, prompt, or case family. It uses the explicit optimizer
 profile for a bound skill when one is configured.
-Use phrases such as “Запомни: сохраняй порядок строк” or “Сохрани как правило:
-оставляй дубликаты” to flag feedback for the next scheduled review.
+Use a specific instruction such as “Запомни: всегда сохраняй порядок строк в
+еженедельной сводке” to teach a reusable rule. A plain acknowledgement or a tool
+exit status stays in the journal and uses zero early model attempts.
 To draft immediately, ask SkillCraft to create or
 improve a skill from the selected turns.
 Ambiguous attribution and read-only targets are shown as suggestions in
-`preview`. If no independent case exists, reflection can leave a staged
-text-only draft marked as awaiting checks. No such draft auto-applies without
-verified independent cases, trigger checks, and native checks, even if
-`auto_apply` is enabled.
+`preview`. Without independent cases, the draft can wait for approval and
+evaluation. The checked publication path for eligible explicit text rules is
+available when `ab_before_apply` is false.
 
 Add `trigger_negatives` to an approved holdout case to test nearby requests
 where the skill should stay inactive in each configured harness. Its value is a
@@ -564,13 +577,14 @@ draft. To check it immediately, use `verify-now` with independent cases. The
 verification. The batch resource reports count reflection and evaluation when
 each runs.
 
-The scheduler persists `next_due_at` as the last batch start plus
-`interval_days` (seven days by default); the first batch is due when the
-schedule is initialized. There is no timer: `work` checks the persisted due
-time, and hook checkpoints wake the worker, which checks the due time again.
-Completed assistant turns also check the interval. Message and model-step
-thresholds can wake the worker, but do not make an interval-based batch due.
-An explicit `work` can run a due scan without a new checkpoint or evidence.
+The scheduler persists `next_due_at` from the last batch start and
+`interval_days` (seven days by default). The first batch is due when the schedule
+is initialized. A fresh completed turn or accepted evaluation checks the deadline.
+An explicit `work` checks it when no new event has arrived. An early lesson keeps
+the next batch date. The due batch ranks candidates with approved independent
+checks ahead of drafts awaiting cases and prioritizes reproducible defects.
+It uses the oldest available journal order as a tie-breaker, with a stable
+source-local order for legacy records that share no timestamp.
 `verify-now` evaluates a chosen candidate immediately. The default of three
 candidates per project or home batch is a starting setting. Raise
 `max_candidates_per_batch` when you can run more (for example, to six). Each

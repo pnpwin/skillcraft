@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import StringIO
 import json
@@ -165,6 +166,67 @@ class HermesImportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'explicit enrollment'):
             learning.import_hermes(self.project, self.profile, completed_session='local-only', automatic=True)
         self.wake.assert_not_called()
+
+    def test_reflect_activity_counts_only_new_automatically_imported_hermes_pairs(self):
+        # This history predates the refreshed activity enrollment and must still
+        # import as conversation history without advancing the new counters.
+        for role, turn, text in [('user', 'old', 'Earlier prompt.'),
+                                 ('assistant', 'old', 'Earlier answer.')]:
+            learning.observe(self.project, 'hermes', 'session', turn, role, text, [],
+                             hermes_home=self.profile)
+
+        config_path = self.project / learning.CONFIG
+        raw = json.loads(config_path.read_text())
+        raw['selection'] = 'all'
+        raw['automation'] = {'reflect': True, 'create': True,
+                             'harnesses': {'codex': {'model': 'gpt-test'}}}
+        write_json(config_path, raw)
+        self.run_cli('enable', str(self.project))
+        self.run_cli('--hermes-home', str(self.profile), 'enable', str(self.project), '--auto-import')
+        self.target = learning.config_for(self.project)
+        self.source = learning.config_for(self.project, hermes_home=self.profile)
+        self.assertTrue(self.target['activity_v1'])
+        self.assertTrue(self.source['activity_v1'])
+
+        learning.observe(self.project, 'hermes', 'session', 'new', 'user', 'New prompt.', [],
+                         hermes_home=self.profile)
+        learning.observe(self.project, 'hermes', 'session', 'new', 'assistant', 'New answer.', [],
+                         hermes_home=self.profile, tool_events=[
+                             {'id': 'native-ok', 'tool': 'read', 'status': 'ok', 'completed': True},
+                             {'id': 'native-future', 'tool': 'run', 'status': 'future-status', 'completed': True},
+                             {'id': 'unknown:edit', 'tool': 'edit', 'status': 'unknown', 'completed': True},
+                         ])
+        with learning.connection(self.source) as db:
+            self.assertEqual([('session', 'new', 2)], [tuple(row) for row in db.execute(
+                'SELECT session,turn,tool_calls FROM hermes_activity_turns')])
+
+        with patch('scripts.learning_batch.due', return_value=False) as due:
+            self.assertEqual(0, learning.import_hermes(self.project, self.profile,
+                                                       completed_session='session', automatic=True)['imported'])
+            with learning.connection(self.target) as db:
+                self.assertEqual(4, db.execute('SELECT COUNT(*) FROM messages').fetchone()[0])
+                self.assertEqual({'messages': 2, 'completed_turns': 1, 'tool_calls': 2},
+                                 learning.activity_status(db)['counts'])
+                self.assertEqual(0, learning.activity_status(db)['checkpoint_count'])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(lambda _: learning.import_hermes(
+                    self.project, self.profile, completed_session='session', automatic=True), range(2)))
+            due.assert_called_once()
+        with patch('scripts.learning_batch.due', return_value=True) as due:
+            learning.import_hermes(self.project, self.profile, completed_session='session', automatic=True)
+            due.assert_not_called()
+        with learning.connection(self.target) as db:
+            self.assertEqual({'messages': 2, 'completed_turns': 1, 'tool_calls': 2},
+                             learning.activity_status(db)['counts'])
+            self.assertEqual(4, db.execute('SELECT COUNT(*) FROM messages').fetchone()[0])
+        self.wake.assert_not_called()
+
+        for role, text in [('user', 'Prompt after the interval.'), ('assistant', 'A completed reply.')]:
+            learning.observe(self.project, 'hermes', 'session', 'due', role, text, [], hermes_home=self.profile)
+        with patch('scripts.learning_batch.due', return_value=True) as due:
+            learning.import_hermes(self.project, self.profile, completed_session='session', automatic=True)
+            due.assert_called_once()
+        self.wake.assert_called_once()
 
     def test_hermes_message_budget_counts_only_complete_pairs(self):
         self.run_cli('--hermes-home', str(self.profile), 'enable', str(self.project), '--auto-import')

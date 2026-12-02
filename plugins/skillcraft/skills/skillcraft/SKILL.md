@@ -13,14 +13,27 @@ already establishes. Ask only about gaps that affect the result.
 
 | User goal | Start here |
 | --- | --- |
-| Create a skill, including from this conversation | Read the sections of the [authoring guide](references/authoring-guide.md) that apply to the request. Draft and validate the skill. |
+| Create a skill, including from this conversation | Follow the authoring decision below and read the relevant sections of the [authoring guide](references/authoring-guide.md). |
 | Create a reusable prompt | Follow the prompt workflow below. |
 | Evaluate an artifact, check a candidate now, or review a report | Read [evaluation and iteration](references/evaluation-and-iteration.md) for the selected evaluation, then follow the [evaluation commands](references/run-evaluations.md). |
-| Improve an existing skill | Reproduce the problem before proposing a small change. Compare the candidate with the current version and protect successful cases. |
-| Review completed turns for durable corrections or rules | Use opt-in scheduled reflection for the enrolled project or home scope, or review selected turns in the current chat on request. Route evidence to a proven skill, a matching skill in scope, or a new skill when its name is available. |
+| Improve an existing skill | Follow the authoring decision below. Start from the installed package and check the evidenced problem and protected behavior. |
+| Review completed turns for durable corrections or rules | Use Learning in the enrolled project or home, or review selected turns in this chat on request. Start with the skill used in the turn, then check the local catalog before drafting a new one. |
 | Enroll automatic Learning or curate local skills | Use the automatic enrollment preset for a new scope, inspect `status` and `curate`, then use explicit pin, unpin, archive, or restore actions as needed. |
 
 ## Create
+
+For an explicit request to create or improve a skill, recover the task, inputs,
+positive and close negative triggers, deliverable, and a way to check the result.
+Inspect existing instructions and files if they can resolve a gap.
+
+- If an unresolved choice determines the deliverable, trigger boundary, or
+  validity of the check, ask the focused question in your final reply for this
+  turn. Wait for the answer before creating draft files or a candidate. For
+  example, when a consumer requires exactly one output format and the owner
+  has yet to select it, ask which format the consumer needs.
+- Once the consequential details are known, draft in the same turn in the
+  requested project or home scope. Use reasonable defaults for details the
+  user delegated.
 
 When starting from a conversation, use the relevant turns to identify the recurring
 task, durable rules, and confirmed examples. Show which evidence supports each
@@ -53,7 +66,12 @@ and `CANDIDATE` to the draft directory. Use the installed SkillCraft virtualenv.
 
 If the virtualenv is missing, mark lint as pending and link to the
 [dependency setup](references/configuration.md#choose-an-operating-mode).
-When delivering a draft, identify any checks still pending.
+Save the whole package as a private candidate with `learning.py stage`. Include
+the candidate ID, scope, and any pending checks in the result. For “create and
+install”, validate and apply that same staged candidate. For an explicit A/B
+request, compare the frozen candidate with the clean baseline and the preceding
+version when revising. The [session candidate commands](references/learning.md#session-candidates)
+cover staging, validation, publication, and rollback.
 
 ## Evaluate
 
@@ -91,16 +109,13 @@ separate apply action when the user requests publication. Read
 [scheduled Learning](references/learning.md#scheduled-learning) before enabling
 automatic creation, updates, or session reflection.
 
-The automatic enrollment preset can publish a text-only skill rendered from
-an explicit owner instruction when `auto_apply` is enabled. A revision must
-add that instruction to the exact skill version used in the cited turn. A
-common deterministic preflight checks format, scope,
-write access, name collisions, snapshot integrity, and current hashes before
-any evaluation. On failure, show the reason in preview and skip evaluation. Existing
-authored policies keep mandatory A/B when `ab_before_apply` is omitted.
-Strict A/B uses approved independent cases and natural-selection checks on the
-same snapshot. Use
-`work --reflect-topic TOPIC` for one immediate lesson without advancing the
-weekly schedule. See [automatic enrollment and curation](references/learning.md#automatic-enrollment-and-curation)
-for the shared Codex CLI, OpenCode V2, and Hermes policy, rollback behavior,
-and curator commands.
+An enrolled Reflect policy can draft one newly confirmed lesson after a
+completed turn. The due batch takes precedence and ranks accumulated evidence
+and staged candidates. Every draft gets checks for format, scope, collisions,
+and hashes. With `ab_before_apply: false`, an eligible explicit owner rule can
+publish as a text-only addition when `auto_apply` is enabled. Other candidates
+stay available for review with no automatic A/B. With `ab_before_apply: true`
+or an omitted flag in an authored policy, early drafts wait for the due batch
+and its approved independent cases and native selection checks. After automatic
+publication, the worker verifies the native path and hash and rolls back a
+failed check. See the [Learning workflow](references/learning.md#scheduled-learning).

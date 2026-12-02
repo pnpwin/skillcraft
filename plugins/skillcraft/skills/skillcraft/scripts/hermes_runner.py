@@ -461,6 +461,19 @@ def invoke(command, cwd, env, timeout):
                 stderr.read_text(encoding='utf-8', errors='replace'))
 
 
+def invoke_version(launcher, cwd, env, timeout):
+    """Retry one timed-out metadata probe before any model session starts."""
+    command = [launcher, '--version']
+    deadline = time.monotonic() + min(60, timeout)
+    try:
+        return invoke(command, cwd, env, min(30, timeout))
+    except subprocess.TimeoutExpired:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise
+        return invoke(command, cwd, env, min(30, remaining))
+
+
 def invoke_chat(command, cwd, env, timeout, output, home):
     """Retry once only if Hermes failed to connect before creating a session."""
     deadline = time.monotonic() + timeout
@@ -613,6 +626,8 @@ def run(request):
         config = {
             'model': {'provider': provider, 'default': model},
             'plugins': {'enabled': [PLUGIN]},
+            # The isolated version probe must not wait for an upstream update check.
+            'updates': {'check': False},
             'tools': {'tool_search': {'enabled': 'off'}},
             'terminal': {'backend': worker.BACKEND, 'cwd': str(directory), 'timeout': min(60, request['timeout_seconds'])},
             'agent': {'max_turns': 16, 'run_budget_seconds': request['timeout_seconds'], **model_settings},
@@ -637,7 +652,7 @@ def run(request):
                'SKILLCRAFT_LEARNING_INTERNAL': '1', 'LANG': 'en_US.UTF-8'}
         failure = None
         try:
-            version_code, version, _ = invoke([launcher, '--version'], directory, env, min(30, request['timeout_seconds']))
+            version_code, version, _ = invoke_version(launcher, directory, env, request['timeout_seconds'])
             if version_code != 0 or not (match := re.search(r'Hermes Agent\s+([^\s]+)', version, re.I)):
                 raise ValueError('The isolated Hermes CLI did not report an installed version')
             command = [launcher, 'chat', '--query-file', str(prompt), '--format', 'stream-json',

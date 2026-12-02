@@ -612,10 +612,10 @@ def native_catalog_probe(root: Path, harness: str, models: dict | None = None) -
     return probe
 
 
-def _configured_model(models: dict, harness: str) -> dict:
+def _configured_model(models: dict, harness: str) -> dict | None:
     value = models.get(harness) if isinstance(models, dict) else None
     if value is None:
-        raise ValueError(f"catalog_probe_model_required: configure a {harness} model reference")
+        return None
     from scripts.harness import model_ref
     return model_ref(value, harness)
 
@@ -938,7 +938,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     manual: bool = False, catalog_probe: Callable | None = None,
                     harness: str | None = None, home_root: Path | None = None,
                     collision_roots: Sequence[Path] = (), basic_review: Callable | None = None,
-                    promotion_guard: Callable | None = None) -> dict:
+                    promotion_guard: Callable | None = None,
+                    allowed_tests: list[list[str]] | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     _approved_target_root(Path(record["target_root"]), project_root, home_root,
@@ -972,6 +973,17 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             record["basic_checks"] = basic_review(record, candidate)
         pending = record.get("promotion") if record.get("status") == "applying" else None
         allowed_source = record.get("source_path") if record["kind"] == "revision" else None
+        if not pending:
+            source = Path(allowed_source) if allowed_source else None
+            if source is not None and _hash(source) != record["source_hash"]:
+                raise ValueError("candidate_source_hash_mismatch: revision source changed")
+            code_checked = learning_promotion.verify_code(
+                source, candidate, allowed_tests or [], state / "code-tests",
+                allow_executable=manual, original_hash=record["source_hash"],
+                candidate_hash=record["candidate_hash"],
+            )
+            if code_checked:
+                record["code_verification"] = "passed"
         if pending and record["kind"] == "new":
             staged = Path(pending.get("stage_path", ""))
             if (pending.get("created") is not True or pending.get("source") != str(target.absolute())
@@ -1115,6 +1127,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             record_revision = record["record_revision"]
             rollback_candidate(candidate_id=candidate_id, state_dir=state_dir)
             raise ValueError("catalog_verification_failed: promotion rolled back") from exc
+        if catalog["target_hash"] != record["candidate_hash"]:
+            catalog.update(verified=False, reason="published_candidate_hash_mismatch")
         record["catalog"] = catalog
         record = _save_candidate(state_dir, candidate_id, record, record_revision)
         record_revision = record["record_revision"]

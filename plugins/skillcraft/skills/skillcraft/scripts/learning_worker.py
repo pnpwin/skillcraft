@@ -738,7 +738,7 @@ def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=
                 probe = native_catalog_probe(config['root'], harness, {harness: models['model']})
                 evidence = verify_catalog(source, harness=harness, catalog_probe=probe)
             report['catalogs'][harness] = evidence
-            if not evidence['verified']:
+            if not evidence['verified'] or evidence['target_hash'] != report['promotion']['after_hash']:
                 raise ValueError(f'{harness} did not resolve the promoted version')
         report['status'] = 'applied'
         if db is not None:
@@ -920,7 +920,14 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             require_standard(candidate)
             if tree_hash(source) != version or tree_modes(source) != source_modes:
                 raise ValueError('The opted-in skill changed before evaluation')
-        verify_code(original, candidate, settings.get('tests', []), attempt / 'code-tests')
+        code_checked = verify_code(original, candidate, settings.get('tests', []), attempt / 'code-tests',
+                                   original_hash=version, candidate_hash=candidate_hash) is True
+        if code_checked:
+            report['code_verification'] = 'passed'
+        if scheduled and (config.get('automation') or {}).get('ab_before_apply') is False:
+            report.update(status='awaiting_checks', ab='skipped',
+                          reason='Automatic A/B is disabled. The revision is saved for manual verification.')
+            return report
         if scheduled and not holdout:
             report.update(status='awaiting_checks', reason='The draft needs an independent holdout case before automatic publication')
             return report
@@ -978,7 +985,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 'validation_hash': validation_hash,
                 'passed_ab': True,
                 'trigger_validation': report['trigger_validation'],
-                'auto_apply': settings.get('auto_apply') is True and not is_linked,
+                'auto_apply': settings.get('auto_apply') is True and not (is_linked or code_checked),
                 'candidate_modes': candidate_modes,
                 'validations': report['validations'],
                 'protected_cases': [
@@ -987,7 +994,10 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 ],
             })
         write_recovery_record(attempt / 'report.json', report)
-        if is_linked:
+        if code_checked:
+            report['promotion'] = {'status': 'manual_required',
+                                   'reason': 'Executable changes require explicit apply'}
+        elif is_linked:
             report['promotion'] = {'status': 'manual_required',
                                    'reason': 'Linked skill sources are read-only to automatic learning'}
         elif settings.get('auto_apply') is True:
@@ -1315,8 +1325,11 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
     report = revise(config, name, settings, source, version, rows, attempt, db, session_inputs=session_inputs,
                     scheduled=True)
     record_revision_outcome(db, revision, report['status'], report)
-    return {'status': report['status'], 'revision': revision, 'report': str(attempt / 'report.json'),
-            'validations': report.get('validations', {}), 'optimizer': report.get('optimizer', {})}
+    summary = {'status': report['status'], 'revision': revision, 'report': str(attempt / 'report.json'),
+               'validations': report.get('validations', {}), 'optimizer': report.get('optimizer', {})}
+    if report.get('ab') == 'skipped':
+        summary.update(ab='skipped', reason=report['reason'])
+    return summary
 
 
 def scheduled_candidate(config, db, name, settings, rows, batch_id):
@@ -1332,6 +1345,7 @@ def work(config, *, lock_fd=None, reflect_topic=None):
     if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
         raise ValueError('Early review needs an approved reflection policy')
     previous = os.environ.get(INTERNAL)
+    report = None
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(config, lock_fd), connection(config) as db:
@@ -1341,13 +1355,26 @@ def work(config, *, lock_fd=None, reflect_topic=None):
                 # Message/step checkpoints keep their accounting, while only the batch may call models.
                 db.execute("UPDATE checkpoints SET status='done' WHERE status!='done'")
                 db.commit()
-                return run_batch(
-                    config, db, reflect_topic=reflect_topic,
-                    reload_config=lambda: config_for(config['root'], trusted_internal=True),
-                    update=lambda name, settings, rows, batch_id:
-                    scheduled_candidate(config, db, name, settings, rows, batch_id),
-                )
+                reload_config = lambda: config_for(config['root'], trusted_internal=True)
+                update = lambda name, settings, rows, batch_id: scheduled_candidate(
+                    config, db, name, settings, rows, batch_id)
+                report = run_batch(config, db, reflect_topic=reflect_topic,
+                                   reload_config=reload_config, update=update)
+                if (reflect_topic is None and report.get('status') == 'not_due'
+                        and config.get('activity_v1') is True
+                        and (config.get('automation') or {}).get('reflect') is True):
+                    from scripts.learning_after_turn import budget_available, ensure_schema
+                    ensure_schema(db)
+                    queued = db.execute(
+                        "SELECT id,status FROM after_turn_queue WHERE status IN ('running','pending') "
+                        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1"
+                    ).fetchone()
+                    if queued and (queued['status'] == 'running' or budget_available(db)):
+                        report = run_batch(config, db, after_turn_id=queued['id'],
+                                           reload_config=reload_config, update=update)
             while True:
+                if report is not None:
+                    break
                 drain(config, db)
                 enqueue_changed_validation_retries(config, db)
                 db.commit()
@@ -1361,9 +1388,18 @@ def work(config, *, lock_fd=None, reflect_topic=None):
             os.environ[INTERNAL] = previous
     # A hook can enqueue between the last empty query and closing the lock.
     with connection(config) as db:
-        pending = db.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone()
+        pending = bool(db.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone())
+        if report is not None and config.get('activity_v1') is True:
+            from scripts.learning_after_turn import budget_available, ensure_schema
+            from scripts.learning_batch import due
+            ensure_schema(db)
+            pending = pending or (budget_available(db) and db.execute(
+                "SELECT 1 FROM after_turn_queue WHERE status='pending' LIMIT 1").fetchone() is not None)
+            pending = pending or due(db, config['automation'])
     if pending:
         wake(config)
+    if report is not None:
+        return report
 
 
 def repair_legacy_exchanges(config):

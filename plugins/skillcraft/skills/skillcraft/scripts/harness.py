@@ -10,7 +10,7 @@ HARNESS_CHOICES = ('codex', 'chatgpt', 'opencode', 'hermes')
 SKILL_ROOT = Path('.agents') / 'skills'
 
 
-def resolve_harness(override=None, *, environ=None):
+def resolve_harness(override=None, *, environ=None, required=True):
     if override is not None:
         if override not in HARNESS_CHOICES:
             raise ValueError(f'Unsupported harness: {override}')
@@ -22,6 +22,8 @@ def resolve_harness(override=None, *, environ=None):
         'hermes': env.get('AI_AGENT') == 'hermes-agent' and env.get('HERMES_AGENT') == 'true',
     }
     detected = [name for name, present in signals.items() if present]
+    if not detected and not required:
+        return None
     if len(detected) != 1:
         reason = 'Multiple harness signals are present' if detected else 'No harness session signal was found'
         raise ValueError(f'{reason}. Specify --harness codex, chatgpt, opencode, or hermes.')

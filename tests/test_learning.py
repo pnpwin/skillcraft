@@ -3,6 +3,7 @@ import importlib.util
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import os
+import sqlite3
 import shutil
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -57,9 +58,19 @@ class LearningTest(unittest.TestCase):
             learning.record(db, 'repair-a', 'demo', tree_hash(self.source), 'feedback', 'codex', 's', '1',
                             'case:a', 'a', 'correction', 'Keep the supplied date.', True)
 
-    def message(self, session, turn, role, text='', *, binds=False, harness='codex', target=None):
+    def message(self, session, turn, role, text='', *, binds=False, harness='codex', target=None,
+                tool_events=None, model_steps=0):
         loaded = learning.source_inventory(self.config) if binds else []
-        return learning.observe(self.project, harness, session, turn, role, text, loaded, target_turn=target)
+        return learning.observe(self.project, harness, session, turn, role, text, loaded, target_turn=target,
+                                tool_events=tool_events, model_steps=model_steps)
+
+    def enable_reflect(self):
+        self.configuration.update(selection='all', automation={
+            'reflect': True, 'create': True, 'harnesses': {'codex': {'model': 'gpt-test'}},
+        })
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.enable()
 
     def test_message_threshold_dedup_and_opt_in(self):
         self.assertFalse(self.message('s', 'pre', 'user'))
@@ -80,6 +91,123 @@ class LearningTest(unittest.TestCase):
         self.configuration['skills']['demo']['auto_apply'] = False
         write_json(self.project / learning.CONFIG, self.configuration)
         self.assertFalse(self.message('s', 'changed', 'user'))
+
+    def test_reflect_activity_counts_completed_pairs_and_coalesces_local_checkpoints(self):
+        self.enable_reflect()
+        self.enterContext(patch('scripts.learning_batch.due', return_value=False))
+        for index in range(4):
+            self.message('activity', str(index), 'user', f'prompt {index}')
+            self.message('activity', str(index), 'assistant', f'answer {index}')
+        self.message('activity', '4', 'user', 'fifth prompt')
+        with learning.connection(self.config) as db:
+            self.assertEqual({'messages': 9, 'completed_turns': 4, 'tool_calls': 0},
+                             learning.activity_status(db)['counts'])
+            self.assertEqual(0, learning.activity_status(db)['checkpoint_count'])
+        events = [
+            {'id': 'tool-ok', 'tool': 'read', 'status': 'ok'},
+            {'id': 'tool-error', 'tool': 'run', 'status': 'error'},
+            {'id': 'tool-completed', 'tool': 'run', 'status': 'unknown', 'completed': True},
+            {'id': 'tool-unknown', 'tool': 'edit', 'status': 'unknown'},
+        ]
+        self.message('activity', '4', 'assistant', 'fifth answer', tool_events=events, model_steps=3)
+        with learning.connection(self.config) as db:
+            status = learning.activity_status(db)
+            self.assertEqual({'messages': 10, 'completed_turns': 5, 'tool_calls': 3}, status['counts'])
+            self.assertEqual(1, status['checkpoint_count'])
+            self.assertEqual([1], status['checkpoint_ids'])
+            self.assertEqual(3, db.execute('SELECT SUM(steps) FROM model_steps').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM checkpoints').fetchone()[0])
+        self.message('activity', '5', 'user', 'sixth prompt')
+        with learning.connection(self.config) as db:
+            self.assertEqual({'messages': 11, 'completed_turns': 5, 'tool_calls': 3},
+                             learning.activity_status(db)['counts'])
+        stream = StringIO()
+        with redirect_stdout(stream):
+            self.assertEqual(0, learning.main(['status', str(self.project)]))
+        self.assertEqual(11, json.loads(stream.getvalue())['activity']['counts']['messages'])
+        self.wake.assert_not_called()
+
+    def test_reflect_activity_completed_turn_threshold_9_10_11_and_reenable(self):
+        self.enable_reflect()
+        self.enterContext(patch('scripts.learning_batch.due', return_value=False))
+        for index in range(9):
+            self.message('turns', str(index), 'user', f'prompt {index}')
+            self.message('turns', str(index), 'assistant', f'answer {index}')
+        with learning.connection(self.config) as db:
+            status = learning.activity_status(db)
+            self.assertEqual(9, status['counts']['completed_turns'])
+            self.assertEqual(1, status['checkpoint_count'])
+
+        # A second explicit enable keeps the activity epoch and its checkpoint cursor.
+        write_json(self.config['state'] / 'enabled', learning.approval_record(self.config))
+        self.config = learning.config_for(self.project)
+        for index in (9, 10):
+            self.message('turns', str(index), 'user', f'prompt {index}')
+            self.message('turns', str(index), 'assistant', f'answer {index}')
+            with learning.connection(self.config) as db:
+                status = learning.activity_status(db)
+                self.assertEqual(index + 1, status['counts']['completed_turns'])
+                self.assertEqual(2 if index >= 9 else 1, status['checkpoint_count'])
+        self.wake.assert_not_called()
+
+    def test_reflect_activity_tool_calls_are_unique_and_unknown_is_not_complete(self):
+        self.enable_reflect()
+        self.enterContext(patch('scripts.learning_batch.due', return_value=False))
+        for index in range(8):
+            self.message('tools', str(index), 'user', f'prompt {index}')
+            self.message('tools', str(index), 'assistant', f'answer {index}', tool_events=[
+                {'id': f'call-{index}', 'tool': 'read', 'status': 'ok'}])
+        self.message('tools', '8', 'user', 'ninth prompt')
+        self.message('tools', '8', 'assistant', 'ninth answer', tool_events=[
+            {'id': 'call-8', 'tool': 'read', 'status': 'ok'},
+            {'id': 'call-8', 'tool': 'read', 'status': 'ok'},
+            {'id': 'unknown', 'tool': 'read', 'status': 'unknown'},
+        ])
+        with learning.connection(self.config) as db:
+            status = learning.activity_status(db)
+            self.assertEqual(9, status['counts']['tool_calls'])
+            self.assertEqual(1, status['checkpoint_count'])  # message threshold only
+        self.message('tools', '9', 'user', 'tenth prompt')
+        self.message('tools', '9', 'assistant', 'tenth answer', tool_events=[
+            {'id': 'call-9', 'tool': 'run', 'status': 'timeout'}])
+        with learning.connection(self.config) as db:
+            status = learning.activity_status(db)
+            self.assertEqual(10, status['counts']['tool_calls'])
+            self.assertEqual(2, status['checkpoint_count'])
+        self.message('tools', '10', 'user', 'eleventh prompt')
+        self.message('tools', '10', 'assistant', 'eleventh answer', tool_events=[
+            {'id': 'call-10', 'tool': 'run', 'status': 'denied'}])
+        with learning.connection(self.config) as db:
+            status = learning.activity_status(db)
+            self.assertEqual(11, status['counts']['tool_calls'])
+            self.assertEqual(2, status['checkpoint_count'])
+        self.wake.assert_not_called()
+
+    def test_reflect_activity_counter_update_rolls_back_with_schema_check_failure(self):
+        self.enable_reflect()
+        with self.assertRaises(sqlite3.IntegrityError):
+            with learning.connection(self.config) as db:
+                learning.activity_checkpoint(db, 'codex', 'rollback', 'turn', message_added=True,
+                                             turn_added=True, tool_calls_added=1)
+                db.execute('INSERT INTO activity_state(id) VALUES (2)')
+        with learning.connection(self.config) as db:
+            self.assertEqual({'messages': 0, 'completed_turns': 0, 'tool_calls': 0},
+                             learning.activity_status(db)['counts'])
+            self.assertEqual(0, learning.activity_status(db)['checkpoint_count'])
+
+    def test_due_batch_wakes_only_on_the_new_completed_pair(self):
+        from scripts.learning_batch import run_batch
+
+        self.enable_reflect()
+        last_week = datetime.now(timezone.utc) - timedelta(days=8)
+        with learning.connection(self.config) as db:
+            self.assertEqual([], run_batch(self.config, db, now=last_week)['items'])
+        self.message('native', 'orphan', 'assistant', 'A final without a paired request')
+        self.message('native', 'completed', 'user', 'Start the next ordinary turn')
+        self.wake.assert_not_called()
+        self.assertTrue(self.message('native', 'completed', 'assistant', 'A complete answer'))
+        self.assertFalse(self.message('native', 'completed', 'assistant', 'A complete answer'))
+        self.wake.assert_called_once()
 
     def test_legacy_enrollment_cannot_activate_dormant_automation(self):
         self.configuration['selection'] = 'all'
@@ -693,6 +821,65 @@ class LearningTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM evidence').fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM checkpoints WHERE status='pending'").fetchone()[0], 1)
 
+    def test_new_accepted_eval_wakes_a_due_batch_not_a_future_batch(self):
+        from scripts.learning_batch import run_batch, _stamp
+
+        self.enable_reflect()
+        now = datetime.now(timezone.utc)
+        with learning.connection(self.config) as db:
+            self.assertEqual([], run_batch(self.config, db, now=now)['items'])
+        workspace, _ = self.fake_eval()
+        self.assertTrue(learning.notify_eval(workspace))
+        self.wake.assert_not_called()
+
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE learning_automation_schedule SET last_started_at=? WHERE id=1',
+                       (_stamp(now - timedelta(days=8)),))
+        self.assertFalse(learning.notify_eval(workspace))
+        self.wake.assert_not_called()
+        run = workspace / 'eval-fail/with_skill/run-002'
+        shutil.copytree(run.with_name('run-001'), run)
+        data = json.loads((run / 'run.json').read_text())
+        write_json(run / 'run.json', {**data, 'run_id': 'r2'})
+        self.assertTrue(learning.notify_eval(workspace))
+        self.assertFalse(learning.notify_eval(workspace))
+        self.wake.assert_called_once()
+        with learning.connection(self.config) as db:
+            self.assertEqual(2, db.execute('SELECT COUNT(*) FROM evidence').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM checkpoints').fetchone()[0])
+
+    def test_strict_batch_uses_approved_revision_before_a_topic_without_holdout(self):
+        from scripts import learning_batch
+        from scripts.learning_observations import write_observation
+
+        self.configuration.update(selection='all', automation={
+            'reflect': True, 'create': True, 'improve': True,
+            'ab_before_apply': True, 'max_candidates_per_batch': 1,
+            'harnesses': {'codex': {'model': 'gpt-test'}},
+        })
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.enable()
+
+        with learning.connection(self.config) as db:
+            learning_batch._ensure_schema(db)
+            write_observation(db, 'codex', 's', 'older', 'review', 'success', 'unconfigured-new-skill',
+                              'unrelated', excerpt='Confirmed that the output is correct. The labels were preserved.',
+                              details={'prompt': 'Build labels for the daily summary.', 'answer': 'Prepared labels.',
+                                       'review_turn': 'review', 'check': {'type': 'contains', 'file': 'labels.txt',
+                                                                          'value': 'STABLE', 'text': 'Stable labels'}})
+            version = tree_hash(self.source)
+            learning.record(db, 'old', 'demo', version, 'session', 'codex', 's', 'turn-old', 'family-old',
+                            None, 'success', 'Works', False)
+            learning.record(db, 'repro', 'demo', version, 'ab', 'codex', 'workspace', 'run-verified',
+                            'fixture-family', 'fail', 'failure', 'The exact date was missing.', True)
+            scope_hash = learning_batch._scope_hash(self.config)
+            items = learning_batch._plan(self.config, db, self.config['automation'], scope_hash)
+            self.assertEqual([('improve', 'demo')], [(item['operation'], item['name']) for item in items])
+            all_items = learning_batch._plan(self.config, db, self.config['automation'], scope_hash, limit=2)
+            self.assertEqual([('improve', 'demo'), ('create', 'unconfigured-new-skill')],
+                             [(item['operation'], item['name']) for item in all_items])
+
     def write_cases(self):
         for name, case, hidden in [('train', 'fail', 'Training owner'), ('holdout', 'secret-case', 'Protected unseen portion')]:
             write_json(self.project / f'{name}.json', {'evals': [{
@@ -804,6 +991,74 @@ class LearningTest(unittest.TestCase):
         self.assertNotEqual(tree_hash(self.source), before)
         learning_worker.rollback_revision(self.config, revision['id'])
         self.assertEqual(tree_hash(self.source), before)
+
+    def test_scheduled_revision_drafts_without_ab_when_disabled(self):
+        self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': False}
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        before = tree_hash(self.source)
+
+        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal) as model,
+              patch.object(learning_worker, 'run_quality') as quality,
+              patch('scripts.learning_triggers.qualify') as trigger):
+            batch = learning_worker.work(self.config)
+
+        model.assert_called_once()
+        quality.assert_not_called()
+        trigger.assert_not_called()
+        result = batch['items'][0]['result']['candidate']
+        self.assertEqual(('awaiting_checks', 'skipped'), (result['status'], result['ab']))
+        report = json.loads(Path(result['report']).read_text())
+        self.assertNotEqual(before, tree_hash(Path(report['candidate'])))
+        self.assertEqual(before, tree_hash(self.source))
+
+    def test_scheduled_creation_stages_without_ab_when_disabled(self):
+        from scripts.learning_candidates import load_candidate
+        from scripts.learning_observations import write_observation
+
+        self.configuration.update(selection='all', automation={
+            'create': True, 'auto_apply': True, 'ab_before_apply': False,
+            'harnesses': {'codex': {'model': 'gpt-test'}},
+        })
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.enable()
+        with learning.connection(self.config) as db:
+            for case, prompt in [('initial', 'Build metrics labels for June.'),
+                                 ('holdout', 'Export a labeled metric sheet for July.')]:
+                write_observation(db, 'codex', 's', case, 'review', 'success', 'metrics-labels', f'group:{case}',
+                                  excerpt='Confirmed that the sheet includes its stable label.', details={
+                                      'prompt': prompt,
+                                      'check': {'type': 'contains', 'file': 'metrics.txt', 'value': 'STABLE',
+                                                'text': 'Includes the stable label'},
+                                  })
+
+        def optimizer(prompt, output, model, **kwargs):
+            write_json(output / 'response.txt', {'skill_md': '---\nname: metrics-labels\n'
+                       'description: Label metric sheets.\n---\n\nUse the label `STABLE`.\n'})
+            return {'status': 'completed'}
+
+        with (patch('scripts.runtime.run_model', side_effect=optimizer) as draft,
+              patch('scripts.learning_candidates.verify_candidate') as quality):
+            batch = learning_worker.work(self.config)
+
+        draft.assert_called_once()
+        quality.assert_not_called()
+        result = batch['items'][0]['result']['candidate']
+        self.assertEqual(('awaiting_checks', 'skipped'), (result['status'], result['ab']))
+        record, snapshot = load_candidate(candidate_id=result['candidate']['id'], state_dir=self.config['state'])
+        self.assertEqual('staged', record['status'])
+        self.assertTrue((snapshot / 'SKILL.md').is_file())
+        self.assertFalse((self.project / '.agents/skills/metrics-labels').exists())
+        with (patch('scripts.learning_candidates.verify_candidate', return_value={
+                    'candidate': record, 'trusted_pass': False, 'reason': 'test result'}) as manual,
+              redirect_stdout(StringIO())):
+            self.assertEqual(0, learning.main(['verify-now', str(self.project), record['id'], '--evals',
+                                              str(self.project / 'train.json'), '--harness', 'codex',
+                                              '--model', 'gpt-test']))
+        manual.assert_called_once()
+        self.assertFalse((self.project / '.agents/skills/metrics-labels').exists())
 
     def test_scheduled_revision_withholds_notes_from_another_skills_holdout(self):
         self.configuration['automation'] = {'improve': True, 'reflect': True}

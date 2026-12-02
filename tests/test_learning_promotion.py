@@ -2,6 +2,7 @@ import os
 import json
 from pathlib import Path
 import stat
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -71,6 +72,25 @@ class LearningPromotion(unittest.TestCase):
             self.assertEqual(staged_hashes, [_tree_hash(candidate)])
             self.assertEqual(gate.call_args.args[2], command)
             self.assertEqual((candidate / 'runner.py').read_bytes(), b'print(2)\n')
+
+    def test_code_gate_uses_local_image_and_restricts_container(self):
+        commands = [['python3', '{candidate}/scripts/generate.py']]
+        image = 'sha256:' + 'a' * 64
+        results = [CompletedProcess([], 0, stdout=image), CompletedProcess([], 0)]
+        with patch.object(learning_promotion, '_container_runtime', return_value='/usr/bin/podman'), \
+                patch.dict(os.environ, {'SKILLCRAFT_TEST_IMAGE': 'local-validation'}), \
+                patch.object(learning_promotion.subprocess, 'run', side_effect=results) as run:
+            learning_promotion._run_isolated_tests(Path('/isolated/draft'), Path('/isolated/original'), commands)
+        inspect, run_test = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(inspect[-1], 'local-validation')
+        self.assertTrue({'--read-only', '--pull=never', '--network=none', '--cap-drop=ALL',
+                         '--security-opt=no-new-privileges', '--user=65534:65534'} <= set(run_test))
+        self.assertEqual([x for x in run_test if x.startswith('type=bind,')], [
+            'type=bind,src=/isolated/draft,dst=/candidate,readonly',
+            'type=bind,src=/isolated/original,dst=/verification,readonly',
+        ])
+        self.assertEqual(run_test[-3:], [image, 'python3', '/candidate/scripts/generate.py'])
+        self.assertNotIn('--env', run_test)
 
     def test_promote_and_rollback_preserve_snapshots(self):
         with tempfile.TemporaryDirectory() as tmp:

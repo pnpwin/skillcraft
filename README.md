@@ -124,7 +124,7 @@ show how these options affect quality A/B, description optimization, and Learnin
 | Author a skill or prompt | Invoke `skillcraft` with the intended outcome and examples. |
 | Run A/B on demand | Install evaluation dependencies, sign in to the selected runner, and choose the model, cases, and repeat count. See [runner settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#runner-settings). |
 | Collect feedback | Create `.skillcraft/learning.json` using the example below and enroll the project. For Codex sessions, review and trust the installed [Learning hooks](plugins/skillcraft/skills/skillcraft/references/learning.md). |
-| Create or improve skills in batches | Add the optional [`automation` settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#scheduled-automation) and re-enroll the project or home scope. |
+| Automatically create or improve skills | Enroll the project or home with the existing [`automation` settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#scheduled-automation). |
 | Revise a skill at Learning checkpoints | Without an `automation` block, configure a model and separate training and holdout cases for that skill. See [per-skill settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#per-skill-settings). |
 
 This example enrolls a local skill for feedback collection. Replace `example-skill`
@@ -157,17 +157,20 @@ for approval, status, and optional Hermes feedback forwarding.
 ## Workflow
 
 In a chat, ask SkillCraft to create a skill from the relevant turns or improve an
-existing skill from a correction. It prepares a candidate with examples and
-checks. Ask to **check now** to run A/B for that candidate and get a report.
-Use **apply** as a separate publishing action. See
+existing skill from a correction. SkillCraft uses the conversation to identify the
+task, triggers, expected result, and checks. It asks about consequential gaps and
+saves the complete draft as a private candidate. Ask to **check now** for A/B or
+**apply** to publish the chosen snapshot. “Create and install” requests both drafting
+and publication in the chosen scope. See
 [session candidates](plugins/skillcraft/skills/skillcraft/references/learning.md#session-candidates).
 
 Learning collects feedback as turns finish in the enrolled project or home
 scope. Use `selection: "all"` to discover eligible local skills without
-listing each one. With scheduled Learning enabled, the first completed project
-or home turn on or after the stored due time can wake the worker. The default
-interval is seven days, with up to three candidates across that scope per
-batch. An empty batch requires zero model calls.
+listing each one. A new confirmed lesson can trigger Reflect after a completed
+turn. Each lesson gets at most one early model attempt, with up to 10 attempts per
+scope in a rolling 24-hour window. The worker prioritizes a due batch after a new
+completed turn or accepted evaluation. The default interval is seven days with
+up to three candidates per scope. An empty batch makes zero model calls.
 
 To enroll with the automatic Learning preset, run `learning.py enable` with a
 harness and model. It creates a policy only when one is missing. If a policy
@@ -181,51 +184,51 @@ hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 
 The Hermes command enrolls its active profile and forwards completed-turn
 evidence to the shared journal. Use `$HOME` as the scope for home Learning.
-The preset selects all eligible skills and enables creation, improvement,
-reflection, and automatic publication on the seven-day schedule, with at most
-three candidates per batch. Every staged candidate gets the same deterministic
-preflight before evaluation. A failure appears in preview with zero evaluation
-calls. An explicit owner instruction can publish as a text-only skill without
-A/B when automatic application is enabled and no protected behavior cases exist.
-Ordinary scheduled candidates still use the configured
-A/B gate with independent cases and natural-selection checks on the same
-snapshot. Codex CLI, OpenCode V2, and Hermes share the policy and checks through
-their native event ingress. For a one-off lesson, run `work "$PWD" --reflect-topic
-TOPIC`. Find available topics in `status`. This on-demand pass preserves the
-weekly schedule and applies only when the enrolled policy and lesson checks
-allow it. See [automatic enrollment and curation](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-enrollment-and-curation).
+The preset selects all eligible skills, enables creation, improvement, Reflect
+and automatic publication, and sets `ab_before_apply: false`. Re-run `enable`
+for the same scope after upgrading to activate event-driven Reflect on the
+existing approval. In Hermes, refresh the active profile enrollment too.
+SkillCraft keeps the journal and schedule. The shared policy applies to Codex CLI,
+OpenCode v2, and Hermes after native event capture. `work "$PWD" --reflect-topic
+TOPIC` reviews one pending lesson without moving the next batch date. Find topics
+and remaining checks in `status` and `preview`.
 
 Use `curate`, `pin`, `unpin`, `archive`, and `restore` to manage eligible skills
 in the enrolled scope. Archive is explicit and only accepts packages that meet
 the curator's eligibility rules. Review those rules in `status` before archiving.
 
-Opt in to session reflection with `automation.reflect: true`. A single
-reusable rule from a completed conversation can produce a private draft before
-independent checks exist. For example, “Remember: keep duplicate rows” is a
-signal to review, while a request to save an output file is part of the current
-task. Reflection prefers improving the relevant skill before creating a new
-one. Ambiguous attribution and read-only targets are shown in preview.
-Automatic publication requires `auto_apply: true` and native catalog checks.
-When `ab_before_apply` is false, only a confirmed reflection lesson with its
-precise teaching details preserved can publish without A/B. Protected behavior
-cases require explicit A/B. When the setting is true or omitted in an older
-policy, strict A/B uses approved independent cases and configured natural
-selection checks. Both modes recheck policy and hashes before writing and
-verify the exact native path and content hash.
-`learning.py status` shows the schedule, queue and batch resource report.
+Reflect searches the used skill and the enrolled catalog before creating a new
+skill. Preflight checks format, scope, collisions, and hashes. With
+`ab_before_apply: false`, the worker can publish an eligible text-only rule when
+`auto_apply` is enabled. Other candidates stay in preview and automatic A/B is
+skipped. A protected case can require an explicit `verify-now`. With
+`ab_before_apply: true` or an omitted field in an authored policy, early drafts
+wait for scheduled A/B. The due batch prioritizes reproducible cases and ready
+independent holdouts and checks the same snapshot with native selection probes.
+Publication verifies the native path and hash and rolls back a failed check.
+`learning.py status` shows the schedule, queue, and resource report.
 [Configuration and examples](plugins/skillcraft/skills/skillcraft/references/learning.md#scheduled-learning)
 
-```text
-Manual request → draft now → optional A/B → explicit apply
-
-Completed turns and A/B feedback → journal → due batch
-  Verified experience → existing Learning evaluation
-  Reusable chat lesson → find matching skill → private text draft → common preflight
-    Preflight failure → preview and zero evaluation calls
-    A/B off + confirmed lesson + auto-apply → text checks → publish → applied_checked
-    A/B on → independent cases + natural selection → same-snapshot evaluation
-      → recheck policy/hashes → exact native path/hash → publish or rollback
-    Lesson checks blocked, protected case, or auto-apply off → preview
+```mermaid
+flowchart TD
+    M["Manual request"] --> S["Private draft"]
+    S --> V["Optional A/B on request"] --> X["Explicit apply"]
+    S --> X
+    E["Completed turns and accepted evaluations"] --> J["Project or home journal"]
+    J --> D{"Batch due?"}
+    D -->|Yes| R["Rank accumulated candidates"]
+    D -->|"No, a new eligible lesson"| F["Review one lesson within the early budget"]
+    D -->|"No eligible work"| W["Keep evidence"]
+    R --> P["Freeze draft and run preflight"]
+    F --> P
+    P -->|"Checks pass, A/B off"| C["Check precise rule and protected cases"]
+    P -->|"Checks pass, A/B on and due"| B["Independent A/B and native selection"]
+    P -->|"Checks fail or strict draft awaits its batch"| Q["Preview with reason"]
+    C -->|"Pass and auto-apply"| A["Publish and verify native path and hash"]
+    B -->|"Pass and auto-apply"| A
+    C -->|"Needs checks or approval"| Q
+    B -->|"Needs checks or approval"| Q
+    A -->|"Verification fails"| Z["Rollback"]
 ```
 
 ## Validate and evaluate

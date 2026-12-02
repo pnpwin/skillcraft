@@ -86,6 +86,54 @@ class LearningCandidates(unittest.TestCase):
             learning_candidates.rollback_candidate(candidate_id=record["id"], state_dir=root / "state")
             self.assertFalse(target.exists())
 
+    def test_executable_new_and_revision_need_explicit_apply_and_isolated_tests(self):
+        for kind in ("new", "revision"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                project, state = root / "project", root / "state"
+                target = project / ".agents" / "skills" / "demo"
+                source = self.tree(target, "before\n") if kind == "revision" else None
+                before = learning_candidates._hash(source) if source else None
+                project.mkdir(exist_ok=True)
+                content = self.tree(root / "proposal", "candidate\n")
+                (content / "scripts").mkdir()
+                (content / "scripts" / "output.py").write_text("print(42)\n")
+                record = learning_candidates.stage_candidate(
+                    content_path=content, state_dir=state, project_root=project,
+                    name="demo", kind=kind, source_path=source,
+                )
+                apply = dict(candidate_id=record["id"], state_dir=state, project_root=project)
+                command = [["python3", "{candidate}/scripts/output.py"]]
+                with patch("scripts.learning_promotion._run_isolated_tests") as gate:
+                    with self.assertRaisesRegex(ValueError, "manual_apply_required"):
+                        learning_candidates.apply_candidate(
+                            **apply, harness="codex", basic_review=lambda *_: {},
+                            catalog_probe=lambda *_: None, allowed_tests=command,
+                        )
+                    with self.assertRaisesRegex(ValueError, "verification_required"):
+                        learning_candidates.apply_candidate(**apply, manual=True)
+                    gate.assert_not_called()
+                    gate.side_effect = RuntimeError("verification_unavailable")
+                    with self.assertRaisesRegex(RuntimeError, "verification_unavailable"):
+                        learning_candidates.apply_candidate(**apply, manual=True, allowed_tests=command)
+                    self.assertEqual(learning_candidates._hash(target) if target.exists() else None, before)
+
+                    def check_copy(staged, frozen, commands):
+                        self.assertEqual(learning_candidates._hash(staged), record["candidate_hash"])
+                        self.assertEqual(commands, command)
+                        self.assertEqual((staged / "scripts" / "output.py").stat().st_mode & 0o777, 0o444)
+                        if source:
+                            self.assertEqual(learning_candidates._hash(frozen), before)
+                        else:
+                            self.assertEqual(list(frozen.iterdir()), [])
+
+                    gate.side_effect = check_copy
+                    applied = learning_candidates.apply_candidate(**apply, manual=True, allowed_tests=command)
+                self.assertEqual(applied["code_verification"], "passed")
+                self.assertEqual(learning_candidates._hash(target), record["candidate_hash"])
+                learning_candidates.rollback_candidate(candidate_id=record["id"], state_dir=state)
+                self.assertEqual(learning_candidates._hash(target) if target.exists() else None, before)
+
     def test_promotion_guard_releases_before_native_catalog_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

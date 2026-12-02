@@ -55,6 +55,7 @@ CHECK_TAG = re.compile(r'^\[skillcraft-check:(\{[^\n]{2,500}\})\]$', re.M)
 SAFE_FILE = re.compile(r'[a-zA-Z0-9_-]{1,64}\.(?:csv|json|md|txt|tsv)')
 TOOL_NAME = re.compile(r'^[a-zA-Z0-9_.:-]{1,96}$')
 OUTCOMES = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
+TERMINAL_OUTCOMES = OUTCOMES - {'unknown'}
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 
 
@@ -181,13 +182,14 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
     user = db.execute('SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role=?',
                       (harness, session, turn, 'user')).fetchone()
     if not user or user['excerpt'] is None:
-        return
+        return 0
     prompt = user['excerpt']
     db.execute('INSERT OR IGNORE INTO observed_turns VALUES (?,?,?,?,?)',
                (harness, session, turn, prompt, retained_text(answer)))
     if not isinstance(tool_events, list):
-        return
+        return 0
     observed = []
+    completed_calls = 0
     for event in tool_events[:128]:
         if not isinstance(event, dict):
             continue
@@ -197,14 +199,21 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
             continue
         if not isinstance(status, str) or status not in OUTCOMES:
             status = 'unknown'
-        write_observation(
+        completed = (event.get('completed') is True if harness == 'hermes'
+                     else event.get('completed', status in TERMINAL_OUTCOMES) is True)
+        if harness == 'hermes' and event_id.startswith('unknown:'):
+            completed = False
+        inserted = write_observation(
             db, harness, session, turn, sha256(event_id.encode()).hexdigest(), 'tool',
             topic_for(prompt), f'prompt:{prompt_key(prompt)}', bindings=bindings,
-            details={'tool': tool, 'status': status},
+            details={'tool': tool, 'status': status, 'completed': completed},
         )
+        if inserted and completed:
+            completed_calls += 1
         observed.append(event)
     if observed:
         verify_artifact_turn(db, harness, session, turn, prompt, bindings, observed, config=config)
+    return completed_calls
 
 
 def verify_saved_artifact(db, config, harness, session, turn, *, case_id=None):
@@ -539,7 +548,10 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
              'config_sha256': config['fingerprint']}
     if skill is not None:
         proof.update(skill=skill, version=version)
+    completed = db.execute('SELECT answer FROM observed_turns WHERE harness=? AND session=? AND turn=?',
+                           (harness, session, turn)).fetchone()
     details = {'proof': proof, 'prompt': prompt, 'case': verified['case'],
+               'answer': completed['answer'] if completed else '',
                'checks': verified['check_results'], 'fixtures': verified['fixture_hashes']}
     if len(verified['case'].get('checks', [])) == 1:
         details['check'] = verified['case']['checks'][0]
@@ -604,6 +616,16 @@ def save_feedback(db, harness, session, turn, target, text, kind, *, reflect=Fal
         bindings=bindings, excerpt=retained_text(text), case_id=case[1] if case else None,
         details=details,
     )
+
+
+def save_standalone_rule(db, harness, session, turn):
+    """Record an explicitly taught rule even when the session has no previous result."""
+    from scripts.learning_reflection import standalone_rule
+
+    row = db.execute('SELECT prompt FROM observed_turns WHERE harness=? AND session=? AND turn=?',
+                     (harness, session, turn)).fetchone()
+    if row and standalone_rule(row['prompt']):
+        save_feedback(db, harness, session, turn, turn, row['prompt'], 'correction', reflect=True)
 
 
 def import_observations(db, source, session, config=None):

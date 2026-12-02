@@ -154,6 +154,34 @@ class LearningScopeTests(unittest.TestCase):
         self.configure(self.project, selection='all', enabled=False)
         self.assertIsNone(learning.config_for(self.project))
 
+    def test_activity_enrollment_preserves_history_and_isolates_home(self):
+        automation = {'reflect': True, 'create': True, 'harnesses': {'codex': {'model': 'gpt-test'}}}
+        self.configure(self.home, scope='home', selection='all', sources=['sessions', 'evals'])
+        self.enable(self.home)
+        chat = self.home / 'scratch'
+        chat.mkdir()
+        with patch.object(learning, 'wake') as wake, patch('scripts.learning_batch.due', return_value=False):
+            self.assertTrue(learning.observe(chat, 'codex', 's', 'old', 'user', 'Old request', []))
+            self.assertTrue(learning.observe(chat, 'codex', 's', 'old', 'assistant', 'Old answer', []))
+            self.configure(self.home, scope='home', selection='all', sources=['sessions', 'evals'],
+                           automation=automation)
+            self.enable(self.home)
+            self.configure(self.project, selection='all', sources=['sessions', 'evals'], automation=automation)
+            self.enable(self.project)
+
+            self.assertFalse(learning.observe(chat, 'codex', 's', 'old', 'assistant', 'Old answer', []))
+            for root in (chat, self.project):
+                self.assertTrue(learning.observe(root, 'codex', 's', 'new', 'user', 'New request', []))
+                self.assertTrue(learning.observe(root, 'codex', 's', 'new', 'assistant', 'New answer', []))
+
+        for root, message_count in ((chat, 4), (self.project, 2)):
+            config = learning.config_for(root)
+            with learning.connection(config) as db:
+                self.assertEqual({'messages': 2, 'completed_turns': 1, 'tool_calls': 0},
+                                 learning.activity_status(db)['counts'])
+                self.assertEqual(message_count, db.execute('SELECT COUNT(*) FROM messages').fetchone()[0])
+        wake.assert_not_called()
+
     def test_hermes_home_auto_import_can_start_empty(self):
         profile = self.root / 'hermes'
         profile.mkdir()

@@ -46,6 +46,14 @@ implicit conventions. A user saying “turn what we just did into a skill” sho
 not have to repeat the workflow. Confirm substantive interpretations, especially
 when they affect downstream output or triggering, then fill genuine gaps.
 
+For a complete create or improve request, draft in the same turn. If an
+unresolved choice changes the deliverable or its checks, end the turn with a
+focused question. Wait for the user's answer before drafting or staging. A
+revision starts from the current installed package and the evidenced correction.
+Save related references and scripts with the draft so validation and publication
+use the same package. Keep temporary fixtures, grading results, and private
+session details outside the package.
+
 Establish four things:
 
 1. What should this skill enable an agent to accomplish?
