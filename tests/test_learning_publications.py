@@ -108,6 +108,16 @@ class LearningPublicationHistory(unittest.TestCase):
             self.assertEqual("demo", Path(event["after_path"]).name)
             self.assertEqual("demo", Path(event["before_path"]).name)
 
+            source.rename(root / "archived-demo")
+            active = learning_candidates.stage_candidate(
+                content_path=self.tree(root / "other", "active skill\n"),
+                state_dir=state, project_root=root / "project",
+                name="active-skill", kind="new", candidate_id="active-candidate")
+            published = learning_candidates.apply_candidate(
+                candidate_id=active["id"], state_dir=state, project_root=root / "project", manual=True)
+            groups = learning_publications.list_pending_publications(state)
+            self.assertEqual([published["target_path"]], [group["target"] for group in groups])
+
 
 if __name__ == "__main__":
     unittest.main()

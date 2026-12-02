@@ -239,6 +239,12 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
             after_path_value = promotion.get("candidate_snapshot")
             if not target.is_absolute() or not after_hash or not after_path_value:
                 continue
+            try:
+                canonical_target = target.resolve(strict=True)
+            except OSError:
+                continue
+            if target.is_symlink() or not canonical_target.is_dir():
+                continue
             after_path = Path(after_path_value)
             if (after_path.is_symlink() or not after_path.is_dir() or not _inside(after_path, state)
                     or not learning_promotion._matches_tree(after_path, after_hash,
@@ -276,7 +282,7 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
                 "origin": "scheduled" if report.get("scheduled") else report.get("origin", "early"),
                 "created_at": float(promotion.get("timestamp") or report_path.stat().st_mtime),
             }
-            grouped.setdefault(str(target.resolve(strict=True)), []).append(visible)
+            grouped.setdefault(str(canonical_target), []).append(visible)
 
     result = []
     for target, events in sorted(grouped.items()):
