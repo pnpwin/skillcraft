@@ -61,6 +61,26 @@ hermes plugins install 'pnpwin/skillcraft#plugins/skillcraft'
 hermes plugins enable skillcraft
 ```
 
+For an installation that follows the default Git branch, run
+`hermes plugins update skillcraft`. Hermes reuses the recorded source,
+including the plugin subdirectory.
+
+To move a pinned installation to another revision or repair an installation
+made from the repository root, replace `COMMIT_SHA` with the full Git SHA:
+
+```sh
+hermes plugins install 'pnpwin/skillcraft#plugins/skillcraft' --ref COMMIT_SHA --force
+hermes plugins doctor skillcraft
+```
+
+Keep the quoted `#plugins/skillcraft` fragment. It selects the directory with
+`plugin.yaml`. The `--ref` flag selects the commit. Using
+`pnpwin/skillcraft` alone installs the repository root.
+
+Run the update in the same Hermes profile. Its Learning journal lives outside
+the plugin directory. If Learning is enrolled in the project, check it from
+the project root with `hermes skillcraft status "$PWD"` before and after.
+
 Open the shared skill with `skill_view("skillcraft:skillcraft")`. Hermes supports
 skill authoring and an [opt-in learning journal](plugins/skillcraft/skills/skillcraft/references/learning.md#local-hermes-chats).
 For file-based quality A/B on macOS, install and sign in to the native Hermes

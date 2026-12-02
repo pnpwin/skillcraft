@@ -9,7 +9,7 @@ settings and supported commands, see the
 ## Install and sign in
 
 Follow the [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
-and [SkillCraft installation instructions](https://github.com/pnpwin/skillcraft#install).
+and [SkillCraft installation and update instructions](https://github.com/pnpwin/skillcraft#install-and-configure).
 Check that the installed Hermes CLI provides the native `chat` subcommand and
 stream JSON interface:
 
