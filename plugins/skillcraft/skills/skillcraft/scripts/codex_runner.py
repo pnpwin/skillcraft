@@ -248,7 +248,7 @@ def _read_cli_version(binary, cwd, env):
     return fields[1]
 
 
-def _environment(candidate, skills, controlled, version, mode="quality"):
+def _environment(candidate, skills, controlled, version, mode="quality", *, catalog_only=False):
     background = []
     for skill in skills:
         if skill.get("name") == (candidate or {}).get("id"):
@@ -268,7 +268,7 @@ def _environment(candidate, skills, controlled, version, mode="quality"):
                "workspace_roots": "read", "outputs": "read" if mode in {"judge", "optimizer"} else "write",
                "isolated_codex_home": "deny", "network": False,
                "shell_environment_inherit": "none", "shell_path": os.defpath,
-               "otel": "otlp-http-json-loopback"}
+               "otel": "disabled" if catalog_only else "otlp-http-json-loopback"}
     fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
     return {"kind": "codex-app-server", "harness": "codex", "server_version": version,
             "controlled": bool(controlled), "candidate": candidate,
@@ -311,9 +311,10 @@ def _configure_home(home: Path, workspace: Path, collector_port: int, mode: str,
         f"{json.dumps(str(outputs))} = {json.dumps(output_permission)}",
         f"{json.dumps(str(home))} = \"deny\"",
         "", "[permissions.skillcraft.network]", "enabled = false", "",
-        "[otel]",
-        'exporter = { "otlp-http" = { endpoint = ' + json.dumps(f"http://127.0.0.1:{collector_port}") + ', protocol = "json" } }',
     ]
+    if collector_port is not None:
+        endpoint = json.dumps(f"http://127.0.0.1:{collector_port}")
+        lines += ["[otel]", 'exporter = { "otlp-http" = { endpoint = ' + endpoint + ', protocol = "json" } }']
     config.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.chmod(config, 0o600)
     return config
@@ -329,11 +330,12 @@ def _validate_request(r):
     if not Path(r.get("directory", "")).is_absolute() or not Path(r.get("output", "")).is_absolute():
         raise ValueError("directory and output must be absolute paths")
     model = r.get("model")
-    if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
-        raise ValueError("model must be an object with an id")
-    if model.get("effort") is not None and (not isinstance(model["effort"], str) or
-                                              not model["effort"] or any(c.isspace() for c in model["effort"])):
-        raise ValueError("model.effort must be a non-empty token")
+    if model is not None or r.get("operation") != "probe":
+        if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
+            raise ValueError("model must be an object with an id")
+        if model.get("effort") is not None and (not isinstance(model["effort"], str) or
+                                                 not model["effort"] or any(c.isspace() for c in model["effort"])):
+            raise ValueError("model.effort must be a non-empty token")
     if float(r.get("timeout_seconds", 180)) <= 0:
         raise ValueError("timeout_seconds must be positive")
     skill_path = r.get("skill_path")
@@ -488,10 +490,12 @@ def run_request(r):
         if not codex_found:
             raise RuntimeError("Codex executable was not found")
         codex_binary = Path(codex_found).resolve()
-        collector = _OtelCollector()
-        collector_thread = threading.Thread(target=collector.serve_forever, daemon=True)
-        collector_thread.start()
-        _configure_home(isolated_home, Path(r["directory"]), collector.server_port, r["mode"], codex_binary)
+        if operation != "probe":
+            collector = _OtelCollector()
+            collector_thread = threading.Thread(target=collector.serve_forever, daemon=True)
+            collector_thread.start()
+        _configure_home(isolated_home, Path(r["directory"]), collector.server_port if collector else None,
+                        r["mode"], codex_binary)
         exec_path = os.defpath if operation == "probe" else os.environ.get("PATH", os.defpath)
         env = {"PATH": exec_path, "HOME": str(isolated_root),
                "CODEX_HOME": str(isolated_home), "TMPDIR": str(isolated_root)}
@@ -541,7 +545,8 @@ def run_request(r):
                          "description": candidate.get("description"), "autoinvoke": candidate.get("enabled")}
         elif any(s.get("name") == r.get("skill_id") for s in skill_list):
             raise RuntimeError("Baseline candidate leaked through Codex skills/list")
-        env_result = _environment(candidate, skill_list, r.get("controlled", False), version, r["mode"])
+        env_result = _environment(candidate, skill_list, r.get("controlled", False), version, r["mode"],
+                                  catalog_only=operation == "probe")
         _json(output / "environment.json", env_result)
         if operation == "probe":
             status = "completed"

@@ -153,19 +153,24 @@ class Learning:
             return
         tool = tool_name[:128] if isinstance(tool_name, str) and tool_name else 'tool'
         native_id = kwargs.get('tool_call_id', kwargs.get('call_id'))
-        event_id = native_id if isinstance(native_id, str) and native_id else f'unknown:{tool}'
-        event_id = event_id[:256]
+        stable_id = (native_id if isinstance(native_id, str) and native_id.strip()
+                     and len(native_id) <= 256 else None)
+        event_id = stable_id or f'unknown:{tool}'
         allowed_statuses = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
         outcome = status if isinstance(status, str) and status in allowed_statuses else 'unknown'
-        if not isinstance(native_id, str) or not native_id:
+        if stable_id is None:
             outcome = 'unknown'
         with self.lock:
             turn = self.sessions.get(key)
             if turn and turn.id == turn_id and not turn.finished:
-                event = {'id': event_id, 'tool': tool, 'status': outcome}
+                # This hook is delivered after the native call completes. A stable
+                # native ID is positive completion evidence even if a future
+                # terminal outcome is not recognized here.
+                event = {'id': event_id, 'tool': tool, 'status': outcome, 'completed': stable_id is not None}
                 previous = turn.tool_events.get(event_id)
                 if previous and previous != event:
-                    turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown'}
+                    turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
+                                                  'completed': bool(previous.get('completed') or event['completed'])}
                 else:
                     turn.tool_events[event_id] = event
         if tool_name != 'skill_view' or status != 'ok' or not isinstance(args, dict) or args.get('file_path'):

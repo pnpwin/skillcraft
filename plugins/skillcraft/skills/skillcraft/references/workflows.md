@@ -94,25 +94,28 @@ flowchart TD
     U --> UQ{"Owner-approved deterministic case or proof?"}
     UQ -->|No| UD["Keep unbound observations for optional reflection"]
     UQ -->|Yes| OBS["Admit checked observation for creation"]
-    G --> M["Queue a checkpoint every 15th observed message or completed model step"]
-    I --> N["Queue a checkpoint when new qualifying evidence arrives"]
-    L --> N["Queue a checkpoint when bound evidence is newly imported"]
-    OBS --> N
-    M --> AUTO{"Scheduled automation configured?"}
-    N --> AUTO
+    G --> JOURNAL["Shared journal"]
+    I --> JOURNAL
+    L --> JOURNAL
+    UD --> JOURNAL
+    OBS --> JOURNAL
+    JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
+    JOURNAL --> AUTO{"Scheduled automation configured?"}
     WORK["Explicit work command"] --> AUTO
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
     AUTO -->|Yes| DUE{"Interval due or a batch is resuming?"}
-    DUE -->|No| WAIT["Keep evidence; no scheduled batch model calls"]
-    DUE -->|Yes| SCAN["Plan the due batch from currently eligible items"]
+    DUE -->|No| EARLY{"New confirmed lesson and early budget available?"}
+    EARLY -->|No| WAIT["Keep the evidence and schedule"]
+    EARLY -->|Yes| REFLECT
+    DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT --> DRAFT["Stage a private text draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
-    PREFLIGHT -->|No| PREVIEW["Preview failure reason; zero evaluation calls"]
+    PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
     MODE -->|Yes| QUALIFY{"Verbatim owner rule, additive revision, and no protected cases?"}
     MODE -->|No| FOCUSED{"Focused review?"}
@@ -134,15 +137,15 @@ flowchart TD
     NATIVE -->|Mismatch| RESTORE["Restore prior content from rollback data"]
     NATIVE -->|Interrupted| RECOVER["Resume from saved publication intent and hashes"]
     RECOVER --> NATIVE
-    ANY -->|Yes, existing evaluation path| READY{"Training evidence, approved inputs, models, and approval ready?"}
-    READY -->|No| WAIT
-    READY -->|Yes| BATCH["Run the due batch"]
+    ANY -->|Yes, ordinary creation or revision| ORDINARY["Draft from approved training evidence"]
+    ORDINARY --> POLICY{"Scheduled A/B enabled?"}
+    POLICY -->|No| MANUAL["Save the draft for explicit verification"]
+    POLICY -->|Yes| INDEP
 ```
 
-There is no background timer. In the normal hook flow, the completed assistant
-turn checks the interval; explicit `work` checks it directly, and completed
-evaluation or feedback imports can wake the worker. The batch checks the
-persisted due time again before it starts.
+Fresh completed turns and accepted evaluations check the deadline. The worker
+checks the persisted due time again after locking. `work` checks it on request.
+A due batch takes precedence and an early attempt keeps the next batch date.
 
 Unverified chat use stays diagnostic. Feedback on `without_skill` is attached
 to the A/B run without rating the skill or triggering a revision by itself.
@@ -172,8 +175,9 @@ datasets, fixtures, complete harness settings, and current approval are present.
 Scheduled creation can use approved deterministic cases and save a draft before
 an independent holdout exists. The automatic enrollment preset sets
 `ab_before_apply: false`. Confirmed reflection lessons can use the
-deterministic-check publication path shown above. Other scheduled candidates
-with approved cases still use A/B. A focused review in strict mode keeps a
+deterministic-check publication path shown above. Ordinary drafts remain
+available for explicit verification with zero automatic A/B calls. A focused
+review in strict mode keeps a
 draft for scheduled or explicit evaluation. Revisions with existing protected
 behavior cases stay in preview until an explicit A/B request. Before
 any A/B dispatch, the common preflight checks standard format, an in-scope

@@ -108,6 +108,49 @@ class LearningReflectionTests(unittest.TestCase):
               patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
             return learning_reflection.reflect(self.config, self.db, row["topic"], [row], batch_id, slot)
 
+    def test_only_concrete_confirmed_signals_are_eligible_after_turn(self):
+        cases = [
+            ('success', 'I verified it works.', False),
+            ('success', 'Подтверждаю, всё работает. Спасибо.', False),
+            ('success', 'I verified it works. The checklist preserves unresolved owners.', True),
+            ('correction', 'Correction: Always preserve the unresolved owner in the checklist.', True),
+            ('correction', 'Correction: Perhaps always preserve the owner.', False),
+            ('correction', 'Fix the header in this report.', False),
+            ('tool', 'Always preserve the placeholder when there is no assignee.', False),
+        ]
+        for index, (kind, text, admitted) in enumerate(cases):
+            with self.subTest(text=text):
+                row = self.add_turn(index=index, kind=kind, excerpt=text)
+                self.assertEqual(admitted, learning_reflection.early_evidence(row) is not None)
+        ambiguous = self.add_turn(index=len(cases), ambiguous=True,
+                                  excerpt='Always preserve the unresolved owner in the checklist.')
+        self.assertIsNone(learning_reflection.early_evidence(ambiguous))
+
+    def test_verified_artifact_check_is_concrete_without_freeform_expectations(self):
+        row = dict(self.add_turn(kind='correction', reviewed=False))
+        details = {'prompt': 'Build a checklist.', 'answer': 'Checklist generated.',
+                   'proof': {'provenance': 'native', 'case_id': 'checklist', 'input_hash': 'input',
+                             'artifacts': ['output']},
+                   'case': {'checks': [{'text': 'Each row includes an owner.'}]}}
+        row['details'] = json.dumps(details)
+        result = learning_reflection.early_evidence(row)
+        self.assertEqual('verified_result', result['kind'])
+        self.assertEqual(['Each row includes an owner.'], result['verified_expectations'])
+        details['proof']['provenance'] = 'manual'
+        row['details'] = json.dumps(details)
+        self.assertIsNone(learning_reflection.early_evidence(row))
+
+    def test_generic_feedback_and_repeated_rule_do_not_block_checked_publication(self):
+        self.config['activity_v1'] = True
+        row = self.add_turn(excerpt='Correction: Always preserve open action owners in weekly summaries.')
+        lesson = self.reflect_with_model(row, self.proposal(row), [])
+        self.add_turn(index=1, kind='success', excerpt='I verified it works.')
+        self.add_turn(index=2, excerpt='Correction! always preserve open action owners in weekly summaries!')
+        self.assertIsNone(learning_reflection._publication_conflict(self.db, self.config, lesson))
+        self.add_turn(index=3, excerpt='Correction: Always omit open action owners from weekly summaries.')
+        self.assertEqual('A related correction or result is still waiting for reflection',
+                         learning_reflection._publication_conflict(self.db, self.config, lesson))
+
     def test_observation_batch_is_bounded_to_six_turns_per_topic(self):
         for index in range(9):
             self.add_turn(index=index)

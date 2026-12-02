@@ -8,7 +8,7 @@ import { connect } from './connection.ts';
 
 type Request = {
   schema_version: 1; operation?: 'run' | 'probe' | 'catalog_probe'; directory: string; output: string;
-  prompt: string; model: ModelRef; agent: string; timeout_seconds: number;
+  prompt: string; model: ModelRef | null; agent: string; timeout_seconds: number;
   mode: 'quality' | 'trigger' | 'judge' | 'optimizer';
   skill_id?: string; skill_path?: string; skill_sha256?: string; attach_skill?: boolean;
   permissions: { action: string; resource: string; effect: 'allow' | 'deny' | 'ask' }[];
@@ -160,7 +160,10 @@ async function cancel(client: Client, sessionID: string) {
 }
 
 async function run(r: Request) {
-  if (r.schema_version !== 1 || !path.isAbsolute(r.directory) || !path.isAbsolute(r.output) || !r.model?.id || !r.agent || !(r.timeout_seconds > 0)) throw Error('Invalid runner request');
+  if (r.schema_version !== 1 || !path.isAbsolute(r.directory) || !path.isAbsolute(r.output)
+      || (r.operation !== 'catalog_probe' && !r.model?.id) || !r.agent || !(r.timeout_seconds > 0)) {
+    throw Error('Invalid runner request');
+  }
   if (r.operation !== undefined && !['run', 'probe', 'catalog_probe'].includes(r.operation)) {
     throw Error('OpenCode operation must be run, probe or catalog_probe');
   }
@@ -198,6 +201,7 @@ async function run(r: Request) {
     if (r.operation === 'probe' || r.operation === 'catalog_probe') {
       status = 'completed';
     } else {
+      if (!r.model) throw Error('Model is required to start a session');
       const session = await client.session.create({ location: { directory: r.directory }, model: r.model, agent: r.agent,
         title: `skill-eval ${r.run_id}`, metadata: { skillcraft: true, run_id: r.run_id }, permissions: r.permissions });
       sessionID = session.id;

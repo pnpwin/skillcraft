@@ -54,19 +54,22 @@ export function completedToolEvents(segment) {
   const events = new Map();
   for (const message of segment) {
     if (message.type !== 'assistant' || !Array.isArray(message.content)) continue;
-    for (let index = 0; index < message.content.length; index += 1) {
-      const part = message.content[index];
+    for (const part of message.content) {
       if (part?.type !== 'tool') continue;
-      const id = typeof part.id === 'string' && part.id ? part.id
-        : `${typeof message.id === 'string' && message.id ? message.id : 'unknown'}:${index}`;
+      const id = part.id;
+      if (typeof id !== 'string' || !id || id.length > 256) continue;
       const tool = typeof part.name === 'string' && part.name ? part.name : 'tool';
       const state = part.state?.status;
+      const completed = state === 'completed' || state === 'error';
       const status = state === 'completed' ? 'ok'
         : state === 'error' || part.state?.error ? 'error' : 'unknown';
-      const event = { id, tool, status };
+      const event = { id, tool, status, completed };
       const previous = events.get(id);
-      events.set(id, previous && (previous.tool !== tool || previous.status !== status)
-        ? { id, tool: 'tool', status: 'unknown' } : event);
+      if (!previous || (completed && !previous.completed)) {
+        events.set(id, event);
+      } else if (previous.completed === completed && (previous.tool !== tool || previous.status !== status)) {
+        events.set(id, { id, tool: 'tool', status: 'unknown', completed });
+      }
     }
   }
   return [...events.values()];

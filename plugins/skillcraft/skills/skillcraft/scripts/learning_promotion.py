@@ -59,11 +59,12 @@ def _matches_tree(path: Path, expected_hash: str, expected_modes: str | None = N
     return _tree_hash(path) == expected_hash and (expected_modes is None or tree_modes(path) == expected_modes)
 
 
-def _changed_files(original: Path, candidate: Path) -> list[str]:
+def _changed_files(original: Path | None, candidate: Path) -> list[str]:
     """Return changed relative paths, rejecting non-regular filesystem entries."""
-    original, candidate = Path(original), Path(candidate)
     before, after = {}, {}
     for root, result in ((original, before), (candidate, after)):
+        if root is None:
+            continue
         if root.is_symlink() or not root.is_dir():
             raise ValueError(f"Snapshot must be a real directory: {root}")
         for path in root.rglob("*"):
@@ -75,7 +76,7 @@ def _changed_files(original: Path, candidate: Path) -> list[str]:
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Unsupported filesystem entry: {path}")
             relative = path.relative_to(root).as_posix()
-            result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            result[relative] = (hashlib.sha256(path.read_bytes()).hexdigest(), info.st_mode & 0o111)
     return sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
 
 
@@ -104,13 +105,11 @@ def _local_image_id(runtime: str) -> str:
 
 def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: list[list[str]]) -> None:
     """Run configured command vectors in a no-network, read-only local container."""
-    if not allowed_tests:
-        raise ValueError("verification_required: executable changes need configured tests")
-    runtime = _container_runtime()
-    image_id = _local_image_id(runtime)  # Pin the local immutable ID; never pull a tag.
     for command in allowed_tests:
         if not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg for arg in command):
             raise ValueError("verification_required: tests must be nonempty command vectors")
+    runtime = _container_runtime()
+    image_id = _local_image_id(runtime)  # Pin the local immutable ID; never pull a tag.
     args = [runtime, "run", "--rm", "--pull=never", "--network=none", "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
             "--memory=1g", "--cpus=1", "--user=65534:65534",
@@ -127,28 +126,45 @@ def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: lis
             raise RuntimeError(f"verification_failed: isolated test exited {result.returncode}")
 
 
-def verify_code(original: Path, candidate: Path, allowed_tests: list[list[str]], out: Path) -> None:
+def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list[str]], out: Path,
+                *, allow_executable: bool = True, original_hash: str | None = None,
+                candidate_hash: str | None = None) -> bool:
     """Verify executable changes in isolation; preserve both input snapshots."""
-    changed = _changed_files(Path(original), Path(candidate))
+    changed = _changed_files(original, candidate)
     requires_gate = any(
         Path(name).suffix.lower() not in SAFE_SUFFIXES
         or "scripts" in Path(name).parts
         or Path(name).name in EXECUTABLE_MANIFESTS
+        or ((candidate / name).is_file() and (candidate / name).stat().st_mode & 0o111)
         for name in changed
     )
     if not requires_gate:
-        return
-    if not allowed_tests:
+        return False
+    if not allow_executable:
+        raise ValueError("manual_apply_required: executable changes require explicit apply")
+    if not isinstance(allowed_tests, list) or not allowed_tests:
         raise ValueError("verification_required: executable changes need configured tests")
     output = Path(out)
     output.mkdir(parents=True, exist_ok=True)
     # The baseline is copied before tests, then mounted read-only as frozen verification input.
     with tempfile.TemporaryDirectory(prefix="skillcraft-verify-") as temp:
         frozen = Path(temp) / "verification"
-        _snapshot(Path(original), frozen)
+        if original is None:
+            frozen.mkdir()
+        elif _snapshot(original, frozen) != (original_hash or _tree_hash(original)):
+            raise ValueError("candidate_source_hash_mismatch: test snapshot differs from the original")
         staged_candidate = Path(temp) / "candidate"
-        _snapshot(Path(candidate), staged_candidate)
+        if _snapshot(candidate, staged_candidate) != (candidate_hash or _tree_hash(candidate)):
+            raise ValueError("candidate_hash_mismatch: test snapshot differs from the staged candidate")
+        # A non-root container user needs to read these disposable copies even
+        # when the owner's project and private candidate use mode 0700.
+        for root in (frozen, staged_candidate):
+            root.chmod(0o555)
+            for entry in root.rglob("*"):
+                executable = entry.is_dir() or entry.stat().st_mode & 0o111
+                entry.chmod(0o555 if executable else 0o444)
         _run_isolated_tests(staged_candidate.resolve(), frozen.resolve(), allowed_tests)
+    return True
 
 
 def _reject_symlink(path: Path, label: str) -> None:

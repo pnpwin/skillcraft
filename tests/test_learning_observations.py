@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from scripts import learning
-from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA, declared_check, derived_cases, import_observations
+from scripts.learning_observations import (SCHEMA as OBSERVATION_SCHEMA, declared_check, derived_cases,
+                                           import_observations, save_standalone_rule)
 from scripts.utils import tree_hash, write_json
 
 
@@ -35,6 +36,26 @@ class SessionObservationsTests(unittest.TestCase):
         if finish:
             learning.observe(root, 'codex', session, turn, 'assistant', 'The output is ready.',
                              list(loaded), tool_events=events)
+
+    def test_explicit_standalone_rule_needs_a_final_response_and_is_deduplicated(self):
+        config = self.enroll(self.project)
+        prompts = {
+            'rule': 'Remember: always preserve the source heading in weekly summaries.',
+            'one-off': 'Remember to preserve the original headings in this summary.',
+            'question': 'Remember: should we always preserve the original headings?',
+            'interrupted': 'Запомни: всегда сохраняй исходный заголовок в еженедельной сводке.',
+        }
+        for turn, prompt in prompts.items():
+            self.turn(self.project, 's', turn, prompt, finish=turn != 'interrupted')
+        with learning.connection(config) as db:
+            for turn in (*prompts, 'rule'):
+                save_standalone_rule(db, 'codex', 's', turn)
+            rows = db.execute('SELECT turn,kind,excerpt,details FROM observations').fetchall()
+        self.assertEqual(1, len(rows))
+        row = rows[0]
+        self.assertEqual(('rule', 'correction', prompts['rule']),
+                         (row['turn'], row['kind'], row['excerpt']))
+        self.assertEqual('rule', json.loads(row['details'])['review_turn'])
 
     def test_unbound_feedback_waits_for_a_completed_review_and_preserves_tool_status_only(self):
         config = self.enroll(self.project)
@@ -162,9 +183,25 @@ class SessionObservationsTests(unittest.TestCase):
         verify.assert_called_once()
         self.assertFalse(result['trusted_pass'])
         self.assertFalse(target.exists())
-        self.assertEqual(action('apply', str(self.project), candidate['id'])['status'], 'applied_manual_unverified')
+        with patch('scripts.harness.resolve_harness', return_value=None):
+            self.assertEqual(action('apply', str(self.project), candidate['id'])['status'], 'applied_manual_unverified')
         self.assertTrue((target / 'SKILL.md').is_file())
         action('rollback', str(self.project), '--candidate', candidate['id'])
+        self.assertFalse(target.exists())
+
+        def native_probe(project, harness):
+            self.assertEqual((project, harness), (self.project, 'codex'))
+            return lambda target, *, harness: {
+                'harness': harness, 'path': str(target), 'hash': candidate['candidate_hash'],
+            }
+
+        replacement = action('stage', str(self.project), str(draft))
+        with patch('scripts.harness.resolve_harness', return_value='codex'), \
+                patch('scripts.learning_candidates.native_catalog_probe', side_effect=native_probe):
+            applied = action('apply', str(self.project), replacement['id'])
+        self.assertEqual(applied['status'], 'applied_manual')
+        self.assertTrue(applied['catalog']['verified'])
+        action('rollback', str(self.project), '--candidate', replacement['id'])
         self.assertFalse(target.exists())
 
     def test_home_and_project_observations_never_mix(self):

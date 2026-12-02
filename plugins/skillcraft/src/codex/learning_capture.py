@@ -183,7 +183,7 @@ def tool_state_path(state_path, turn):
 
 
 def post_tool_use(event, state_path, turn, state):
-    if not state_path or state.get('pending_turn') != turn:
+    if not state_path or state.get('pending_turn') != turn or event.get('agent_id') or event.get('agent_type'):
         return
     tool, identity = event.get('tool_name'), event.get('tool_use_id')
     if (not isinstance(tool, str) or not re.fullmatch(r'[a-zA-Z0-9_.:-]{1,96}', tool)
@@ -203,7 +203,7 @@ def post_tool_use(event, state_path, turn, state):
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = read_state(path)
             if read_state(state_path).get('pending_turn') == turn and len(data) < 128:
-                data.setdefault(identity, {'id': identity, 'tool': tool, 'status': status})
+                data.setdefault(identity, {'id': identity, 'tool': tool, 'status': status, 'completed': True})
                 write_state(path, data)
     except OSError:
         pass
@@ -240,7 +240,7 @@ def completed_tool_events(path, session, turn):
 
     statuses = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
     events = {}
-    for row_index, line in enumerate(lines):
+    for line in lines:
         try:
             row = json.loads(line)
             payload = row.get('payload', {})
@@ -254,8 +254,9 @@ def completed_tool_events(path, session, turn):
             if item_type not in {'CommandExecution', 'McpToolCall', 'ToolCall', 'DynamicToolCall'}:
                 continue
             tool = {'CommandExecution': 'command', 'McpToolCall': 'mcp'}.get(item_type, 'tool')
-            native_id = item.get('id')
-            event_id = (native_id if isinstance(native_id, str) and native_id else f'unknown-{row_index}')[:256]
+            event_id = item.get('id')
+            if not isinstance(event_id, str) or not 0 < len(event_id) <= 256:
+                continue
             native_status = item.get('status')
             status_name = native_status if isinstance(native_status, str) else ''
             status = status_name if status_name in statuses else 'unknown'
@@ -271,10 +272,10 @@ def completed_tool_events(path, session, turn):
             # code is an explicit failure outcome when no status says otherwise.
             if status == 'unknown' and type(item.get('exit_code')) is int and item['exit_code'] != 0:
                 status = 'error'
-            event = {'id': event_id, 'tool': tool, 'status': status}
+            event = {'id': event_id, 'tool': tool, 'status': status, 'completed': True}
             previous = events.get(event_id)
             if previous and previous != event:
-                events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown'}
+                events[event_id] = {**event, 'tool': 'tool', 'status': 'unknown'}
             else:
                 events[event_id] = event
         except (AttributeError, KeyError, TypeError, ValueError):
