@@ -126,16 +126,20 @@ flowchart TD
     CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW
     RELATED -->|Yes| PREVIEW2
-    RELATED -->|No| RECHECK["Recheck approved policy and current hashes"]
+    RELATED -->|No, exact owner text| RECHECK["Recheck approved policy and current hashes"]
     INDEP --> AB["Run A/B and selection checks on the same frozen snapshot"]
-    AB -->|Pass and auto_apply true| RECHECK
+    AB -->|Pass and auto_apply true| EXISTING{"Revises an existing skill?"}
     AB -->|Fail or auto_apply false| PREVIEW
+    EXISTING -->|Yes| PRESERVE{"Independent preservation review passes?"}
+    EXISTING -->|No| RECHECK
+    PRESERVE -->|Approved for exact source, candidate, and policy| RECHECK
+    PRESERVE -->|Missing or rejected| PREVIEW
     RECHECK -->|Match| NATIVE["Write exact native catalog path and verify path and content hash"]
     RECHECK -->|Mismatch| PREVIEW
     NATIVE -->|Match; A/B skipped| CHECKED["Record applied_checked"]
     NATIVE -->|Match; A/B passed| VERIFIED["Record verified publication"]
     NATIVE -->|Mismatch| RESTORE["Restore prior content from rollback data"]
-    NATIVE -->|Interrupted| RECOVER["Resume from saved publication intent and hashes"]
+    NATIVE -->|Interrupted| RECOVER["Resume from saved intent; recheck required review and hashes before retrying a write"]
     RECOVER --> NATIVE
     ANY -->|Yes, ordinary creation or revision| ORDINARY["Draft from approved training evidence"]
     ORDINARY --> POLICY{"Scheduled A/B enabled?"}
@@ -158,9 +162,11 @@ flowchart TD
     B -->|Yes| D["Generate a candidate in an isolated snapshot"]
     D --> E{"Approved checks and controlled A/B pass?"}
     E -->|No| F["Record the outcome without applying"]
-    E -->|Yes| G{"Auto-apply enabled for a writable local source?"}
+    E -->|Yes| G{"Auto-apply enabled for a writable local text revision?"}
     G -->|No| H["Keep the qualified candidate for review"]
-    G -->|Yes| I["Recheck source, approval, and snapshot hashes"]
+    G -->|Yes| PRESERVE{"Independent preservation review passes?"}
+    PRESERVE -->|Missing or rejected| F
+    PRESERVE -->|Approved| I["Recheck review, source, approval, and snapshot hashes before writing"]
     I -->|Match| K{"Scheduled publication?"}
     K -->|No| J["Apply atomically and retain rollback data"]
     K -->|Yes| N["Apply and probe the native catalog"]
@@ -216,7 +222,9 @@ flowchart TD
     O --> H["Check withheld holdout and protected cases across targets"]
     H --> G{"Gain, auto-apply, and publication checks pass?"}
     G -->|No| END
-    G -->|Yes| PUB["Publish with native checks and rollback protection"]
+    G -->|Yes| PRESERVE{"Independent preservation review passes?"}
+    PRESERVE -->|Missing or rejected| END
+    PRESERVE -->|Approved| PUB["Recheck the review and publish with native checks and rollback protection"]
 ```
 
 The periodic deadline is separate from the ordinary batch and a forced review
@@ -245,7 +253,7 @@ flowchart LR
     POLICY -->|Yes| QUALIFY{"Verbatim owner rule and no protected cases?"}
     POLICY -->|No| H{"Approved independent cases available?"}
     QUALIFY -->|Yes| TEXT["Check precise teaching details and text-only restriction"]
-    TEXT -->|Pass and auto_apply true| RECHECK["Recheck approved policy and hashes"]
+    TEXT -->|Exact owner text and auto_apply true| RECHECK["Recheck approved policy and hashes"]
     TEXT -->|Fail or auto_apply false| RPT["Keep the candidate in preview"]
     QUALIFY -->|No| EXPLICIT["Preview; require explicit A/B"]
     H -->|No| W["Keep the draft and await checks"]
@@ -255,7 +263,11 @@ flowchart LR
     E -->|Explicit apply after report| MA
     E --> G{"Quality, configured trigger checks, and auto_apply pass?"}
     G -->|No| RPT["Keep the candidate and report"]
-    G -->|Yes| RECHECK
+    G -->|Yes| EXISTING{"Revises an existing skill?"}
+    EXISTING -->|Yes| PRESERVE{"Independent preservation review passes?"}
+    EXISTING -->|No| RECHECK
+    PRESERVE -->|Approved for exact source, candidate, and policy| RECHECK
+    PRESERVE -->|Missing or rejected| RPT
     RECHECK -->|Match| AC["Write exact native path and verify path and content hash"]
     RECHECK -->|Mismatch| RPT
     AC -->|Exact version discovered| Q["Record active hash and rollback history"]

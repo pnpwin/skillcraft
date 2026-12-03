@@ -27,7 +27,7 @@ class PeriodicReviewTest(unittest.TestCase):
         for scenario in ('train', 'holdout'):
             write_json(self.project / f'{scenario}.json', {'evals': [{
                 'id': scenario, 'prompt': f'Complete the separate {scenario} fixture.',
-                'checks': [{'type': 'contains', 'text': 'Contains required literal', 'file': '_response.txt',
+                'checks': [{'type': 'contains', 'text': f'Contains required literal for {scenario}', 'file': '_response.txt',
                             'value': 'correct'}],
             }]})
         self.policy = {
@@ -43,6 +43,7 @@ class PeriodicReviewTest(unittest.TestCase):
         self.enroll()
         self.quality_calls = []
         self.optimizer_calls = []
+        self.review_evidence = []
         self.fail_holdout = False
         self.change_during_verification = False
 
@@ -82,7 +83,7 @@ class PeriodicReviewTest(unittest.TestCase):
                     if self.fail_holdout and 'verify-' in workspace.name and arm == 'with_skill':
                         passed &= case['id'] != 'holdout'
                     grade = {'evaluation_complete': True, 'expectations': [
-                        {'text': 'Contains required literal', 'passed': passed, 'source': 'deterministic'},
+                        {'text': case['checks'][0]['text'], 'passed': passed, 'source': 'deterministic'},
                     ]}
                     rubric = {key: None for key in
                               ('expectations', 'assertions', 'checks', 'expected_output', 'required_evidence')}
@@ -129,14 +130,20 @@ class PeriodicReviewTest(unittest.TestCase):
                 self.assertEqual(staged.read_bytes(), approved_binary.read_bytes())
             return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
 
+        def revision_review(prompt, output, *_args, **_kwargs):
+            self.review_evidence.append(json.loads(prompt.split('\n', 1)[1])['task_evidence'])
+            result = approved_review_response(prompt, output)
+            write_json(output / 'run.json', {'status': 'completed', 'harness': 'codex'})
+            write_json(output / 'usage.json', {'executor': {'total_tokens': 31}})
+            return result
+
         with (learning.connection(config) as db,
               patch('scripts.learning_periodic_evaluation.require_model_consent'),
               patch('scripts.learning_periodic.require_model_consent'),
               patch('scripts.learning_periodic_evaluation.run_quality', side_effect=self.quality),
               patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=html),
               patch('scripts.learning_periodic.run_model', side_effect=self.optimize),
-              patch('scripts.learning_worker.run_model', side_effect=lambda prompt, output, *_args, **_kwargs:
-                    approved_review_response(prompt, output)),
+              patch('scripts.learning_worker.run_model', side_effect=revision_review),
               patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             return periodic.run_review(config, db, review_id)
 
@@ -146,6 +153,10 @@ class PeriodicReviewTest(unittest.TestCase):
         broken = self.publish('Use the word incorrect.')
         report = self.review(2)
         self.assertEqual(report['items'][0]['status'], 'applied', report['items'][0].get('reason'))
+        self.assertEqual(self.review_evidence, [['Contains required literal for train']])
+        review_usage = report['resources']['phases']['revision-review']
+        self.assertEqual(review_usage['model_runs'], 1)
+        self.assertEqual(review_usage['tokens']['total'], 31)
         self.assertEqual(self.quality_calls[1], (broken['candidate_hash'], prior['candidate_hash']))
         self.assertEqual(len(self.quality_calls), 3)
         self.assertEqual(len(self.optimizer_calls), 1)

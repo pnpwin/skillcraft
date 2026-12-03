@@ -162,10 +162,10 @@ def batch_status(config, db):
 
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
-                     promotion_guard=None, origin=None):
+                     promotion_guard=None, origin=None, review_evidence=()):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
-    from scripts.learning_candidates import apply_candidate, native_catalog_probe
+    from scripts.learning_candidates import _candidate_dir, apply_candidate, native_catalog_probe
     from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, approved_runner, judge_revision,
                                          selected_files, verify_revision_receipt)
 
@@ -203,11 +203,18 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         if not settings:
             raise ValueError('The skill is no longer enrolled for automatic revision')
         if receipt is None:
-            parent = Path(tempfile.mkdtemp(prefix='revision-review-', dir=config['state']))
+            reviews = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
+            if reviews.is_symlink():
+                raise ValueError('Revision review artifacts cannot be written through a symlink')
+            reviews.mkdir(mode=0o700, exist_ok=True)
+            parent = Path(tempfile.mkdtemp(prefix='attempt-', dir=reviews))
             limits = ['SKILL.md'] if record.get('lesson') else SCHEDULED_EDITABLE
             supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits)
+            lesson = record.get('lesson') or {}
+            evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
+                                            if isinstance(lesson.get(key), str))]
             receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
-                                     parent / 'review', scheduled=True, supplied_paths=supplied)
+                                     parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence)
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True)
         return receipt
 

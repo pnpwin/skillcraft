@@ -16,7 +16,7 @@ from scripts.learning_candidates import (
 from scripts.learning_periodic_evaluation import evaluate, review_inputs
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
-from scripts.learning_resources import _attempts, _eval_attempts, _groups, _summary
+from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _summary
 from scripts.learning_worker import (
     EDITABLE, REPLACEMENTS, SCHEDULED_EDITABLE, apply_replacements, approved_runner, fingerprint,
     optimizer_profile, selected_files, source_identity, validate_proposal,
@@ -253,8 +253,11 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
         yield
 
     if candidate['status'] != 'applied_verified':
+        train_ids = {row['id'] for row in splits['train']}
+        gains = (candidate['verification'].get('quality_evidence') or {}).get('improved', [])
+        training_evidence = [row['check'] for row in gains if row['case_id'] in train_ids]
         published = publish_creation(config, candidate, options, collision_roots(config), origin='periodic',
-                                     promotion_guard=guard_promotion)
+                                     promotion_guard=guard_promotion, review_evidence=training_evidence)
     else:
         published = candidate
     if tree_hash(live) != published['candidate_hash']:
@@ -373,6 +376,7 @@ def _write_report(directory, report):
     for entry in report['items']:
         item = directory / sha256(entry['target'].encode()).hexdigest()[:16]
         samples.extend(_attempts(item / 'optimizer', state, 'optimizer', None))
+        samples.extend(_revision_review_attempts(entry.get('candidate_id'), state))
         for workspace in sorted(item.iterdir()):
             phase, _, name = workspace.name.partition('-')
             harness = name.split('-', maxsplit=1)[0]

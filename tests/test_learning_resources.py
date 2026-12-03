@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "plugins/skillcraft/skills/skillcraft"
 sys.path.insert(0, str(SCRIPTS))
 
-from scripts.learning_resources import aggregate_batch_resources, resource_totals
+from scripts.learning_resources import _revision_review_attempts, aggregate_batch_resources, resource_totals
 
 
 class LearningResourceTests(unittest.TestCase):
@@ -73,13 +73,47 @@ class LearningResourceTests(unittest.TestCase):
             self.write_json(workspace / prefix / "eval-case/with_skill/run-001/usage.json", {
                 "executor": {"total_tokens": tokens},
             })
+        self.write_json(report_path.parent / "revision-review/run.json", {
+            "harness": "hermes", "status": "failed",
+        })
+        self.write_json(report_path.parent / "revision-review/usage.json", {
+            "executor": {"total_tokens": 9, "cost": 0.09},
+        })
         report = aggregate_batch_resources(self.config, 3, [{
             "operation": "improve", "name": "demo", "result": {"status": "applied",
                           "candidate": {"report": str(report_path)}},
         }])
         self.assertEqual(6, report["phases"]["pilot"]["tokens"]["total"])
         self.assertEqual(10, report["phases"]["main_ab"]["tokens"]["total"])
-        self.assertEqual(16, report["harnesses"]["hermes"]["tokens"]["total"])
+        self.assertEqual(9, report["phases"]["revision-review"]["tokens"]["total"])
+        self.assertEqual(1, report["summary"]["failed_runs"])
+        self.assertEqual(25, report["harnesses"]["hermes"]["tokens"]["total"])
+
+    def test_candidate_preservation_reviews_include_failed_runs_deduplicate_and_stay_in_state(self):
+        review_root = self.state / "candidates/candidate-1/revision-reviews"
+        first = review_root / "attempt-one/review"
+        second = review_root / "attempt-two/review"
+        self.write_json(first / "run.json", {"harness": "opencode", "status": "completed"})
+        self.write_json(first / "usage.json", {"executor": {"total_tokens": 12}})
+        self.write_json(second / "run.json", {"harness": "codex", "status": "timeout"})
+        self.write_json(second / "usage.json", {"executor": {"total_tokens": 5}})
+        outside = Path(self.temp.name) / "outside-review"
+        self.write_json(outside / "run.json", {"status": "completed"})
+        self.write_json(outside / "usage.json", {"executor": {"total_tokens": 999}})
+        escaped = review_root / "attempt-escaped/review"
+        escaped.parent.mkdir(parents=True, exist_ok=True)
+        escaped.symlink_to(outside, target_is_directory=True)
+
+        item = {"operation": "improve", "name": "demo", "result": {
+            "candidate": {"id": "candidate-1"},
+        }}
+        report = aggregate_batch_resources(self.config, 8, [item, item])
+        self.assertEqual(2, report["summary"]["model_runs"])
+        self.assertEqual(1, report["summary"]["failed_runs"])
+        self.assertEqual(17, report["summary"]["tokens"]["total"])
+        self.assertEqual([2, 0], [item["summary"]["model_runs"] for item in report["candidates"]])
+        self.assertEqual(2, sum(1 for _ in _revision_review_attempts("candidate-1", self.state.resolve())))
+        self.assertEqual([], list(_revision_review_attempts("../outside-review", self.state.resolve())))
 
     def test_reflection_and_evaluation_in_the_same_item_count_each_attempt_once(self):
         batch = self.state / "batches/5"
