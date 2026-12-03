@@ -84,6 +84,81 @@ Document required capabilities and distinguish available tooling from desired
 tooling. A skill requiring a browser cannot be evaluated meaningfully in a profile
 that only reads text. Do not silently replace the task with a simpler one.
 
+### Worked example with a URL, a directory, and notes
+
+> SkillCraft, draft a skill for reviewing our monthly vendor CSV exports. Use
+> [RFC 4180 §2](https://www.rfc-editor.org/rfc/rfc4180.html#section-2),
+> `./docs/vendor-export/`, and this note: report errors using one-based data
+> record numbers, excluding the header, and leave the export untouched. Focus on
+> validation and omit export generation. Stage the draft for review.
+
+In this example, `schema.md` requires the header `vendor_id,amount,currency,memo`
+and a nonblank `vendor_id`. The directory's `examples.md` shows a valid quoted
+amount (`"1,250.00"`) and a row with a blank ID. The RFC supplies the CSV
+quoting rules. The note governs how to report errors and handle the input.
+
+Start the draft with an inventory of the named sources and the requirements that
+govern the result. Check the existing skill catalog before choosing a name or
+drafting a revision. For a large source, map its sections first, then read and
+distill one relevant topic at a time into `references/`. If a source is
+unavailable, record the gap and identify which rules or checks it affects.
+Apply the consequential-gap decision above when missing evidence would change
+the draft or its checks.
+
+The example draft has these three files.
+
+`SKILL.md`
+
+```markdown
+---
+name: vendor-export-review
+description: Validate monthly vendor CSV exports and report row errors.
+---
+
+# Review vendor CSV exports
+
+Use this skill to validate an existing monthly vendor export. Open the export
+read-only. Use [the CSV parsing rules](references/csv-format.md) to read
+records and check them against [the vendor export schema](references/vendor-export.md).
+
+Report each error with the field, reason, and one-based data record number.
+Exclude the header from the count. Report header errors separately. A quoted
+field may span multiple physical lines, so count parsed records. This reporting
+convention comes from the owner's note.
+```
+
+`references/csv-format.md`
+
+```markdown
+# CSV parsing
+
+Use a CSV parser that handles commas and line breaks inside quoted fields and
+decodes doubled double quotes inside them. Keep one logical record when a
+quoted field spans several physical lines.
+
+Source [RFC 4180 §2](https://www.rfc-editor.org/rfc/rfc4180.html#section-2).
+```
+
+`references/vendor-export.md`
+
+```markdown
+# Vendor export schema
+
+Require the exact header `vendor_id,amount,currency,memo`. Flag a blank `vendor_id`.
+Accept a quoted amount such as `"1,250.00"` as a single field for validation.
+
+Use `docs/vendor-export/schema.md` for the header and required ID, and
+`docs/vendor-export/examples.md` for the blank ID and quoted amount examples.
+```
+
+Before `stage`, trace the required header and blank ID rule to the local docs,
+the parsing rules to the RFC, and reporting and read-only handling to the note.
+Check that both links in `SKILL.md` resolve inside the package and that its scope
+is validation. One representative check uses a valid first record with
+`"1,250.00"` and a quoted, multiline memo, followed by a record with a blank
+`vendor_id`. Expect one `vendor_id` error for data record 2. Report the actual
+candidate ID and distinguish the checks run from those still pending.
+
 ## Description and identity
 
 The directory determines the native OpenCode skill ID. `name` is the display name.
