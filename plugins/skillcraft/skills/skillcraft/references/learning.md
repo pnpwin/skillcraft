@@ -320,6 +320,8 @@ in a private draft and reports `awaiting_checks`. Local candidates have an ID
 in the report and appear in `candidates` with `requires_manual_apply`.
 Learning skips A/B for these drafts, including `verify-now`. After reviewing
 the diff, use the candidate ID with explicit `apply` to run the isolated tests.
+For other enrolled source directories, `apply` and `rollback --candidate`
+require the exact source to remain selected in the current Learning enrollment.
 
 For executable changes, pre-load a trusted validation image in Docker or
 Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The

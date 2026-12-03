@@ -115,7 +115,7 @@ def _real_directory(path: Path, label: str, *, exists: bool = True) -> Path:
 
 
 def _approved_target_root(target_root: Path, project_root: Path, home_root: Path | None,
-                          *, revision_source: Path | None = None) -> Path:
+                          *, revision_source: Path | None = None, enrolled_source: Path | None = None) -> Path:
     root = _real_directory(target_root, "target_root", exists=False)
     project = _real_directory(project_root, "project_root")
     allowed = {project / ".agents" / "skills"}
@@ -135,6 +135,10 @@ def _approved_target_root(target_root: Path, project_root: Path, home_root: Path
             roots.extend([home / ".agents" / "skills", home / ".codex" / "skills", home / ".opencode" / "skills",
                           home / "opencode" / "skills", home / ".hermes" / "skills",
                           home / ".config" / "opencode" / "skills"])
+        # The caller can authorize this exact enrolled revision source. The
+        # project/home containment and ancestor checks below still apply.
+        if raw_source == enrolled_source:
+            roots.append(source.parent)
         source_is_lexical = False
         for base in roots:
             if raw_source == base or raw_source.is_relative_to(base):
@@ -315,7 +319,7 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                     candidate_id: str | None = None, collision_roots: Sequence[Path] = (),
                     home_root: Path | None = None, target_root: Path | None = None,
                     expected_source_hash: str | None = None, lesson: dict | None = None,
-                    requires_manual_apply: bool = False) -> dict:
+                    requires_manual_apply: bool = False, enrolled_source: Path | None = None) -> dict:
     """Copy a skill into a private, hash-bound candidate record."""
     name = _safe_name(name)
     if kind not in {"new", "revision"}:
@@ -355,7 +359,8 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
             target_root = _approved_target_root(
                 Path(target_root) if target_root else (resolved_source.parent if kind == "revision"
                                                        else canonical_project / ".agents" / "skills"),
-                project_root, home_root, revision_source=resolved_source if kind == "revision" else None)
+                project_root, home_root, revision_source=source_path if enrolled_source is not None else resolved_source,
+                enrolled_source=enrolled_source)
             record = {
                 "schema_version": 1, "id": cid, "name": name, "kind": kind,
                 "status": "staged", "candidate_path": str(candidate_path.resolve()),
@@ -395,14 +400,15 @@ def load_candidate(*, candidate_id: str, state_dir: Path) -> tuple[dict, Path]:
 
 
 def check_automatic_draft(candidate: Path, *, project_root: Path, collision_roots: Sequence[Path],
-                          target: Path, source: Path | None = None, source_hash: str | None = None) -> None:
+                          target: Path, source: Path | None = None, source_hash: str | None = None,
+                          enrolled_source: Path | None = None) -> None:
     """Check a private draft and its publication target before spending on evaluation."""
     from scripts.compliance import require_standard
 
     require_standard(candidate)
     if target.name != candidate.name or (source is not None and target != source):
         raise ValueError("candidate_target_mismatch")
-    _approved_target_root(target.parent, project_root, None, revision_source=source)
+    _approved_target_root(target.parent, project_root, None, revision_source=source, enrolled_source=enrolled_source)
     _check_collisions(candidate.name, collision_roots, allowed_source=source)
     if source is None:
         if target.exists() or target.is_symlink():
@@ -947,7 +953,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     promotion_guard: Callable | None = None,
                     allowed_tests: list[list[str]] | None = None,
                     revision_review: Callable | None = None,
-                    origin: str | None = None) -> dict:
+                    origin: str | None = None, enrolled_source: Path | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     if record.get("requires_manual_apply") and not manual:
@@ -960,7 +966,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             and _hash(Path(record["target_path"])) == record.get("candidate_hash")):
         return record
     _approved_target_root(Path(record["target_root"]), project_root, home_root,
-                          revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None)
+                          revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None,
+                          enrolled_source=enrolled_source)
     verification = record.get("verification") or {}
     report_path = Path(verification.get("report", "")) if verification.get("report") else None
     report_hash_matches = bool(report_path and report_path.is_file() and
@@ -1153,7 +1160,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                                  "harness": harness}
             record = _save_candidate(state_dir, candidate_id, record, record_revision)
             record_revision = record["record_revision"]
-            rollback_candidate(candidate_id=candidate_id, state_dir=state_dir)
+            rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
             raise ValueError("catalog_verification_failed: promotion rolled back") from exc
         if catalog["target_hash"] != record["candidate_hash"]:
             catalog.update(verified=False, reason="published_candidate_hash_mismatch")
@@ -1161,7 +1168,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         record = _save_candidate(state_dir, candidate_id, record, record_revision)
         record_revision = record["record_revision"]
         if not catalog["verified"]:
-            rollback_candidate(candidate_id=candidate_id, state_dir=state_dir)
+            rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
             raise ValueError("catalog_verification_failed: promotion rolled back")
     else:
         record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
@@ -1177,19 +1184,19 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     except Exception:
         # Do not leave a promoted tree in the crash-recovery `applying` state if
         # the required history snapshot cannot be made durable.
-        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir)
+        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
         raise
     try:
         record = _save_candidate(state_dir, candidate_id, record, record_revision)
     except ValueError:
         # A concurrent verify/retry may have updated state while the native
         # catalog was being queried. Restore the live tree instead of clobbering it.
-        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir)
+        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
         raise
     return record
 
 
-def rollback_candidate(*, candidate_id: str, state_dir: Path) -> dict:
+def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     revision = record.get("record_revision", 0)
@@ -1207,7 +1214,8 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path) -> dict:
         _approved_target_root(Path(record["target_root"]),
                               Path(record["project_root"]),
                               Path(record["home_root"]) if record.get("home_root") else None,
-                              revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None)
+                              revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None,
+                              enrolled_source=enrolled_source)
         if record.get("status") == "rolled_back":
             return record
         if promotion.get("created"):

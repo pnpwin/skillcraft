@@ -169,12 +169,14 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
         return None
     (item_dir / 'candidate.diff').write_text(patch, encoding='utf-8')
     scopes = collision_roots(config)
+    requires_manual_apply = requires_code_verification(current, content)
+    enrolled_source = live if requires_manual_apply else None
     check_automatic_draft(content, project_root=config['root'], collision_roots=scopes, target=live, source=live,
-                          source_hash=entry['active_hash'])
+                          source_hash=entry['active_hash'], enrolled_source=enrolled_source)
     return stage_candidate(content_path=content, state_dir=config['state'], project_root=config['root'],
                            name=entry['name'], kind='revision', source_path=live, collision_roots=scopes,
                            expected_source_hash=entry['active_hash'], candidate_id=f'periodic-{key[:40]}',
-                           requires_manual_apply=requires_code_verification(current, content))
+                           requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source)
 
 
 def _qualify(config, db, entry, candidate, live, current, splits, evals, item_dir, options, repeats, timeout,

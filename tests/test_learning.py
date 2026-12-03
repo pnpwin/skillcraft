@@ -1035,8 +1035,12 @@ class LearningTest(unittest.TestCase):
     def test_scheduled_revision_stages_script_changes_without_execution(self):
         from scripts.learning_candidates import apply_candidate, load_candidate, verify_candidate
 
+        legacy = self.project / 'skills' / 'demo'
+        legacy.parent.mkdir()
+        self.source.rename(legacy)
+        self.source = legacy
         self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': True}
-        self.configuration['skills']['demo']['editable'] = ['scripts/*.sh']
+        self.configuration['skills']['demo'].update(source='skills/demo', editable=['scripts/*.sh'])
         script = self.source / 'scripts' / 'existing.sh'
         script.parent.mkdir()
         script.write_text('# Keep the comment.\nprintf old\n', encoding='utf-8')
@@ -1073,7 +1077,7 @@ class LearningTest(unittest.TestCase):
                 apply_candidate(candidate_id=cid, state_dir=self.config['state'], project_root=self.project)
             with self.assertRaisesRegex(ValueError, 'verification_required'):
                 apply_candidate(candidate_id=cid, state_dir=self.config['state'], project_root=self.project,
-                                manual=True)
+                                manual=True, enrolled_source=self.source)
         quality.assert_not_called()
         execute.assert_not_called()
         self.assertEqual(before, tree_hash(self.source))

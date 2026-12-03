@@ -984,7 +984,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                     staged = stage_candidate(content_path=candidate, state_dir=config['state'],
                                              project_root=config['root'], name=name, kind='revision',
                                              source_path=source, expected_source_hash=version,
-                                             collision_roots=collision_roots(config), requires_manual_apply=True)
+                                             collision_roots=collision_roots(config), requires_manual_apply=True,
+                                             enrolled_source=source)
                     report['candidate_id'] = staged['id']
                 report.update(status='awaiting_checks', ab='skipped',
                               reason='Executable changes were saved as a draft for explicit apply with isolated tests')
