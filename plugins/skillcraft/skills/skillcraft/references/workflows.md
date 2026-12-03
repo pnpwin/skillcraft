@@ -142,7 +142,8 @@ flowchart TD
     NATIVE -->|Interrupted| RECOVER["Resume from saved intent; recheck required review and hashes before retrying a write"]
     RECOVER --> NATIVE
     ANY -->|Yes, ordinary creation or revision| ORDINARY["Draft from approved training evidence"]
-    ORDINARY --> POLICY{"Scheduled A/B enabled?"}
+    ORDINARY -->|Revision changes executable files| SCRIPT["Save private draft for explicit apply with isolated tests"]
+    ORDINARY -->|Eligible text draft| POLICY{"Scheduled A/B enabled?"}
     POLICY -->|No| MANUAL["Save the draft for explicit verification"]
     POLICY -->|Yes| INDEP
 ```
@@ -160,7 +161,8 @@ flowchart TD
     A["Process a queued check"] --> B{"Reproducible defect and approved training inputs?"}
     B -->|No| C["Retain the evidence and skip generation"]
     B -->|Yes| D["Generate a candidate in an isolated snapshot"]
-    D --> E{"Approved checks and controlled A/B pass?"}
+    D -->|Scheduled executable revision| SCRIPT["Save private draft for explicit apply with isolated tests"]
+    D -->|Otherwise| E{"Approved checks and controlled A/B pass?"}
     E -->|No| F["Record the outcome without applying"]
     E -->|Yes| G{"Auto-apply enabled for a writable local text revision?"}
     G -->|No| H["Keep the qualified candidate for review"]
@@ -245,7 +247,8 @@ flowchart LR
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST
     ST -->|Scheduled candidate or verify-now| PF{"Common preflight passes?"}
-    GEN --> PF
+    GEN -->|Revision changes executable files| SCRIPT["Save private draft for explicit apply with isolated tests"]
+    GEN -->|Eligible text draft| PF
     PF -->|No| PFF["Preview failure reason; zero evaluation calls"]
     PF -->|Yes| REQUEST{"Explicit A/B requested?"}
     REQUEST -->|Yes| H

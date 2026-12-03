@@ -264,6 +264,49 @@ class LearningScopeTests(unittest.TestCase):
                 self.assertEqual(result['imported'], expected)
                 self.assertEqual(result['skipped'], 1 - expected)
 
+    def test_periodic_script_draft_uses_configured_hermes_source_for_apply_and_rollback(self):
+        from scripts import learning_candidates, learning_periodic
+        from scripts.utils import tree_hash
+
+        profile = self.home / '.hermes/profiles/work'
+        source = self.make_skill(profile, 'demo', 'skills')
+        tests = [['/bin/bash', '{candidate}/scripts/new.sh']]
+        self.configure(self.home, scope='home', selection='all', hermes_skill_home='.hermes/profiles/work',
+                       skills={'demo': {'editable': ['scripts/*.sh'], 'tests': tests}})
+        self.enable(self.home)
+        config = learning.config_for(self.home)
+        directory = config['state'] / 'periodic-reviews' / '1' / 'demo'
+        before = tree_hash(source)
+
+        def propose(_prompt, output, *_args, **_kwargs):
+            write_json(output / 'response.txt', {'rationale': 'Add a local fixture.', 'changes': [
+                {'path': 'scripts/new.sh', 'content': 'printf fixed\\n'},
+            ]})
+            return {'status': 'completed'}
+
+        with (patch.object(learning_periodic, 'run_model', side_effect=propose),
+              patch.object(learning_periodic, 'require_model_consent')):
+            candidate = learning_periodic._draft(
+                config, {'name': 'demo', 'active_hash': before}, {'codex': {'model': 'gpt-test'}},
+                config['skills']['demo'], {}, source, source, [{'id': 'case', 'prompt': 'Print fixed.'}],
+                {'case': 'Approved correction'}, 'scope-fixture', directory, lambda: None,
+            )
+        self.assertTrue(candidate['requires_manual_apply'])
+        self.assertEqual(str(source), candidate['target_path'])
+        with (patch('scripts.learning_promotion._run_isolated_tests') as execute,
+              patch('scripts.harness.resolve_harness', return_value=None), redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(ValueError, 'candidate_scope_denied'):
+                learning_candidates.apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
+                                                     project_root=self.home, manual=True, allowed_tests=tests,
+                                                     enrolled_source=profile / 'skills' / 'other')
+            execute.assert_not_called()
+            self.assertEqual(learning.main(['apply', str(self.home), candidate['id']]), 0)
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[2], tests)
+            self.assertEqual(candidate['candidate_hash'], tree_hash(source))
+            self.assertEqual(learning.main(['rollback', str(self.home), '--candidate', candidate['id']]), 0)
+        self.assertEqual(before, tree_hash(source))
+
     def test_home_link_preview_uses_the_active_hermes_profile(self):
         profile = self.home / '.hermes/profiles/work'
         source = self.make_skill(self.root, 'external', 'sources')

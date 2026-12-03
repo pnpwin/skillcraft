@@ -1764,11 +1764,18 @@ def candidate_action(args, config):
             else:
                 os.environ[INTERNAL] = previous
         return {key: result[key] for key in ('candidate', 'trusted_pass', 'reason')}
+    candidate, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
+    settings = config.get('skills', {}).get(candidate['name'], {})
+    enrolled_source = None
+    if candidate.get('requires_manual_apply') and settings:
+        from scripts.learning_worker import source_identity
+
+        live, linked = source_identity(config, settings)
+        if not linked and str(live) == candidate['source_path']:
+            enrolled_source = live
     if args.command == 'apply':
         from scripts.learning_worker import approved_runner
 
-        candidate, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
-        settings = config.get('skills', {}).get(candidate['name'], {})
         tests = []
         snapshot = read_learning_config(root) if config.get('fingerprint') else None
         if snapshot is not None and sha256(snapshot[0]).hexdigest() == config['fingerprint']:
@@ -1790,8 +1797,8 @@ def candidate_action(args, config):
 
         return apply_candidate(candidate_id=candidate_id, state_dir=state, project_root=root, manual=True,
                                home_root=home_root, collision_roots=collision_roots, allowed_tests=tests,
-                               catalog_probe=probe, harness=harness)
-    return rollback_candidate(candidate_id=candidate_id, state_dir=state)
+                               catalog_probe=probe, harness=harness, enrolled_source=enrolled_source)
+    return rollback_candidate(candidate_id=candidate_id, state_dir=state, enrolled_source=enrolled_source)
 
 
 def candidate_config(project):
@@ -1839,6 +1846,8 @@ def staged_candidates(state, *, limit=20):
                 details['basic_checks'] = record['basic_checks']
             if record.get('code_verification'):
                 details['code_verification'] = record['code_verification']
+            if record.get('requires_manual_apply'):
+                details['requires_manual_apply'] = True
             if record.get('lesson'):
                 details['lesson'] = record['lesson']
                 diff = directory / 'lesson-diff.json'
