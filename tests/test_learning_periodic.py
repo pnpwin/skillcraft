@@ -166,6 +166,37 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(3)['status'], 'empty')
         self.assertEqual(len(self.quality_calls), 3)
 
+    def test_periodic_script_revision_stops_after_private_staging(self):
+        self.policy['skills'] = {'fixture-skill': {'editable': ['scripts/*.sh']}}
+        self.enroll()
+        self.publish('Use the word correct.')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        broken = self.publish('Use the word incorrect.')
+
+        def optimize(_prompt, output, *_args, **_kwargs):
+            write_json(output / 'response.txt', {'rationale': 'Generate the expected literal.', 'changes': [
+                {'path': 'scripts/new.sh', 'content': 'printf correct\\n'},
+            ]})
+            return {'status': 'completed'}
+
+        with patch.object(self, 'optimize', side_effect=optimize) as model:
+            report = self.review(2)
+            item = report['items'][0]
+            self.assertEqual('awaiting_checks', item['status'], item.get('reason'))
+            item['finished'] = False
+            write_json(Path(report['report_html']).with_suffix('.json'), report)
+            recovered = self.review(2)['items'][0]
+            self.assertEqual(('awaiting_checks', item['candidate_id']),
+                             (recovered['status'], recovered['candidate_id']))
+        model.assert_called_once()
+        config = learning.config_for(self.project)
+        record, snapshot = candidates.load_candidate(candidate_id=item['candidate_id'], state_dir=config['state'])
+        self.assertTrue(record['requires_manual_apply'])
+        self.assertTrue((snapshot / 'scripts/new.sh').is_file())
+        self.assertEqual(2, len(self.quality_calls), 'Only the two audits of published versions may run')
+        self.assertEqual([], self.review_evidence)
+        self.assertEqual(broken['candidate_hash'], tree_hash(self.live))
+
     def test_strict_pre_apply_setting_does_not_change_audit(self):
         self.policy['automation']['ab_before_apply'] = True
         self.policy['automation']['periodic_review']['mode'] = 'audit'

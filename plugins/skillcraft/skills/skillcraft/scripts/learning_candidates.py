@@ -314,8 +314,9 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                     name: str, kind: str = "new", source_path: Path | None = None,
                     candidate_id: str | None = None, collision_roots: Sequence[Path] = (),
                     home_root: Path | None = None, target_root: Path | None = None,
-                    expected_source_hash: str | None = None, lesson: dict | None = None) -> dict:
-    """Copy a manually requested skill into a hash-bound candidate record."""
+                    expected_source_hash: str | None = None, lesson: dict | None = None,
+                    requires_manual_apply: bool = False) -> dict:
+    """Copy a skill into a private, hash-bound candidate record."""
     name = _safe_name(name)
     if kind not in {"new", "revision"}:
         raise ValueError("candidate_kind_invalid: expected new or revision")
@@ -371,6 +372,8 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
             }
             if lesson is not None:
                 record["lesson"] = lesson
+            if requires_manual_apply:
+                record["requires_manual_apply"] = True
             _write_json(destination / "candidate.json", record)
             return record
         except Exception:
@@ -518,6 +521,8 @@ def verify_candidate(*, candidate_id: str, state_dir: Path, evals: Path,
                      render_review: Callable | None = None, **quality_options) -> dict:
     """Run a fresh paired evaluation and bind its result to both snapshot hashes."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+    if record.get("requires_manual_apply"):
+        raise ValueError("manual_apply_required: script drafts need explicit apply with isolated tests")
     base_revision = record.get("record_revision", 0)
     if run_quality is None:
         from scripts.run_quality_eval import run_quality as runner
@@ -945,6 +950,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     origin: str | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+    if record.get("requires_manual_apply") and not manual:
+        raise ValueError("manual_apply_required: script drafts need explicit apply with isolated tests")
     prior_publication = record.get("publication") or {}
     if (str(record.get("status", "")).startswith("applied_")
             and prior_publication.get("active") is True

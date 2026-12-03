@@ -1032,6 +1032,52 @@ class LearningTest(unittest.TestCase):
         self.assertNotEqual(before, tree_hash(Path(report['candidate'])))
         self.assertEqual(before, tree_hash(self.source))
 
+    def test_scheduled_revision_stages_script_changes_without_execution(self):
+        from scripts.learning_candidates import apply_candidate, load_candidate, verify_candidate
+
+        self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': True}
+        self.configuration['skills']['demo']['editable'] = ['scripts/*.sh']
+        script = self.source / 'scripts' / 'existing.sh'
+        script.parent.mkdir()
+        script.write_text('# Keep the comment.\nprintf old\n', encoding='utf-8')
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        before = tree_hash(self.source)
+
+        def propose(prompt, out, *_args, **_kwargs):
+            self.assertIn('Keep the comment.', prompt)
+            write_json(out / 'response.txt', {'rationale': 'Restore the expected output', 'changes': [
+                {'path': 'scripts/existing.sh', 'content': '# Keep the comment.\nprintf fixed\n'},
+                {'path': 'scripts/new.sh', 'content': 'printf extra\n'},
+            ]})
+            return {'status': 'completed'}
+
+        with (patch.object(learning_worker, 'run_model', side_effect=propose),
+              patch.object(learning_worker, 'run_quality') as quality,
+              patch('scripts.learning_promotion._run_isolated_tests') as execute):
+            batch = learning_worker.work(self.config)
+            result = batch['items'][0]['result']['candidate']
+            self.assertEqual('awaiting_checks', result['status'], result)
+            report = json.loads(Path(result['report']).read_text())
+            cid = report['candidate_id']
+            record, snapshot = load_candidate(candidate_id=cid, state_dir=self.config['state'])
+            self.assertTrue(record['requires_manual_apply'])
+            self.assertTrue(learning.staged_candidates(self.config['state'])[0]['requires_manual_apply'])
+            self.assertEqual('# Keep the comment.\nprintf fixed\n', (snapshot / 'scripts/existing.sh').read_text())
+            self.assertEqual('printf extra\n', (snapshot / 'scripts/new.sh').read_text())
+            with self.assertRaisesRegex(ValueError, 'manual_apply_required'):
+                verify_candidate(candidate_id=cid, state_dir=self.config['state'], evals=self.project / 'train.json',
+                                 model='gpt-test', run_quality=quality)
+            with self.assertRaisesRegex(ValueError, 'manual_apply_required'):
+                apply_candidate(candidate_id=cid, state_dir=self.config['state'], project_root=self.project)
+            with self.assertRaisesRegex(ValueError, 'verification_required'):
+                apply_candidate(candidate_id=cid, state_dir=self.config['state'], project_root=self.project,
+                                manual=True)
+        quality.assert_not_called()
+        execute.assert_not_called()
+        self.assertEqual(before, tree_hash(self.source))
+
     def test_scheduled_creation_stages_without_ab_when_disabled(self):
         from scripts.learning_candidates import load_candidate
         from scripts.learning_observations import write_observation

@@ -209,8 +209,8 @@ belongs in `skills` only.
 | `harnesses.hermes.python` | Optional absolute Python path | Native hook runs reuse the active Hermes interpreter. Set this for manual workers invoked through a shell-wrapper installation. Use an interpreter from a trusted local installation. |
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
 | `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources force false. |
-| `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. |
-| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests of executable changes before explicit publication. Scheduled revisions are restricted to supported text files. |
+| `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Scheduled revisions may also draft changes under `scripts/` that match these globs. |
+| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests of executable changes before explicit publication. Scheduled script drafts require explicit `apply`. |
 | `repeats` | Positive integer. Default `3` | Number of repeated quality runs per candidate. |
 | `timeout` | Positive number of seconds. Default `180` | Per-run limit. |
 

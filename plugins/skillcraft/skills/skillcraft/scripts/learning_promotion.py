@@ -126,19 +126,22 @@ def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: lis
             raise RuntimeError(f"verification_failed: isolated test exited {result.returncode}")
 
 
-def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list[str]], out: Path,
-                *, allow_executable: bool = True, original_hash: str | None = None,
-                candidate_hash: str | None = None) -> bool:
-    """Verify executable changes in isolation; preserve both input snapshots."""
-    changed = _changed_files(original, candidate)
-    requires_gate = any(
+def requires_code_verification(original: Path | None, candidate: Path) -> bool:
+    """Classify changed executable resources without running them."""
+    return any(
         Path(name).suffix.lower() not in SAFE_SUFFIXES
         or "scripts" in Path(name).parts
         or Path(name).name in EXECUTABLE_MANIFESTS
         or ((candidate / name).is_file() and (candidate / name).stat().st_mode & 0o111)
-        for name in changed
+        for name in _changed_files(original, candidate)
     )
-    if not requires_gate:
+
+
+def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list[str]], out: Path,
+                *, allow_executable: bool = True, original_hash: str | None = None,
+                candidate_hash: str | None = None) -> bool:
+    """Verify executable changes in isolation; preserve both input snapshots."""
+    if not requires_code_verification(original, candidate):
         return False
     if not allow_executable:
         raise ValueError("manual_apply_required: executable changes require explicit apply")

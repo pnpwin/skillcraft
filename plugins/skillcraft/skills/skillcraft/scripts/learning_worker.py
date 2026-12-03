@@ -40,6 +40,7 @@ REPLACEMENTS = {
 }
 EDITABLE = ['SKILL.md', 'references/*', 'assets/*', 'scripts/*', 'agents/*']
 SCHEDULED_EDITABLE = ['SKILL.md', 'references/*.md', 'references/*.txt', 'references/*.csv']
+SCHEDULED_DRAFT_EDITABLE = [*SCHEDULED_EDITABLE, 'scripts/*']
 SECRET_PATH = {'package-lock.json', 'npm-shrinkwrap.json'}
 RUNNER_ENV = {
     'codex': {'codex_home': 'SKILLCRAFT_CODEX_HOME', 'binary': 'SKILLCRAFT_CODEX'},
@@ -819,7 +820,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
     try:
         source, is_linked = source_identity(config, settings)
         report.update(source_canonical=str(source), linked_source=is_linked)
-        from scripts.learning_promotion import promote, tree_modes, verify_code
+        from scripts.learning_promotion import promote, requires_code_verification, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):
             runtime_dir = tempfile.TemporaryDirectory(prefix='skillcraft-codex-', dir=config['state'])
@@ -864,7 +865,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         patterns = settings.get('editable', EDITABLE)
         if not isinstance(patterns, list) or not patterns or not all(isinstance(x, str) and x for x in patterns):
             raise ValueError('editable must be a list of approved path patterns')
-        limits = SCHEDULED_EDITABLE if scheduled else None
+        limits = SCHEDULED_DRAFT_EDITABLE if scheduled else None
         # Distinct verdicts for a case may be useful. Repeated copies of an
         # identical observation should not crowd other lessons out of the prompt.
         by_signal = {}
@@ -975,6 +976,19 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             require_standard(candidate)
             if tree_hash(source) != version or tree_modes(source) != source_modes:
                 raise ValueError('The opted-in skill changed before evaluation')
+            if requires_code_verification(original, candidate):
+                if not is_linked:
+                    from scripts.learning_candidates import stage_candidate
+                    from scripts.learning_reflection import collision_roots
+
+                    staged = stage_candidate(content_path=candidate, state_dir=config['state'],
+                                             project_root=config['root'], name=name, kind='revision',
+                                             source_path=source, expected_source_hash=version,
+                                             collision_roots=collision_roots(config), requires_manual_apply=True)
+                    report['candidate_id'] = staged['id']
+                report.update(status='awaiting_checks', ab='skipped',
+                              reason='Executable changes were saved as a draft for explicit apply with isolated tests')
+                return report
         code_checked = verify_code(original, candidate, settings.get('tests', []), attempt / 'code-tests',
                                    original_hash=version, candidate_hash=candidate_hash) is True
         if code_checked:

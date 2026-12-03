@@ -1839,6 +1839,8 @@ def staged_candidates(state, *, limit=20):
                 details['basic_checks'] = record['basic_checks']
             if record.get('code_verification'):
                 details['code_verification'] = record['code_verification']
+            if record.get('requires_manual_apply'):
+                details['requires_manual_apply'] = True
             if record.get('lesson'):
                 details['lesson'] = record['lesson']
                 diff = directory / 'lesson-diff.json'
