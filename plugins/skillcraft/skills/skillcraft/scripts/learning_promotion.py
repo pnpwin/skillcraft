@@ -352,7 +352,8 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
                     expected_candidate_hash: str | None = None,
                     record_path: Path | None = None, *,
                     expected_source_modes: str | None = None,
-                    expected_candidate_modes: str | None = None) -> dict:
+                    expected_candidate_modes: str | None = None,
+                    before_write=None) -> dict:
     source, candidate, state = Path(source), Path(candidate), Path(state)
     for path, name in ((source, "source"), (candidate, "candidate")):
         _reject_symlink(path, name)
@@ -387,6 +388,12 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
     stage = _exchange_parent(source, state) / f".{source.name}.promotion-{uuid.uuid4().hex}"
     if _snapshot(candidate, stage) != candidate_hash or not _matches_tree(candidate, candidate_hash, candidate_modes):
         raise ValueError("candidate_hash_mismatch: candidate changed while staging")
+    if before_write is not None:
+        try:
+            before_write(source, stage)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
     record = {"source": str(source), "before_hash": before_hash,
               "after_hash": candidate_hash, "before_modes": before_modes, "after_modes": candidate_modes,
               "backup": str(backup.resolve()),
@@ -409,14 +416,15 @@ def promote(source: Path, candidate: Path, expected_hash: str, state: Path, *,
             expected_candidate_hash: str | None = None,
             record_path: Path | None = None,
             expected_source_modes: str | None = None,
-            expected_candidate_modes: str | None = None) -> dict:
+            expected_candidate_modes: str | None = None,
+            before_write=None) -> dict:
     """Atomically exchange snapshots if source still matches its expected hash."""
     source, candidate, state = Path(source).absolute(), Path(candidate).absolute(), Path(state).absolute()
     descriptor = _lock(state)
     try:
         return _promote_locked(source, candidate, expected_hash, state, expected_candidate_hash, record_path,
                                expected_source_modes=expected_source_modes,
-                               expected_candidate_modes=expected_candidate_modes)
+                               expected_candidate_modes=expected_candidate_modes, before_write=before_write)
     finally:
         os.close(descriptor)
 

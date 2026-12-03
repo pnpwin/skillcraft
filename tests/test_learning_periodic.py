@@ -11,6 +11,7 @@ from unittest.mock import patch
 from scripts import learning, learning_candidates as candidates, learning_periodic as periodic
 from scripts.learning_periodic_evaluation import evaluate
 from scripts.utils import load_evals, tree_hash, write_json
+from tests.revision_review_fixtures import approved_review_response
 
 
 class PeriodicReviewTest(unittest.TestCase):
@@ -134,6 +135,8 @@ class PeriodicReviewTest(unittest.TestCase):
               patch('scripts.learning_periodic_evaluation.run_quality', side_effect=self.quality),
               patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=html),
               patch('scripts.learning_periodic.run_model', side_effect=self.optimize),
+              patch('scripts.learning_worker.run_model', side_effect=lambda prompt, output, *_args, **_kwargs:
+                    approved_review_response(prompt, output)),
               patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             return periodic.run_review(config, db, review_id)
 

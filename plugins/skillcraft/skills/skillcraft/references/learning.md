@@ -305,6 +305,15 @@ original and clean baseline using the same frozen checks. A candidate needs
 a reproducible gain and no per-check regression across the configured runtimes.
 A review outcome or technical failure alone cannot activate a new version.
 
+Before automatically replacing an existing skill, Learning independently
+reviews the changed instructions for preserved conditions, exceptions and
+scope. It checks that comments survive verbatim and that moved instructions
+load before use. A missing or incomplete review blocks publication; the
+review is checked again against the source, candidate and current policy
+before writing, including on retry. Review a candidate with intentional
+deletions or comment rewrites and apply it explicitly. The direct Reflect
+path for an exact, owner-authored text addition keeps its existing checks.
+
 For executable changes, pre-load a trusted validation image in Docker or
 Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The
 worker uses an already-present local image and runs the command vectors in

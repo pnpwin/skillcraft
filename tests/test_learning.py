@@ -15,6 +15,7 @@ from unittest.mock import patch
 from scripts import learning, learning_worker
 from scripts.utils import digest, tree_hash, write_json
 from tests import REPO
+from tests.revision_review_fixtures import dispatch_learning_model
 
 
 capture_spec = importlib.util.spec_from_file_location(
@@ -948,13 +949,14 @@ class LearningTest(unittest.TestCase):
                 raise OSError('Test interruption before recording promotion')
             return write_json(path, value)
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal) as model,
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *args, **kwargs:
+                           dispatch_learning_model(self.fake_proposal, *args, **kwargs)) as model,
               patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality)):
             with patch.object(learning_worker, 'write_recovery_record', side_effect=stop_after_swap):
                 with self.assertRaisesRegex(OSError, 'interruption'):
                     learning_worker.work(self.config)
             learning_worker.work(self.config)
-        model.assert_called_once()
+        self.assertEqual(model.call_count, 2)
         with learning.connection(self.config) as db:
             row = db.execute("SELECT * FROM revisions WHERE status='applied'").fetchone()
         self.assertIsNotNone(row)
@@ -962,6 +964,21 @@ class LearningTest(unittest.TestCase):
         self.assertIn('Preserve the supplied date', self.markdown.read_text())
         learning_worker.rollback_revision(self.config, row['id'])
         self.assertEqual(self.markdown.read_text(), before)
+
+    def test_revision_review_never_sends_files_omitted_from_optimizer_inputs(self):
+        original, candidate = self.project / 'original', self.project / 'candidate'
+        for root, contents in ((original, 'private holdout fixture'), (candidate, 'rewritten fixture')):
+            path = root / 'references' / 'holdout.txt'
+            path.parent.mkdir(parents=True)
+            path.write_text(contents, encoding='utf-8')
+        with patch.object(learning_worker, 'run_model') as model:
+            with self.assertRaisesRegex(ValueError, 'outside the approved optimizer inputs'):
+                learning_worker.judge_revision(
+                    {'fingerprint': 'test-policy'}, 'demo', {'editable': ['references/*']},
+                    {'codex': {'model': 'unused'}}, original, candidate, self.project / 'review',
+                    scheduled=False, supplied_paths=set(),
+                )
+        model.assert_not_called()
 
     def test_scheduled_revision_checks_catalog_before_finalizing_and_can_rollback(self):
         self.configuration['automation'] = {'improve': True, 'auto_apply': True}
@@ -973,7 +990,8 @@ class LearningTest(unittest.TestCase):
         def runtime_probe(_root, harness, _models):
             return lambda path, **kwargs: {'harness': harness, 'path': str(path), 'hash': tree_hash(path)}
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal) as model,
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *args, **kwargs:
+                           dispatch_learning_model(self.fake_proposal, *args, **kwargs)) as model,
               patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality),
               patch('scripts.learning_triggers.qualify',
                     return_value={'trigger_validation': 'passed', 'trigger_reports': {}}),
@@ -983,10 +1001,11 @@ class LearningTest(unittest.TestCase):
             self.assertEqual(report['candidate_count'], 1)
             self.assertEqual(report['items'][0]['result']['status'], 'applied')
             self.assertEqual(learning_worker.work(self.config)['status'], 'not_due')
-        model.assert_called_once()
+        self.assertEqual(model.call_count, 2)
         with learning.connection(self.config) as db:
             revision = db.execute("SELECT * FROM revisions WHERE status='applied'").fetchone()
         report = json.loads((Path(revision['path']) / 'report.json').read_text())
+        self.assertEqual(report['revision_review']['verdict'], 'approve')
         self.assertTrue(report['catalogs']['codex']['verified'])
         self.assertNotEqual(tree_hash(self.source), before)
         learning_worker.rollback_revision(self.config, revision['id'])
