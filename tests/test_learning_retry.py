@@ -5,6 +5,7 @@ import stat
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from tests.revision_review_fixtures import dispatch_learning_model
 
 from scripts import learning, learning_worker
 from scripts.utils import tree_hash, write_json
@@ -260,7 +261,8 @@ class LearningRetryTest(unittest.TestCase):
             launched.append(path)
             return self.quality(*args, **kwargs)
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.proposal),
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *args, **kwargs:
+                           dispatch_learning_model(self.proposal, *args, **kwargs)),
               patch.object(learning_worker, 'run_quality', side_effect=quality)):
             learning_worker.work(self.config)
         self.assertEqual(len(launched), 1)

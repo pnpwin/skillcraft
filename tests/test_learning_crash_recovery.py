@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import approved_binary, learning, learning_observations, learning_promotion, learning_worker
+from scripts.learning_revision_review import review_revision
+from tests.revision_review_fixtures import approve
 
 
 class ScheduledPublicationRecovery(unittest.TestCase):
@@ -129,6 +131,13 @@ class ScheduledPublicationRecovery(unittest.TestCase):
               patch("scripts.learning_worker.source_identity", return_value=(source, False)),
               patch("scripts.learning_candidates.native_catalog_probe", return_value=probe),
               patch("scripts.learning_worker.run_model") as model):
+            self.assertEqual(learning_worker.recover_attempt(
+                attempt, source, config["state"], config=config, settings=settings, db=self.db,
+                name="example"), "blocked")
+            self.assertEqual(learning_promotion._tree_hash(source), before)
+            report['revision_review'] = review_revision(source, candidate, source_hash=before, candidate_hash=after,
+                                                        policy_hash=config['fingerprint'], reviewer=approve)
+            (attempt / "report.json").write_text(json.dumps(report))
             for _ in range(2):
                 self.assertEqual(learning_worker.recover_attempt(
                     attempt, source, config["state"], config=config, settings=settings, db=self.db,

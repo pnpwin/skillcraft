@@ -105,9 +105,28 @@ def _revision_attempt(item, state, batch_id, db):
     return attempt
 
 
+def _revision_review_attempts(candidate_id, state):
+    """Yield independent preservation reviews for one staged candidate."""
+    if (not isinstance(candidate_id, str) or not candidate_id or candidate_id in {'.', '..'}
+            or Path(candidate_id).name != candidate_id):
+        return
+    state = Path(state).resolve()
+    reviews = state / 'candidates' / candidate_id / 'revision-reviews'
+    for folder in sorted(reviews.glob('attempt-*/review')):
+        review = _inside_state(folder, state)
+        if review is not None and review.is_dir():
+            yield from _attempts(review, state, 'revision-review', None)
+
+
 def _item_attempts(item, state, batch_id, db=None):
     result = item.get('result') or {}
     result = result.get('candidate', result) if 'candidate' in result and 'status' in result else result
+    candidate_id = result.get('candidate_id') or result.get('id')
+    candidate = result.get('candidate')
+    while not isinstance(candidate_id, str) and isinstance(candidate, dict):
+        candidate_id = candidate.get('candidate_id') or candidate.get('id')
+        candidate = candidate.get('candidate')
+    yield from _revision_review_attempts(candidate_id, state)
     operation, name = item['operation'], item['name']
     batch = state / 'batches' / str(batch_id)
     if operation == 'reflect':
@@ -137,6 +156,7 @@ def _item_attempts(item, state, batch_id, db=None):
     if attempt is None:
         return
     yield from _attempts(attempt / 'optimizer', state, 'optimizer', None)
+    yield from _attempts(attempt / 'revision-review', state, 'revision-review', None)
     for workspace in sorted(attempt.glob('ab-*')):
         yield from _eval_attempts(workspace, state, workspace.name.removeprefix('ab-'))
     for workspace in sorted(attempt.glob('trigger-*')):
