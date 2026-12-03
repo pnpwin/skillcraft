@@ -949,8 +949,12 @@ class LearningTest(unittest.TestCase):
                 raise OSError('Test interruption before recording promotion')
             return write_json(path, value)
 
+        def runtime_probe(_root, harness, _models):
+            return lambda path, **_: {'harness': harness, 'path': str(path), 'hash': tree_hash(path)}
+
         with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)) as model,
-              patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality)):
+              patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality),
+              patch('scripts.learning_candidates.native_catalog_probe', side_effect=runtime_probe)):
             with patch.object(learning_worker, 'write_recovery_record', side_effect=stop_after_swap):
                 try:
                     learning_worker.work(self.config)

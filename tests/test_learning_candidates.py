@@ -122,7 +122,8 @@ class LearningCandidates(unittest.TestCase):
 
                     def check_copy(staged, frozen, commands):
                         self.assertEqual(learning_candidates._hash(staged), record["candidate_hash"])
-                        syntax = learning_promotion.builtin_syntax_tests(source, content)
+                        syntax = (learning_promotion.builtin_syntax_tests(source, content)
+                                  if learning_promotion.sys_platform() == "darwin" else [])
                         expected_commands = command + syntax
                         self.assertEqual(commands, expected_commands)
                         self.assertEqual((staged / "scripts" / "output.py").stat().st_mode & 0o777, 0o444)
