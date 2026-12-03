@@ -60,14 +60,40 @@ class LearningPromotionSandbox(unittest.TestCase):
             candidate, frozen = root / "candidate", root / "frozen"
             candidate.mkdir()
             frozen.mkdir()
-            command = ["python3", "{candidate}/check.py", "{verification}/baseline.txt"]
+            command = ["python3", "{candidate}/check.py", "{verification}/baseline.txt",
+                       "/candidate", "/verification/tests", "--output=/candidate/data",
+                       "/verification-other", "/somewhere/candidate/check.py"]
             with patch.object(learning_promotion, "_seatbelt_probe") as probe, \
                     patch.object(learning_promotion, "_seatbelt_command",
                                  return_value=CompletedProcess(command, 0, "", "")) as run:
                 learning_promotion._run_seatbelt_tests(candidate, frozen, [command])
             probe.assert_called_once()
             actual = run.call_args.args[0]
-            self.assertEqual(actual, ["python3", str(candidate / "check.py"), str(frozen / "baseline.txt")])
+            self.assertEqual(actual, ["python3", str(candidate / "check.py"), str(frozen / "baseline.txt"),
+                                      str(candidate), str(frozen / "tests"), f"--output={candidate / 'data'}",
+                                      "/verification-other", "/somewhere/candidate/check.py"])
+
+    def test_seatbelt_uses_candidate_for_relative_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            candidate, frozen, writable = (root / name for name in ("candidate", "frozen", "tmp"))
+            script = candidate / "scripts" / "tool.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+            with patch.object(learning_promotion, "_SEATBELT", str(script)), \
+                    patch.object(learning_promotion.shutil, "which", return_value=None) as which, \
+                    patch.object(learning_promotion, "_seatbelt_policy", return_value="policy"), \
+                    patch.object(learning_promotion.subprocess, "Popen") as start, \
+                    patch.object(learning_promotion, "_stop_test_process"):
+                start.return_value.returncode = 0
+                for command in ("./scripts/tool.sh", "scripts/tool.sh"):
+                    with self.subTest(command=command):
+                        learning_promotion._seatbelt_command([command], candidate=candidate,
+                                                             frozen_source=frozen, writable=writable)
+                        self.assertEqual(start.call_args.args[0][-1], str(script))
+                        self.assertEqual(start.call_args.kwargs["cwd"], candidate)
+                which.assert_not_called()
 
     def test_seatbelt_policy_is_default_deny_and_writes_only_temp(self):
         with tempfile.TemporaryDirectory() as tmp:

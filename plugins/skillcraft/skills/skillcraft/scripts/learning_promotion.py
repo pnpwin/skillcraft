@@ -282,7 +282,7 @@ def _seatbelt_command(argv: list[str], *, candidate: Path, frozen_source: Path, 
     if not Path(_SEATBELT).is_file():
         raise RuntimeError("verification_unavailable: macOS sandbox-exec is unavailable")
     search_path = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-    executable = shutil.which(argv[0], path=search_path) if not os.path.isabs(argv[0]) else argv[0]
+    executable = candidate / argv[0] if "/" in argv[0] else shutil.which(argv[0], path=search_path)
     if not executable or not Path(executable).is_file():
         raise RuntimeError(f"verification_unavailable: test executable is unavailable: {argv[0]}")
     requested_executable = Path(executable).absolute()
@@ -361,12 +361,20 @@ def _run_seatbelt_tests(candidate: Path, frozen_source: Path, allowed_tests: lis
         writable.mkdir(mode=0o700)
         _seatbelt_probe(candidate, frozen_source, writable)
         for command in allowed_tests:
-            vector = [arg.replace("{candidate}", str(candidate)).replace("{verification}", str(frozen_source))
-                      for arg in command]
+            vector = [_seatbelt_snapshot_arg(arg, candidate, frozen_source) for arg in command]
             result = _seatbelt_command(vector, candidate=candidate, frozen_source=frozen_source,
                                        writable=writable)
             if result.returncode:
                 raise RuntimeError(f"verification_failed: sandboxed test exited {result.returncode}")
+
+
+def _seatbelt_snapshot_arg(arg: str, candidate: Path, frozen_source: Path) -> str:
+    """Expand placeholders and map paths using the legacy container mount names."""
+    option, separator, path = arg.partition("=") if arg.startswith("-") else ("", "", arg)
+    for mount, snapshot in (("/candidate", candidate), ("/verification", frozen_source)):
+        if path == mount or path.startswith(mount + "/"):
+            return f"{option}{separator}{snapshot}{path[len(mount):]}"
+    return arg.replace("{candidate}", str(candidate)).replace("{verification}", str(frozen_source))
 
 
 def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list[str]], out: Path,
