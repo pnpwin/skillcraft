@@ -166,7 +166,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import apply_candidate, native_catalog_probe
-    from scripts.learning_worker import approved_runner
+    from scripts.learning_worker import approved_runner, judge_revision, verify_automatic_revision
 
     current = config_for(config['root'], trusted_internal=True)
     policy = (current or {}).get('automation') or {}
@@ -192,6 +192,23 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
     skill_name = candidate['name'] if origin == 'periodic' or candidate.get('lesson') else None
 
+    def review_revision(source, snapshot, record, receipt):
+        latest = config_for(config['root'], trusted_internal=True)
+        if (not latest or latest['fingerprint'] != current['fingerprint']
+                or latest.get('automation_inputs') != current.get('automation_inputs')):
+            raise ValueError('Owner approval changed during automatic revision review')
+        settings = latest['skills'].get(record['name'])
+        if not settings:
+            raise ValueError('The skill is no longer enrolled for automatic revision')
+        if receipt is None:
+            parent = Path(tempfile.mkdtemp(prefix='revision-review-', dir=config['state']))
+            wins = ((record.get('verification') or {}).get('quality_evidence') or {}).get('improved', [])
+            receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
+                                     parent / 'review', scheduled=True,
+                                     evidence=[row['check'] for row in wins if isinstance(row.get('check'), str)])
+        tests = verify_automatic_revision(latest, settings, source, snapshot, receipt, scheduled=True)
+        return receipt, tests
+
     def catalog_probe(target_path, *, harness):
         probes = []
         target_hash = tree_hash(target_path)
@@ -209,7 +226,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
                            catalog_probe=catalog_probe, harness=next(iter(harnesses)),
-                           promotion_guard=promotion_guard, **approval)
+                           promotion_guard=promotion_guard, revision_review=review_revision, **approval)
 
 
 def resume_verified_creation(candidate, attempt, cases, harness, model, settings, models):

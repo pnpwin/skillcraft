@@ -305,17 +305,26 @@ original and clean baseline using the same frozen checks. A candidate needs
 a reproducible gain and no per-check regression across the configured runtimes.
 A review outcome or technical failure alone cannot activate a new version.
 
-For executable changes, pre-load a trusted validation image in Docker or
-Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The
-worker uses an already-present local image and runs the command vectors in
-`tests` without network access or host credentials. The candidate is at
-`/candidate`, and tests can refer to the frozen original at `/verification`.
-The owner's commands should exercise the candidate. A missing runner,
-validation image, or approved test leaves the candidate with a blocked report.
-Apply executable changes explicitly after validation. The `apply` command
-runs the isolated tests on the staged package before writing. A new skill can
-use existing `defaults.tests` or a same-name `skills` override with
-`selection: "all"`.
+Automatic publication of executable revisions is available only on macOS.
+The existing `auto_apply` and `editable` policy covers additions and updates
+to Python, JavaScript and shell scripts under approved `scripts/` paths.
+An already-enabled policy can publish these revisions without running
+`enable` again. A fresh independent revision review checks the complete diff
+before publication. The worker binds the review, successful checks and A/B
+results to the source, candidate and approved policy.
+
+The worker runs approved `tests` on read-only snapshots, without network
+access or host credentials. On macOS, the local Seatbelt sandbox writes to a
+private scratch volume capped at 64 MiB. On other
+supported platforms, executable revisions require explicit `apply`, which
+validates them in a trusted local Docker or Podman image configured with
+`SKILLCRAFT_TEST_IMAGE`. Tests can use
+`{candidate}` and `{verification}` for the two snapshot roots. For automatic
+publication, approved tests must directly exercise each changed script.
+For example, `["python3", "{changed_script}", "--self-test"]` invokes each
+changed script using the skill's existing self-test interface. An unavailable
+test, a failed isolation probe or an incomplete A/B leaves a blocked report.
+Explicit `apply` still validates staged executable changes before writing.
 
 ## Inspect and recover
 

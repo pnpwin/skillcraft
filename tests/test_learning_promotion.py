@@ -59,18 +59,20 @@ class LearningPromotion(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'verification_required'):
                 verify_code(original, candidate, [], root / 'out')
             command = [['python', '-m', 'unittest', 'verify_candidate']]
+            from scripts.learning_promotion import builtin_syntax_tests, sys_platform
+            expected_commands = command + (builtin_syntax_tests(original, candidate) if sys_platform() == 'darwin' else [])
             staged_hashes = []
             def fake_gate(staged, frozen, commands):
                 staged_hashes.append(_tree_hash(staged))
                 self.assertEqual(_tree_hash(frozen), _tree_hash(original))
-                self.assertEqual(commands, command)
+                self.assertEqual(commands, expected_commands)
             with patch('scripts.learning_promotion._run_isolated_tests') as gate:
                 gate.side_effect = fake_gate
                 verify_code(original, candidate, command, root / 'out')
             gate.assert_called_once()
             self.assertNotEqual(gate.call_args.args[0], candidate.resolve())
             self.assertEqual(staged_hashes, [_tree_hash(candidate)])
-            self.assertEqual(gate.call_args.args[2], command)
+            self.assertEqual(gate.call_args.args[2], expected_commands)
             self.assertEqual((candidate / 'runner.py').read_bytes(), b'print(2)\n')
 
     def test_code_gate_uses_local_image_and_restricts_container(self):
@@ -78,6 +80,7 @@ class LearningPromotion(unittest.TestCase):
         image = 'sha256:' + 'a' * 64
         results = [CompletedProcess([], 0, stdout=image), CompletedProcess([], 0)]
         with patch.object(learning_promotion, '_container_runtime', return_value='/usr/bin/podman'), \
+                patch.object(learning_promotion, 'sys_platform', return_value='linux'), \
                 patch.dict(os.environ, {'SKILLCRAFT_TEST_IMAGE': 'local-validation'}), \
                 patch.object(learning_promotion.subprocess, 'run', side_effect=results) as run:
             learning_promotion._run_isolated_tests(Path('/isolated/draft'), Path('/isolated/original'), commands)
