@@ -941,6 +941,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     collision_roots: Sequence[Path] = (), basic_review: Callable | None = None,
                     promotion_guard: Callable | None = None,
                     allowed_tests: list[list[str]] | None = None,
+                    revision_review: Callable | None = None,
                     origin: str | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
@@ -982,14 +983,28 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             record["basic_checks"] = basic_review(record, candidate)
         pending = record.get("promotion") if record.get("status") == "applying" else None
         allowed_source = record.get("source_path") if record["kind"] == "revision" else None
-        if not pending:
-            source = Path(allowed_source) if allowed_source else None
+        source = Path(allowed_source) if allowed_source else None
+        automatic_revision = source is not None and not manual and basic_review is None
+        before_write = None
+        tests = allowed_tests or []
+        if automatic_revision and (not pending or _hash(source) != record["candidate_hash"]):
+            if revision_review is None:
+                raise ValueError("revision_review_required: automatic revisions need independent review")
+            if _hash(source) != record["source_hash"]:
+                raise ValueError("candidate_source_hash_mismatch: revision source changed")
+            receipt, tests = revision_review(source, candidate, record, record.get("revision_review"))
+            record["revision_review"] = receipt
+
+            def before_write():
+                revision_review(source, candidate, record, receipt)
+
+        if not pending or before_write is not None:
             if source is not None and _hash(source) != record["source_hash"]:
                 raise ValueError("candidate_source_hash_mismatch: revision source changed")
             code_checked = learning_promotion.verify_code(
-                source, candidate, allowed_tests or [], state / "code-tests",
-                allow_executable=manual, original_hash=record["source_hash"],
-                candidate_hash=record["candidate_hash"],
+                source, candidate, tests, state / "code-tests",
+                allow_executable=manual or automatic_revision, original_hash=record["source_hash"],
+                candidate_hash=record["candidate_hash"], require_behavior=automatic_revision,
             )
             if code_checked:
                 record["code_verification"] = "passed"
@@ -1095,7 +1110,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         expected_candidate_hash=record["candidate_hash"],
                         expected_candidate_modes=record["candidate_modes"],
                         record_path=recovery_path,
-                        expected_source_modes=learning_promotion.tree_modes(source))
+                        expected_source_modes=learning_promotion.tree_modes(source), before_write=before_write)
                     shutil.rmtree(deployment, ignore_errors=True)
                     promotion["pending"] = False
             else:
@@ -1117,7 +1132,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     source, deployment, record["source_hash"], state,
                     expected_candidate_hash=record["candidate_hash"],
                     expected_candidate_modes=record["candidate_modes"], record_path=recovery_path,
-                    expected_source_modes=learning_promotion.tree_modes(source))
+                    expected_source_modes=learning_promotion.tree_modes(source), before_write=before_write)
                 shutil.rmtree(deployment, ignore_errors=True)
                 promotion["pending"] = False
         record["promotion"] = promotion

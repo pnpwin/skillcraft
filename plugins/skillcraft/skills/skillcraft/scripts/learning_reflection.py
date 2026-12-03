@@ -750,7 +750,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     return result
 
 
-def approved_cases(config, name, candidate):
+def approved_cases(config, name, candidate, *, require_skill_md_editable=True):
     """Select an approved dataset pair without reading any unapproved fixtures."""
     from scripts.learning import approval_still_current, require_model_approval
     from scripts.learning_worker import EDITABLE, editable_path
@@ -761,7 +761,8 @@ def approved_cases(config, name, candidate):
         settings = config.get('skills', {}).get(name, {})
         if not settings or 'linked_target' in settings or root / settings['source'] != source:
             raise ValueError('Reflected revision no longer targets an editable enrolled skill')
-        editable_path(source, 'SKILL.md', settings.get('editable', EDITABLE))
+        if require_skill_md_editable:
+            editable_path(source, 'SKILL.md', settings.get('editable', EDITABLE))
         if {'train', 'holdout'} <= settings.keys():
             approval = require_model_approval(config, name=name)
             if not approval_still_current(config, approval, name=name):

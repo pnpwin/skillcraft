@@ -210,7 +210,7 @@ belongs in `skills` only.
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
 | `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources force false. |
 | `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. |
-| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests of executable changes before explicit publication. Scheduled revisions are restricted to supported text files. |
+| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests. Automatic macOS revisions need a test that directly invokes each changed script. `{changed_script}` expands the command for each changed script. |
 | `repeats` | Positive integer. Default `3` | Number of repeated quality runs per candidate. |
 | `timeout` | Positive number of seconds. Default `180` | Per-run limit. |
 
@@ -218,10 +218,14 @@ Checkpoint-based model revision requires both `train` and `holdout` plus
 at least one configured harness and model. If `optimizer` is omitted, the
 first configured harness supplies the optimizer by default.
 
-Executable changes require owner-provided `tests`. Those commands run in an
-already-present local Docker or Podman image named by `SKILLCRAFT_TEST_IMAGE`.
-SkillCraft does not download an image. Without a configured image, runner or
-tests, executable-change verification is unavailable.
+Automatic publication of executable revisions is available only on macOS.
+The existing `auto_apply` and `editable` settings cover these revisions,
+including policies enabled before script support. Owner-approved `tests` run
+in the local Seatbelt sandbox. On other supported platforms, executable
+revisions require explicit `apply`. Its tests run in an already-present
+Docker or Podman image named by `SKILLCRAFT_TEST_IMAGE`.
+See [collection and promotion](learning.md#collection-and-promotion) for test
+placeholders and publication checks.
 
 This configuration supplies model and dataset defaults for discovered skills.
 

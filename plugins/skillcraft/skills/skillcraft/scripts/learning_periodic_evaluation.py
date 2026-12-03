@@ -16,7 +16,7 @@ from scripts.utils import digest, read_json, snapshot_fixtures, write_json
 def review_inputs(config, db, name, live, version, directory):
     """Use only the dataset and fixture bytes explicitly approved for this skill."""
     identity = {'name': name, 'source_path': str(live), 'source_hash': version}
-    approved, fixture_root = approved_cases(config, name, identity)
+    approved, fixture_root = approved_cases(config, name, identity, require_skill_md_editable=False)
     if not approved:
         raise ValueError('Approve train and independent holdout cases for this skill')
     root = config['root'].resolve()

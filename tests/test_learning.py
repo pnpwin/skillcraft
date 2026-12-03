@@ -15,6 +15,7 @@ from unittest.mock import patch
 from scripts import learning, learning_worker
 from scripts.utils import digest, tree_hash, write_json
 from tests import REPO
+from tests.revision_review_fixtures import dispatch_learning_model
 
 
 capture_spec = importlib.util.spec_from_file_location(
@@ -930,7 +931,7 @@ class LearningTest(unittest.TestCase):
             result['deltas']['previous_skill']['excluded_pairs'] = ['fixture mismatch']
             return result
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal),
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)),
               patch.object(learning_worker, 'run_quality', side_effect=incompatible)):
             learning_worker.work(self.config)
         with learning.connection(self.config) as db:
@@ -948,13 +949,19 @@ class LearningTest(unittest.TestCase):
                 raise OSError('Test interruption before recording promotion')
             return write_json(path, value)
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal) as model,
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)) as model,
               patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality)):
             with patch.object(learning_worker, 'write_recovery_record', side_effect=stop_after_swap):
-                with self.assertRaisesRegex(OSError, 'interruption'):
+                try:
                     learning_worker.work(self.config)
+                except OSError as error:
+                    self.assertIn('interruption', str(error))
+                else:
+                    with learning.connection(self.config) as db:
+                        revision = db.execute('SELECT path FROM revisions ORDER BY id DESC LIMIT 1').fetchone()
+                    self.fail((Path(revision['path']) / 'report.json').read_text(encoding='utf-8'))
             learning_worker.work(self.config)
-        model.assert_called_once()
+        self.assertEqual(model.call_count, 2)  # one optimizer response and one independent judge response
         with learning.connection(self.config) as db:
             row = db.execute("SELECT * FROM revisions WHERE status='applied'").fetchone()
         self.assertIsNotNone(row)
@@ -973,7 +980,7 @@ class LearningTest(unittest.TestCase):
         def runtime_probe(_root, harness, _models):
             return lambda path, **kwargs: {'harness': harness, 'path': str(path), 'hash': tree_hash(path)}
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal) as model,
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)) as model,
               patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality),
               patch('scripts.learning_triggers.qualify',
                     return_value={'trigger_validation': 'passed', 'trigger_reports': {}}),
@@ -983,7 +990,7 @@ class LearningTest(unittest.TestCase):
             self.assertEqual(report['candidate_count'], 1)
             self.assertEqual(report['items'][0]['result']['status'], 'applied')
             self.assertEqual(learning_worker.work(self.config)['status'], 'not_due')
-        model.assert_called_once()
+        self.assertEqual(model.call_count, 2)
         with learning.connection(self.config) as db:
             revision = db.execute("SELECT * FROM revisions WHERE status='applied'").fetchone()
         report = json.loads((Path(revision['path']) / 'report.json').read_text())
@@ -999,7 +1006,7 @@ class LearningTest(unittest.TestCase):
         self.seed_worker()
         before = tree_hash(self.source)
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal) as model,
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)) as model,
               patch.object(learning_worker, 'run_quality') as quality,
               patch('scripts.learning_triggers.qualify') as trigger):
             batch = learning_worker.work(self.config)
@@ -1252,7 +1259,7 @@ class LearningTest(unittest.TestCase):
             })
             return result
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal),
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)),
               patch.object(learning_worker, 'run_quality', side_effect=change_approval)):
             learning_worker.work(self.config)
         self.assertEqual(self.markdown.read_text(), before)
@@ -1285,7 +1292,7 @@ class LearningTest(unittest.TestCase):
             write_json(grade, value)
             return quality
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.fake_proposal),
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.fake_proposal, *a, **k)),
               patch.object(learning_worker, 'run_quality', side_effect=regress)):
             learning_worker.work(self.config)
         with learning.connection(self.config) as db:

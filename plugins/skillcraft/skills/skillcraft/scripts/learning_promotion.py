@@ -8,8 +8,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import shlex
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -80,6 +84,35 @@ def _changed_files(original: Path | None, candidate: Path) -> list[str]:
     return sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
 
 
+def changed_code_paths(original: Path | None, candidate: Path) -> list[str]:
+    """List changed executable script paths for caller-side behavioral coverage checks."""
+    return [name for name in _changed_files(original, candidate)
+            if Path(name).suffix.lower() in {".py", ".js", ".mjs", ".cjs", ".sh"}
+            or ((candidate / name).is_file() and (candidate / name).stat().st_mode & 0o111)]
+
+
+def builtin_syntax_tests(original: Path | None, candidate: Path) -> list[list[str]]:
+    """Return side-effect-free syntax-only argv checks for changed Python, JavaScript, and shell files."""
+    commands: list[list[str]] = []
+    for name in _changed_files(original, candidate):
+        path = Path(candidate) / name
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        candidate_arg = "{candidate}/" + name
+        if suffix == ".py":
+            commands.append([sys.executable, "-S", "-c",
+                             "import sys; p=sys.argv[1]; compile(open(p,'rb').read(),p,'exec')", candidate_arg])
+        elif suffix in {".js", ".mjs", ".cjs"}:
+            node = shutil.which("node", path="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
+            if not node:
+                raise RuntimeError("verification_unavailable: Node.js is required for JavaScript syntax checks")
+            commands.append([node, "--check", candidate_arg])
+        elif suffix == ".sh":
+            commands.append(["/bin/bash", "-n", candidate_arg])
+    return commands
+
+
 def _container_runtime() -> str:
     for name in ("docker", "podman"):
         executable = shutil.which(name)
@@ -104,10 +137,13 @@ def _local_image_id(runtime: str) -> str:
 
 
 def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: list[list[str]]) -> None:
-    """Run configured command vectors in a no-network, read-only local container."""
+    """Run configured command vectors in a no-network, read-only local sandbox."""
     for command in allowed_tests:
         if not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg for arg in command):
             raise ValueError("verification_required: tests must be nonempty command vectors")
+    if sys_platform() == "darwin":
+        _run_seatbelt_tests(candidate, frozen_source, allowed_tests)
+        return
     runtime = _container_runtime()
     image_id = _local_image_id(runtime)  # Pin the local immutable ID; never pull a tag.
     args = [runtime, "run", "--rm", "--pull=never", "--network=none", "--read-only",
@@ -126,9 +162,216 @@ def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: lis
             raise RuntimeError(f"verification_failed: isolated test exited {result.returncode}")
 
 
+_SEATBELT = "/usr/bin/sandbox-exec"
+_SEATBELT_TIMEOUT = 600
+_SEATBELT_OUTPUT_LIMIT = 16 * 1024 * 1024
+
+
+def _seatbelt_policy(candidate: Path, frozen_source: Path, writable: Path,
+                     executable_paths: list[Path] | None = None) -> str:
+    """Build a default-deny profile scoped to snapshots, system tools, and one temp dir."""
+    candidate, frozen_source, writable = (p.resolve() for p in (candidate, frozen_source, writable))
+    system = ("/System/Library", "/System/Cryptexes/OS", "/usr/lib", "/usr/share", "/usr/bin", "/bin",
+              "/usr/sbin", "/sbin", "/private/var/db/dyld", "/Library/Apple/usr/lib")
+    runtime_roots, runtime_dirs, runtime_files = _seatbelt_runtime_paths(executable_paths or ())
+    readable = [candidate, frozen_source, writable]
+    readable.extend(runtime_roots)
+    readable.extend(runtime_dirs)
+    readable.extend(runtime_files)
+    read = " ".join(f"(subpath {json.dumps(str(path))})" for path in (*system, *readable))
+    write = f"(subpath {json.dumps(str(writable))}) (literal \"/dev/null\")"
+    metadata_paths = [candidate, frozen_source, writable, *runtime_roots, *runtime_dirs, *runtime_files]
+    parents = " ".join(f"(literal {json.dumps(str(path))})" for path in
+                       (item for base in metadata_paths for item in (base, *base.parents)))
+    devices = ' '.join(f'(literal "/dev/{name}")' for name in ("null", "zero", "random", "urandom"))
+    metadata = '(literal "/var/select/developer_dir")'
+    return ("(version 1)(deny default)(allow process-exec process-fork)(allow sysctl-read)"
+            f"(allow file-read* {metadata} {parents} {read} {devices})"
+            f"(allow file-write* {write})")
+
+
+def _seatbelt_runtime_paths(executables: tuple[Path, ...] | list[Path]) -> tuple[list[Path], list[Path], list[Path]]:
+    """Resolve only the configured tools' runtime roots and Mach-O shared libraries."""
+    roots: set[Path] = set()
+    directories: set[Path] = set()
+    files: set[Path] = set()
+    pending = [(Path(path), True) for path in executables]
+    visited: set[Path] = set()
+    otool = "/usr/bin/otool"
+    while pending and len(visited) < 128:
+        path, include_root = pending.pop()
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            resolved = path.absolute()
+        if resolved in visited:
+            continue
+        visited.add(resolved)
+        files.update((path.absolute(), resolved))
+        prefix = resolved.parts
+        if include_root and "Cellar" in prefix:
+            index = prefix.index("Cellar")
+            if len(prefix) > index + 2:
+                roots.add(Path(*prefix[:index + 3]))
+        # A configured executable may be a trusted Homebrew script wrapper.
+        try:
+            with resolved.open("rb") as handle:
+                first = handle.readline(4096)
+            if first.startswith(b"#!"):
+                shebang = shlex.split(first[2:].decode("utf-8", errors="replace").strip())
+                interpreter = shebang[0]
+                if Path(interpreter).name == "env" and len(shebang) > 1:
+                    index = 2 if shebang[1] == "-S" else 1
+                    if len(shebang) > index:
+                        interpreter = shutil.which(shebang[index], path=
+                                                   "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin") or ""
+                if interpreter.startswith("/"):
+                    pending.append((Path(interpreter), True))
+        except (OSError, ValueError, IndexError):
+            pass
+        if not Path(otool).is_file() or not resolved.is_file():
+            continue
+        try:
+            result = subprocess.run([otool, "-L", str(resolved)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in result.stdout.splitlines()[1:]:
+            dependency = line.strip().split(" (compatibility version", 1)[0]
+            if not dependency.startswith("/"):
+                continue
+            dependency_path = Path(dependency)
+            # System libraries are already readable through the fixed system roots.
+            if str(dependency_path).startswith(("/System/Library/", "/usr/lib/")):
+                continue
+            files.add(dependency_path)
+            directories.add(dependency_path.parent)
+            parts = dependency_path.parts
+            opt_index = next((index for index, part in enumerate(parts) if part == "opt" and index >= 3), None)
+            if opt_index is not None and len(parts) > opt_index + 1 and parts[opt_index + 1].startswith("openssl"):
+                config = Path(*parts[:opt_index]) / "etc" / parts[opt_index + 1] / "openssl.cnf"
+                if config.is_file():
+                    files.add(config)
+                    directories.add(config.parent)
+            try:
+                resolved_dependency = dependency_path.resolve(strict=True)
+                directories.add(resolved_dependency.parent)
+                pending.append((resolved_dependency, False))
+            except OSError:
+                pass
+    if "/usr/bin/python3" in {str(Path(path)) for path in executables}:
+        roots.add(Path("/Library/Developer/CommandLineTools/usr"))
+    return sorted(roots), sorted(directories), sorted(files)
+
+
+def _stop_test_process(proc: subprocess.Popen) -> None:
+    """Stop a command and all descendants after timeout or completion."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if proc.poll() is None:
+            proc.kill()
+    proc.wait(timeout=5)
+
+
+def _seatbelt_command(argv: list[str], *, candidate: Path, frozen_source: Path, writable: Path,
+                      timeout: int = _SEATBELT_TIMEOUT) -> subprocess.CompletedProcess:
+    if not Path(_SEATBELT).is_file():
+        raise RuntimeError("verification_unavailable: macOS sandbox-exec is unavailable")
+    search_path = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+    executable = shutil.which(argv[0], path=search_path) if not os.path.isabs(argv[0]) else argv[0]
+    if not executable or not Path(executable).is_file():
+        raise RuntimeError(f"verification_unavailable: test executable is unavailable: {argv[0]}")
+    requested_executable = Path(executable).absolute()
+    resolved_executable = requested_executable.resolve()
+    command = [str(resolved_executable), *argv[1:]]
+    policy = _seatbelt_policy(candidate, frozen_source, writable, [requested_executable, resolved_executable])
+    env = {"PATH": search_path, "HOME": str(writable), "TMPDIR": str(writable),
+           "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    stdout_file = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen([_SEATBELT, "-p", policy, *command], cwd=candidate, env=env,
+                                stdin=subprocess.DEVNULL, stdout=stdout_file, stderr=subprocess.STDOUT,
+                                start_new_session=True, preexec_fn=_limit_test_file_size)
+    except OSError as error:
+        stdout_file.close()
+        raise RuntimeError("verification_unavailable: macOS sandbox process could not start") from error
+    try:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("verification_failed: sandboxed test timed out") from error
+        finally:
+            _stop_test_process(proc)
+        stdout_file.seek(0)
+        output = stdout_file.read(_SEATBELT_OUTPUT_LIMIT + 1)
+    finally:
+        stdout_file.close()
+    if len(output) > _SEATBELT_OUTPUT_LIMIT:
+        raise RuntimeError("verification_failed: sandboxed test exceeded the output limit")
+    return subprocess.CompletedProcess(command, proc.returncode, output.decode("utf-8", errors="replace"), "")
+
+
+def _limit_test_file_size() -> None:
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (_SEATBELT_OUTPUT_LIMIT, _SEATBELT_OUTPUT_LIMIT))
+
+
+def _seatbelt_probe(candidate: Path, frozen_source: Path, writable: Path) -> None:
+    """Prove required Seatbelt behavior before accepting any candidate test result."""
+    probe_file = writable / "skillcraft-seatbelt-write-probe"
+    denied_file = candidate / f".skillcraft-seatbelt-write-probe-{uuid.uuid4().hex}"
+    out_of_scope = Path("/etc/passwd")
+    writable.mkdir(mode=0o700, parents=True, exist_ok=True)
+    good = _seatbelt_command(["/usr/bin/touch", str(probe_file)], candidate=candidate,
+                             frozen_source=frozen_source, writable=writable)
+    if good.returncode != 0 or not probe_file.is_file():
+        raise RuntimeError("verification_unavailable: Seatbelt writable temp probe failed")
+    denied = _seatbelt_command(["/usr/bin/touch", str(denied_file)], candidate=candidate,
+                               frozen_source=frozen_source, writable=writable)
+    if denied.returncode == 0 or denied_file.exists() or "Operation not permitted" not in denied.stdout:
+        raise RuntimeError("verification_unavailable: Seatbelt did not enforce read-only candidate")
+    denied_read = _seatbelt_command(["/bin/cat", str(out_of_scope)], candidate=candidate,
+                                    frozen_source=frozen_source, writable=writable)
+    if denied_read.returncode == 0 or "Operation not permitted" not in denied_read.stdout:
+        raise RuntimeError("verification_unavailable: Seatbelt allowed an out-of-scope read")
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+        network = _seatbelt_command(["/usr/bin/nc", "-z", "-G", "1", "127.0.0.1", str(port)],
+                                    candidate=candidate, frozen_source=frozen_source, writable=writable, timeout=5)
+    finally:
+        listener.close()
+    if network.returncode != 1:
+        raise RuntimeError("verification_unavailable: Seatbelt network-denial probe did not observe a refusal")
+    probe_file.unlink(missing_ok=True)
+
+
+def _run_seatbelt_tests(candidate: Path, frozen_source: Path, allowed_tests: list[list[str]]) -> None:
+    """Run argv vectors on macOS under default-deny Seatbelt with frozen inputs."""
+    with tempfile.TemporaryDirectory(prefix="skillcraft-seatbelt-") as temp:
+        writable = Path(temp).resolve() / "tmp"
+        writable.mkdir(mode=0o700)
+        _seatbelt_probe(candidate, frozen_source, writable)
+        for command in allowed_tests:
+            vector = [arg.replace("{candidate}", str(candidate)).replace("{verification}", str(frozen_source))
+                      for arg in command]
+            result = _seatbelt_command(vector, candidate=candidate, frozen_source=frozen_source,
+                                       writable=writable)
+            if result.returncode:
+                raise RuntimeError(f"verification_failed: sandboxed test exited {result.returncode}")
+
+
 def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list[str]], out: Path,
                 *, allow_executable: bool = True, original_hash: str | None = None,
-                candidate_hash: str | None = None) -> bool:
+                candidate_hash: str | None = None, require_behavior: bool = False) -> bool:
     """Verify executable changes in isolation; preserve both input snapshots."""
     changed = _changed_files(original, candidate)
     requires_gate = any(
@@ -142,7 +385,13 @@ def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list
         return False
     if not allow_executable:
         raise ValueError("manual_apply_required: executable changes require explicit apply")
-    if not isinstance(allowed_tests, list) or not allowed_tests:
+    if not isinstance(allowed_tests, list):
+        raise ValueError("verification_required: executable changes need configured tests")
+    syntax = builtin_syntax_tests(original, candidate) if sys_platform() == "darwin" else []
+    syntax_only = require_behavior and not allowed_tests
+    if syntax_only and not syntax:
+        raise ValueError("behavioral_tests_required: configured trusted tests are required")
+    if not allowed_tests and not syntax_only:
         raise ValueError("verification_required: executable changes need configured tests")
     output = Path(out)
     output.mkdir(parents=True, exist_ok=True)
@@ -163,7 +412,9 @@ def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list
             for entry in root.rglob("*"):
                 executable = entry.is_dir() or entry.stat().st_mode & 0o111
                 entry.chmod(0o555 if executable else 0o444)
-        _run_isolated_tests(staged_candidate.resolve(), frozen.resolve(), allowed_tests)
+        _run_isolated_tests(staged_candidate.resolve(), frozen.resolve(), allowed_tests + syntax)
+    if syntax_only:
+        raise ValueError("behavioral_tests_required: built-in syntax checks passed, add an approved behavior test")
     return True
 
 
@@ -352,7 +603,8 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
                     expected_candidate_hash: str | None = None,
                     record_path: Path | None = None, *,
                     expected_source_modes: str | None = None,
-                    expected_candidate_modes: str | None = None) -> dict:
+                    expected_candidate_modes: str | None = None,
+                    before_write=None) -> dict:
     source, candidate, state = Path(source), Path(candidate), Path(state)
     for path, name in ((source, "source"), (candidate, "candidate")):
         _reject_symlink(path, name)
@@ -373,6 +625,8 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
         raise ValueError("source_mode_mismatch: permissions changed since verification")
     if expected_candidate_modes is not None and candidate_modes != expected_candidate_modes:
         raise ValueError("candidate_mode_mismatch: permissions changed since verification")
+    if before_write is not None:
+        before_write()
     snapshots = state / "snapshots"
     snapshots.mkdir(parents=True, exist_ok=True)
     suffix = f"{int(time.time())}-{uuid.uuid4().hex}"
@@ -409,14 +663,15 @@ def promote(source: Path, candidate: Path, expected_hash: str, state: Path, *,
             expected_candidate_hash: str | None = None,
             record_path: Path | None = None,
             expected_source_modes: str | None = None,
-            expected_candidate_modes: str | None = None) -> dict:
+            expected_candidate_modes: str | None = None,
+            before_write=None) -> dict:
     """Atomically exchange snapshots if source still matches its expected hash."""
     source, candidate, state = Path(source).absolute(), Path(candidate).absolute(), Path(state).absolute()
     descriptor = _lock(state)
     try:
         return _promote_locked(source, candidate, expected_hash, state, expected_candidate_hash, record_path,
                                expected_source_modes=expected_source_modes,
-                               expected_candidate_modes=expected_candidate_modes)
+                               expected_candidate_modes=expected_candidate_modes, before_write=before_write)
     finally:
         os.close(descriptor)
 

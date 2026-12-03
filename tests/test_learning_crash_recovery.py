@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import approved_binary, learning, learning_observations, learning_promotion, learning_worker
+from scripts.learning_revision_review import review_revision
+from tests.revision_review_fixtures import approve
 
 
 class ScheduledPublicationRecovery(unittest.TestCase):
@@ -107,20 +109,26 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         (candidate / "SKILL.md").write_text("after")
         before = learning_promotion._tree_hash(source)
         after = learning_promotion._tree_hash(candidate)
+        policy_hash = "policy"
+        revision_review = review_revision(
+            source, candidate, source_hash=before, candidate_hash=after,
+            policy_hash=policy_hash, reviewer=approve)
         intent = {
-            "source": str(source), "before_hash": before, "after_hash": after, "policy_hash": "policy",
+            "source": str(source), "before_hash": before, "after_hash": after, "policy_hash": policy_hash,
             "passed_ab": True, "trigger_validation": "passed", "auto_apply": True,
             "candidate_modes": learning_promotion.tree_modes(candidate),
+            "revision_review_hash": learning_worker.fingerprint(revision_review),
             "protected_cases": [{"group": "held", "id": "hold", "protect": True}],
         }
         report = {
-            "skill": "example", "scheduled": True, "policy_hash": "policy", "status": "qualified",
+            "skill": "example", "scheduled": True, "policy_hash": policy_hash, "status": "qualified",
             "candidate": str(candidate), "source_canonical": str(source),
             "source_modes": learning_promotion.tree_modes(source),
+            "revision_review": revision_review,
         }
         (attempt / "activation-intent.json").write_text(json.dumps(intent))
         (attempt / "report.json").write_text(json.dumps(report))
-        config = {"root": self.root / "project", "state": self.root / "state", "fingerprint": "policy"}
+        config = {"root": self.root / "project", "state": self.root / "state", "fingerprint": policy_hash}
         settings = {"auto_apply": True, "harnesses": {"codex": {"model": "unused"}}}
         probe = lambda target, **kwargs: {"harness": kwargs["harness"], "enabled": True,
                                           "path": str(target), "hash": after}
@@ -136,6 +144,38 @@ class ScheduledPublicationRecovery(unittest.TestCase):
             model.assert_not_called()
         self.assertEqual(learning_promotion._tree_hash(source), after)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM protected_session_cases").fetchone()[0], 1)
+
+    def test_checkpoint_recovery_rolls_back_on_failed_catalog_check(self):
+        project = self.root.resolve() / "project"
+        source = project / ".agents/skills/example"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text("before")
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        (candidate / "SKILL.md").write_text("after")
+        state = self.root / "state"
+        attempt = self.root / "attempt"
+        attempt.mkdir()
+        before = learning_promotion._tree_hash(source)
+        after = learning_promotion._tree_hash(candidate)
+        learning_promotion.promote(source, candidate, before, state, expected_candidate_hash=after,
+                                   record_path=attempt / "promotion.json")
+        review = review_revision("before", "after", source_hash=before, candidate_hash=after,
+                                 policy_hash="policy", reviewer=approve)
+        (attempt / "report.json").write_text(json.dumps({
+            "skill": "example", "source_canonical": str(source), "status": "qualified",
+            "policy_hash": "policy", "revision_review": review,
+        }))
+        config = {"root": project, "state": state, "fingerprint": "policy"}
+        settings = {"source": ".agents/skills/example", "harnesses": {"codex": {"model": "unused"}}}
+
+        with patch("scripts.learning_candidates.native_catalog_probe", side_effect=ValueError("Catalog mismatch")) as probe:
+            status = learning_worker.recover_attempt(attempt, source, state, config=config, settings=settings,
+                                                    db=self.db, name="example")
+
+        self.assertEqual(status, "blocked")
+        probe.assert_called_once()
+        self.assertEqual(learning_promotion._tree_hash(source), before)
 
     def test_archives_only_verified_legacy_exchange_copies_and_keeps_recovery(self):
         project = self.root.resolve() / "project"

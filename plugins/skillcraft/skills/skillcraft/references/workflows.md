@@ -156,14 +156,12 @@ flowchart TD
     A["Process a queued check"] --> B{"Reproducible defect and approved training inputs?"}
     B -->|No| C["Retain the evidence and skip generation"]
     B -->|Yes| D["Generate a candidate in an isolated snapshot"]
-    D --> E{"Approved checks and controlled A/B pass?"}
+    D --> E{"Independent review, approved checks and controlled A/B pass?"}
     E -->|No| F["Record the outcome without applying"]
     E -->|Yes| G{"Auto-apply enabled for a writable local source?"}
     G -->|No| H["Keep the qualified candidate for review"]
     G -->|Yes| I["Recheck source, approval, and snapshot hashes"]
-    I -->|Match| K{"Scheduled publication?"}
-    K -->|No| J["Apply atomically and retain rollback data"]
-    K -->|Yes| N["Apply and probe the native catalog"]
+    I -->|Match| N["Apply atomically and probe the native catalog"]
     N -->|Match| Q["Record active hash and rollback history"]
     N -->|Mismatch| R["Restore the previous version"]
     I -->|Mismatch| F

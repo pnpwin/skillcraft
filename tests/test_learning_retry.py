@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from scripts import learning, learning_worker
 from scripts.utils import tree_hash, write_json
+from tests.revision_review_fixtures import dispatch_learning_model
 
 
 class LearningRetryTest(unittest.TestCase):
@@ -260,11 +261,24 @@ class LearningRetryTest(unittest.TestCase):
             launched.append(path)
             return self.quality(*args, **kwargs)
 
-        with (patch.object(learning_worker, 'run_model', side_effect=self.proposal),
-              patch.object(learning_worker, 'run_quality', side_effect=quality)):
+        def catalog_probe(_root, harness, _models):
+            return lambda target, **_kwargs: {
+                'harness': harness, 'path': str(Path(target).resolve()), 'hash': tree_hash(target), 'enabled': True,
+            }
+
+        with (patch.object(learning_worker, 'run_model', side_effect=lambda *a, **k: dispatch_learning_model(self.proposal, *a, **k)),
+              patch.object(learning_worker, 'run_quality', side_effect=quality),
+              patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             learning_worker.work(self.config)
+        if not launched:
+            with learning.connection(self.config) as db:
+                row = db.execute('SELECT path FROM revisions ORDER BY id DESC LIMIT 1').fetchone()
+            self.fail((Path(row['path']) / 'report.json').read_text(encoding='utf-8'))
         self.assertEqual(len(launched), 1)
-        self.assertIn('Preserve the supplied date.', self.markdown.read_text())
+        if 'Preserve the supplied date.' not in self.markdown.read_text():
+            with learning.connection(self.config) as db:
+                row = db.execute('SELECT path FROM revisions ORDER BY id DESC LIMIT 1').fetchone()
+            self.fail((Path(row['path']) / 'report.json').read_text(encoding='utf-8'))
 
     def test_explicit_binary_change_during_ab_blocks_activation(self):
         binary = self.project / 'fake-codex'

@@ -7,7 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import learning_candidates
+from scripts import learning_candidates, learning_promotion
+from scripts.learning_revision_review import review_revision, verify_receipt
+from tests.revision_review_fixtures import approve
 
 
 class LearningCandidates(unittest.TestCase):
@@ -120,7 +122,9 @@ class LearningCandidates(unittest.TestCase):
 
                     def check_copy(staged, frozen, commands):
                         self.assertEqual(learning_candidates._hash(staged), record["candidate_hash"])
-                        self.assertEqual(commands, command)
+                        syntax = learning_promotion.builtin_syntax_tests(source, content)
+                        expected_commands = command + syntax
+                        self.assertEqual(commands, expected_commands)
                         self.assertEqual((staged / "scripts" / "output.py").stat().st_mode & 0o777, 0o444)
                         if source:
                             self.assertEqual(learning_candidates._hash(frozen), before)
@@ -304,10 +308,21 @@ class LearningCandidates(unittest.TestCase):
                 model="mock", workspace=root / "fresh-workspace", run_quality=fake_quality,
                 render_review=self.render_review)
             self.assertTrue(verified["trusted_pass"])
+
+            def independent_review(source_path, candidate_path, candidate_record, receipt):
+                binding = dict(source_hash=candidate_record['source_hash'],
+                               candidate_hash=candidate_record['candidate_hash'],
+                               policy_hash='candidate-fixture-policy')
+                if receipt is not None:
+                    verify_receipt(receipt, source_path, candidate_path, **binding)
+                    return receipt
+                return review_revision(source_path, candidate_path, reviewer=approve, **binding), []
+
             applied = learning_candidates.apply_candidate(
                 candidate_id=record["id"], state_dir=root / "state", project_root=root / "project",
                 harness="codex", catalog_probe=lambda path, harness: {
-                    "harness": harness, "path": str(path), "hash": learning_candidates._hash(path)})
+                    "harness": harness, "path": str(path), "hash": learning_candidates._hash(path)},
+                revision_review=independent_review)
             self.assertEqual(applied["status"], "applied_verified")
             self.assertEqual((target / "SKILL.md").read_text(), "after\n")
             learning_candidates.rollback_candidate(candidate_id=record["id"], state_dir=root / "state")
