@@ -314,7 +314,8 @@ before publication. The worker binds the review, successful checks and A/B
 results to the source, candidate and approved policy.
 
 The worker runs approved `tests` on read-only snapshots, without network
-access or host credentials. macOS uses the local Seatbelt sandbox. On other
+access or host credentials. On macOS, the local Seatbelt sandbox writes to a
+private scratch volume capped at 64 MiB. On other
 supported platforms, executable revisions require explicit `apply`, which
 validates them in a trusted local Docker or Podman image configured with
 `SKILLCRAFT_TEST_IMAGE`. Tests can use

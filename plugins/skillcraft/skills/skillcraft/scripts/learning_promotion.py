@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
@@ -165,6 +167,7 @@ def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: lis
 _SEATBELT = "/usr/bin/sandbox-exec"
 _SEATBELT_TIMEOUT = 600
 _SEATBELT_OUTPUT_LIMIT = 16 * 1024 * 1024
+_SEATBELT_SCRATCH_MIB = 64
 
 
 def _seatbelt_policy(candidate: Path, frozen_source: Path, writable: Path,
@@ -354,11 +357,47 @@ def _seatbelt_probe(candidate: Path, frozen_source: Path, writable: Path) -> Non
     probe_file.unlink(missing_ok=True)
 
 
+def _seatbelt_image(action: str, *args: str) -> None:
+    try:
+        subprocess.run(["/usr/bin/hdiutil", action, *args], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"verification_unavailable: could not {action} the macOS scratch volume") from error
+
+
+@contextmanager
+def _seatbelt_scratch() -> Iterator[Path]:
+    """Mount a fixed-size private volume and verify its capacity before granting writes."""
+    root = Path(tempfile.mkdtemp(prefix="skillcraft-seatbelt-")).resolve()
+    image, mount = root / "scratch.dmg", root / "volume"
+    try:
+        mount.mkdir(mode=0o700)
+        _seatbelt_image("create", "-size", f"{_SEATBELT_SCRATCH_MIB}m", "-fs", "HFS+", "-type", "UDIF",
+                        "-volname", "SkillCraft Scratch", "-nospotlight", "-quiet", str(image))
+        _seatbelt_image("attach", "-nobrowse", "-noautoopen", "-mountpoint", str(mount), "-quiet", str(image))
+        if not mount.is_mount():
+            raise RuntimeError("verification_unavailable: macOS scratch volume did not mount")
+        capacity = os.statvfs(mount)
+        if not 0 < capacity.f_frsize * capacity.f_blocks <= _SEATBELT_SCRATCH_MIB * 1024 * 1024:
+            raise RuntimeError("verification_unavailable: macOS scratch volume capacity is outside its limit")
+        writable = mount / "tmp"
+        writable.mkdir(mode=0o700)
+        yield writable
+    finally:
+        # An interrupted attach can have mounted the volume before returning.
+        if mount.is_mount():
+            try:
+                _seatbelt_image("detach", "-quiet", str(mount))
+            except RuntimeError:
+                _seatbelt_image("detach", "-force", "-quiet", str(mount))
+        if mount.is_mount():
+            raise RuntimeError("verification_unavailable: macOS scratch volume remains mounted")
+        shutil.rmtree(root)
+
+
 def _run_seatbelt_tests(candidate: Path, frozen_source: Path, allowed_tests: list[list[str]]) -> None:
     """Run argv vectors on macOS under default-deny Seatbelt with frozen inputs."""
-    with tempfile.TemporaryDirectory(prefix="skillcraft-seatbelt-") as temp:
-        writable = Path(temp).resolve() / "tmp"
-        writable.mkdir(mode=0o700)
+    with _seatbelt_scratch() as writable:
         _seatbelt_probe(candidate, frozen_source, writable)
         for command in allowed_tests:
             vector = [_seatbelt_snapshot_arg(arg, candidate, frozen_source) for arg in command]

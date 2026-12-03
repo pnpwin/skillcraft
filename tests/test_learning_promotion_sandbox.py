@@ -1,5 +1,7 @@
+from contextlib import nullcontext
 import tempfile
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -63,7 +65,8 @@ class LearningPromotionSandbox(unittest.TestCase):
             command = ["python3", "{candidate}/check.py", "{verification}/baseline.txt",
                        "/candidate", "/verification/tests", "--output=/candidate/data",
                        "/verification-other", "/somewhere/candidate/check.py"]
-            with patch.object(learning_promotion, "_seatbelt_probe") as probe, \
+            with patch.object(learning_promotion, "_seatbelt_scratch", return_value=nullcontext(root / "tmp")), \
+                    patch.object(learning_promotion, "_seatbelt_probe") as probe, \
                     patch.object(learning_promotion, "_seatbelt_command",
                                  return_value=CompletedProcess(command, 0, "", "")) as run:
                 learning_promotion._run_seatbelt_tests(candidate, frozen, [command])
@@ -94,6 +97,35 @@ class LearningPromotionSandbox(unittest.TestCase):
                         self.assertEqual(start.call_args.args[0][-1], str(script))
                         self.assertEqual(start.call_args.kwargs["cwd"], candidate)
                 which.assert_not_called()
+
+    def test_seatbelt_rejects_an_unmounted_scratch_directory(self):
+        with patch.object(learning_promotion, "_seatbelt_image") as image:
+            with self.assertRaisesRegex(RuntimeError, "scratch volume did not mount"):
+                with learning_promotion._seatbelt_scratch():
+                    self.fail("An ordinary host directory cannot be used for scratch")
+            self.assertEqual([call.args[0] for call in image.call_args_list], ["create", "attach"])
+
+    def test_seatbelt_rejects_scratch_above_its_capacity_limit(self):
+        capacity = SimpleNamespace(f_frsize=4096, f_blocks=32 * 1024)
+        with patch.object(learning_promotion, "_seatbelt_image") as image, \
+                patch.object(Path, "is_mount", side_effect=[True, True, False]), \
+                patch.object(learning_promotion.os, "statvfs", return_value=capacity):
+            with self.assertRaisesRegex(RuntimeError, "scratch volume capacity is outside its limit"):
+                with learning_promotion._seatbelt_scratch():
+                    self.fail("An oversized volume cannot be used for scratch")
+            self.assertEqual([call.args[0] for call in image.call_args_list], ["create", "attach", "detach"])
+
+    def test_seatbelt_detaches_scratch_even_when_verification_fails(self):
+        capacity = SimpleNamespace(f_frsize=4096, f_blocks=1024)
+        with patch.object(learning_promotion, "_seatbelt_image") as image, \
+                patch.object(Path, "is_mount", side_effect=[True, True, False]), \
+                patch.object(learning_promotion.os, "statvfs", return_value=capacity):
+            with self.assertRaisesRegex(RuntimeError, "test failed"):
+                with learning_promotion._seatbelt_scratch() as scratch:
+                    self.assertTrue(scratch.is_dir())
+                    raise RuntimeError("test failed")
+            self.assertEqual([call.args[0] for call in image.call_args_list], ["create", "attach", "detach"])
+            self.assertFalse(scratch.parent.parent.exists())
 
     def test_seatbelt_policy_is_default_deny_and_writes_only_temp(self):
         with tempfile.TemporaryDirectory() as tmp:
