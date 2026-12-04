@@ -272,7 +272,7 @@ def validate_output_schema(value, schema, path='$'):
     allowed = {
         'object': {'type', 'properties', 'required', 'additionalProperties'},
         'array': {'type', 'items', 'maxItems'},
-        'string': {'type'}, 'integer': {'type'}, 'number': {'type'},
+        'string': {'type', 'enum'}, 'integer': {'type'}, 'number': {'type'},
         'boolean': {'type'}, 'null': {'type'},
     }
     if kind not in allowed or set(schema) - allowed[kind]:
@@ -299,6 +299,15 @@ def validate_output_schema(value, schema, path='$'):
             raise ValueError(f'Output does not match array schema at {path}')
         for index, item in enumerate(value):
             validate_output_schema(item, schema['items'], f'{path}[{index}]')
+        return
+    if kind == 'string' and 'enum' in schema:
+        choices = schema['enum']
+        if (not isinstance(choices, list) or not choices
+                or any(not isinstance(choice, str) for choice in choices)
+                or len(choices) != len(set(choices))):
+            raise ValueError(f'Invalid string enum schema at {path}')
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(f'Output does not match string enum schema at {path}')
         return
     valid = {
         'string': lambda item: isinstance(item, str),

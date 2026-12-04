@@ -99,6 +99,9 @@ class LearningReflectionTests(unittest.TestCase):
 
     def fake_model(self, proposal, calls):
         def run_model(prompt, output, model, **kwargs):
+            schema = kwargs["output_schema"]
+            self.assertCountEqual(schema["required"], schema["properties"])
+            self.assertEqual("script_changes" in schema["properties"], bool(kwargs.get("text_only")))
             calls.append((prompt, output, model, kwargs))
             output.mkdir(parents=True, exist_ok=True)
             (output / "response.txt").write_text(json.dumps(proposal), encoding="utf-8")

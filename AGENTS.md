@@ -64,9 +64,14 @@ local Codex in ChatGPT Desktop, OpenCode V2, and Hermes Agent. See the
   the test explicitly exercises authorized promotion in a disposable project.
   Preserve canonical path checks, snapshot hashes, rollback data, and the
   separation between baseline, candidate, and grading inputs.
-- Send only approved evidence and fixtures to model providers. For executable
-  candidate changes, use owner-approved tests in the configured offline
-  environment. Treat missing permissions or isolation proof as a failed gate.
+- Send only approved evidence and fixtures to model providers. Use owner-approved
+  tests in the configured offline environment for validation that executes
+  candidate code. Treat missing permissions or isolation proof as a failed gate.
+- Learning may automatically publish enrolled script revisions through the
+  shared static review path when the approved policy sets `auto_apply: true`
+  and `ab_before_apply: false`. Use the explicit `editable` scope, independent
+  review of the exact diff, and native catalog verification. This path validates
+  and publishes the snapshot without executing its scripts.
 - Keep configuration, profile trust, and plugin installations outside the test
   workspace untouched unless the user authorized the change. Report unavailable
   runtimes or failed observations explicitly. Recover within the existing

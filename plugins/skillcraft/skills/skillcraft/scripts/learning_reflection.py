@@ -61,13 +61,6 @@ RESPONSE_SCHEMA = {
         'decision': {'type': 'string', 'enum': ['draft', 'skip', 'conflict']},
         'matches': {'type': 'array', 'items': {'type': 'string'}},
         'source_ids': {'type': 'array', 'items': {'type': 'integer'}},
-        # Optional so saved prompts and older Reflect clients remain valid.
-        # This follows the worker's REPLACEMENTS convention: relative path and
-        # complete proposed content. Publication reviews the resulting diff.
-        'script_changes': {'type': 'array', 'maxItems': 8, 'items': {
-            'type': 'object', 'additionalProperties': False, 'required': ['path', 'content'],
-            'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
-        }},
     },
 }
 
@@ -770,9 +763,19 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         )
     output_schema = RESPONSE_SCHEMA
     if script_files:
-        # Structured-output APIs such as Codex require every declared property
-        # in `required`. Non-script callers keep the original response contract.
-        output_schema = {**RESPONSE_SCHEMA, 'required': [*FIELDS, 'script_changes']}
+        # Codex requires every declared property in required. Only advertise
+        # script changes for the enrolled skill and its approved paths.
+        output_schema = {
+            **RESPONSE_SCHEMA,
+            'required': [*FIELDS, 'script_changes'],
+            'properties': {
+                **RESPONSE_SCHEMA['properties'],
+                'script_changes': {'type': 'array', 'maxItems': 8, 'items': {
+                    'type': 'object', 'additionalProperties': False, 'required': ['path', 'content'],
+                    'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
+                }},
+            },
+        }
     prompt += (
         '\nWrite the extracted lesson in "rule" and its conditions in "applies_when". '
         'For a new skill set "old_text" and "new_text" to empty strings. Name the skill for the distinctive '
