@@ -484,14 +484,24 @@ class LearningReflectionTests(unittest.TestCase):
                            [row["excerpt"]])], calls)
 
     def test_strict_ab_script_reflect_uses_approved_frozen_inputs_and_common_publisher(self):
-        _source, _version, row = self.make_script_skill()
+        _source, version, row = self.make_script_skill()
         self.config["automation"].update({"ab_before_apply": True, "auto_apply": True})
         result = self.reflect_with_model(row, self.proposal(
             row, matches=["meeting-actions"], script_changes=[
                 {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
             ]), [])
         from types import ModuleType
+        from scripts.learning_observations import protected_session_cases, save_protected_cases
         from scripts.learning_reflection import evaluate
+        name = "meeting-actions"
+        inherited_fixture_hash = sha256(b"approved holdout-case\n").hexdigest()
+        save_protected_cases(self.db, name, version, [{
+            "id": "prior-case", "group": "inherited-family", "prompt": "Format holdout-case meeting notes.",
+            "protect": True, "session_fixture_hashes": {"input.txt": inherited_fixture_hash},
+        }])
+        staged, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        applied = {**staged, "status": "applied_checked", "code_verification": "static_review",
+                   "script_ab": {"status": "passed"}}
         captured = []
 
         def approved_inputs(config, db, name, live, version, directory):
@@ -519,24 +529,39 @@ class LearningReflectionTests(unittest.TestCase):
         def publish_script_draft(config, candidate, settings, *, origin, promotion_guard,
                                  review_evidence, ab_inputs=None):
             self.assertEqual("reflect", origin)
-            self.assertEqual(["train-case"], [case["id"] for case in ab_inputs["train"]])
-            self.assertEqual(["holdout-case"], [case["id"] for case in ab_inputs["holdout"]])
-            self.assertEqual({"train-case"}, ab_inputs["protected"])
-            self.assertTrue(Path(ab_inputs["fixture_base"]).is_relative_to(self.state))
-            ab_inputs["before_model"]()
+            if ab_inputs is not None:
+                self.assertEqual(["train-case"], [case["id"] for case in ab_inputs["train"]])
+                self.assertEqual(["holdout-case"], [case["id"] for case in ab_inputs["holdout"]])
+                self.assertEqual({"train-case", "holdout-case"}, ab_inputs["protected"])
+                self.assertTrue(Path(ab_inputs["fixture_base"]).is_relative_to(self.state))
+                ab_inputs["before_model"]()
             captured.append(ab_inputs)
             with promotion_guard():
                 pass
-            return {"status": "applied_checked", "code_verification": "static_review"}
+            return applied
 
         helper.publish_script_draft = publish_script_draft
         with patch.dict(sys.modules, {"scripts.learning_script_apply": helper}), \
              patch("scripts.learning_periodic_evaluation.review_inputs", side_effect=approved_inputs), \
              patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not execute candidate")):
             evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+            self.assertEqual("applied_checked", evaluated["status"])
+            self.assertEqual(1, len(captured))
+            protected = protected_session_cases(self.db, name, applied['candidate_hash'])
+            self.assertEqual(['holdout-case'], [case['id'] for case in protected])
+            self.assertEqual('inherited-family', protected[0]['group'])
+            self.assertEqual(b'approved holdout-case\n', Path(protected[0]['files'][0]['source']).read_bytes())
+            self.assertEqual({'input.txt': inherited_fixture_hash}, protected[0]['session_fixture_hashes'])
 
-        self.assertEqual("applied_checked", evaluated["status"])
-        self.assertEqual(1, len(captured))
+            # The publication record survives a failed journal transaction.
+            self.db.rollback()
+            self.assertEqual([], protected_session_cases(self.db, name, applied['candidate_hash']))
+            with patch("scripts.learning_candidates.load_candidate", return_value=(applied, snapshot)):
+                recovered = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 20)
+            self.assertEqual("applied_checked", recovered["status"])
+            self.assertIsNone(captured[1])
+            self.assertEqual(protected, protected_session_cases(self.db, name, applied['candidate_hash']))
+
         lesson = json.loads(self.db.execute(
             "SELECT lesson FROM learning_lessons WHERE id=?", (result["lesson_id"],)
         ).fetchone()["lesson"])

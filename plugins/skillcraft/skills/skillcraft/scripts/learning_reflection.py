@@ -997,7 +997,8 @@ def independent_checks(db, candidate, observations, splits):
                                                   for key in ('prompt', 'checks', 'expectations'))]
         if len(matched) != 1:
             return 'The approved holdout must preserve every inherited check'
-        matched[0]['session_fixture_hashes'] = inherited.get('session_fixture_hashes', {})
+        matched[0].update(protect=True, group=inherited['group'],
+                          session_fixture_hashes=inherited.get('session_fixture_hashes', {}))
     return None
 
 
@@ -1035,6 +1036,46 @@ def _publication_conflict(db, config, lesson):
                 outcome.get('topic') == lesson['topic'] or lesson.get('name') in outcome.get('targets', [])):
             return 'A related contradictory rule still needs review'
     return None
+
+
+def _stage_script_protected_cases(intent, candidate, holdout, frozen_root, approved_hashes):
+    from scripts.inputs import serial_inputs
+    from scripts.learning_promotion import write_recovery_record
+    from scripts.utils import snapshot_fixtures
+
+    cases = [case for case in holdout if case.get('protect')]
+    files, hashes = {}, {}
+    if cases:
+        durable_root = Path(tempfile.mkdtemp(prefix='reflect-protected-', dir=intent.parent))
+        files, hashes = snapshot_fixtures(cases, frozen_root, durable_root)
+    if hashes != {case['id']: approved_hashes[case['id']] for case in cases}:
+        raise ValueError('Protected Reflect fixtures changed before publication')
+    write_recovery_record(intent, {
+        'name': candidate['name'], 'source_hash': candidate['source_hash'],
+        'candidate_hash': candidate['candidate_hash'],
+        'cases': [{**case, 'group': case.get('group') or f"protected:{case['id']}",
+                   'files': serial_inputs(files[case['id']]), 'session_fixture_hashes': hashes[case['id']]}
+                  for case in cases],
+    })
+
+
+def _carry_script_protected_cases(db, intent, candidate, publication):
+    from scripts.learning_observations import save_protected_cases
+    from scripts.utils import read_json
+
+    if publication.get('status') != 'applied_checked':
+        return
+    if intent.is_symlink():
+        raise ValueError('Protected Reflect intent must be a regular file')
+    if not intent.is_file():
+        return
+    saved = read_json(intent)
+    if (any(saved.get(key) != candidate.get(key) for key in ('name', 'source_hash', 'candidate_hash'))
+            or publication.get('candidate_hash') != candidate['candidate_hash']
+            or (publication.get('script_ab') or {}).get('status') != 'passed'):
+        raise ValueError('Protected Reflect cases require a successful A/B for the published revision')
+    if saved['cases']:
+        save_protected_cases(db, candidate['name'], candidate['candidate_hash'], saved['cases'])
 
 
 def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False):
@@ -1095,6 +1136,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                           reason='Focused Reflect stages script changes for the scheduled approved A/B checks')
         elif script_candidate:
             from contextlib import contextmanager
+            from scripts.learning_candidates import _candidate_dir
             from scripts.learning_script_apply import publish_script_draft
 
             @contextmanager
@@ -1113,9 +1155,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     db.commit()
 
             try:
-                ab_inputs = None
-                if (config['automation'].get('ab_before_apply') is not False
-                        and not candidate.get('script_ab')
+                strict_ab = config['automation'].get('ab_before_apply') is not False
+                intent = _candidate_dir(config['state'], candidate_id) / 'reflect-protected-cases.json'
+                evidence = [row['excerpt'] for row in rows if row['id'] in lesson['source_ids']]
+                if (strict_ab and not candidate.get('script_ab')
                         and candidate['status'] not in {'applying', 'applied_checked'}):
                     from scripts.learning_periodic_evaluation import review_inputs
                     from scripts.utils import digest
@@ -1131,6 +1174,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                         reason = independent_checks(db, identity, rows, splits)
                         if reason:
                             raise ValueError(reason)
+                        _stage_script_protected_cases(intent, candidate, splits['holdout'], frozen_root,
+                                                      expected_hashes)
 
                         def before_model():
                             for split in ('train', 'holdout'):
@@ -1152,18 +1197,18 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                                           if case.get('protect')},
                             'before_model': before_model,
                         }
-                        result.update(publish_script_draft(
+                        publication = publish_script_draft(
                             config, candidate, skill or {}, origin='reflect',
-                            promotion_guard=publication_guard,
-                            review_evidence=[row['excerpt'] for row in rows if row['id'] in lesson['source_ids']],
-                            ab_inputs=ab_inputs,
-                        ))
+                            promotion_guard=publication_guard, review_evidence=evidence, ab_inputs=ab_inputs,
+                        )
                 else:
-                    result.update(publish_script_draft(
+                    publication = publish_script_draft(
                         config, candidate, skill or {}, origin='reflect',
-                        promotion_guard=publication_guard,
-                        review_evidence=[row['excerpt'] for row in rows if row['id'] in lesson['source_ids']],
-                    ))
+                        promotion_guard=publication_guard, review_evidence=evidence,
+                    )
+                if strict_ab:
+                    _carry_script_protected_cases(db, intent, candidate, publication)
+                result.update(publication)
             except (OSError, ValueError, RuntimeError) as error:
                 result.update(status='needs_review', reason=sanitize(str(error))[:350])
         elif focused_review and config['automation'].get('ab_before_apply') is not False:
