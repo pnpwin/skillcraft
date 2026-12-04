@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from scripts import learning, learning_candidates, learning_promotion, learning_worker
 from scripts.learning_script_apply import publish_script_draft
-from scripts.utils import digest, tree_hash, write_json
+from scripts.utils import digest, read_json, tree_hash, write_json
 from tests.revision_review_fixtures import approved_review_response
 
 
@@ -49,7 +49,7 @@ class ScriptApplyTests(unittest.TestCase):
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
         )
 
-    def apply(self, candidate, catalog=None, *, expect_review=True):
+    def apply(self, candidate, catalog=None, *, expect_review=True, origin='reflect'):
         def probe(*_args):
             return catalog or (lambda path, **_: {'path': str(path), 'hash': tree_hash(path), 'enabled': True})
 
@@ -58,7 +58,7 @@ class ScriptApplyTests(unittest.TestCase):
 
         with (patch.object(learning_worker, 'run_model', side_effect=review) as judge,
               patch.object(learning_candidates, 'native_catalog_probe', side_effect=probe)):
-            record = publish_script_draft(self.config, candidate, self.settings, origin='reflect')
+            record = publish_script_draft(self.config, candidate, self.settings, origin=origin)
         if expect_review:
             self.assertTrue(judge.call_args.kwargs['text_only'])
         else:
@@ -120,3 +120,68 @@ class ScriptApplyTests(unittest.TestCase):
         record = self.apply(candidate, expect_review=False)
         self.assertEqual('applied_checked', record['status'])
         self.assertEqual(pending['revision_review'], record['revision_review'])
+
+    def test_rollback_recovers_exchange_before_catalog_state_is_saved(self):
+        candidate = self.stage(**{'extra.py': 'VALUE = "new"\n'})
+        state = self.config['state']
+        save = learning_candidates._save_candidate_unlocked
+
+        def stop_after_exchange(state_dir, candidate_id, record, revision):
+            promotion = record.get('promotion')
+            if record['status'] == 'applying' and promotion and not promotion['pending']:
+                raise KeyboardInterrupt
+            return save(state_dir, candidate_id, record, revision)
+
+        with (patch.object(learning_candidates, '_save_candidate_unlocked', side_effect=stop_after_exchange),
+              self.assertRaises(KeyboardInterrupt)):
+            self.apply(candidate, origin='scheduled')
+
+        pending, _ = learning_candidates.load_candidate(candidate_id=candidate['id'], state_dir=state)
+        self.assertTrue(pending['promotion']['pending'])
+        self.assertEqual(candidate['candidate_hash'], tree_hash(self.source))
+        record = learning_candidates.rollback_candidate(
+            candidate_id=candidate['id'], state_dir=state, enrolled_source=self.source,
+        )
+        self.assertEqual('rolled_back', record['status'])
+        self.assertEqual(candidate['source_hash'], tree_hash(self.source))
+
+    def test_scheduled_worker_recovers_an_interrupted_static_publication(self):
+        state = self.config['state']
+        for batch, catalog_ok in enumerate((True, False), start=1):
+            with self.subTest(catalog_ok=catalog_ok), learning.connection(self.config) as db:
+                candidate = self.stage(**{'extra.py': f'VALUE = {batch}\n'})
+                checkpoint = db.execute(
+                    "INSERT INTO checkpoints(witness,status) VALUES (?,'done')",
+                    (f'automation:{batch}:{self.name}',),
+                ).lastrowid
+                attempt = state / 'revisions' / str(checkpoint) / self.name
+                attempt.mkdir(parents=True)
+                report_path = attempt / 'report.json'
+                write_json(report_path, {'scheduled': True, 'status': 'publishing_script',
+                                         'source_canonical': str(self.source), 'skill': self.name,
+                                         'candidate_id': candidate['id'], 'candidate_hash': candidate['candidate_hash'],
+                                         'before': candidate['source_hash'], 'policy_hash': self.config['fingerprint']})
+                revision = db.execute(
+                    "INSERT INTO revisions(checkpoint,skill,version,status,path) VALUES (?,?,?,'running',?)",
+                    (checkpoint, self.name, candidate['source_hash'], str(attempt)),
+                ).lastrowid
+                db.commit()
+
+                def interrupted(_path, **_kwargs):
+                    raise KeyboardInterrupt
+
+                with self.assertRaises(KeyboardInterrupt):
+                    self.apply(candidate, catalog=interrupted, origin='scheduled')
+                self.assertEqual(candidate['candidate_hash'], tree_hash(self.source))
+
+                def probe(path, **_kwargs):
+                    return {'path': str(path), 'hash': tree_hash(path) if catalog_ok else 'wrong', 'enabled': True}
+
+                with (patch.object(learning_candidates, 'native_catalog_probe', return_value=probe),
+                      patch.object(learning_worker, 'run_model', side_effect=AssertionError('second model call'))):
+                    outcome = learning_worker.scheduled_revision(self.config, db, self.name, self.settings, [], batch)
+                expected = 'applied' if catalog_ok else 'awaiting_checks'
+                self.assertEqual(expected, outcome['status'])
+                self.assertEqual(expected, db.execute('SELECT status FROM revisions WHERE id=?', (revision,)).fetchone()[0])
+                self.assertEqual(expected, read_json(report_path)['status'])
+                self.assertEqual(candidate['candidate_hash' if catalog_ok else 'source_hash'], tree_hash(self.source))

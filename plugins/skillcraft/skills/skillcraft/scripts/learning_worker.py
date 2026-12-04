@@ -807,6 +807,16 @@ def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=
         report['catalog_rollback'] = rollback(source, report['promotion'], config['state'], record_path=rollback_path)
 
 
+def finish_scheduled_script_publication(config, settings, candidate, report, *, evidence=()):
+    from scripts.learning_script_apply import publish_script_draft
+
+    publication = publish_script_draft(config, candidate, settings, origin='scheduled', review_evidence=evidence)
+    if publication.get('status') != 'applied_checked':
+        raise ValueError('Script publication did not complete its static review')
+    report.update(status='applied', code_verification='static_review', script_publication=publication)
+    report.pop('reason', None)
+
+
 def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_only=False,
            manual_retry=False, session_inputs=None, scheduled=False):
     attempt.mkdir(parents=True, exist_ok=False)
@@ -998,22 +1008,14 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 script_changes = any(Path(row['path']).parts[:1] == ('scripts',) for row in proposed['changes'])
                 if (script_changes and not is_linked
                         and (config.get('automation') or {}).get('ab_before_apply') is False):
-                    from scripts.learning_script_apply import publish_script_draft
-
+                    report.update(status='publishing_script', ab='skipped')
+                    write_recovery_record(attempt / 'report.json', report)
                     try:
-                        publication = publish_script_draft(
-                            config, staged, settings, origin='scheduled',
-                            review_evidence=[row['note'] for row in usable],
+                        finish_scheduled_script_publication(
+                            config, settings, staged, report, evidence=[row['note'] for row in usable],
                         )
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                        report.update(status='awaiting_checks', ab='skipped', reason=sanitize(str(error)))
-                    else:
-                        if publication.get('status') == 'applied_checked':
-                            report.update(status='applied', code_verification='static_review',
-                                          script_publication=publication)
-                        else:
-                            report.update(status='awaiting_checks', ab='skipped',
-                                          reason='Script publication did not complete its static review')
+                        report.update(status='awaiting_checks', reason=sanitize(str(error)))
                     return report
                 report.update(status='awaiting_checks', ab='skipped',
                               reason='Executable changes were saved as a draft for explicit apply with isolated tests')
@@ -1155,6 +1157,38 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
     if not path.is_file():
         return 'interrupted'
     report = read_json(path)
+    if report['status'] == 'publishing_script' and report.get('scheduled'):
+        from scripts.learning_candidates import load_candidate, rollback_candidate
+
+        candidate = None
+        try:
+            if linked or not config or not settings or not source_matches_report(source, report):
+                raise ValueError('Scheduled script publication source is no longer enrolled for recovery')
+            loaded, _ = load_candidate(candidate_id=report['candidate_id'], state_dir=state)
+            if (loaded['name'] != (name or report['skill']) or loaded['source_path'] != str(source)
+                    or loaded['target_path'] != str(source) or loaded['source_hash'] != report['before']
+                    or loaded['candidate_hash'] != report['candidate_hash']):
+                raise ValueError('Scheduled script publication record does not match the saved attempt')
+            candidate = loaded
+            if candidate['status'] not in {'applying', 'applied_checked'}:
+                raise ValueError('Script publication stopped before activation or was rolled back')
+            if config['fingerprint'] != report['policy_hash']:
+                raise ValueError('Owner configuration changed before script publication recovery')
+            finish_scheduled_script_publication(config, settings, candidate, report)
+            report['recovered'] = True
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            report.update(status='awaiting_checks', reason=sanitize(str(error)))
+            if candidate and candidate['status'] == 'applying':
+                try:
+                    rollback_candidate(candidate_id=candidate['id'], state_dir=state, enrolled_source=source)
+                except (OSError, KeyError, TypeError, ValueError, RuntimeError) as rollback_error:
+                    # Preserve any independently changed live tree.
+                    report.update(status='blocked', rollback_error=sanitize(str(rollback_error)))
+                else:
+                    report['recovered'] = True
+        write_recovery_record(path, report)
+        return report['status']
+
     pending = {'optimizing', 'validating', 'qualified', 'blocked', 'verifying_catalog'}
     if report.get('scheduled'):
         pending.add('applied')
@@ -1454,7 +1488,9 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
     summary = {'status': report['status'], 'revision': revision, 'report': str(attempt / 'report.json'),
                'validations': report.get('validations', {}), 'optimizer': report.get('optimizer', {})}
     if report.get('ab') == 'skipped':
-        summary.update(ab='skipped', reason=report['reason'])
+        summary['ab'] = 'skipped'
+        if reason := report.get('reason'):
+            summary['reason'] = reason
     return summary
 
 

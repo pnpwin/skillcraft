@@ -1054,6 +1054,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         skill = config.get('skills', {}).get(candidate['name'])
         script_paths = _candidate_script_paths(candidate, snapshot)
         script_candidate = bool(script_paths or lesson.get('script_changes'))
+        enrolled_source = None
         # Recovery verifies the saved publication intent. The active tree can
         # already carry the new hash at this point.
         if candidate['status'] not in {'applying', 'applied_checked', 'applied_verified',
@@ -1066,6 +1067,11 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 canonical, linked = source_identity(config, skill) if skill else (None, False)
                 if linked or canonical != source:
                     raise ValueError('Reflected revision no longer targets an editable enrolled skill')
+                if script_candidate:
+                    # The exact source identity was just revalidated against
+                    # enrollment. Carry that authorization into preflight only
+                    # for a script candidate; text drafts retain standard roots.
+                    enrolled_source = canonical
                 if script_paths and not _candidate_already_written(config, candidate):
                     _validate_script_changes(
                         config, candidate['name'], source, candidate['source_hash'],
@@ -1075,7 +1081,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 elif not script_candidate:
                     editable_path(source, 'SKILL.md', skill.get('editable', EDITABLE))
             check_automatic_draft(snapshot, project_root=config['root'], collision_roots=collision_roots(config),
-                                  target=target, source=source, source_hash=candidate['source_hash'])
+                                  target=target, source=source, source_hash=candidate['source_hash'],
+                                  enrolled_source=enrolled_source)
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:

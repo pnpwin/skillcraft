@@ -314,10 +314,14 @@ class LearningReflectionTests(unittest.TestCase):
             captured.append((name, staged_id))
             return {"status": "awaiting_checks", "staged_id": staged_id}
         lesson_id = result["lesson_id"]
-        with patch("scripts.learning_batch.create_candidate", side_effect=create_candidate):
+        from scripts import learning_candidates
+        with patch("scripts.learning_batch.create_candidate", side_effect=create_candidate), \
+             patch("scripts.learning_candidates.check_automatic_draft",
+                   wraps=learning_candidates.check_automatic_draft) as preflight:
             evaluated = evaluate(self.config, self.db, lesson_id, {}, [row], 19)
         self.assertEqual("awaiting_checks", evaluated["status"])
         self.assertEqual([("meeting-actions", result["candidate_id"])], captured)
+        self.assertIsNone(preflight.call_args.kwargs["enrolled_source"])
         lesson = json.loads(self.db.execute(
             "SELECT lesson FROM learning_lessons WHERE id=?", (lesson_id,)
         ).fetchone()["lesson"])
@@ -394,6 +398,34 @@ class LearningReflectionTests(unittest.TestCase):
         _candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
         self.assertEqual(content, (snapshot / "scripts/format.py").read_text())
         self.assertEqual(version, tree_hash(source))
+
+    def test_reflect_preflight_accepts_script_candidate_in_explicitly_enrolled_nonstandard_root(self):
+        source = self.root / "skills/meeting-actions"
+        (source / "scripts").mkdir(parents=True)
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n",
+            encoding="utf-8",
+        )
+        (source / "scripts/format.py").write_text("def format_owner(owner):\n    return owner\n", encoding="utf-8")
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": "skills/meeting-actions", "editable": ["SKILL.md", "scripts/*"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        self.assertEqual("awaiting_checks", result["status"])
+
+        # This reaches the real check_automatic_draft helper. The explicit
+        # enrollment authorizes this exact revision root for the script draft.
+        evaluated = learning_reflection.evaluate(
+            self.config, self.db, result["lesson_id"], {}, [row], 19,
+        )
+
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertNotIn("candidate_scope_denied", evaluated.get("reason", ""))
 
     def test_ab_required_script_candidate_stays_staged_without_running_a_b(self):
         _source, _version, row = self.make_script_skill()

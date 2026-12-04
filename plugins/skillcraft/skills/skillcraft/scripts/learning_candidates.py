@@ -1230,7 +1230,7 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
             raise ValueError("candidate_state_conflict: state changed before rollback")
         record = current
         promotion = record.get("promotion")
-        if not promotion or promotion.get("pending"):
+        if not promotion:
             raise ValueError("candidate_not_applied")
         target = Path(promotion["source"])
         if target.resolve() != Path(record.get("target_path", "")).resolve():
@@ -1242,8 +1242,20 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
                               enrolled_source=enrolled_source)
         if record.get("status") == "rolled_back":
             return record
+        state = Path(state_dir).absolute() / "promotion" / candidate_id
+        if promotion.get("pending"):
+            recovery_path = state / "promotion-record.json"
+            if (record["kind"] != "revision" or record.get("status") != "applying"
+                    or recovery_path.is_symlink() or not recovery_path.is_file()):
+                raise ValueError("candidate_not_applied")
+            recovered = _read_json(recovery_path)
+            if (recovered.get("before_hash") != record.get("source_hash")
+                    or recovered.get("after_hash") != record.get("candidate_hash")
+                    or not learning_promotion.recover_exchange(target, recovered, state)):
+                raise ValueError("candidate_not_applied")
+            promotion = {**recovered, "pending": False}
+            record["promotion"] = promotion
         if promotion.get("created"):
-            state = Path(state_dir).absolute() / "promotion" / candidate_id
             state.mkdir(parents=True, exist_ok=True)
             tombstone = record.get("rollback_stage")
             archive = (Path(tombstone) if tombstone else learning_promotion._exchange_parent(target, state)
@@ -1266,8 +1278,7 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
                 raise ValueError("rollback_hash_mismatch: published skill changed during removal")
             result = {"rolled_back": True, "removed": str(target), "archive": str(archive)}
         else:
-            result = learning_promotion.rollback(target, promotion,
-                                                 Path(state_dir).absolute() / "promotion" / candidate_id)
+            result = learning_promotion.rollback(target, promotion, state)
         record["rollback"] = result
         record["status"] = "rolled_back"
         publication = record.get("publication")
