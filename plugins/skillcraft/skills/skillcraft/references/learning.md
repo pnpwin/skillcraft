@@ -314,24 +314,34 @@ before writing, including on retry. Review a candidate with intentional
 deletions or comment rewrites and apply it explicitly. The direct Reflect
 path for an exact, owner-authored text addition keeps its existing checks.
 
-Scheduled revisions and Periodic Review in `improve` mode can add or update
-files under `scripts/` within `editable`. Learning saves executable changes
-in a private draft and reports `awaiting_checks`. Local candidates have an ID
-in the report and appear in `candidates` with `requires_manual_apply`.
-Learning skips A/B for these drafts, including `verify-now`. After reviewing
-the diff, use the candidate ID with explicit `apply` to run the isolated tests.
+Scheduled revisions, Periodic Review in `improve` mode, and Reflect can
+add or update files under `scripts/` within an enrolled skill's explicit
+`editable` patterns. With `improve: true`, `auto_apply: true`, and
+`ab_before_apply: false`, they use the same automatic publication path under
+the current Learning approval. An explicit per-skill `auto_apply: false`
+keeps its candidates in review.
+
+Learning stages the complete revision privately and checks paths, permissions,
+UTF-8 text, Python or Bash syntax where applicable, and skill structure. The
+independent LLM reviews the exact diff with execution tools disabled. The
+candidate script stays unexecuted during review and publication. A successful
+publication records `applied_checked` and `code_verification: static_review`.
+The publisher rechecks the approved policy and hashes and verifies the native
+catalog path. If validation or review fails, the draft remains available for
+review. Policies requiring A/B keep script candidates as drafts. Find the
+candidate ID in the report or in `candidates` and use it with explicit
+`apply` to run the isolated tests.
 For other enrolled source directories, `apply` and `rollback --candidate`
 require the exact source to remain selected in the current Learning enrollment.
 
-For executable changes, pre-load a trusted validation image in Docker or
-Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The
+For explicit apply of an executable change, pre-load a trusted validation
+image in Docker or Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The
 worker uses an already-present local image and runs the command vectors in
 `tests` without network access or host credentials. The candidate is at
 `/candidate`, and tests can refer to the frozen original at `/verification`.
 The owner's commands should exercise the candidate. A missing runner,
 validation image, or approved test leaves the candidate with a blocked report.
-Apply executable changes explicitly after validation. The `apply` command
-runs the isolated tests on the staged package before writing. A new skill can
+The `apply` command runs the isolated tests on the staged package before writing. A new skill can
 use existing `defaults.tests` or a same-name `skills` override with
 `selection: "all"`.
 
@@ -406,8 +416,10 @@ before any editing. Improve mode may propose a revision only with a reproduced
 training failure tied to the comparison or a new approved training case witness.
 Holdout cases are withheld from the optimizer. Acceptance requires a holdout gain
 and protected checks across configured targets; publication also requires
-`auto_apply` and the existing publication checks. This A/B process runs regardless
-of `ab_before_apply`. Inspect the review HTML report under
+`auto_apply` and the existing publication checks. The audit and text
+candidate A/B run regardless of `ab_before_apply`. Eligible script candidates
+use the static publication procedure above when `ab_before_apply: false`.
+Inspect the review HTML report under
 `state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
 reports for outcomes and incomplete checks.
 
@@ -509,6 +521,8 @@ protected behavior cases require A/B. A pending related correction or an
 unresolved contradiction holds publication. When
 `auto_apply` is false, reflection can prepare a draft but cannot publish it.
 Successful no-A/B publication is recorded as `applied_checked` with A/B skipped.
+Reflect can also propose changes to an enrolled skill's editable scripts and
+publish them through the shared static review path described above.
 
 Strict mode (`ab_before_apply: true`, including authored policies that omit the
 field) stages an early lesson and waits for the due batch. Scheduled evaluation
@@ -520,7 +534,7 @@ exact native skill catalog path and verifies that path and content hash. A
 mismatch restores the previous content atomically. Rollback data is retained
 for interrupted publication recovery. The worker reports the candidate as active
 after confirming the native path and hash. When `ab_before_apply` is false,
-ordinary scheduled creation and revision save drafts with `A/B: skipped`.
+ordinary scheduled text creation and revision save drafts with `A/B: skipped`.
 
 An already loaded OpenCode Location can retain its previous skill catalog
 after publication. If a new chat reports that the skill is missing, reload

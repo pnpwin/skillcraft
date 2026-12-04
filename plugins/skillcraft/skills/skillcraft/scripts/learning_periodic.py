@@ -149,8 +149,15 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
             require_model_consent()
             guard()
             with approved_runner(config, harness, route, skill_name=entry['name']):
+                automation = config.get('automation') or {}
+                editable = settings.get('editable') or []
+                text_only = bool(automation.get('auto_apply')
+                                 and automation.get('ab_before_apply') is False
+                                 and settings.get('auto_apply') is not False
+                                 and any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable))
                 result = run_model(prompt, attempt, model, mode='optimizer', harness=harness,
-                                   timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS)
+                                   timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
+                                   text_only=text_only)
             if result['status'] != 'completed':
                 raise ValueError(f"Periodic optimizer did not complete: {result['status']}")
             proposal = validate_proposal(parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8')))
@@ -179,17 +186,51 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
                            requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source)
 
 
+def _script_changes(source, candidate):
+    """Detect changed files under scripts without opening or executing them."""
+    from scripts.learning_promotion import _changed_files
+
+    return any(path.startswith('scripts/') for path in _changed_files(source, candidate))
+
+
 def _qualify(config, db, entry, candidate, live, current, splits, evals, item_dir, options, repeats, timeout,
-             *, key, guard, publication_guard):
+             *, settings, signals, key, guard, publication_guard):
     from scripts.learning_batch import publish_creation
     from scripts.learning_observations import save_protected_cases
     from scripts.learning_triggers import qualify
+
+    @contextmanager
+    def guard_promotion():
+        publication_guard()
+        yield
 
     state = config['state']
     candidate, snapshot = load_candidate(candidate_id=candidate['id'], state_dir=state)
     entry['candidate_id'] = candidate['id']
     if candidate.get('requires_manual_apply'):
-        entry['reason'] = 'Executable changes were saved as a draft for explicit apply with isolated tests'
+        if (_script_changes(current, snapshot)
+                and (config.get('automation') or {}).get('ab_before_apply') is False):
+            from scripts.learning_script_apply import publish_script_draft
+
+            write_json(item_dir / 'qualification.json', {'candidate_id': candidate['id'],
+                                                          'script_publication': True})
+            evidence = [f"{case['prompt']}\n{signals[case['id']]}"
+                        for case in splits['train'] if case['id'] in signals]
+
+            try:
+                publication = publish_script_draft(config, candidate, settings, origin='periodic',
+                                                   promotion_guard=guard_promotion, review_evidence=evidence)
+            except ERRORS as error:
+                entry['reason'] = sanitize(str(error))
+                return 'awaiting_checks', False
+            if publication.get('status') == 'applied_checked':
+                if tree_hash(live) != candidate['candidate_hash']:
+                    raise ValueError('Live skill hash does not match the statically reviewed periodic candidate')
+                entry['published_hash'] = candidate['candidate_hash']
+                entry['script_publication'] = publication
+                return 'applied', False
+            entry['reason'] = 'Script publication did not complete its static review'
+        entry.setdefault('reason', 'Executable changes were saved as a draft for explicit apply with isolated tests')
         return 'awaiting_checks', False
     cases = splits['train'] + splits['holdout']
     holdout = {row['id'] for row in splits['holdout']}
@@ -253,11 +294,6 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
                 or digest(report_path) != proved['report_hash']):
             raise ValueError('Periodic qualification report changed before publication')
     publication_guard()
-
-    @contextmanager
-    def guard_promotion():
-        publication_guard()
-        yield
 
     if candidate['status'] != 'applied_verified':
         train_ids = {row['id'] for row in splits['train']}
@@ -457,7 +493,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         if not qualification.is_file():
             raise ValueError('Active skill changed since selecting the periodic cohort')
         recovery, _ = load_candidate(candidate_id=read_json(qualification)['candidate_id'], state_dir=state)
-        if (recovery['status'] not in {'applying', 'applied_verified'} or recovery['candidate_hash'] != live_hash
+        if (recovery['status'] not in {'applying', 'applied_verified', 'applied_checked'}
+                or recovery['candidate_hash'] != live_hash
                 or recovery['source_hash'] != latest['after_hash'] or recovery['target_path'] != str(live)):
             raise ValueError('Active skill changed outside periodic review')
     current = _snapshot(latest['after_path'], latest['after_hash'], state)
@@ -517,7 +554,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         if str(error) != 'candidate_not_found':
             raise
     live_hash = tree_hash(live)
-    if live_hash != latest['after_hash'] and (not candidate or candidate['status'] not in {'applying', 'applied_verified'}
+    if live_hash != latest['after_hash'] and (not candidate or candidate['status'] not in {'applying', 'applied_verified', 'applied_checked'}
                                                or candidate['candidate_hash'] != live_hash):
         raise ValueError('Active skill changed since the periodic audit')
     if not candidate:
@@ -527,7 +564,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         entry['status'] = 'no_change'
         return False
     entry['status'], retry = _qualify(config, db, entry, candidate, live, current, splits, evals, directory,
-                                      options, repeats, timeout, key=key, guard=guard,
+                                      options, repeats, timeout, settings=settings, signals=signals, key=key, guard=guard,
                                       publication_guard=publication_guard)
     return retry
 

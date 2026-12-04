@@ -76,12 +76,12 @@ class LearningReflectionTests(unittest.TestCase):
         return self.db.execute("SELECT * FROM observations WHERE id=?", (cursor.lastrowid,)).fetchone()
 
     def proposal(self, row, *, name="meeting-actions", matches=None, old_text="", new_text="",
-                 decision="draft"):
+                 decision="draft", script_changes=None):
         skill_md = (
             "---\nname: meeting-actions\ndescription: Create an action list from meeting notes.\n---\n"
             "# Steps\n\n1. Preserve each owner label.\n"
         ) if not matches else ""
-        return {
+        proposal = {
             "decision": decision,
             "reason": "The correction states a reusable rule.",
             "applies_when": "When preparing a meeting action list.",
@@ -93,6 +93,9 @@ class LearningReflectionTests(unittest.TestCase):
             "old_text": old_text,
             "new_text": new_text,
         }
+        if script_changes is not None:
+            proposal["script_changes"] = script_changes
+        return proposal
 
     def fake_model(self, proposal, calls):
         def run_model(prompt, output, model, **kwargs):
@@ -317,6 +320,116 @@ class LearningReflectionTests(unittest.TestCase):
         ).fetchone()["lesson"])
         self.assertEqual("awaiting_checks", lesson["verification_status"])
 
+    def make_script_skill(self, *, editable=None):
+        source = self.root / ".agents/skills/meeting-actions"
+        (source / "scripts").mkdir(parents=True)
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n",
+            encoding="utf-8",
+        )
+        (source / "scripts/format.py").write_text("def format_owner(owner):\n    return owner\n", encoding="utf-8")
+        (source / "README.txt").write_text("Keep this support file.\n", encoding="utf-8")
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": ".agents/skills/meeting-actions",
+            "editable": editable or ["SKILL.md", "scripts/*"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        return source, version, row
+
+    def test_reflect_stages_explicit_script_change_as_full_tree_and_disables_tools(self):
+        source, version, row = self.make_script_skill()
+        replacement = "def format_owner(owner):\n    return owner.strip()\n"
+        proposal = self.proposal(row, matches=["meeting-actions"], script_changes=[
+            {"path": "scripts/format.py", "content": replacement},
+        ])
+        calls = []
+        result = self.reflect_with_model(row, proposal, calls)
+
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertEqual(version, tree_hash(source))
+        self.assertIn('"path": "scripts/format.py"', calls[0][0])
+        self.assertTrue(calls[0][3]["text_only"])
+        self.assertIn("script_changes", calls[0][3]["output_schema"]["required"])
+        candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertEqual("revision", candidate["kind"])
+        self.assertTrue(candidate["requires_manual_apply"])
+        self.assertEqual(replacement, (snapshot / "scripts/format.py").read_text())
+        self.assertEqual("Keep this support file.\n", (snapshot / "README.txt").read_text())
+        self.assertEqual("# Rules\n", (snapshot / "SKILL.md").read_text().split("---\n", 2)[-1])
+
+    def test_reflect_rejects_script_path_outside_explicit_editable_patterns(self):
+        _source, _version, row = self.make_script_skill(editable=["SKILL.md", "scripts/format.py"])
+        proposal = self.proposal(row, matches=["meeting-actions"], script_changes=[
+            {"path": "scripts/new.py", "content": "print('new')\n"},
+        ])
+        result = self.reflect_with_model(row, proposal, [])
+        self.assertEqual("needs_review", result["status"])
+        self.assertIsNone(result["candidate_id"])
+
+    def test_reflect_can_create_first_script_from_an_explicit_empty_path_pattern(self):
+        source = self.root / ".agents/skills/meeting-actions"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n",
+            encoding="utf-8",
+        )
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": ".agents/skills/meeting-actions", "editable": ["scripts/format.py"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        content = "def format_owner(owner):\n    return owner.strip()\n"
+        calls = []
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": content},
+            ]), calls)
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertIn('Permitted script path patterns: ["scripts/format.py"]', calls[0][0])
+        self.assertTrue(calls[0][3]["text_only"])
+        _candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertEqual(content, (snapshot / "scripts/format.py").read_text())
+        self.assertEqual(version, tree_hash(source))
+
+    def test_ab_required_script_candidate_stays_staged_without_running_a_b(self):
+        _source, _version, row = self.make_script_skill()
+        self.config["automation"]["ab_before_apply"] = True
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        from scripts.learning_reflection import evaluate
+        with patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not execute A/B")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
+
+    def test_checked_script_candidate_uses_script_publisher_before_ab_paths(self):
+        _source, _version, row = self.make_script_skill()
+        self.config["automation"].update({"ab_before_apply": False, "auto_apply": True})
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        from types import ModuleType
+        from scripts.learning_reflection import evaluate
+        calls = []
+        helper = ModuleType("scripts.learning_script_apply")
+        def publish_script_draft(config, candidate, settings, *, origin, promotion_guard, review_evidence):
+            calls.append((candidate["id"], settings, origin, review_evidence))
+            with promotion_guard():
+                pass
+            return {"status": "applied_checked", "code_verification": "static_review"}
+        helper.publish_script_draft = publish_script_draft
+        with patch.dict(sys.modules, {"scripts.learning_script_apply": helper}), \
+             patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not run A/B")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+        self.assertEqual("applied_checked", evaluated["status"])
+        self.assertEqual("static_review", evaluated["code_verification"])
+        self.assertEqual([(result["candidate_id"], self.config["skills"]["meeting-actions"], "reflect",
+                           [row["excerpt"]])], calls)
+
     def test_opencode_empty_catalog_decides_matches_without_the_model(self):
         self.config["automation"]["harnesses"] = {"opencode": {"model": "openai/test-model"}}
         row = self.add_turn()
@@ -331,6 +444,7 @@ class LearningReflectionTests(unittest.TestCase):
         schema = calls[0][3]["output_schema"]
         self.assertNotIn("matches", schema["required"])
         self.assertNotIn("matches", schema["properties"])
+        self.assertNotIn("script_changes", schema["required"])
         candidate, _ = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
         self.assertEqual("new", candidate["kind"])
 

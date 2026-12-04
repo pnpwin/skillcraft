@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -166,7 +167,7 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(3)['status'], 'empty')
         self.assertEqual(len(self.quality_calls), 3)
 
-    def test_periodic_script_revision_stops_after_private_staging(self):
+    def test_periodic_script_revision_uses_static_review_without_candidate_execution(self):
         self.policy['skills'] = {'fixture-skill': {'editable': ['scripts/*.sh']}}
         self.enroll()
         self.publish('Use the word correct.')
@@ -179,14 +180,31 @@ class PeriodicReviewTest(unittest.TestCase):
             ]})
             return {'status': 'completed'}
 
-        with patch.object(self, 'optimize', side_effect=optimize) as model:
+        def publish(_config, candidate, _settings, **_kwargs):
+            with _kwargs['promotion_guard']():
+                self.assertIn('Complete the separate train fixture', _kwargs['review_evidence'][0])
+            target = Path(candidate['target_path'])
+            if not target.is_dir() or tree_hash(target) != candidate['candidate_hash']:
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(candidate['candidate_path'], target)
+            candidate['status'] = 'applied_checked'
+            write_json(Path(candidate['candidate_path']).parent / 'candidate.json', candidate)
+            return {'status': 'applied_checked', 'code_verification': 'static_review'}
+
+        enabled_marker = learning.config_for(self.project)['state'] / 'enabled'
+        before_marker = enabled_marker.read_bytes()
+        with (patch.object(self, 'optimize', side_effect=optimize) as model,
+              patch('scripts.learning_script_apply.publish_script_draft', side_effect=publish) as script_apply):
             report = self.review(2)
             item = report['items'][0]
-            self.assertEqual('awaiting_checks', item['status'], item.get('reason'))
+            self.assertEqual('applied', item['status'], item.get('reason'))
+            self.assertEqual('periodic', script_apply.call_args.kwargs['origin'])
+            self.assertIs(model.call_args.kwargs['text_only'], True)
             item['finished'] = False
-            write_json(Path(report['report_html']).with_suffix('.json'), report)
+            write_json(Path(report['report_html']).with_name('report.json'), report)
             recovered = self.review(2)['items'][0]
-            self.assertEqual(('awaiting_checks', item['candidate_id']),
+            self.assertEqual(('applied', item['candidate_id']),
                              (recovered['status'], recovered['candidate_id']))
         model.assert_called_once()
         config = learning.config_for(self.project)
@@ -195,7 +213,8 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertTrue((snapshot / 'scripts/new.sh').is_file())
         self.assertEqual(2, len(self.quality_calls), 'Only the two audits of published versions may run')
         self.assertEqual([], self.review_evidence)
-        self.assertEqual(broken['candidate_hash'], tree_hash(self.live))
+        self.assertEqual(record['candidate_hash'], tree_hash(self.live))
+        self.assertEqual(before_marker, enabled_marker.read_bytes(), 'Periodic publication must not re-enable Learning')
 
     def test_strict_pre_apply_setting_does_not_change_audit(self):
         self.policy['automation']['ab_before_apply'] = True

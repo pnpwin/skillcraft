@@ -13,7 +13,7 @@ type Request = {
   skill_id?: string; skill_path?: string; skill_sha256?: string; attach_skill?: boolean;
   permissions: { action: string; resource: string; effect: 'allow' | 'deny' | 'ask' }[];
   controlled: boolean; run_id: string;
-  allow_delegation?: boolean;
+  allow_delegation?: boolean; text_only?: boolean;
 };
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 async function json(file: string, value: unknown) {
@@ -259,6 +259,9 @@ async function run(r: Request) {
       if (status !== 'completed') cancellation = await cancel(client, sessionID);
       all = await messages(client, sessionID);
       events.reconcile(all, sessionID);
+      if (r.text_only && events.calls.size) {
+        status = 'permission_blocked'; error = 'Text-only OpenCode turn attempted a tool call';
+      }
       if (r.attach_skill && status === 'completed' && !all.some(m => (m.type === 'skill' && m.skill === r.skill_id) || (m.type === 'user' && m.skills?.some(s => s.id === r.skill_id)))) {
         status = 'attachment_error'; error = 'Native skill attachment not confirmed';
       }

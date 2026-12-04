@@ -299,7 +299,7 @@ def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_pa
 
 
 def judge_revision(config, name, settings, options, original, candidate, output, *, scheduled,
-                   supplied_paths, evidence=()):
+                   supplied_paths, evidence=(), text_only=False):
     from scripts.learning_revision_review import REVIEW_INSTRUCTIONS, REVIEW_SCHEMA, review_revision
 
     verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths)
@@ -319,7 +319,8 @@ def judge_revision(config, name, settings, options, original, candidate, output,
             raise ValueError('Revision diff is too large for complete independent review')
         with approved_runner(config, harness, models, skill_name=name):
             result = run_model(prompt, output, model, mode='optimizer' if harness == 'hermes' else 'judge',
-                               harness=harness, timeout=settings.get('timeout', 180), output_schema=REVIEW_SCHEMA)
+                               harness=harness, timeout=settings.get('timeout', 180), output_schema=REVIEW_SCHEMA,
+                               **({'text_only': True} if text_only else {}))
         if result.get('status') != 'completed':
             raise ValueError('Independent revision review did not complete')
         return parse_json_response((output / 'response.txt').read_text(encoding='utf-8'))
@@ -940,9 +941,16 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             report['status'] = 'optimizing'
             write_recovery_record(attempt / 'report.json', report)
             verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes)
+            automation = config.get('automation') or {}
+            editable_patterns = settings.get('editable') or []
+            text_only = bool(scheduled and automation.get('auto_apply')
+                             and automation.get('ab_before_apply') is False
+                             and settings.get('auto_apply') is not False
+                             and any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable_patterns))
             with runner_environment(optimizer, optimizer_settings):
                 result = run_model(prompt, attempt / 'optimizer', optimizer_model,
-                                   mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS)
+                                   mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS,
+                                   text_only=text_only)
             usage = attempt / 'optimizer/usage.json'
             if usage.is_file():
                 report['optimizer']['usage'] = read_json(usage)
@@ -987,6 +995,26 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                              collision_roots=collision_roots(config), requires_manual_apply=True,
                                              enrolled_source=source)
                     report['candidate_id'] = staged['id']
+                script_changes = any(Path(row['path']).parts[:1] == ('scripts',) for row in proposed['changes'])
+                if (script_changes and not is_linked
+                        and (config.get('automation') or {}).get('ab_before_apply') is False):
+                    from scripts.learning_script_apply import publish_script_draft
+
+                    try:
+                        publication = publish_script_draft(
+                            config, staged, settings, origin='scheduled',
+                            review_evidence=[row['note'] for row in usable],
+                        )
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        report.update(status='awaiting_checks', ab='skipped', reason=sanitize(str(error)))
+                    else:
+                        if publication.get('status') == 'applied_checked':
+                            report.update(status='applied', code_verification='static_review',
+                                          script_publication=publication)
+                        else:
+                            report.update(status='awaiting_checks', ab='skipped',
+                                          reason='Script publication did not complete its static review')
+                    return report
                 report.update(status='awaiting_checks', ab='skipped',
                               reason='Executable changes were saved as a draft for explicit apply with isolated tests')
                 return report
