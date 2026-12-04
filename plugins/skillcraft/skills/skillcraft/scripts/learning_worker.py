@@ -807,13 +807,32 @@ def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=
         report['catalog_rollback'] = rollback(source, report['promotion'], config['state'], record_path=rollback_path)
 
 
-def finish_scheduled_script_publication(config, settings, candidate, report, *, evidence=(), ab_inputs=None):
+def finish_scheduled_script_publication(config, settings, candidate, report, *, evidence=(), ab_inputs=None,
+                                        db=None, name=None, attempt=None):
     from scripts.learning_script_apply import publish_script_draft
 
     publication = publish_script_draft(config, candidate, settings, origin='scheduled',
                                        review_evidence=evidence, ab_inputs=ab_inputs)
     if publication.get('status') != 'applied_checked':
         raise ValueError('Script publication did not complete its static review')
+    intent_path = Path(attempt) / 'activation-intent.json' if attempt is not None else None
+    if intent_path is not None and intent_path.is_file():
+        if not report.get('scheduled') or not name or name != report.get('skill') or db is None:
+            raise ValueError('Protected session cases are not bound to a scheduled skill')
+        version = candidate.get('candidate_hash')
+        if (not version or report.get('candidate_hash') != version
+                or publication.get('candidate_hash') != version):
+            raise ValueError('Protected session cases do not match the published candidate')
+        if (not isinstance(publication.get('script_ab'), dict)
+                or publication['script_ab'].get('status') != 'passed'):
+            raise ValueError('Protected session cases require a successful text-only script A/B')
+        intent = read_json(intent_path)
+        intent['passed_ab'] = True
+        write_recovery_record(intent_path, intent)
+        promotion = {'source': report['source_canonical'], 'before_hash': report['before'],
+                     'after_hash': version}
+        _commit_activation_cases(db, name, version, Path(attempt), promotion)
+        db.commit()
     report.update(status='applied', code_verification='static_review', script_publication=publication)
     if publication.get('script_ab'):
         report['ab'] = 'passed'
@@ -1015,11 +1034,22 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                             'protected': protected_success_cases(db, name, version),
                             'before_model': lambda: verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes),
                         }
+                    session_protected = ([
+                            {**row, 'session_fixture_hashes': frozen_hashes[row['id']]}
+                            for row in train + holdout if row.get('protect')
+                        ] if session_inputs is not None and strict_ab else [])
+                    if session_protected:
+                        write_recovery_record(attempt / 'activation-intent.json', {
+                            'schema_version': 1, 'source': str(source.resolve()), 'name': name,
+                            'before_hash': version, 'after_hash': candidate_hash, 'passed_ab': False,
+                            'protected_cases': session_protected,
+                        })
                     report.update(status='publishing_script', ab='pending' if strict_ab else 'skipped')
                     write_recovery_record(attempt / 'report.json', report)
                     try:
                         finish_scheduled_script_publication(
                             config, settings, staged, report, evidence=[row['note'] for row in usable], ab_inputs=ab_inputs,
+                            db=db, name=name, attempt=attempt,
                         )
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         report.update(status='awaiting_checks', reason=sanitize(str(error)))
@@ -1183,7 +1213,8 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                 raise ValueError('Script publication stopped before activation or was rolled back')
             if config['fingerprint'] != report['policy_hash']:
                 raise ValueError('Owner configuration changed before script publication recovery')
-            finish_scheduled_script_publication(config, settings, candidate, report)
+            finish_scheduled_script_publication(config, settings, candidate, report, db=db,
+                                                name=name or report['skill'], attempt=attempt)
             report['recovered'] = True
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             report.update(status='awaiting_checks', reason=sanitize(str(error)))

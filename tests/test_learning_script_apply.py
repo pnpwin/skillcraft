@@ -1,4 +1,5 @@
 """Shared static publication tests with real staging, promotion, and rollback."""
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -214,6 +215,7 @@ class ScriptApplyTests(unittest.TestCase):
         self.assertEqual(candidate['source_hash'], tree_hash(self.source))
 
     def test_scheduled_worker_recovers_an_interrupted_static_publication(self):
+        self.enable_policy(requires_ab=True)
         state = self.config['state']
         for batch, catalog_ok in enumerate((True, False), start=1):
             with self.subTest(catalog_ok=catalog_ok), learning.connection(self.config) as db:
@@ -229,6 +231,15 @@ class ScriptApplyTests(unittest.TestCase):
                                          'source_canonical': str(self.source), 'skill': self.name,
                                          'candidate_id': candidate['id'], 'candidate_hash': candidate['candidate_hash'],
                                          'before': candidate['source_hash'], 'policy_hash': self.config['fingerprint']})
+                protected_case = {'id': 'session-success', 'group': 'session-family',
+                                  'prompt': 'Keep the successful session behavior.', 'protect': True,
+                                  'checks': [{'type': 'exists', 'file': 'result.txt'}],
+                                  'files': [{'path': 'notes.md'}], 'session_fixture_hashes': {'notes.md': 'fixture-hash'}}
+                write_json(attempt / 'activation-intent.json', {
+                    'schema_version': 1, 'source': str(self.source), 'name': self.name,
+                    'before_hash': candidate['source_hash'], 'after_hash': candidate['candidate_hash'],
+                    'passed_ab': False, 'protected_cases': [protected_case],
+                })
                 revision = db.execute(
                     "INSERT INTO revisions(checkpoint,skill,version,status,path) VALUES (?,?,?,'running',?)",
                     (checkpoint, self.name, candidate['source_hash'], str(attempt)),
@@ -238,8 +249,26 @@ class ScriptApplyTests(unittest.TestCase):
                 def interrupted(_path, **_kwargs):
                     raise KeyboardInterrupt
 
-                with self.assertRaises(KeyboardInterrupt):
-                    self.apply(candidate, catalog=interrupted, origin='scheduled')
+                holdout_case = {'id': 'independent-holdout', 'group': 'independent-family',
+                                'prompt': 'Improve the independent behavior.', 'checks': []}
+                ab_inputs = {'train': [protected_case], 'holdout': [holdout_case],
+                             'fixture_base': self.project, 'protected': {'session-success'}}
+
+                def compared(_config, _name, snapshots, cases, _output, _harness, _models, *, repeats, **_kwargs):
+                    return {
+                        'complete': True,
+                        'snapshot_hashes': {label: tree_hash(path) for label, path in snapshots.items()},
+                        'comparisons': {'previous_skill': {
+                            'paired': len(cases) * repeats,
+                            'checks': [{'case_id': row['id'], 'baseline_passes': 0 if row['id'] == 'independent-holdout' else repeats,
+                                        'active_passes': repeats, 'deterministic': True,
+                                        'protected': row.get('protect', False)} for row in cases],
+                        }},
+                    }
+
+                with patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=compared):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.apply(candidate, catalog=interrupted, origin='scheduled', ab_inputs=ab_inputs)
                 self.assertEqual(candidate['candidate_hash'], tree_hash(self.source))
 
                 def probe(path, **_kwargs):
@@ -253,3 +282,9 @@ class ScriptApplyTests(unittest.TestCase):
                 self.assertEqual(expected, db.execute('SELECT status FROM revisions WHERE id=?', (revision,)).fetchone()[0])
                 self.assertEqual(expected, read_json(report_path)['status'])
                 self.assertEqual(candidate['candidate_hash' if catalog_ok else 'source_hash'], tree_hash(self.source))
+                self.assertEqual(catalog_ok, read_json(attempt / 'activation-intent.json')['passed_ab'])
+                saved = db.execute('SELECT payload FROM protected_session_cases WHERE skill=? AND version=?',
+                                   (self.name, candidate['candidate_hash'])).fetchall()
+                self.assertEqual(1 if catalog_ok else 0, len(saved))
+                if saved:
+                    self.assertEqual('session-success', json.loads(saved[0]['payload'])['id'])

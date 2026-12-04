@@ -54,6 +54,50 @@ class ScheduledPublicationRecovery(unittest.TestCase):
                 self.db, "example", "third-hash", attempt,
                 {**promotion, "after_hash": "third-hash"})
 
+    def test_scheduled_script_publication_commits_private_session_intent_idempotently(self):
+        source = self.root / "project" / ".agents" / "skills" / "example"
+        source.mkdir(parents=True)
+        attempt = self.root / "attempt"
+        attempt.mkdir()
+        candidate_hash = "candidate-hash"
+        case = {"id": "session-success", "group": "session-family", "protect": True,
+                "prompt": "Keep the successful session behavior.", "checks": []}
+        intent = {"schema_version": 1, "source": str(source.resolve()), "name": "example",
+                  "before_hash": "before-hash", "after_hash": candidate_hash,
+                  "passed_ab": False, "protected_cases": [case]}
+        (attempt / "activation-intent.json").write_text(json.dumps(intent), encoding="utf-8")
+        report = {"scheduled": True, "skill": "example", "source_canonical": str(source.resolve()),
+                  "before": "before-hash", "candidate_hash": candidate_hash, "status": "publishing_script"}
+        candidate = {"candidate_hash": candidate_hash}
+        config, settings = {}, {}
+        publication = {"status": "applied_checked", "candidate_hash": candidate_hash,
+                       "script_ab": {"status": "passed"}}
+
+        with patch("scripts.learning_script_apply.publish_script_draft", return_value=publication):
+            learning_worker.finish_scheduled_script_publication(
+                config, settings, candidate, report, db=self.db, name="example", attempt=attempt)
+            report["status"] = "publishing_script"
+            learning_worker.finish_scheduled_script_publication(
+                config, settings, candidate, report, db=self.db, name="example", attempt=attempt)
+
+        rows = self.db.execute("SELECT version,payload FROM protected_session_cases").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(candidate_hash, rows[0]["version"])
+        self.assertEqual("session-success", json.loads(rows[0]["payload"])["id"])
+        self.assertTrue(json.loads((attempt / "activation-intent.json").read_text(encoding="utf-8"))["passed_ab"])
+
+        rejected_attempt = self.root / "rejected-attempt"
+        rejected_attempt.mkdir()
+        (rejected_attempt / "activation-intent.json").write_text(json.dumps(intent), encoding="utf-8")
+        report["status"] = "publishing_script"
+        report["candidate_hash"] = candidate_hash
+        with (patch("scripts.learning_script_apply.publish_script_draft",
+                    return_value={"status": "applied_checked", "candidate_hash": candidate_hash}),
+              self.assertRaisesRegex(ValueError, "successful text-only script A/B")):
+            learning_worker.finish_scheduled_script_publication(
+                config, settings, candidate, report, db=self.db, name="example", attempt=rejected_attempt)
+        self.assertEqual(1, self.db.execute("SELECT COUNT(*) FROM protected_session_cases").fetchone()[0])
+
     def test_recovery_of_active_candidate_finishes_catalog_and_case_commit(self):
         project = self.root / "project"
         source = project / ".agents" / "skills" / "example"
