@@ -200,6 +200,28 @@ class HermesRunnerTest(unittest.TestCase):
             with self.subTest(response=response[:40]), self.assertRaises(ValueError):
                 hermes_runner.require_structured_output(response, schema)
 
+    def test_revision_review_schema_enforces_string_verdict_enums(self):
+        from scripts.learning_revision_review import REVIEW_SCHEMA
+
+        valid = {'verdict': 'approve', 'summary': 'Scoped change is justified.',
+                 'coverage': [{'change_id': 'change-1', 'verdict': 'approve',
+                               'source_anchor': 'before', 'candidate_anchor': 'after',
+                               'rationale': 'The change preserves the requirement.'}]}
+        self.assertEqual(hermes_runner.require_structured_output(json.dumps(valid), REVIEW_SCHEMA), valid)
+        invalid_values = [
+            {**valid, 'verdict': 'maybe'},
+            {**valid, 'coverage': [{**valid['coverage'][0], 'verdict': 'maybe'}]},
+        ]
+        for value in invalid_values:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                hermes_runner.require_structured_output(json.dumps(value), REVIEW_SCHEMA)
+
+        for enum in ([], ['approve', 'approve'], ['approve', 1]):
+            with self.subTest(enum=enum), self.assertRaisesRegex(ValueError, 'Invalid string enum schema'):
+                hermes_runner.validate_output_schema('approve', {'type': 'string', 'enum': enum})
+        with self.assertRaisesRegex(ValueError, 'Unsupported output schema'):
+            hermes_runner.validate_output_schema(1, {'type': 'integer', 'enum': [1]})
+
     def test_corrupted_and_nonregular_artifacts(self):
         (path := self.root / 'actions.csv').write_text('before')
         first = hermes_runner.regular_artifacts(self.root)

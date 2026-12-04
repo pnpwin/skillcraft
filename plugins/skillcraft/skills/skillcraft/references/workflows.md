@@ -142,7 +142,7 @@ flowchart TD
     NATIVE -->|Interrupted| RECOVER["Resume from saved intent; recheck required review and hashes before retrying a write"]
     RECOVER --> NATIVE
     ANY -->|Yes, ordinary creation or revision| ORDINARY["Draft from approved training evidence"]
-    ORDINARY -->|Revision changes executable files| SCRIPT["Save private draft for explicit apply with isolated tests"]
+    ORDINARY -->|Revision changes scripts| SCRIPT["Stage and check eligibility for static script publication"]
     ORDINARY -->|Eligible text draft| POLICY{"Scheduled A/B enabled?"}
     POLICY -->|No| MANUAL["Save the draft for explicit verification"]
     POLICY -->|Yes| INDEP
@@ -161,7 +161,7 @@ flowchart TD
     A["Process a queued check"] --> B{"Reproducible defect and approved training inputs?"}
     B -->|No| C["Retain the evidence and skip generation"]
     B -->|Yes| D["Generate a candidate in an isolated snapshot"]
-    D -->|Scheduled executable revision| SCRIPT["Save private draft for explicit apply with isolated tests"]
+    D -->|Scheduled script revision| SCRIPT["Stage and check eligibility for static script publication"]
     D -->|Otherwise| E{"Approved checks and controlled A/B pass?"}
     E -->|No| F["Record the outcome without applying"]
     E -->|Yes| G{"Auto-apply enabled for a writable local text revision?"}
@@ -201,9 +201,12 @@ Strict A/B uses approved independent cases and configured natural-selection
 checks on the same frozen candidate snapshot, then rechecks policy and hashes
 before publication. The optimizer sees approved training evidence only. A/B
 validation withholds the independent holdout and protects
-previously confirmed behavior across configured runtimes. Executable changes
-also require owner-provided tests in the configured offline validation
-environment. Scheduled auto-publication additionally requires `auto_apply:
+previously confirmed behavior across configured runtimes. Explicit apply of
+executable changes requires owner-provided tests in the configured offline
+validation environment. Eligible Learning script drafts can publish after
+static checks and independent review of the diff. Policies requiring A/B also
+compare the snapshots as text without executing their scripts. Scheduled
+auto-publication additionally requires `auto_apply:
 true`, a writable local source, unchanged approval and hashes, and a successful
 native catalog check; a failed check rolls back the change. The ordinary
 per-skill revision worker promotes atomically with recovery data but does not
@@ -221,7 +224,9 @@ flowchart TD
     R --> M{"Improve mode and eligible training evidence?"}
     M -->|No| END["Keep the report"]
     M -->|Yes| O["Optimize on approved training evidence"]
-    O --> H["Check withheld holdout and protected cases across targets"]
+    O -->|Text candidate| H["Check withheld holdout and protected cases across targets"]
+    O -->|Eligible script candidate| SC["Run static checks and any required text-only A/B"]
+    SC --> PRESERVE
     H --> G{"Gain, auto-apply, and publication checks pass?"}
     G -->|No| END
     G -->|Yes| PRESERVE{"Independent preservation review passes?"}
@@ -243,11 +248,16 @@ flowchart LR
     B -->|Verified experience and approved inputs| GEN["Prepare a candidate using existing Learning"]
     B -->|Reflect enabled and eligible chat signals| REF["Extract a reusable lesson and check skill coverage"]
     B -->|No eligible work| EMPTY["Record empty scan with zero model calls"]
-    REF -->|Suitable target or uncovered task| ST["Stage a private text draft"]
+    REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST
     ST -->|Scheduled candidate or verify-now| PF{"Common preflight passes?"}
-    GEN -->|Revision changes executable files| SCRIPT["Save private draft for explicit apply with isolated tests"]
+    GEN -->|Revision changes scripts| SCRIPT{"Approved static script publication?"}
+    ST -->|Revision changes scripts| SCRIPT
+    SCRIPT -->|Yes| STATIC["Run static checks, any required text-only A/B, and independent diff review"]
+    STATIC -->|Pass| RECHECK
+    STATIC -->|Fail| RPT
+    SCRIPT -->|No| RPT
     GEN -->|Eligible text draft| PF
     PF -->|No| PFF["Preview failure reason; zero evaluation calls"]
     PF -->|Yes| REQUEST{"Explicit A/B requested?"}

@@ -324,6 +324,11 @@ def plan(db, config, existing):
         statuses = {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}
         if cheap_autogate:
             statuses.add('applied_checked')
+        elif draft.get('requires_manual_apply'):
+            # The strict script gate records its A/B proof on the candidate.
+            # Keep applied receipts eligible so a scheduled Reflect batch can
+            # finish recording the exact publication after an interrupted run.
+            statuses.add('applied_checked')
         if draft['status'] not in statuses:
             continue
         name = draft['name']
@@ -388,6 +393,122 @@ def _candidate_already_written(config, candidate):
         return False
 
 
+def _script_patterns(settings):
+    patterns = settings.get('editable')
+    if not isinstance(patterns, list):
+        return []
+    return [pattern for pattern in patterns if isinstance(pattern, str) and pattern.startswith('scripts/')
+            and all(part not in {'', '.', '..'} for part in pattern.split('/'))
+            and not any(part.startswith('.') for part in pattern.split('/'))]
+
+
+def _editable_script_context(config, name, target):
+    """Expose enrolled script files and explicit create paths to Reflect."""
+    from scripts.learning import SECRET, read_regular
+    from scripts.learning_worker import editable_path
+    from scripts.utils import tree_hash
+
+    source, version = target or (None, None)
+    settings = config.get('skills', {}).get(name, {})
+    patterns = _script_patterns(settings)
+    if source is None or 'linked_target' in settings or not patterns:
+        return None
+    if tree_hash(source) != version:
+        return None
+    root = source / 'scripts'
+    if root.is_symlink():
+        return None
+    files, total = [], 0
+    for path in sorted(root.rglob('*')):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(source).as_posix()
+        try:
+            editable_path(source, relative, settings['editable'])
+            document = read_regular(path, max_bytes=24_000)
+            if document is None:
+                continue
+            saved, _ = document
+            content = saved.decode('utf-8', errors='strict')
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if '\0' in content or SECRET.search(content):
+            continue
+        if total + len(saved) > 96_000:
+            break
+        total += len(saved)
+        files.append({'path': relative, 'content': content})
+        if len(files) == 16:
+            break
+    return {'patterns': patterns, 'files': files}
+
+
+def _validate_script_changes(config, name, source, version, changes):
+    """Require exact enrolled source identity and explicitly approved script paths."""
+    from scripts.learning import SECRET
+    from scripts.learning_worker import editable_path
+    from scripts.utils import tree_hash
+
+    settings = config.get('skills', {}).get(name, {})
+    patterns = settings.get('editable')
+    if (not source or 'linked_target' in settings or not isinstance(patterns, list)
+            or not patterns or not all(isinstance(item, str) and item for item in patterns)):
+        raise ValueError('Script changes require an enrolled skill with explicit editable patterns')
+    if tree_hash(source) != version:
+        raise ValueError('Skill changed during reflection')
+    if not isinstance(changes, list) or not changes or len(changes) > 8:
+        raise ValueError('A script reflection needs one to eight file changes')
+    checked, seen = [], set()
+    for item in changes:
+        if not isinstance(item, dict) or set(item) != {'path', 'content'}:
+            raise ValueError('Each script change must contain only path and content')
+        relative, content = item['path'], item['content']
+        if (not isinstance(relative, str) or not relative.startswith('scripts/')
+                or Path(relative).as_posix() != relative or Path(relative).is_absolute()
+                or any(part in {'', '.', '..'} for part in relative.split('/'))
+                or not isinstance(content, str) or not content or len(content.encode('utf-8')) > 96_000
+                or SECRET.search(content)):
+            raise ValueError('Script change path or content is invalid or sensitive')
+        if relative in seen:
+            raise ValueError('Script change paths must be unique')
+        seen.add(relative)
+        path = editable_path(source, relative, patterns)
+        if path.exists() and not path.is_file():
+            raise ValueError('Script change target must be a regular file')
+        old = path.read_text(encoding='utf-8') if path.is_file() else None
+        if old == content:
+            raise ValueError('Script change does not change the enrolled source')
+        checked.append({'path': relative, 'content': content, 'mode': path.stat().st_mode & 0o777 if path.is_file() else 0o644})
+    return checked
+
+
+def _candidate_script_paths(candidate, snapshot):
+    """List script paths changed in the frozen candidate tree, not model claims."""
+    from scripts.utils import digest
+
+    source_raw = candidate.get('source_path')
+    if not source_raw:
+        return []
+    source, snapshot = Path(source_raw), Path(snapshot)
+    if not source.is_dir() or not snapshot.is_dir():
+        return []
+    source_files = {path.relative_to(source).as_posix(): path for path in (source / 'scripts').rglob('*')
+                    if path.is_file()} if (source / 'scripts').is_dir() else {}
+    snapshot_files = {path.relative_to(snapshot).as_posix(): path for path in (snapshot / 'scripts').rglob('*')
+                      if path.is_file()} if (snapshot / 'scripts').is_dir() else {}
+    changed = []
+    for relative in sorted(source_files.keys() | snapshot_files.keys()):
+        left, right = source_files.get(relative), snapshot_files.get(relative)
+        if (left is None or right is None or digest(left) != digest(right)
+                or (left.stat().st_mode & 0o777) != (right.stat().st_mode & 0o777)):
+            changed.append(relative)
+    return changed
+
+
+def _candidate_has_script_changes(candidate, snapshot):
+    return bool(_candidate_script_paths(candidate, snapshot))
+
+
 def _catalog(config, bound, evidence):
     from scripts.learning import read_regular, sanitize, skill_source
     from scripts.learning_selection import _scope_candidates
@@ -437,14 +558,22 @@ def _catalog(config, bound, evidence):
             descriptions.append({'description': description, 'excerpt': sanitize(body)[:1000] if include_body else ''})
             excerpts += bool(include_body)
         source, opts = selected.get(name, (None, {}))
+        script_patterns = _script_patterns(opts)
+        instruction_editable = False
+        if source is not None:
+            try:
+                editable_path(source, 'SKILL.md', opts.get('editable', EDITABLE))
+                instruction_editable = True
+            except (OSError, ValueError):
+                pass
         editable = (source is not None and len(choices[name]) == 1 and 'linked_target' not in opts
                     and source.is_relative_to(root) and name not in config.get('excluded_skills', ())
-                    and os.access(source, os.W_OK) and os.access(source / 'SKILL.md', os.W_OK))
+                    and os.access(source, os.W_OK)
+                    and ((instruction_editable and os.access(source / 'SKILL.md', os.W_OK)) or script_patterns))
         catalog[name] = {'name': name, 'skills': descriptions, 'ambiguous': len(choices[name]) != 1,
                          'editable': editable}
         if editable:
             try:
-                editable_path(source, 'SKILL.md', opts.get('editable', EDITABLE))
                 targets[name] = (source, tree_hash(source))
             except (OSError, ValueError):
                 catalog[name]['editable'] = False
@@ -457,7 +586,7 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
                 json.dumps([row['id'] for row in rows]), json.dumps(lesson, ensure_ascii=False), candidate_id))
 
 
-def _draft(config, name, target, proposal, candidate_id, lesson, rows):
+def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_changes=()):
     from scripts.learning import SECRET
     from scripts.learning_candidates import load_candidate, stage_candidate
     from scripts.learning_promotion import write_recovery_record
@@ -473,6 +602,7 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows):
         if 'candidate_not_found' not in str(error):
             raise
     source, version = target or (None, None)
+    checked_scripts = _validate_script_changes(config, name, source, version, list(script_changes)) if script_changes else []
     original = None
     if source:
         if tree_hash(source) != version:
@@ -487,7 +617,13 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows):
             lesson['rule'] = proof['instruction']
         except ValueError:
             pass  # Keep the proposed draft for preview; basic review will refuse publication.
-    if grounded is not None:
+    if checked_scripts:
+        if not source or proposal.get('old_text') or proposal.get('new_text'):
+            raise ValueError('A script reflection must target one existing skill without a mixed text patch')
+        # A code snapshot uses the complete current tree as its base. The
+        # staging layer overlays these files and preserves every untouched file.
+        text = original
+    elif grounded is not None:
         text = grounded
     elif source:
         old, new = proposal['old_text'], proposal['new_text']
@@ -510,11 +646,17 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows):
         (draft / 'SKILL.md').write_text(text, encoding='utf-8')
         if source:
             (draft / 'SKILL.md').chmod((source / 'SKILL.md').stat().st_mode & 0o777)
+        for change in checked_scripts:
+            output = draft / change['path']
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(change['content'], encoding='utf-8')
+            output.chmod(change['mode'])
         require_standard(draft)
         record = stage_candidate(content_path=draft, state_dir=state, project_root=config['root'],
                                  name=name, kind='revision' if source else 'new', source_path=source,
                                  candidate_id=candidate_id, expected_source_hash=version, lesson=lesson,
-                                 collision_roots=collision_roots(config))
+                                 collision_roots=collision_roots(config), requires_manual_apply=bool(checked_scripts),
+                                 enrolled_source=source if checked_scripts else None)
     diff = ''.join(unified_diff((original or '').splitlines(keepends=True), text.splitlines(keepends=True),
                                 'before/SKILL.md', 'after/SKILL.md'))
     write_recovery_record(state / 'candidates' / candidate_id / 'lesson-diff.json', {'diff': diff})
@@ -598,9 +740,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         'Return skip when nothing reusable is supported, or conflict if applicable rules contradict. '
         'Cite source IDs from the supplied turns. If the catalog has entries, identify all covering skills '
         'by name, including read-only ones. '
-        'Prefer the proven used skill. For a revision provide one exact old_text excerpt and its small new_text '
-        'replacement in the SKILL.md body, preserving all other behavior. If the excerpt is unavailable, '
-        'leave old_text empty and provide the suggested new_text. Only when no skill covers the task, return '
+        'Prefer the proven used skill. For an instruction revision provide one exact old_text excerpt and its small '
+        'new_text replacement in the SKILL.md body, preserving all other behavior. If the excerpt is unavailable, '
+        'leave old_text empty and provide the suggested new_text. When the prompt supplies current editable script '
+        'files, propose code only through script_changes and leave old_text/new_text empty. Only when no skill covers the task, return '
         'a descriptive lowercase hyphenated name and full skill_md with name and description frontmatter, '
         'when to use it, steps, a sanitized example, and the expected result. Exclude secrets, '
         'machine-specific paths, personal identifiers, invented commands and unobserved rules. '
@@ -609,7 +752,33 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         + json.dumps({'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior},
                      ensure_ascii=False)
     )
+    script_files = _editable_script_context(config, skill_name, targets.get(skill_name)) if skill_name else None
+    if script_files:
+        prompt += (
+            '\nThe selected enrolled skill has these current script files explicitly covered by its editable '
+            'patterns. Permitted script path patterns: ' + json.dumps(script_files['patterns']) + '. '
+            'If a durable lesson requires a code correction, set "script_changes" to a list of '
+            '{"path": relative_path, "content": complete_new_file_content}. Change only files shown here or '
+            'add a file under one of the listed patterns. '
+            'Do not mix script_changes with old_text/new_text. Do not execute or claim to test code. '
+            'Return script_changes as [] when no code edit is appropriate. Current files:\n'
+            + json.dumps(script_files['files'], ensure_ascii=False)
+        )
     output_schema = RESPONSE_SCHEMA
+    if script_files:
+        # Codex requires every declared property in required. Only advertise
+        # script changes for the enrolled skill and its approved paths.
+        output_schema = {
+            **RESPONSE_SCHEMA,
+            'required': [*FIELDS, 'script_changes'],
+            'properties': {
+                **RESPONSE_SCHEMA['properties'],
+                'script_changes': {'type': 'array', 'maxItems': 8, 'items': {
+                    'type': 'object', 'additionalProperties': False, 'required': ['path', 'content'],
+                    'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
+                }},
+            },
+        }
     prompt += (
         '\nWrite the extracted lesson in "rule" and its conditions in "applies_when". '
         'For a new skill set "old_text" and "new_text" to empty strings. Name the skill for the distinctive '
@@ -625,8 +794,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     )
     if catalog_is_empty:
         prompt += '\nThe catalog is empty. Omit "matches".'
-        output_schema = {**RESPONSE_SCHEMA, 'required': [key for key in FIELDS if key != 'matches'],
-                         'properties': {key: value for key, value in RESPONSE_SCHEMA['properties'].items()
+        output_schema = {**output_schema,
+                         'required': [key for key in output_schema['required'] if key != 'matches'],
+                         'properties': {key: value for key, value in output_schema['properties'].items()
                                         if key != 'matches'}}
     else:
         prompt += ('\nIn "matches", list only existing skill names copied verbatim from "catalog". '
@@ -662,8 +832,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 if reservation != 'reserved':
                     return {'status': 'blocked', 'lesson_id': identity,
                             'reason': 'This affirmed lesson already used its after-turn model attempt'}
-            run = run_model(prompt, attempt, optimizer_model,
-                            mode='optimizer', harness=harness, timeout=timeout, output_schema=output_schema)
+            run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
+                           'output_schema': output_schema}
+            if script_files:
+                run_options['text_only'] = True
+            run = run_model(prompt, attempt, optimizer_model, **run_options)
         if early_witness and run.get('status') == 'preflight_error':
             db.execute('DELETE FROM after_turn_attempts WHERE witness=?', (early_witness,))
     if run.get('status') == 'preflight_error':
@@ -681,7 +854,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         # An empty catalog has no possible match. A model response cannot
         # change that routing decision, even if it supplies the legacy field.
         proposal['matches'] = []
-    if (not isinstance(proposal, dict) or set(proposal) != set(FIELDS)
+    if (not isinstance(proposal, dict) or frozenset(proposal) not in {frozenset(FIELDS), frozenset((*FIELDS, 'script_changes'))}
             or any(not isinstance(proposal[key], str) for key in FIELDS if key not in {'matches', 'source_ids'})
             or proposal['decision'] not in {'draft', 'skip', 'conflict'}
             or not isinstance(proposal['matches'], list)
@@ -690,6 +863,16 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             or any(type(value) is not int for value in proposal['source_ids'])
             or not set(proposal['source_ids']) <= {item['id'] for item in evidence}):
         result = {'status': 'blocked', 'reason': 'Reflection response does not match the evidence or schema',
+                  'lesson_id': identity}
+        _persist(db, identity, topic, rows, result)
+        return result
+
+    script_changes = proposal.get('script_changes', [])
+    if (not isinstance(script_changes, list) or len(script_changes) > 8
+            or any(not isinstance(item, dict) or set(item) != {'path', 'content'}
+                   or not isinstance(item.get('path'), str) or not isinstance(item.get('content'), str)
+                   for item in script_changes)):
+        result = {'status': 'blocked', 'reason': 'Reflection script changes do not match the proposal schema',
                   'lesson_id': identity}
         _persist(db, identity, topic, rows, result)
         return result
@@ -720,12 +903,15 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         if status == 'needs_review':
             lesson['kind'] = ['model_hypothesis']
     elif matches and (name not in targets or bound.get(name, targets[name][1]) != targets[name][1]
-                      or not proposal['old_text']):
+                      or (not proposal['old_text'] and not script_changes)):
         status = 'needs_review'
         lesson['suggestion'] = sanitize(proposal['new_text'])[:700]
     elif ((matches and not config['automation']['improve'])
           or (not matches and not config['automation']['create'])):
         status = 'action_disabled'
+    elif script_changes and (len(matches) != 1 or name not in targets):
+        status = 'needs_review'
+        lesson['reason'] = 'Script changes require one existing enrolled skill'
     elif not NAME.fullmatch(name) or len(name) > 64 or (not matches and (truncated or name in catalog
             or name in config.get('excluded_skills', ()))):
         status = 'needs_review'
@@ -741,7 +927,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         else:
             require_model_consent()
             try:
-                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows)
+                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows,
+                                   script_changes=script_changes)
+                if script_changes:
+                    lesson['script_changes'] = [item['path'] for item in script_changes]
                 status = 'awaiting_checks'
             except (OSError, ValueError) as error:
                 status = 'needs_review'
@@ -808,7 +997,8 @@ def independent_checks(db, candidate, observations, splits):
                                                   for key in ('prompt', 'checks', 'expectations'))]
         if len(matched) != 1:
             return 'The approved holdout must preserve every inherited check'
-        matched[0]['session_fixture_hashes'] = inherited.get('session_fixture_hashes', {})
+        matched[0].update(protect=True, group=inherited['group'],
+                          session_fixture_hashes=inherited.get('session_fixture_hashes', {}))
     return None
 
 
@@ -848,6 +1038,46 @@ def _publication_conflict(db, config, lesson):
     return None
 
 
+def _stage_script_protected_cases(intent, candidate, holdout, frozen_root, approved_hashes):
+    from scripts.inputs import serial_inputs
+    from scripts.learning_promotion import write_recovery_record
+    from scripts.utils import snapshot_fixtures
+
+    cases = [case for case in holdout if case.get('protect')]
+    files, hashes = {}, {}
+    if cases:
+        durable_root = Path(tempfile.mkdtemp(prefix='reflect-protected-', dir=intent.parent))
+        files, hashes = snapshot_fixtures(cases, frozen_root, durable_root)
+    if hashes != {case['id']: approved_hashes[case['id']] for case in cases}:
+        raise ValueError('Protected Reflect fixtures changed before publication')
+    write_recovery_record(intent, {
+        'name': candidate['name'], 'source_hash': candidate['source_hash'],
+        'candidate_hash': candidate['candidate_hash'],
+        'cases': [{**case, 'group': case.get('group') or f"protected:{case['id']}",
+                   'files': serial_inputs(files[case['id']]), 'session_fixture_hashes': hashes[case['id']]}
+                  for case in cases],
+    })
+
+
+def _carry_script_protected_cases(db, intent, candidate, publication):
+    from scripts.learning_observations import save_protected_cases
+    from scripts.utils import read_json
+
+    if publication.get('status') != 'applied_checked':
+        return
+    if intent.is_symlink():
+        raise ValueError('Protected Reflect intent must be a regular file')
+    if not intent.is_file():
+        return
+    saved = read_json(intent)
+    if (any(saved.get(key) != candidate.get(key) for key in ('name', 'source_hash', 'candidate_hash'))
+            or publication.get('candidate_hash') != candidate['candidate_hash']
+            or (publication.get('script_ab') or {}).get('status') != 'passed'):
+        raise ValueError('Protected Reflect cases require a successful A/B for the published revision')
+    if saved['cases']:
+        save_protected_cases(db, candidate['name'], candidate['candidate_hash'], saved['cases'])
+
+
 def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False):
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
@@ -866,6 +1096,9 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     try:
         candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
         skill = config.get('skills', {}).get(candidate['name'])
+        script_paths = _candidate_script_paths(candidate, snapshot)
+        script_candidate = bool(script_paths or lesson.get('script_changes'))
+        enrolled_source = None
         # Recovery verifies the saved publication intent. The active tree can
         # already carry the new hash at this point.
         if candidate['status'] not in {'applying', 'applied_checked', 'applied_verified',
@@ -878,13 +1111,107 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 canonical, linked = source_identity(config, skill) if skill else (None, False)
                 if linked or canonical != source:
                     raise ValueError('Reflected revision no longer targets an editable enrolled skill')
-                editable_path(source, 'SKILL.md', skill.get('editable', EDITABLE))
+                if script_candidate:
+                    # The exact source identity was just revalidated against
+                    # enrollment. Carry that authorization into preflight only
+                    # for a script candidate; text drafts retain standard roots.
+                    enrolled_source = canonical
+                if script_paths and not _candidate_already_written(config, candidate):
+                    _validate_script_changes(
+                        config, candidate['name'], source, candidate['source_hash'],
+                        [{'path': relative, 'content': (snapshot / relative).read_text(encoding='utf-8')}
+                         for relative in script_paths],
+                    )
+                elif not script_candidate:
+                    editable_path(source, 'SKILL.md', skill.get('editable', EDITABLE))
             check_automatic_draft(snapshot, project_root=config['root'], collision_roots=collision_roots(config),
-                                  target=target, source=source, source_hash=candidate['source_hash'])
+                                  target=target, source=source, source_hash=candidate['source_hash'],
+                                  enrolled_source=enrolled_source)
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if focused_review and config['automation'].get('ab_before_apply') is not False:
+        if (script_candidate and config['automation'].get('ab_before_apply') is not False
+                and (focused_review or not config['automation'].get('auto_apply'))):
+            result.update(status='awaiting_review',
+                          reason='Focused Reflect stages script changes for the scheduled approved A/B checks')
+        elif script_candidate:
+            from contextlib import contextmanager
+            from scripts.learning_candidates import _candidate_dir
+            from scripts.learning_script_apply import publish_script_draft
+
+            @contextmanager
+            def publication_guard():
+                db.commit()
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    conflict = _publication_conflict(db, config, lesson)
+                    if conflict:
+                        raise ReviewConflict(conflict)
+                    yield
+                except BaseException:
+                    db.rollback()
+                    raise
+                else:
+                    db.commit()
+
+            try:
+                strict_ab = config['automation'].get('ab_before_apply') is not False
+                intent = _candidate_dir(config['state'], candidate_id) / 'reflect-protected-cases.json'
+                evidence = [row['excerpt'] for row in rows if row['id'] in lesson['source_ids']]
+                if (strict_ab and not candidate.get('script_ab')
+                        and candidate['status'] not in {'applying', 'applied_checked'}):
+                    from scripts.learning_periodic_evaluation import review_inputs
+                    from scripts.utils import digest
+
+                    with tempfile.TemporaryDirectory(prefix='reflect-script-ab-', dir=config['state']) as frozen:
+                        frozen_root = Path(frozen).resolve()
+                        splits, expected_hashes = review_inputs(
+                            config, db, candidate['name'], Path(candidate['source_path']),
+                            candidate['source_hash'], frozen_root,
+                        )
+                        identity = {'name': candidate['name'], 'source_path': candidate['source_path'],
+                                    'source_hash': candidate['source_hash']}
+                        reason = independent_checks(db, identity, rows, splits)
+                        if reason:
+                            raise ValueError(reason)
+                        _stage_script_protected_cases(intent, candidate, splits['holdout'], frozen_root,
+                                                      expected_hashes)
+
+                        def before_model():
+                            for split in ('train', 'holdout'):
+                                for case in splits[split]:
+                                    for item in case.get('files', []):
+                                        source_path = Path(item['source'] if isinstance(item, dict) else item)
+                                        destination = item['destination'] if isinstance(item, dict) else source_path.name
+                                        expected = expected_hashes[case['id']].get(destination)
+                                        resolved = source_path.resolve(strict=True)
+                                        if (not source_path.is_absolute() or not resolved.is_relative_to(frozen_root)
+                                                or not expected or digest(resolved) != expected):
+                                            raise ValueError('Frozen approved fixtures changed before script A/B')
+
+                        ab_inputs = {
+                            'train': splits['train'],
+                            'holdout': splits['holdout'],
+                            'fixture_base': frozen_root,
+                            'protected': {case['id'] for split in splits.values() for case in split
+                                          if case.get('protect')},
+                            'before_model': before_model,
+                        }
+                        publication = publish_script_draft(
+                            config, candidate, skill or {}, origin='reflect',
+                            promotion_guard=publication_guard, review_evidence=evidence, ab_inputs=ab_inputs,
+                        )
+                else:
+                    publication = publish_script_draft(
+                        config, candidate, skill or {}, origin='reflect',
+                        promotion_guard=publication_guard, review_evidence=evidence,
+                    )
+                if strict_ab:
+                    _carry_script_protected_cases(db, intent, candidate, publication)
+                result.update(publication)
+            except (OSError, ValueError, RuntimeError) as error:
+                result.update(status='needs_review', reason=sanitize(str(error))[:350])
+        elif focused_review and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review', reason='Focused review staged a draft; scheduled checks can verify it')
         elif config['automation'].get('ab_before_apply') is False:
             from scripts.learning_basic import publish

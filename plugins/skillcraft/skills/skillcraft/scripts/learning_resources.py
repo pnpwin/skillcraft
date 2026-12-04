@@ -118,6 +118,19 @@ def _revision_review_attempts(candidate_id, state):
             yield from _attempts(review, state, 'revision-review', None)
 
 
+def _script_ab_attempts(candidate_id, state):
+    if (not isinstance(candidate_id, str) or not candidate_id or candidate_id in {'.', '..'}
+            or Path(candidate_id).name != candidate_id):
+        return
+    workspace = _inside_state(Path(state) / 'candidates' / candidate_id / 'script-ab', state)
+    if workspace is None or not workspace.is_dir():
+        return
+    for run in sorted(workspace.glob('attempt-*/*/runs/*/*/*/run.json')):
+        folder = _inside_state(run.parent, state)
+        if folder is not None:
+            yield from _attempts(folder, state, 'script-ab', None)
+
+
 def _item_attempts(item, state, batch_id, db=None):
     result = item.get('result') or {}
     result = result.get('candidate', result) if 'candidate' in result and 'status' in result else result
@@ -127,6 +140,7 @@ def _item_attempts(item, state, batch_id, db=None):
         candidate_id = candidate.get('candidate_id') or candidate.get('id')
         candidate = candidate.get('candidate')
     yield from _revision_review_attempts(candidate_id, state)
+    yield from _script_ab_attempts(candidate_id, state)
     operation, name = item['operation'], item['name']
     batch = state / 'batches' / str(batch_id)
     if operation == 'reflect':

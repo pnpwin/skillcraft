@@ -76,12 +76,12 @@ class LearningReflectionTests(unittest.TestCase):
         return self.db.execute("SELECT * FROM observations WHERE id=?", (cursor.lastrowid,)).fetchone()
 
     def proposal(self, row, *, name="meeting-actions", matches=None, old_text="", new_text="",
-                 decision="draft"):
+                 decision="draft", script_changes=None):
         skill_md = (
             "---\nname: meeting-actions\ndescription: Create an action list from meeting notes.\n---\n"
             "# Steps\n\n1. Preserve each owner label.\n"
         ) if not matches else ""
-        return {
+        proposal = {
             "decision": decision,
             "reason": "The correction states a reusable rule.",
             "applies_when": "When preparing a meeting action list.",
@@ -93,9 +93,15 @@ class LearningReflectionTests(unittest.TestCase):
             "old_text": old_text,
             "new_text": new_text,
         }
+        if script_changes is not None:
+            proposal["script_changes"] = script_changes
+        return proposal
 
     def fake_model(self, proposal, calls):
         def run_model(prompt, output, model, **kwargs):
+            schema = kwargs["output_schema"]
+            self.assertCountEqual(schema["required"], schema["properties"])
+            self.assertEqual("script_changes" in schema["properties"], bool(kwargs.get("text_only")))
             calls.append((prompt, output, model, kwargs))
             output.mkdir(parents=True, exist_ok=True)
             (output / "response.txt").write_text(json.dumps(proposal), encoding="utf-8")
@@ -308,14 +314,315 @@ class LearningReflectionTests(unittest.TestCase):
             captured.append((name, staged_id))
             return {"status": "awaiting_checks", "staged_id": staged_id}
         lesson_id = result["lesson_id"]
-        with patch("scripts.learning_batch.create_candidate", side_effect=create_candidate):
+        from scripts import learning_candidates
+        with patch("scripts.learning_batch.create_candidate", side_effect=create_candidate), \
+             patch("scripts.learning_candidates.check_automatic_draft",
+                   wraps=learning_candidates.check_automatic_draft) as preflight:
             evaluated = evaluate(self.config, self.db, lesson_id, {}, [row], 19)
         self.assertEqual("awaiting_checks", evaluated["status"])
         self.assertEqual([("meeting-actions", result["candidate_id"])], captured)
+        self.assertIsNone(preflight.call_args.kwargs["enrolled_source"])
         lesson = json.loads(self.db.execute(
             "SELECT lesson FROM learning_lessons WHERE id=?", (lesson_id,)
         ).fetchone()["lesson"])
         self.assertEqual("awaiting_checks", lesson["verification_status"])
+
+    def make_script_skill(self, *, editable=None):
+        source = self.root / ".agents/skills/meeting-actions"
+        (source / "scripts").mkdir(parents=True)
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n",
+            encoding="utf-8",
+        )
+        (source / "scripts/format.py").write_text("def format_owner(owner):\n    return owner\n", encoding="utf-8")
+        (source / "README.txt").write_text("Keep this support file.\n", encoding="utf-8")
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": ".agents/skills/meeting-actions",
+            "editable": editable or ["SKILL.md", "scripts/*"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        return source, version, row
+
+    def test_reflect_stages_explicit_script_change_as_full_tree_and_disables_tools(self):
+        source, version, row = self.make_script_skill()
+        replacement = "def format_owner(owner):\n    return owner.strip()\n"
+        proposal = self.proposal(row, matches=["meeting-actions"], script_changes=[
+            {"path": "scripts/format.py", "content": replacement},
+        ])
+        calls = []
+        result = self.reflect_with_model(row, proposal, calls)
+
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertEqual(version, tree_hash(source))
+        self.assertIn('"path": "scripts/format.py"', calls[0][0])
+        self.assertTrue(calls[0][3]["text_only"])
+        self.assertIn("script_changes", calls[0][3]["output_schema"]["required"])
+        candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertEqual("revision", candidate["kind"])
+        self.assertTrue(candidate["requires_manual_apply"])
+        self.assertEqual(replacement, (snapshot / "scripts/format.py").read_text())
+        self.assertEqual("Keep this support file.\n", (snapshot / "README.txt").read_text())
+        self.assertEqual("# Rules\n", (snapshot / "SKILL.md").read_text().split("---\n", 2)[-1])
+
+    def test_reflect_skips_oversized_script_and_stages_text_lesson(self):
+        source, _version, _row = self.make_script_skill()
+        oversized = b"#" + b"x" * 24_000
+        (source / "scripts/large.py").write_bytes(oversized)
+        row = self.add_turn(index=2, skill="meeting-actions", version=tree_hash(source))
+        proposal = self.proposal(row, matches=["meeting-actions"], old_text="# Rules",
+                                 new_text="# Rules\n\nPreserve each owner label.", script_changes=[])
+        calls = []
+
+        result = self.reflect_with_model(row, proposal, calls)
+
+        self.assertEqual("awaiting_checks", result["status"], result.get("reason"))
+        self.assertIn('"path": "scripts/format.py"', calls[0][0])
+        self.assertNotIn("scripts/large.py", calls[0][0])
+        _candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertIn("Preserve each owner label.", (snapshot / "SKILL.md").read_text())
+        self.assertEqual(oversized, (snapshot / "scripts/large.py").read_bytes())
+
+    def test_reflect_rejects_script_path_outside_explicit_editable_patterns(self):
+        _source, _version, row = self.make_script_skill(editable=["SKILL.md", "scripts/format.py"])
+        proposal = self.proposal(row, matches=["meeting-actions"], script_changes=[
+            {"path": "scripts/new.py", "content": "print('new')\n"},
+        ])
+        result = self.reflect_with_model(row, proposal, [])
+        self.assertEqual("needs_review", result["status"])
+        self.assertIsNone(result["candidate_id"])
+
+    def test_reflect_can_create_first_script_from_an_explicit_empty_path_pattern(self):
+        source = self.root / ".agents/skills/meeting-actions"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n",
+            encoding="utf-8",
+        )
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": ".agents/skills/meeting-actions", "editable": ["scripts/format.py"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        content = "def format_owner(owner):\n    return owner.strip()\n"
+        calls = []
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": content},
+            ]), calls)
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertIn('Permitted script path patterns: ["scripts/format.py"]', calls[0][0])
+        self.assertTrue(calls[0][3]["text_only"])
+        _candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertEqual(content, (snapshot / "scripts/format.py").read_text())
+        self.assertEqual(version, tree_hash(source))
+
+    def test_reflect_preflight_accepts_script_candidate_in_explicitly_enrolled_nonstandard_root(self):
+        source = self.root / "skills/meeting-actions"
+        (source / "scripts").mkdir(parents=True)
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n",
+            encoding="utf-8",
+        )
+        (source / "scripts/format.py").write_text("def format_owner(owner):\n    return owner\n", encoding="utf-8")
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": "skills/meeting-actions", "editable": ["SKILL.md", "scripts/*"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        self.assertEqual("awaiting_checks", result["status"])
+
+        # This reaches the real check_automatic_draft helper. The explicit
+        # enrollment authorizes this exact revision root for the script draft.
+        evaluated = learning_reflection.evaluate(
+            self.config, self.db, result["lesson_id"], {}, [row], 19,
+        )
+
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertNotIn("candidate_scope_denied", evaluated.get("reason", ""))
+
+    def test_ab_required_script_candidate_stays_staged_without_running_a_b(self):
+        _source, _version, row = self.make_script_skill()
+        self.config["automation"]["ab_before_apply"] = True
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        from scripts.learning_reflection import evaluate
+        with patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not execute A/B")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
+
+    def test_checked_script_candidate_uses_script_publisher_before_ab_paths(self):
+        _source, _version, row = self.make_script_skill()
+        self.config["automation"].update({"ab_before_apply": False, "auto_apply": True})
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        from types import ModuleType
+        from scripts.learning_reflection import evaluate
+        calls = []
+        helper = ModuleType("scripts.learning_script_apply")
+        def publish_script_draft(config, candidate, settings, *, origin, promotion_guard, review_evidence):
+            calls.append((candidate["id"], settings, origin, review_evidence))
+            with promotion_guard():
+                pass
+            return {"status": "applied_checked", "code_verification": "static_review"}
+        helper.publish_script_draft = publish_script_draft
+        with patch.dict(sys.modules, {"scripts.learning_script_apply": helper}), \
+             patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not run A/B")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+        self.assertEqual("applied_checked", evaluated["status"])
+        self.assertEqual("static_review", evaluated["code_verification"])
+        self.assertEqual([(result["candidate_id"], self.config["skills"]["meeting-actions"], "reflect",
+                           [row["excerpt"]])], calls)
+
+    def test_strict_ab_script_reflect_uses_approved_frozen_inputs_and_common_publisher(self):
+        _source, version, row = self.make_script_skill()
+        self.config["automation"].update({"ab_before_apply": True, "auto_apply": True})
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        from types import ModuleType
+        from scripts.learning_observations import protected_session_cases, save_protected_cases
+        from scripts.learning_reflection import evaluate
+        name = "meeting-actions"
+        inherited_fixture_hash = sha256(b"approved holdout-case\n").hexdigest()
+        save_protected_cases(self.db, name, version, [{
+            "id": "prior-case", "group": "inherited-family", "prompt": "Format holdout-case meeting notes.",
+            "protect": True, "session_fixture_hashes": {"input.txt": inherited_fixture_hash},
+        }])
+        staged, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        applied = {**staged, "status": "applied_checked", "code_verification": "static_review",
+                   "script_ab": {"status": "passed"}}
+        captured = []
+
+        def approved_inputs(config, db, name, live, version, directory):
+            frozen = Path(directory) / "snapshots/fixtures"
+            frozen.mkdir(parents=True)
+            cases = {}
+            expected = {}
+            for split, case_id in (("train", "train-case"), ("holdout", "holdout-case")):
+                case_dir = frozen / case_id
+                case_dir.mkdir()
+                fixture = case_dir / "input.txt"
+                fixture.write_text(f"approved {case_id}\n", encoding="utf-8")
+                cases[case_id] = {
+                    "id": case_id,
+                    "prompt": f"Format {case_id} meeting notes.",
+                    "group": case_id,
+                    "files": [{"source": str(fixture), "destination": "input.txt", "role": "fixture"}],
+                }
+                expected[case_id] = {"input.txt": sha256(fixture.read_bytes()).hexdigest()}
+            cases["train-case"]["protect"] = True
+            return {"train": [cases["train-case"]], "holdout": [cases["holdout-case"]]}, expected
+
+        helper = ModuleType("scripts.learning_script_apply")
+
+        def publish_script_draft(config, candidate, settings, *, origin, promotion_guard,
+                                 review_evidence, ab_inputs=None):
+            self.assertEqual("reflect", origin)
+            if ab_inputs is not None:
+                self.assertEqual(["train-case"], [case["id"] for case in ab_inputs["train"]])
+                self.assertEqual(["holdout-case"], [case["id"] for case in ab_inputs["holdout"]])
+                self.assertEqual({"train-case", "holdout-case"}, ab_inputs["protected"])
+                self.assertTrue(Path(ab_inputs["fixture_base"]).is_relative_to(self.state))
+                ab_inputs["before_model"]()
+            captured.append(ab_inputs)
+            with promotion_guard():
+                pass
+            return applied
+
+        helper.publish_script_draft = publish_script_draft
+        with patch.dict(sys.modules, {"scripts.learning_script_apply": helper}), \
+             patch("scripts.learning_periodic_evaluation.review_inputs", side_effect=approved_inputs), \
+             patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not execute candidate")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+            self.assertEqual("applied_checked", evaluated["status"])
+            self.assertEqual(1, len(captured))
+            protected = protected_session_cases(self.db, name, applied['candidate_hash'])
+            self.assertEqual(['holdout-case'], [case['id'] for case in protected])
+            self.assertEqual('inherited-family', protected[0]['group'])
+            self.assertEqual(b'approved holdout-case\n', Path(protected[0]['files'][0]['source']).read_bytes())
+            self.assertEqual({'input.txt': inherited_fixture_hash}, protected[0]['session_fixture_hashes'])
+
+            # The publication record survives a failed journal transaction.
+            self.db.rollback()
+            self.assertEqual([], protected_session_cases(self.db, name, applied['candidate_hash']))
+            with patch("scripts.learning_candidates.load_candidate", return_value=(applied, snapshot)):
+                recovered = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 20)
+            self.assertEqual("applied_checked", recovered["status"])
+            self.assertIsNone(captured[1])
+            self.assertEqual(protected, protected_session_cases(self.db, name, applied['candidate_hash']))
+
+        lesson = json.loads(self.db.execute(
+            "SELECT lesson FROM learning_lessons WHERE id=?", (result["lesson_id"],)
+        ).fetchone()["lesson"])
+        self.assertEqual("applied_checked", lesson["verification_status"])
+        self.assertEqual(load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)[0]["candidate_hash"],
+                         lesson["applied_version"])
+
+    def test_strict_ab_focused_script_reflect_stages_for_scheduled_batch(self):
+        _source, _version, row = self.make_script_skill()
+        self.config["automation"].update({"ab_before_apply": True, "auto_apply": True})
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        self.config["automation_inputs"] = {"cases": {"meeting-actions": {
+            "train": self.approve_holdout("train.json", [{"id": "train-case", "prompt": "Train case."}]),
+            "holdout": self.approve_holdout("holdout.json", [
+                {"id": "holdout-case", "prompt": "Independent holdout case."},
+            ]),
+        }}}
+        planned = learning_reflection.plan(self.db, self.config, existing=[])
+        self.assertEqual("reflect-verify", planned[0]["operation"])
+        from scripts.learning_reflection import evaluate
+        with patch("scripts.learning_batch.create_candidate", side_effect=AssertionError("must not run A/B")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19, focused_review=True)
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertIn("scheduled approved A/B", evaluated["reason"])
+
+    def test_strict_ab_recovery_uses_saved_receipt_without_rebuilding_inputs(self):
+        _source, _version, row = self.make_script_skill()
+        self.config["automation"].update({"ab_before_apply": True, "auto_apply": True})
+        result = self.reflect_with_model(row, self.proposal(
+            row, matches=["meeting-actions"], script_changes=[
+                {"path": "scripts/format.py", "content": "def format_owner(owner):\n    return owner.strip()\n"},
+            ]), [])
+        candidate, _ = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        candidate["status"] = "applying"
+        candidate["script_ab"] = {"status": "passed", "binding": "saved-exact-proof"}
+        from scripts.learning_candidates import _save_candidate
+        _save_candidate(self.state, candidate["id"], candidate, candidate["record_revision"])
+
+        from types import ModuleType
+        from scripts.learning_reflection import evaluate
+        helper = ModuleType("scripts.learning_script_apply")
+        observed = []
+
+        def publish_script_draft(config, candidate, settings, *, origin, promotion_guard,
+                                 review_evidence, ab_inputs=None):
+            observed.append((candidate["status"], candidate["script_ab"], ab_inputs))
+            with promotion_guard():
+                pass
+            return {"status": "applied_checked"}
+
+        helper.publish_script_draft = publish_script_draft
+        with patch.dict(sys.modules, {"scripts.learning_script_apply": helper}), \
+             patch("scripts.learning_periodic_evaluation.review_inputs",
+                   side_effect=AssertionError("recovery must reuse the saved receipt")):
+            evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19)
+
+        self.assertEqual("applied_checked", evaluated["status"])
+        self.assertEqual([("applying", {"status": "passed", "binding": "saved-exact-proof"}, None)], observed)
 
     def test_opencode_empty_catalog_decides_matches_without_the_model(self):
         self.config["automation"]["harnesses"] = {"opencode": {"model": "openai/test-model"}}
@@ -331,6 +638,7 @@ class LearningReflectionTests(unittest.TestCase):
         schema = calls[0][3]["output_schema"]
         self.assertNotIn("matches", schema["required"])
         self.assertNotIn("matches", schema["properties"])
+        self.assertNotIn("script_changes", schema["required"])
         candidate, _ = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
         self.assertEqual("new", candidate["kind"])
 

@@ -4,13 +4,14 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts import learning, learning_candidates as candidates, learning_periodic as periodic
 from scripts.learning_periodic_evaluation import evaluate
-from scripts.utils import load_evals, tree_hash, write_json
+from scripts.utils import digest, load_evals, tree_hash, write_json
 from tests.revision_review_fixtures import approved_review_response
 
 
@@ -66,6 +67,20 @@ class PeriodicReviewTest(unittest.TestCase):
         )['id']
         return candidates.apply_candidate(candidate_id=cid, state_dir=config['state'], project_root=self.project,
                                           manual=True)
+
+    def publish_with_script(self, body, script):
+        config = learning.config_for(self.project)
+        proposal = self.skill(self.home / 'proposal-with-script', body)
+        script_path = proposal / 'scripts' / 'check.sh'
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(script, encoding='utf-8')
+        cid = candidates.stage_candidate(
+            content_path=proposal, state_dir=config['state'], project_root=self.project, name='fixture-skill',
+            kind='revision' if self.live.exists() else 'new', source_path=self.live if self.live.exists() else None,
+        )['id']
+        with patch('scripts.learning_promotion.verify_code', return_value=True):
+            return candidates.apply_candidate(candidate_id=cid, state_dir=config['state'], project_root=self.project,
+                                              manual=True)
 
     def quality(self, skill, evals, workspace, model, *, previous=None, repeats=1, **kwargs):
         self.quality_calls.append((tree_hash(skill), tree_hash(previous) if previous else None))
@@ -166,7 +181,7 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(3)['status'], 'empty')
         self.assertEqual(len(self.quality_calls), 3)
 
-    def test_periodic_script_revision_stops_after_private_staging(self):
+    def test_periodic_script_revision_uses_static_review_without_candidate_execution(self):
         self.policy['skills'] = {'fixture-skill': {'editable': ['scripts/*.sh']}}
         self.enroll()
         self.publish('Use the word correct.')
@@ -179,14 +194,31 @@ class PeriodicReviewTest(unittest.TestCase):
             ]})
             return {'status': 'completed'}
 
-        with patch.object(self, 'optimize', side_effect=optimize) as model:
+        def publish(_config, candidate, _settings, **_kwargs):
+            with _kwargs['promotion_guard']():
+                self.assertIn('Complete the separate train fixture', _kwargs['review_evidence'][0])
+            target = Path(candidate['target_path'])
+            if not target.is_dir() or tree_hash(target) != candidate['candidate_hash']:
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(candidate['candidate_path'], target)
+            candidate['status'] = 'applied_checked'
+            write_json(Path(candidate['candidate_path']).parent / 'candidate.json', candidate)
+            return {'status': 'applied_checked', 'code_verification': 'static_review'}
+
+        enabled_marker = learning.config_for(self.project)['state'] / 'enabled'
+        before_marker = enabled_marker.read_bytes()
+        with (patch.object(self, 'optimize', side_effect=optimize) as model,
+              patch('scripts.learning_script_apply.publish_script_draft', side_effect=publish) as script_apply):
             report = self.review(2)
             item = report['items'][0]
-            self.assertEqual('awaiting_checks', item['status'], item.get('reason'))
+            self.assertEqual('applied', item['status'], item.get('reason'))
+            self.assertEqual('periodic', script_apply.call_args.kwargs['origin'])
+            self.assertIs(model.call_args.kwargs['text_only'], True)
             item['finished'] = False
-            write_json(Path(report['report_html']).with_suffix('.json'), report)
+            write_json(Path(report['report_html']).with_name('report.json'), report)
             recovered = self.review(2)['items'][0]
-            self.assertEqual(('awaiting_checks', item['candidate_id']),
+            self.assertEqual(('applied', item['candidate_id']),
                              (recovered['status'], recovered['candidate_id']))
         model.assert_called_once()
         config = learning.config_for(self.project)
@@ -195,7 +227,173 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertTrue((snapshot / 'scripts/new.sh').is_file())
         self.assertEqual(2, len(self.quality_calls), 'Only the two audits of published versions may run')
         self.assertEqual([], self.review_evidence)
-        self.assertEqual(broken['candidate_hash'], tree_hash(self.live))
+        self.assertEqual(record['candidate_hash'], tree_hash(self.live))
+        with learning.connection(config) as db:
+            self.assertEqual(0, db.execute(
+                'SELECT COUNT(*) FROM protected_session_cases WHERE skill=? AND version=?',
+                ('fixture-skill', report['items'][0]['published_hash']),
+            ).fetchone()[0])
+        self.assertEqual(before_marker, enabled_marker.read_bytes(), 'Periodic publication must not re-enable Learning')
+
+    def test_strict_periodic_script_revision_uses_static_audit_and_pre_apply_ab(self):
+        self.policy['automation']['ab_before_apply'] = True
+        self.policy['skills'] = {'fixture-skill': {'editable': ['scripts/*.sh']}}
+        fixture_path = self.project / 'holdout-fixture.txt'
+        fixture_path.write_text('approved holdout fixture\n', encoding='utf-8')
+        for scenario in ('train', 'holdout'):
+            path = self.project / f'{scenario}.json'
+            data = json.loads(path.read_text(encoding='utf-8'))
+            data['evals'][0]['expectations'] = [check['text'] for check in data['evals'][0]['checks']]
+            if scenario == 'holdout':
+                data['evals'][0]['files'] = [{'source': str(fixture_path), 'destination': 'notes.md'}]
+            if scenario == 'holdout':
+                data['evals'].append({
+                    'id': 'explicit-protected', 'prompt': 'Keep the separately protected output.',
+                    'expectations': ['Contains explicit protected literal'], 'protect': True,
+                    'checks': [{'type': 'contains', 'text': 'Contains explicit protected literal',
+                                'file': '_response.txt', 'value': 'correct'}],
+                })
+            write_json(path, data)
+        self.enroll()
+        self.publish_with_script('Use the word correct.', 'printf correct\\n\n')
+
+        static_calls = []
+
+        def static_pair(_config, _name, versions, cases, output, harness, models, *, repeats, timeout,
+                        fixture_base, before_model=None):
+            static_calls.append((versions, cases, output, fixture_base, before_model))
+            active = (versions['with_skill'] / 'SKILL.md').read_text(encoding='utf-8')
+            comparisons = {}
+            for label, baseline_path in versions.items():
+                if label == 'with_skill':
+                    continue
+                baseline = baseline_path / 'SKILL.md' if baseline_path else None
+                old = baseline.read_text(encoding='utf-8') if baseline else ''
+                comparisons[label] = {
+                    'paired': len(cases) * repeats, 'expected': len(cases) * repeats,
+                    'checks': [{'case_id': case['id'], 'check': case['checks'][0]['text'],
+                                'baseline_passes': repeats if 'Use the word correct' in old else 0,
+                                'active_passes': repeats if 'Use the word correct' in active else 0,
+                                'deterministic': True, 'protected': bool(case.get('protect'))}
+                               for case in cases],
+                }
+            output.mkdir(parents=True, exist_ok=True)
+            write_json(output / 'benchmark.json', {'complete': True})
+            report_path = output / 'report.json'
+            write_json(report_path, {'complete': True, 'comparisons': comparisons})
+            return {'harness': harness, 'model': models['model'], 'complete': True, 'html': None,
+                    'report': str(report_path), 'report_hash': 'static-report',
+                    'comparisons': comparisons,
+                    'resources': {'model_runs': 1, 'tokens': {'total': 1}}}
+
+        with patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=static_pair):
+            first = self.review(1)['items'][0]
+        self.assertEqual('audited', first['status'], (first.get('reason'), first.get('audit')))
+        broken = self.publish_with_script('Use the word incorrect.', 'printf incorrect\\n\n')
+        holdout = json.loads((self.project / 'holdout.json').read_text(encoding='utf-8'))['evals'][0]
+        from scripts.learning_observations import save_protected_cases
+        with learning.connection(learning.config_for(self.project)) as db:
+            save_protected_cases(db, 'fixture-skill', broken['candidate_hash'], [{
+                'id': holdout['id'], 'group': 'inherited-holdout', 'prompt': holdout['prompt'],
+                'expectations': holdout['expectations'], 'checks': holdout['checks'],
+                'files': [{'source': str(fixture_path), 'destination': 'notes.md', 'role': 'fixture'}],
+                'session_fixture_hashes': {'notes.md': digest(fixture_path)}, 'protect': True,
+            }])
+            db.commit()
+
+        def optimize(_prompt, output, *_args, **_kwargs):
+            write_json(output / 'response.txt', {'rationale': 'Correct the script.', 'changes': [
+                {'path': 'scripts/check.sh', 'content': 'printf correct\\n\n'},
+            ]})
+            return {'status': 'completed'}
+
+        def publish(_config, candidate, _settings, **kwargs):
+            inputs = kwargs['ab_inputs']
+            self.assertEqual({'train', 'holdout'}, set(inputs) - {'fixture_base', 'protected', 'before_model'})
+            self.assertEqual({'train'}, {row['id'] for row in inputs['train']})
+            self.assertEqual({'holdout', 'explicit-protected'}, {row['id'] for row in inputs['holdout']})
+            self.assertEqual({'holdout', 'explicit-protected'}, inputs['protected'])
+            self.assertTrue(Path(inputs['fixture_base']).is_dir())
+            self.assertTrue(callable(inputs['before_model']))
+            recovered_holdout_files.clear()
+            recovered_holdout_files.extend(
+                (case['id'], case.get('files', [])) for case in inputs['holdout']
+                if case['id'] in {'holdout', 'explicit-protected'}
+            )
+            inputs['before_model']()
+            with kwargs['promotion_guard']():
+                pass
+            target = Path(candidate['target_path'])
+            if not target.is_dir() or tree_hash(target) != candidate['candidate_hash']:
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(candidate['candidate_path'], target)
+            candidate['status'] = 'applied_checked'
+            write_json(Path(candidate['candidate_path']).parent / 'candidate.json', candidate)
+            record = candidates.load_candidate(candidate_id=candidate['id'], state_dir=_config['state'])[0]
+            ab_report = Path(_config['state']) / 'unused.json'
+            write_json(ab_report, {'comparisons': {'codex': {
+                'paired': 2, 'expected': 2, 'checks': [
+                    {'case_id': 'holdout', 'check': 'literal', 'baseline_passes': 0, 'active_passes': 1},
+                ],
+            }}})
+            record['script_ab'] = {'status': 'passed', 'report': str(ab_report),
+                                   'report_hash': 'unused'}
+            # The periodic report retains the candidate comparison summary separately.
+            candidates._save_candidate(_config['state'], record['id'], record, record['record_revision'])
+            if should_interrupt[0]:
+                should_interrupt[0] = False
+                raise KeyboardInterrupt
+            return {'status': 'applied_checked', 'code_verification': 'static_review'}
+
+        should_interrupt = [True]
+        recovered_holdout_files = []
+        with (patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=static_pair),
+              patch.object(self, 'optimize', side_effect=optimize) as model,
+              patch('scripts.learning_script_apply.publish_script_draft', side_effect=publish) as script_apply):
+            with self.assertRaises(KeyboardInterrupt):
+                self.review(2)
+            config = learning.config_for(self.project)
+            item_dir = config['state'] / 'periodic-reviews' / '2' / sha256(str(self.live).encode()).hexdigest()[:16]
+            pending = json.loads((item_dir / 'activation-intent.json').read_text(encoding='utf-8'))
+            self.assertFalse(pending['passed_ab'])
+            self.assertEqual(['holdout', 'explicit-protected'],
+                             [case['id'] for case in pending['protected_cases']])
+            inherited = next(case for case in pending['protected_cases'] if case['id'] == 'holdout')
+            self.assertEqual(digest(fixture_path), inherited['session_fixture_hashes']['notes.md'])
+            self.assertTrue(Path(inherited['files'][0]['source']).is_file())
+            with learning.connection(config) as db:
+                self.assertEqual(0, db.execute(
+                    'SELECT COUNT(*) FROM protected_session_cases WHERE skill=? AND version=?',
+                    ('fixture-skill', tree_hash(self.live)),
+                ).fetchone()[0])
+            report = self.review(2)
+        item = report['items'][0]
+        self.assertEqual('applied', item['status'], item.get('reason'))
+        self.assertGreaterEqual(len(static_calls), 2, 'Both published script snapshots must use text-only audit')
+        self.assertIsNone(static_calls[0][0]['without_skill'])
+        self.assertIn('previous_skill', static_calls[1][0])
+        self.assertEqual(0, len(self.quality_calls), 'Strict script audits must not mount the skill natively')
+        self.assertIs(model.call_args.kwargs['text_only'], True)
+        self.assertIsNotNone(script_apply.call_args.kwargs['ab_inputs'])
+        self.assertIn('script_ab', item)
+        self.assertEqual({'holdout', 'explicit-protected'}, script_apply.call_args.kwargs['ab_inputs']['protected'])
+        config = learning.config_for(self.project)
+        item_dir = config['state'] / 'periodic-reviews' / '2' / sha256(str(self.live).encode()).hexdigest()[:16]
+        intent = json.loads((item_dir / 'activation-intent.json').read_text(encoding='utf-8'))
+        self.assertTrue(intent['passed_ab'])
+        self.assertEqual(['holdout', 'explicit-protected'], [case['id'] for case in intent['protected_cases']])
+        rebound = next(files for case_id, files in recovered_holdout_files if case_id == 'holdout')
+        inherited = next(case for case in intent['protected_cases'] if case['id'] == 'holdout')
+        self.assertEqual(rebound[0]['source'], inherited['files'][0]['source'])
+        self.assertEqual(digest(fixture_path), digest(Path(inherited['files'][0]['source'])))
+        with learning.connection(config) as db:
+            saved = db.execute('SELECT payload FROM protected_session_cases WHERE skill=? AND version=?',
+                               ('fixture-skill', item['published_hash'])).fetchall()
+            self.assertEqual(['holdout', 'explicit-protected'],
+                             [json.loads(row['payload'])['id'] for row in saved])
+            protected = {json.loads(row['payload'])['id']: json.loads(row['payload'])['group'] for row in saved}
+            self.assertEqual('protected:explicit-protected', protected['explicit-protected'])
 
     def test_strict_pre_apply_setting_does_not_change_audit(self):
         self.policy['automation']['ab_before_apply'] = True

@@ -13,14 +13,14 @@ from scripts.learning_automation import automation_approval
 from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
-from scripts.learning_periodic_evaluation import evaluate, review_inputs
-from scripts.learning_promotion import requires_code_verification
+from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
+from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
-from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _summary
+from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _script_ab_attempts, _summary
 from scripts.learning_worker import (
     EDITABLE, REPLACEMENTS, SCHEDULED_DRAFT_EDITABLE, apply_replacements, approved_runner, fingerprint,
-    optimizer_profile, selected_files, source_identity, validate_proposal,
+    optimizer_profile, selected_files, source_identity, validate_proposal, _commit_activation_cases,
 )
 from scripts.runtime import require_model_consent, run_model
 from scripts.utils import digest, frontmatter, parse_json_response, read_json, tree_hash, write_json
@@ -98,7 +98,7 @@ def _training_signals(audits, train, evidence, repeats):
     for audit in audits.values():
         comparisons = audit['comparisons']
         has_previous = 'previous_skill' in comparisons
-        reference = comparisons.get('previous_skill', comparisons['without_skill'])
+        reference = comparisons.get('previous_skill') or comparisons['without_skill']
         for check in reference['checks']:
             case_id = check['case_id']
             if case_id not in eligible or not check['deterministic'] or check['active_passes'] != 0:
@@ -149,8 +149,14 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
             require_model_consent()
             guard()
             with approved_runner(config, harness, route, skill_name=entry['name']):
+                automation = config.get('automation') or {}
+                editable = settings.get('editable') or []
+                text_only = bool(automation.get('auto_apply')
+                                 and settings.get('auto_apply') is not False
+                                 and any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable))
                 result = run_model(prompt, attempt, model, mode='optimizer', harness=harness,
-                                   timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS)
+                                   timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
+                                   text_only=text_only)
             if result['status'] != 'completed':
                 raise ValueError(f"Periodic optimizer did not complete: {result['status']}")
             proposal = validate_proposal(parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8')))
@@ -179,17 +185,156 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
                            requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source)
 
 
+def _script_changes(source, candidate):
+    """Detect changed files under scripts without opening or executing them."""
+    from scripts.learning_promotion import _changed_files
+
+    return any(path.startswith('scripts/') for path in _changed_files(source, candidate))
+
+
+def _has_scripts(snapshot):
+    """Whether an enrolled snapshot contains scripts that native evaluation could execute."""
+    scripts = Path(snapshot) / 'scripts'
+    return scripts.is_dir() and any(path.is_file() for path in scripts.rglob('*'))
+
+
+def _protected_case_identity(case):
+    """Ignore only fixture source locations, which are regenerated per review attempt."""
+    if not isinstance(case, dict):
+        return None
+    identity = {key: value for key, value in case.items() if key != 'files'}
+    files = case.get('files', [])
+    if (not isinstance(files, list)
+            or any(not isinstance(item, dict) or not isinstance(item.get('source'), str)
+                   or not isinstance(item.get('destination'), str)
+                   or not isinstance(item.get('role'), str) for item in files)):
+        return None
+    identity['files'] = [
+        {key: value for key, value in item.items() if key != 'source'} for item in files
+    ]
+    return identity
+
+
+def _same_protected_cases(saved_cases, current_cases):
+    """Match cases exactly except for transient fixture source paths."""
+    if not isinstance(saved_cases, list) or not isinstance(current_cases, list):
+        return False
+    saved = [_protected_case_identity(row) for row in saved_cases]
+    current = [_protected_case_identity(row) for row in current_cases]
+    return None not in saved and saved == current
+
+
 def _qualify(config, db, entry, candidate, live, current, splits, evals, item_dir, options, repeats, timeout,
-             *, key, guard, publication_guard):
+             *, settings, signals, key, guard, publication_guard):
     from scripts.learning_batch import publish_creation
     from scripts.learning_observations import save_protected_cases
     from scripts.learning_triggers import qualify
+
+    @contextmanager
+    def guard_promotion():
+        publication_guard()
+        yield
 
     state = config['state']
     candidate, snapshot = load_candidate(candidate_id=candidate['id'], state_dir=state)
     entry['candidate_id'] = candidate['id']
     if candidate.get('requires_manual_apply'):
-        entry['reason'] = 'Executable changes were saved as a draft for explicit apply with isolated tests'
+        if (_script_changes(current, snapshot)
+                and (config.get('automation') or {}).get('ab_before_apply') is False):
+            from scripts.learning_script_apply import publish_script_draft
+
+            write_json(item_dir / 'qualification.json', {'candidate_id': candidate['id'],
+                                                          'script_publication': True})
+            evidence = [f"{case['prompt']}\n{signals[case['id']]}"
+                        for case in splits['train'] if case['id'] in signals]
+
+            try:
+                publication = publish_script_draft(config, candidate, settings, origin='periodic',
+                                                   promotion_guard=guard_promotion, review_evidence=evidence)
+            except ERRORS as error:
+                entry['reason'] = sanitize(str(error))
+                return 'awaiting_checks', False
+            if publication.get('status') == 'applied_checked':
+                if tree_hash(live) != candidate['candidate_hash']:
+                    raise ValueError('Live skill hash does not match the statically reviewed periodic candidate')
+                entry['published_hash'] = candidate['candidate_hash']
+                entry['script_publication'] = publication
+                return 'applied', False
+            entry['reason'] = 'Script publication did not complete its static review'
+        elif (_script_changes(current, snapshot)
+              and (config.get('automation') or {}).get('auto_apply')
+              and (config.get('automation') or {}).get('ab_before_apply') is True
+              and settings.get('auto_apply') is not False):
+            from scripts.learning_script_apply import publish_script_draft
+
+            write_json(item_dir / 'qualification.json', {'candidate_id': candidate['id'],
+                                                          'script_publication': True, 'ab_required': True})
+            protected = {case['id'] for case in splits['train'] + splits['holdout'] if case.get('protect')}
+            evidence = [f"{case['prompt']}\n{signals[case['id']]}"
+                        for case in splits['train'] if case['id'] in signals]
+            ab_inputs = {'train': splits['train'], 'holdout': splits['holdout'],
+                         'fixture_base': evals.parent, 'protected': protected,
+                         'before_model': publication_guard}
+            protected_holdout = [
+                {**case, 'group': case.get('group') or f"protected:{case['id']}"}
+                for case in splits['holdout'] if case.get('protect')
+            ]
+            intent_path = item_dir / 'activation-intent.json'
+            if protected_holdout:
+                expected_intent = {
+                    'schema_version': 1, 'source': str(live.resolve()), 'name': entry['name'],
+                    'before_hash': candidate['source_hash'], 'after_hash': candidate['candidate_hash'],
+                    'protected_cases': protected_holdout,
+                }
+                if intent_path.is_symlink():
+                    raise ValueError('Periodic protected-case intent cannot be a symlink')
+                if intent_path.is_file():
+                    saved_intent = read_json(intent_path)
+                    if (any(saved_intent.get(key) != value for key, value in expected_intent.items()
+                            if key != 'protected_cases')
+                            or type(saved_intent.get('passed_ab')) is not bool
+                            or not _same_protected_cases(saved_intent.get('protected_cases'), protected_holdout)):
+                        raise ValueError('Saved periodic protected-case intent changed before recovery')
+                    # The new fixture copies match the approved hashes.
+                    # Record their paths while preserving the original verification state.
+                    write_recovery_record(intent_path, {
+                        **expected_intent, 'passed_ab': saved_intent['passed_ab'],
+                    })
+                else:
+                    write_recovery_record(intent_path, {**expected_intent, 'passed_ab': False})
+            elif intent_path.is_symlink() or intent_path.exists():
+                raise ValueError('Saved periodic protected-case intent no longer matches the validated holdout')
+            try:
+                publication = publish_script_draft(config, candidate, settings, origin='periodic',
+                                                   promotion_guard=guard_promotion, review_evidence=evidence,
+                                                   ab_inputs=ab_inputs)
+            except ERRORS as error:
+                entry['reason'] = sanitize(str(error))
+                return 'awaiting_checks', False
+            if publication.get('status') == 'applied_checked':
+                if tree_hash(live) != candidate['candidate_hash']:
+                    raise ValueError('Live skill hash does not match the statically reviewed periodic candidate')
+                refreshed, _ = load_candidate(candidate_id=candidate['id'], state_dir=state)
+                if protected_holdout:
+                    receipt = refreshed.get('script_ab') or {}
+                    if (refreshed.get('candidate_hash') != candidate['candidate_hash']
+                            or receipt.get('status') != 'passed'):
+                        raise ValueError('Protected periodic holdout cases require a successful text-only script A/B')
+                    intent = read_json(intent_path)
+                    if intent['passed_ab'] is not True:
+                        intent['passed_ab'] = True
+                        write_recovery_record(intent_path, intent)
+                    promotion = {'source': str(live.resolve()), 'before_hash': candidate['source_hash'],
+                                 'after_hash': candidate['candidate_hash']}
+                    _commit_activation_cases(db, entry['name'], candidate['candidate_hash'], item_dir, promotion)
+                    db.commit()
+                entry['published_hash'] = candidate['candidate_hash']
+                entry['script_publication'] = publication
+                receipt = refreshed.get('script_ab') or {}
+                entry['script_ab'] = {**receipt, 'comparisons': read_json(receipt['report']).get('comparisons', {})}
+                return 'applied', False
+            entry['reason'] = 'Script publication and text-only A/B did not complete'
+        entry.setdefault('reason', 'Executable changes were saved as a draft for explicit apply with isolated tests')
         return 'awaiting_checks', False
     cases = splits['train'] + splits['holdout']
     holdout = {row['id'] for row in splits['holdout']}
@@ -253,11 +398,6 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
                 or digest(report_path) != proved['report_hash']):
             raise ValueError('Periodic qualification report changed before publication')
     publication_guard()
-
-    @contextmanager
-    def guard_promotion():
-        publication_guard()
-        yield
 
     if candidate['status'] != 'applied_verified':
         train_ids = {row['id'] for row in splits['train']}
@@ -384,6 +524,7 @@ def _write_report(directory, report):
         item = directory / sha256(entry['target'].encode()).hexdigest()[:16]
         samples.extend(_attempts(item / 'optimizer', state, 'optimizer', None))
         samples.extend(_revision_review_attempts(entry.get('candidate_id'), state))
+        samples.extend(_script_ab_attempts(entry.get('candidate_id'), state))
         for workspace in sorted(item.iterdir()):
             phase, _, name = workspace.name.partition('-')
             harness = name.split('-', maxsplit=1)[0]
@@ -417,6 +558,14 @@ def _write_report(directory, report):
                 tokens = totals['tokens']['total']
                 token_label = str(tokens) if tokens is not None else 'unknown'
                 links.append(f"<p>{totals['model_runs']} model runs · {token_label} tokens</p>")
+        for harness, comparison in sorted((entry.get('script_ab') or {}).get('comparisons', {}).items()):
+            pairs = f"{comparison.get('paired', 0)}/{comparison.get('expected', 0)}"
+            changes = [check for check in comparison.get('checks', [])
+                       if check['active_passes'] != check['baseline_passes']]
+            lines = ''.join(f"<li>{escape(check['case_id'])} {escape(check['check'])} · "
+                            f"{check['baseline_passes']} → {check['active_passes']}</li>"
+                            for check in changes)
+            links.append(f'<p>candidate A/B · {escape(harness)} · {pairs} paired</p><ul>{lines}</ul>')
         sections.append(header + details + ''.join(links))
     summary = _summary(samples)
     report['resources'] = {'summary': summary, 'phases': _groups(samples, 'stage'),
@@ -457,7 +606,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         if not qualification.is_file():
             raise ValueError('Active skill changed since selecting the periodic cohort')
         recovery, _ = load_candidate(candidate_id=read_json(qualification)['candidate_id'], state_dir=state)
-        if (recovery['status'] not in {'applying', 'applied_verified'} or recovery['candidate_hash'] != live_hash
+        if (recovery['status'] not in {'applying', 'applied_verified', 'applied_checked'}
+                or recovery['candidate_hash'] != live_hash
                 or recovery['source_hash'] != latest['after_hash'] or recovery['target_path'] != str(live)):
             raise ValueError('Active skill changed outside periodic review')
     current = _snapshot(latest['after_path'], latest['after_hash'], state)
@@ -483,13 +633,38 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     inputs_hash = fingerprint([{key: value for key, value in case.items() if key != 'files'} for case in cases])
     from scripts.compliance import runner_hash
 
+    strict_script_audit = bool((config.get('automation') or {}).get('auto_apply')
+                               and (config.get('automation') or {}).get('ab_before_apply') is True
+                               and (_has_scripts(current) or (previous and _has_scripts(previous))))
+    static_evaluator_hash = (digest(Path(__file__).with_name('learning_script_ab.py'))
+                             if strict_script_audit else None)
     audit_key = fingerprint([str(live), latest['after_hash'], start['before_hash'] if previous else None,
                              inputs_hash, fixtures, options, repeats, timeout,
+                             'strict-static' if strict_script_audit else 'native', static_evaluator_hash,
                              {runtime: runner_hash(runtime) for runtime in options}])
     for harness, models in options.items():
-        entry['audit'][harness] = _cached_evaluation(
-            config, name, current, previous, cases, evals, directory / f'audit-{harness}', harness, models,
-            key=audit_key, repeats=repeats, timeout=timeout, guard=guard)
+        if strict_script_audit:
+            workspace = directory / f'audit-{harness}'
+            shared = state / 'periodic-reviews' / 'artifacts' / audit_key
+            shared.mkdir(parents=True, exist_ok=True, mode=0o700)
+            pointer = shared / f'{harness}.json'
+            if pointer.is_file():
+                workspace = Path(read_json(pointer)['path']).resolve(strict=True)
+                if not workspace.is_relative_to(state / 'periodic-reviews'):
+                    raise ValueError('Saved evaluation is outside periodic review state')
+            versions = {'with_skill': current, 'without_skill': None}
+            if previous:
+                versions['previous_skill'] = previous
+            result = evaluate_static(config, name, versions, cases, workspace, harness, models,
+                                     repeats=repeats, timeout=timeout, fixture_base=inputs_directory,
+                                     before_model=guard)
+            if result.get('complete') and not pointer.is_file():
+                write_json(pointer, {'path': str(workspace)})
+            entry['audit'][harness] = result
+        else:
+            entry['audit'][harness] = _cached_evaluation(
+                config, name, current, previous, cases, evals, directory / f'audit-{harness}', harness, models,
+                key=audit_key, repeats=repeats, timeout=timeout, guard=guard)
     entry['regressions'] = [
         {'harness': harness, **check}
         for harness, audited in entry['audit'].items() if audited['complete']
@@ -517,7 +692,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         if str(error) != 'candidate_not_found':
             raise
     live_hash = tree_hash(live)
-    if live_hash != latest['after_hash'] and (not candidate or candidate['status'] not in {'applying', 'applied_verified'}
+    if live_hash != latest['after_hash'] and (not candidate or candidate['status'] not in {'applying', 'applied_verified', 'applied_checked'}
                                                or candidate['candidate_hash'] != live_hash):
         raise ValueError('Active skill changed since the periodic audit')
     if not candidate:
@@ -527,7 +702,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         entry['status'] = 'no_change'
         return False
     entry['status'], retry = _qualify(config, db, entry, candidate, live, current, splits, evals, directory,
-                                      options, repeats, timeout, key=key, guard=guard,
+                                      options, repeats, timeout, settings=settings, signals=signals, key=key, guard=guard,
                                       publication_guard=publication_guard)
     return retry
 

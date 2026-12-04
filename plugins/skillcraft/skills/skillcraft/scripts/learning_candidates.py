@@ -953,10 +953,15 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     promotion_guard: Callable | None = None,
                     allowed_tests: list[list[str]] | None = None,
                     revision_review: Callable | None = None,
-                    origin: str | None = None, enrolled_source: Path | None = None) -> dict:
+                    origin: str | None = None, enrolled_source: Path | None = None,
+                    static_script_review: bool = False) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
-    if record.get("requires_manual_apply") and not manual:
+    if static_script_review and (manual or basic_review is not None or not record.get("requires_manual_apply")
+                                 or record["kind"] != "revision" or enrolled_source is None
+                                 or revision_review is None or promotion_guard is None):
+        raise ValueError("static_review_required: script publication needs approved scope and review")
+    if record.get("requires_manual_apply") and not (manual or static_script_review):
         raise ValueError("manual_apply_required: script drafts need explicit apply with isolated tests")
     prior_publication = record.get("publication") or {}
     if (str(record.get("status", "")).startswith("applied_")
@@ -975,7 +980,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     verified = (verification.get("trusted_pass") is True and
                 verification.get("candidate_hash") == record.get("candidate_hash") and
                 verification.get("source_hash") == record.get("source_hash") and report_hash_matches)
-    if not verified and not manual and basic_review is None:
+    if not (verified or manual or static_script_review) and basic_review is None:
         raise ValueError("candidate_verification_required: use verify-now or explicit manual apply")
     if not manual and (catalog_probe is None or not harness):
         raise ValueError("catalog_verification_required: automatic apply needs a native catalog probe")
@@ -1003,21 +1008,36 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if not pending or needs_review:
             if source is not None and _hash(source) != record["source_hash"]:
                 raise ValueError("candidate_source_hash_mismatch: revision source changed")
-            code_checked = learning_promotion.verify_code(
-                source, candidate, allowed_tests or [], state / "code-tests",
-                allow_executable=manual, original_hash=record["source_hash"],
-                candidate_hash=record["candidate_hash"],
-            )
-            if code_checked:
-                record["code_verification"] = "passed"
+            if not static_script_review:
+                code_checked = learning_promotion.verify_code(
+                    source, candidate, allowed_tests or [], state / "code-tests",
+                    allow_executable=manual, original_hash=record["source_hash"],
+                    candidate_hash=record["candidate_hash"],
+                )
+                if code_checked:
+                    record["code_verification"] = "passed"
         before_write = None
         if needs_review:
             if revision_review is None:
                 raise ValueError("revision_review_required: automatic revisions need independent review")
             record["revision_review"] = revision_review(source, candidate, record, record.get("revision_review"))
+            if static_script_review:
+                record["code_verification"] = "static_review"
 
             def before_write(live, staged):
                 revision_review(live, staged, record, record["revision_review"])
+
+        if static_script_review and record.get("code_verification") != "static_review":
+            raise ValueError("static_review_required: interrupted script publication has no review")
+
+        def verify_interrupted_script_review(promotion):
+            backup = Path(promotion.get("backup", ""))
+            receipt = record.get("revision_review")
+            snapshots = state / "snapshots"
+            if (not receipt or snapshots.is_symlink() or backup.is_symlink() or not backup.is_dir()
+                    or not backup.resolve().is_relative_to(snapshots.resolve())):
+                raise ValueError("static_review_required: interrupted script publication has no valid backup")
+            revision_review(backup, candidate, record, receipt)
 
         if pending and record["kind"] == "new":
             staged = Path(pending.get("stage_path", ""))
@@ -1033,8 +1053,10 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 allowed_source = target
         _check_collisions(record["name"], collision_roots, allowed_source=allowed_source)
         if pending and not pending.get("pending"):
-            if _hash(target) != record["candidate_hash"]:
+            if not learning_promotion._matches_tree(target, record["candidate_hash"], record["candidate_modes"]):
                 raise ValueError("candidate_collision: pending published tree changed")
+            if static_script_review:
+                verify_interrupted_script_review(pending)
             promotion = pending
         elif record["kind"] == "new":
             if pending:
@@ -1107,6 +1129,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     if (not recovery or recovery.get("after_hash") != record["candidate_hash"] or
                             not learning_promotion.recover_exchange(source, recovery, state)):
                         raise ValueError("candidate_recovery_record_mismatch")
+                    if static_script_review:
+                        verify_interrupted_script_review(recovery)
                     promotion = {**recovery, "pending": False}
                 else:
                     if _hash(source) != record["source_hash"]:
@@ -1172,7 +1196,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             raise ValueError("catalog_verification_failed: promotion rolled back")
     else:
         record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
-    record["status"] = ("applied_checked" if basic_review is not None else
+    record["status"] = ("applied_checked" if basic_review is not None or static_script_review else
                         "applied_verified" if verified else
                         "applied_manual" if record["catalog"].get("verified") else
                         "applied_manual_unverified")
@@ -1206,7 +1230,7 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
             raise ValueError("candidate_state_conflict: state changed before rollback")
         record = current
         promotion = record.get("promotion")
-        if not promotion or promotion.get("pending"):
+        if not promotion:
             raise ValueError("candidate_not_applied")
         target = Path(promotion["source"])
         if target.resolve() != Path(record.get("target_path", "")).resolve():
@@ -1218,8 +1242,20 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
                               enrolled_source=enrolled_source)
         if record.get("status") == "rolled_back":
             return record
+        state = Path(state_dir).absolute() / "promotion" / candidate_id
+        if promotion.get("pending"):
+            recovery_path = state / "promotion-record.json"
+            if (record["kind"] != "revision" or record.get("status") != "applying"
+                    or recovery_path.is_symlink() or not recovery_path.is_file()):
+                raise ValueError("candidate_not_applied")
+            recovered = _read_json(recovery_path)
+            if (recovered.get("before_hash") != record.get("source_hash")
+                    or recovered.get("after_hash") != record.get("candidate_hash")
+                    or not learning_promotion.recover_exchange(target, recovered, state)):
+                raise ValueError("candidate_not_applied")
+            promotion = {**recovered, "pending": False}
+            record["promotion"] = promotion
         if promotion.get("created"):
-            state = Path(state_dir).absolute() / "promotion" / candidate_id
             state.mkdir(parents=True, exist_ok=True)
             tombstone = record.get("rollback_stage")
             archive = (Path(tombstone) if tombstone else learning_promotion._exchange_parent(target, state)
@@ -1242,8 +1278,7 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
                 raise ValueError("rollback_hash_mismatch: published skill changed during removal")
             result = {"rolled_back": True, "removed": str(target), "archive": str(archive)}
         else:
-            result = learning_promotion.rollback(target, promotion,
-                                                 Path(state_dir).absolute() / "promotion" / candidate_id)
+            result = learning_promotion.rollback(target, promotion, state)
         record["rollback"] = result
         record["status"] = "rolled_back"
         publication = record.get("publication")

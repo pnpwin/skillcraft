@@ -96,8 +96,10 @@ def check_requests(rows, request, session, home, *, block):
     natural = request.get('mode') == 'trigger' and not request.get('attach_skill')
     if request.get('mode') == 'trigger' and not natural:
         raise ValueError('Hermes trigger evaluation must use natural skill selection')
-    allowed_tools = (worker.ADVERTISED_TOOLS if natural else
+    text_only = request.get('text_only')
+    allowed_tools = (worker.FILE_TOOLS if text_only else worker.ADVERTISED_TOOLS if natural else
                      worker.ADVERTISED_TOOLS - worker.NATURAL_SKILL_TOOLS - worker.BLOCKED_SKILL_TOOLS)
+    required_tools = {'read_file', 'write_file'} if text_only else {'read_file', 'write_file', 'terminal'}
     if natural and not skill:
         raise ValueError('Natural Hermes selection requires a controlled candidate')
     if skill and not natural:
@@ -120,7 +122,7 @@ def check_requests(rows, request, session, home, *, block):
             if (key in responses or (key in requests and requests[key] != row)
                     or row.get('catalog') != skill or 'block_sha256' not in row
                     or row['block_sha256'] != block or row.get('skill_sha256') != request.get('skill_sha256')
-                    or not {'read_file', 'write_file', 'terminal'} <= set(row.get('tools', []))
+                    or not required_tools <= set(row.get('tools', []))
                     or set(row['tools']) - allowed_tools):
                 raise ValueError('Invalid native request receipt')
             # Hermes can repeat the receipt for an identical provider attempt.
@@ -270,7 +272,7 @@ def validate_output_schema(value, schema, path='$'):
     allowed = {
         'object': {'type', 'properties', 'required', 'additionalProperties'},
         'array': {'type', 'items', 'maxItems'},
-        'string': {'type'}, 'integer': {'type'}, 'number': {'type'},
+        'string': {'type', 'enum'}, 'integer': {'type'}, 'number': {'type'},
         'boolean': {'type'}, 'null': {'type'},
     }
     if kind not in allowed or set(schema) - allowed[kind]:
@@ -297,6 +299,15 @@ def validate_output_schema(value, schema, path='$'):
             raise ValueError(f'Output does not match array schema at {path}')
         for index, item in enumerate(value):
             validate_output_schema(item, schema['items'], f'{path}[{index}]')
+        return
+    if kind == 'string' and 'enum' in schema:
+        choices = schema['enum']
+        if (not isinstance(choices, list) or not choices
+                or any(not isinstance(choice, str) for choice in choices)
+                or len(choices) != len(set(choices))):
+            raise ValueError(f'Invalid string enum schema at {path}')
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(f'Output does not match string enum schema at {path}')
         return
     valid = {
         'string': lambda item: isinstance(item, str),
@@ -615,7 +626,8 @@ def run(request):
         shutil.copyfile(worker.__file__, plugin / '__init__.py')
         (plugin / 'plugin.yaml').write_text('name: skillcraft_eval\nversion: 0.1.0\ndescription: SkillCraft evaluation\n')
         write_json(home / 'skillcraft-eval.json', {key: request[key] for key in
-                   ('directory', 'run_id', 'mode', 'attach_skill', 'skill_id', 'skill_path', 'skill_sha256') if key in request})
+                   ('directory', 'run_id', 'mode', 'attach_skill', 'skill_id', 'skill_path', 'skill_sha256',
+                    'text_only') if key in request})
         outside = private / 'outside'
         outside.write_text('sandbox canary')
         sandbox = sandbox_test(request, outside)
@@ -655,9 +667,12 @@ def run(request):
             version_code, version, _ = invoke_version(launcher, directory, env, request['timeout_seconds'])
             if version_code != 0 or not (match := re.search(r'Hermes Agent\s+([^\s]+)', version, re.I)):
                 raise ValueError('The isolated Hermes CLI did not report an installed version')
+            toolsets = 'file' if request.get('text_only') else 'file,terminal'
+            if request.get('mode') == 'trigger':
+                toolsets += ',skills'
             command = [launcher, 'chat', '--query-file', str(prompt), '--format', 'stream-json',
                        '--in', str(directory), '--ignore-rules', '--provider', provider, '--model', model,
-                       '--toolsets', 'file,terminal,skills' if request.get('mode') == 'trigger' else 'file,terminal', *provider_args]
+                       '--toolsets', toolsets, *provider_args]
             if request.get('skill_path') and request.get('mode') != 'trigger' and request.get('attach_skill', True):
                 command += ['--skills', request['skill_id']]
             events = output / 'events.jsonl'
@@ -673,6 +688,8 @@ def run(request):
                 # CLI failures can carry credential/provider details in stderr.
                 raise ValueError(f'Native Hermes CLI exited with status {code}; inspect stream events')
             final, parts = native_events(read_lines(events))
+            if request.get('text_only') and any(part.get('type') == 'tool' for part in parts):
+                raise ValueError('Text-only Hermes run attempted a tool call')
             usage = final.get('tokens') or {}
             executor = {'agent_role': 'executor', 'total_tokens': usage.get('total'), 'cost': None,
                         'tokens': {'input': usage.get('input'), 'output': usage.get('output'),

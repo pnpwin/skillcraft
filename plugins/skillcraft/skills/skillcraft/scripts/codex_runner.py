@@ -502,7 +502,11 @@ def run_request(r):
         if operation != "probe" and os.environ.get("CODEX_API_KEY"):
             env["CODEX_API_KEY"] = os.environ["CODEX_API_KEY"]
         version = _read_cli_version(codex_binary, r["directory"], env)
-        command = [str(codex_binary), "app-server", "--listen", "stdio://"]
+        command = [str(codex_binary)]
+        if r.get("text_only"):
+            command += ["--disable", "shell_tool", "--disable", "code_mode",
+                        "--disable", "multi_agent", "--disable", "multi_agent_v2"]
+        command += ["app-server", "--listen", "stdio://"]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
                                    start_new_session=False)
@@ -605,6 +609,9 @@ def run_request(r):
                 status = done.get("status") or "turn_error"
                 error = "Codex turn did not complete successfully"
             messages = _messages(r, items, thread_id, turn_id)
+            if r.get("text_only") and any(part.get("type") == "tool"
+                                          for message in messages for part in message["content"]):
+                raise ValueError("Text-only Codex turn emitted a tool call")
             if r.get("attach_skill"):
                 durable = []
                 for event in rpc.notifications:

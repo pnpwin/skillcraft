@@ -15,7 +15,8 @@ import tempfile
 
 BACKEND = 'skillcraft_seatbelt'
 SANDBOX = '/usr/bin/sandbox-exec'
-TOOLS = frozenset({'terminal', 'read_file', 'write_file', 'patch', 'search_files'})
+FILE_TOOLS = frozenset({'read_file', 'write_file', 'patch', 'search_files'})
+TOOLS = FILE_TOOLS | {'terminal'}
 NATURAL_SKILL_TOOLS = frozenset({'skills_list', 'skill_view'})
 BLOCKED_SKILL_TOOLS = frozenset({'skill_manage'})
 # Hermes advertises process_manage with the native terminal toolset. The
@@ -206,7 +207,9 @@ def register(ctx):
                 raise ValueError('Native tool definitions unavailable')
             tool_names = {t.get('function', t).get('name') for t in definitions}
             row['tools'] = sorted(name for name in tool_names if isinstance(name, str))
-            if not {'read_file', 'write_file', 'terminal'} <= tool_names or tool_names - ADVERTISED_TOOLS:
+            allowed = FILE_TOOLS if spec.get('text_only') else ADVERTISED_TOOLS
+            required = {'read_file', 'write_file'} if spec.get('text_only') else {'read_file', 'write_file', 'terminal'}
+            if not required <= tool_names or tool_names - allowed:
                 raise ValueError('Unexpected tools in provider request')
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             row['error'] = str(error)
@@ -242,6 +245,8 @@ def register(ctx):
             return
 
     def pre_tool_call(tool_name, args, **event):
+        if spec.get('text_only'):
+            return {'action': 'block', 'message': 'Tool unavailable in a text-only SkillCraft run'}
         from tools.terminal_tool import _get_env_config
         natural = spec.get('mode') == 'trigger' and not spec.get('attach_skill')
         if natural and tool_name in NATURAL_SKILL_TOOLS:

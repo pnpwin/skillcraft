@@ -1057,7 +1057,7 @@ class LearningTest(unittest.TestCase):
             ]})
             return {'status': 'completed'}
 
-        with (patch.object(learning_worker, 'run_model', side_effect=propose),
+        with (patch.object(learning_worker, 'run_model', side_effect=propose) as optimizer,
               patch.object(learning_worker, 'run_quality') as quality,
               patch('scripts.learning_promotion._run_isolated_tests') as execute):
             batch = learning_worker.work(self.config)
@@ -1081,6 +1081,49 @@ class LearningTest(unittest.TestCase):
         quality.assert_not_called()
         execute.assert_not_called()
         self.assertEqual(before, tree_hash(self.source))
+
+    def test_scheduled_script_revision_uses_static_review_on_existing_no_ab_policy(self):
+        legacy = self.project / 'skills' / 'demo'
+        legacy.parent.mkdir()
+        self.source.rename(legacy)
+        self.source = legacy
+        self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': False}
+        self.configuration['skills']['demo'].update(source='skills/demo', editable=['scripts/*.sh'])
+        script = self.source / 'scripts' / 'existing.sh'
+        script.parent.mkdir()
+        script.write_text('printf old\n', encoding='utf-8')
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        marker = self.config['state'] / 'enabled'
+        before_marker = marker.read_bytes()
+
+        def propose(_prompt, out, *_args, **_kwargs):
+            write_json(out / 'response.txt', {'rationale': 'Restore the expected output', 'changes': [
+                {'path': 'scripts/existing.sh', 'content': 'printf fixed\n'},
+            ]})
+            return {'status': 'completed'}
+
+        with (patch.object(learning_worker, 'run_model', side_effect=propose) as optimizer,
+              patch('scripts.learning_script_apply.publish_script_draft', return_value={
+                  'status': 'applied_checked', 'code_verification': 'static_review'}) as publish,
+              patch.object(learning_worker, 'run_quality') as quality,
+              patch('scripts.learning_triggers.qualify') as trigger,
+              patch('scripts.learning_promotion.verify_code') as execute,
+              patch.object(learning_worker, 'judge_revision') as review):
+            result = learning_worker.work(self.config)['items'][0]['result']
+
+        self.assertEqual('applied', result['status'], result)
+        published_report = json.loads(Path(result['candidate']['report']).read_text())
+        self.assertEqual('static_review', published_report['code_verification'])
+        self.assertIs(optimizer.call_args.kwargs['text_only'], True)
+        self.assertEqual('scheduled', publish.call_args.kwargs['origin'])
+        self.assertTrue(publish.call_args.args[1]['requires_manual_apply'])
+        quality.assert_not_called()
+        trigger.assert_not_called()
+        execute.assert_not_called()
+        review.assert_not_called()
+        self.assertEqual(before_marker, marker.read_bytes(), 'Scheduled publication must not re-enable Learning')
 
     def test_scheduled_creation_stages_without_ab_when_disabled(self):
         from scripts.learning_candidates import load_candidate

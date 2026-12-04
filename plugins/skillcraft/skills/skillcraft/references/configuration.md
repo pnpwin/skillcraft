@@ -125,7 +125,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | With `true`, early drafts await the due batch, where independent A/B and native selection precede automatic publication. With `false`, automatic A/B is skipped. A checked text-only addition from an explicit owner rule can publish as `applied_checked` when `auto_apply` is enabled. Protected cases can require explicit A/B. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, exact owner-authored text additions keep their fast path, and eligible script revisions use static validation and independent diff review. Periodic text and protected text cases retain their evaluation requirements. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -155,7 +155,9 @@ produce a staged text-only draft marked as awaiting checks. Strict automatic
 publication requires `auto_apply: true`, approved independent cases, configured
 natural-selection checks, and native checks, all against the same frozen
 candidate snapshot. With `ab_before_apply: false`, an eligible confirmed rule can
-publish without A/B as a text-only change. The worker keeps ordinary optimization
+publish as a text-only change. An enrolled skill can also publish new or updated
+scripts covered by its explicit `editable` patterns after static checks and
+independent LLM review. The same Learning approval applies. The worker keeps ordinary optimization
 drafts, protected changes awaiting evaluation, and candidates with automatic
 application disabled in preview. An explicit `verify-now` remains available.
 An empty due scan makes zero model calls.
@@ -187,7 +189,9 @@ when omitted. An optional `optimizer` selects a separate route with `harness`,
 OpenCode, or `home` and `python` for Hermes. For an on-prem route, use a configured
 provider in the OpenCode server or a supported local endpoint in the Hermes profile.
 See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
-The periodic schedule and A/B are independent of `ab_before_apply`.
+The periodic audit of active versions and regular text candidate A/B run
+independently of `ab_before_apply`. With A/B required, the script publication
+path compares both snapshots as text before static review and application.
 
 ### Per-skill settings
 
@@ -209,8 +213,8 @@ belongs in `skills` only.
 | `harnesses.hermes.python` | Optional absolute Python path | Native hook runs reuse the active Hermes interpreter. Set this for manual workers invoked through a shell-wrapper installation. Use an interpreter from a trusted local installation. |
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
 | `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources force false. |
-| `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Scheduled revisions may also draft changes under `scripts/` that match these globs. |
-| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests of executable changes before explicit publication. Scheduled script drafts require explicit `apply`. |
+| `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Automatic static script publication requires explicitly configured patterns covering each changed path. |
+| `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests during explicit apply of an executable change. |
 | `repeats` | Positive integer. Default `3` | Number of repeated quality runs per candidate. |
 | `timeout` | Positive number of seconds. Default `180` | Per-run limit. |
 

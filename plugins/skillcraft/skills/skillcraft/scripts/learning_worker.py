@@ -299,7 +299,7 @@ def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_pa
 
 
 def judge_revision(config, name, settings, options, original, candidate, output, *, scheduled,
-                   supplied_paths, evidence=()):
+                   supplied_paths, evidence=(), text_only=False):
     from scripts.learning_revision_review import REVIEW_INSTRUCTIONS, REVIEW_SCHEMA, review_revision
 
     verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths)
@@ -319,7 +319,8 @@ def judge_revision(config, name, settings, options, original, candidate, output,
             raise ValueError('Revision diff is too large for complete independent review')
         with approved_runner(config, harness, models, skill_name=name):
             result = run_model(prompt, output, model, mode='optimizer' if harness == 'hermes' else 'judge',
-                               harness=harness, timeout=settings.get('timeout', 180), output_schema=REVIEW_SCHEMA)
+                               harness=harness, timeout=settings.get('timeout', 180), output_schema=REVIEW_SCHEMA,
+                               **({'text_only': True} if text_only else {}))
         if result.get('status') != 'completed':
             raise ValueError('Independent revision review did not complete')
         return parse_json_response((output / 'response.txt').read_text(encoding='utf-8'))
@@ -806,6 +807,38 @@ def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=
         report['catalog_rollback'] = rollback(source, report['promotion'], config['state'], record_path=rollback_path)
 
 
+def finish_scheduled_script_publication(config, settings, candidate, report, *, evidence=(), ab_inputs=None,
+                                        db=None, name=None, attempt=None):
+    from scripts.learning_script_apply import publish_script_draft
+
+    publication = publish_script_draft(config, candidate, settings, origin='scheduled',
+                                       review_evidence=evidence, ab_inputs=ab_inputs)
+    if publication.get('status') != 'applied_checked':
+        raise ValueError('Script publication did not complete its static review')
+    intent_path = Path(attempt) / 'activation-intent.json' if attempt is not None else None
+    if intent_path is not None and intent_path.is_file():
+        if not report.get('scheduled') or not name or name != report.get('skill') or db is None:
+            raise ValueError('Protected session cases are not bound to a scheduled skill')
+        version = candidate.get('candidate_hash')
+        if (not version or report.get('candidate_hash') != version
+                or publication.get('candidate_hash') != version):
+            raise ValueError('Protected session cases do not match the published candidate')
+        if (not isinstance(publication.get('script_ab'), dict)
+                or publication['script_ab'].get('status') != 'passed'):
+            raise ValueError('Protected session cases require a successful text-only script A/B')
+        intent = read_json(intent_path)
+        intent['passed_ab'] = True
+        write_recovery_record(intent_path, intent)
+        promotion = {'source': report['source_canonical'], 'before_hash': report['before'],
+                     'after_hash': version}
+        _commit_activation_cases(db, name, version, Path(attempt), promotion)
+        db.commit()
+    report.update(status='applied', code_verification='static_review', script_publication=publication)
+    if publication.get('script_ab'):
+        report['ab'] = 'passed'
+    report.pop('reason', None)
+
+
 def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_only=False,
            manual_retry=False, session_inputs=None, scheduled=False):
     attempt.mkdir(parents=True, exist_ok=False)
@@ -940,9 +973,13 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             report['status'] = 'optimizing'
             write_recovery_record(attempt / 'report.json', report)
             verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes)
+            automation = config.get('automation') or {}
+            text_only = bool(scheduled and automation.get('auto_apply')
+                             and settings.get('auto_apply') is not False)
             with runner_environment(optimizer, optimizer_settings):
                 result = run_model(prompt, attempt / 'optimizer', optimizer_model,
-                                   mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS)
+                                   mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS,
+                                   text_only=text_only)
             usage = attempt / 'optimizer/usage.json'
             if usage.is_file():
                 report['optimizer']['usage'] = read_json(usage)
@@ -987,6 +1024,38 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                              collision_roots=collision_roots(config), requires_manual_apply=True,
                                              enrolled_source=source)
                     report['candidate_id'] = staged['id']
+                script_changes = any(Path(row['path']).parts[:1] == ('scripts',) for row in proposed['changes'])
+                if script_changes and not is_linked:
+                    strict_ab = (config.get('automation') or {}).get('ab_before_apply') is not False
+                    ab_inputs = None
+                    if strict_ab:
+                        ab_inputs = {
+                            'train': train, 'holdout': holdout, 'fixture_base': attempt,
+                            'protected': protected_success_cases(db, name, version),
+                            'before_model': lambda: verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes),
+                        }
+                    session_protected = ([
+                            {**row, 'session_fixture_hashes': frozen_hashes[row['id']]}
+                            for row in train + holdout if row.get('protect')
+                        ] if session_inputs is not None and strict_ab else [])
+                    if session_protected:
+                        write_recovery_record(attempt / 'activation-intent.json', {
+                            'schema_version': 1, 'source': str(source.resolve()), 'name': name,
+                            'before_hash': version, 'after_hash': candidate_hash, 'passed_ab': False,
+                            'protected_cases': session_protected,
+                        })
+                    report.update(status='publishing_script', ab='pending' if strict_ab else 'skipped')
+                    write_recovery_record(attempt / 'report.json', report)
+                    try:
+                        finish_scheduled_script_publication(
+                            config, settings, staged, report, evidence=[row['note'] for row in usable], ab_inputs=ab_inputs,
+                            db=db, name=name, attempt=attempt,
+                        )
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        report.update(status='awaiting_checks', reason=sanitize(str(error)))
+                        if strict_ab:
+                            report['ab'] = 'not_qualified'
+                    return report
                 report.update(status='awaiting_checks', ab='skipped',
                               reason='Executable changes were saved as a draft for explicit apply with isolated tests')
                 return report
@@ -1127,6 +1196,39 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
     if not path.is_file():
         return 'interrupted'
     report = read_json(path)
+    if report['status'] == 'publishing_script' and report.get('scheduled'):
+        from scripts.learning_candidates import load_candidate, rollback_candidate
+
+        candidate = None
+        try:
+            if linked or not config or not settings or not source_matches_report(source, report):
+                raise ValueError('Scheduled script publication source is no longer enrolled for recovery')
+            loaded, _ = load_candidate(candidate_id=report['candidate_id'], state_dir=state)
+            if (loaded['name'] != (name or report['skill']) or loaded['source_path'] != str(source)
+                    or loaded['target_path'] != str(source) or loaded['source_hash'] != report['before']
+                    or loaded['candidate_hash'] != report['candidate_hash']):
+                raise ValueError('Scheduled script publication record does not match the saved attempt')
+            candidate = loaded
+            if candidate['status'] not in {'applying', 'applied_checked'}:
+                raise ValueError('Script publication stopped before activation or was rolled back')
+            if config['fingerprint'] != report['policy_hash']:
+                raise ValueError('Owner configuration changed before script publication recovery')
+            finish_scheduled_script_publication(config, settings, candidate, report, db=db,
+                                                name=name or report['skill'], attempt=attempt)
+            report['recovered'] = True
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            report.update(status='awaiting_checks', reason=sanitize(str(error)))
+            if candidate and candidate['status'] == 'applying':
+                try:
+                    rollback_candidate(candidate_id=candidate['id'], state_dir=state, enrolled_source=source)
+                except (OSError, KeyError, TypeError, ValueError, RuntimeError) as rollback_error:
+                    # Preserve any independently changed live tree.
+                    report.update(status='blocked', rollback_error=sanitize(str(rollback_error)))
+                else:
+                    report['recovered'] = True
+        write_recovery_record(path, report)
+        return report['status']
+
     pending = {'optimizing', 'validating', 'qualified', 'blocked', 'verifying_catalog'}
     if report.get('scheduled'):
         pending.add('applied')
@@ -1395,6 +1497,10 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
         result = {'status': status, 'revision': existing['id']}
         if report_path.is_file():
             result['report'] = str(report_path)
+            if not report:
+                report = read_json(report_path)
+        if report.get('candidate_id'):
+            result['candidate_id'] = report['candidate_id']
         if status == 'interrupted':
             result['reason'] = report.get('reason', 'Worker stopped before saving a verified optimizer proposal')
         return result
@@ -1425,8 +1531,12 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
     record_revision_outcome(db, revision, report['status'], report)
     summary = {'status': report['status'], 'revision': revision, 'report': str(attempt / 'report.json'),
                'validations': report.get('validations', {}), 'optimizer': report.get('optimizer', {})}
-    if report.get('ab') == 'skipped':
-        summary.update(ab='skipped', reason=report['reason'])
+    if report.get('candidate_id'):
+        summary['candidate_id'] = report['candidate_id']
+    if 'ab' in report:
+        summary['ab'] = report['ab']
+        if reason := report.get('reason'):
+            summary['reason'] = reason
     return summary
 
 

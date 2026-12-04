@@ -161,12 +161,33 @@ def batch_status(config, db):
     return result
 
 
+def approved_catalog_probe(config, harnesses, skill_name):
+    from scripts.learning_candidates import native_catalog_probe
+    from scripts.learning_worker import approved_runner
+
+    def catalog_probe(target_path, *, harness):
+        probes = []
+        target_hash = tree_hash(target_path)
+        for name, settings in harnesses.items():
+            with approved_runner(config, name, settings, skill_name=skill_name):
+                probe = native_catalog_probe(config['root'], name, {name: settings['model']})
+                evidence = probe(target_path, harness=name)
+            if (evidence.get('path') != str(Path(target_path).resolve()) or evidence.get('hash') != target_hash
+                    or evidence.get('enabled') is False):
+                raise ValueError('Native catalog did not confirm the exact candidate path and hash')
+            probes.append(evidence)
+        return {'harness': harness, 'path': str(Path(target_path).resolve()),
+                'hash': target_hash, 'native_probes': probes}
+
+    return catalog_probe
+
+
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
                      promotion_guard=None, origin=None, review_evidence=()):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
-    from scripts.learning_candidates import _candidate_dir, apply_candidate, native_catalog_probe
-    from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, approved_runner, judge_revision,
+    from scripts.learning_candidates import _candidate_dir, apply_candidate
+    from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, judge_revision,
                                          selected_files, verify_revision_receipt)
 
     current = config_for(config['root'], trusted_internal=True)
@@ -218,23 +239,10 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True)
         return receipt
 
-    def catalog_probe(target_path, *, harness):
-        probes = []
-        target_hash = tree_hash(target_path)
-        for name, settings in harnesses.items():
-            with approved_runner(config, name, settings, skill_name=skill_name):
-                probe = native_catalog_probe(config['root'], name, {name: settings['model']})
-                evidence = probe(target_path, harness=name)
-            if (evidence.get('path') != str(Path(target_path).resolve()) or evidence.get('hash') != target_hash
-                    or evidence.get('enabled') is False):
-                raise ValueError('Native catalog did not confirm the exact candidate path and hash')
-            probes.append(evidence)
-        return {'harness': harness, 'path': str(Path(target_path).resolve()),
-                'hash': target_hash, 'native_probes': probes}
-
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
-                           catalog_probe=catalog_probe, harness=next(iter(harnesses)),
+                           catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
+                           harness=next(iter(harnesses)),
                            promotion_guard=promotion_guard, revision_review=review_revision, **approval)
 
 
