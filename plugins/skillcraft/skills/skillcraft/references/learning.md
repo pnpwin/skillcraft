@@ -338,6 +338,11 @@ fixtures and reproducible expectations. Cases requiring setup commands or
 unsupported inputs stay in review. Changes to the skill description can be
 reviewed separately with native selection checks.
 
+After publication, a harness can invoke the script with its normal execution
+permissions. Runtime behavior remains unverified by the static publication
+path. Enroll script paths in automatic publication only when that level of
+verification is sufficient for the skill's intended use.
+
 Find the candidate ID in the report or in `candidates` and use it with
 explicit `apply` to run the isolated tests.
 For other enrolled source directories, `apply` and `rollback --candidate`

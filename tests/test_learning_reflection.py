@@ -365,6 +365,24 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual("Keep this support file.\n", (snapshot / "README.txt").read_text())
         self.assertEqual("# Rules\n", (snapshot / "SKILL.md").read_text().split("---\n", 2)[-1])
 
+    def test_reflect_skips_oversized_script_and_stages_text_lesson(self):
+        source, _version, _row = self.make_script_skill()
+        oversized = b"#" + b"x" * 24_000
+        (source / "scripts/large.py").write_bytes(oversized)
+        row = self.add_turn(index=2, skill="meeting-actions", version=tree_hash(source))
+        proposal = self.proposal(row, matches=["meeting-actions"], old_text="# Rules",
+                                 new_text="# Rules\n\nPreserve each owner label.", script_changes=[])
+        calls = []
+
+        result = self.reflect_with_model(row, proposal, calls)
+
+        self.assertEqual("awaiting_checks", result["status"], result.get("reason"))
+        self.assertIn('"path": "scripts/format.py"', calls[0][0])
+        self.assertNotIn("scripts/large.py", calls[0][0])
+        _candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertIn("Preserve each owner label.", (snapshot / "SKILL.md").read_text())
+        self.assertEqual(oversized, (snapshot / "scripts/large.py").read_bytes())
+
     def test_reflect_rejects_script_path_outside_explicit_editable_patterns(self):
         _source, _version, row = self.make_script_skill(editable=["SKILL.md", "scripts/format.py"])
         proposal = self.proposal(row, matches=["meeting-actions"], script_changes=[

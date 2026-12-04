@@ -53,12 +53,48 @@ class StaticScriptABTests(unittest.TestCase):
             'server_version': 'test-runtime', 'background': False, 'plugins': [],
             'configuration_fingerprint': 'same-environment', 'controlled': True}}
 
-    def evaluate(self, *, before_model=None, cases=None):
+    def evaluate(self, *, before_model=None, cases=None, fixture_base=None):
         return ab.evaluate_static_pair(
             {}, 'fixture', {'with_skill': self.active, 'previous_skill': self.previous},
-            cases or [self.case], self.root / 'result', 'codex', {'model': 'test-model'},
-            repeats=2, timeout=1, fixture_base=self.fixture_base, before_model=before_model,
+            [self.case] if cases is None else cases, self.root / 'result', 'codex', {'model': 'test-model'},
+            repeats=2, timeout=1, fixture_base=fixture_base or self.fixture_base, before_model=before_model,
         )
+
+    def test_workspace_relative_outputs_path_matches_existing_grade_check(self):
+        fixture_root = (Path(__file__).resolve().parent / 'fixtures' / 'hermes-file-ab' /
+                        'meeting-actions')
+        case = json.loads((fixture_root / 'evals' / 'evals.json').read_text(encoding='utf-8'))['evals'][0]
+        expected = 'owner,action,due\nIra,Review release notes,Friday\nSam,Schedule handoff,Monday'
+
+        def artifact_run(prompt, output, model, **kwargs):
+            result = self.fake_run(prompt, output, model, **kwargs)
+            response = json.dumps({'answer': 'Saved outputs/actions.csv.', 'artifacts': [
+                {'path': 'outputs/actions.csv', 'text': expected},
+            ]})
+            (Path(output) / 'response.txt').write_text(response, encoding='utf-8')
+            return result
+
+        with patch.object(ab, 'run_model', side_effect=artifact_run):
+            result = self.evaluate(cases=[case], fixture_base=fixture_root)
+        self.assertTrue(result['complete'])
+        self.assertEqual([True] * 4, [row['checks'][case['checks'][0]['text']] for row in result['runs']])
+
+    def test_outputs_root_alias_collisions_are_rejected(self):
+        response = json.dumps({'answer': '', 'artifacts': [
+            {'path': 'actions.csv', 'text': 'one'},
+            {'path': 'outputs/actions.csv', 'text': 'two'},
+        ]})
+        with self.assertRaisesRegex(ValueError, 'colliding artifact paths'):
+            ab._parse_artifacts(response, self.root / 'artifacts')
+
+    def test_nested_outputs_directory_keeps_its_relative_path(self):
+        root = self.root / 'artifacts'
+        root.mkdir()
+        response = json.dumps({'answer': '', 'artifacts': [
+            {'path': 'outputs/outputs/actions.csv', 'text': 'nested'},
+        ]})
+        ab._parse_artifacts(response, root)
+        self.assertEqual('nested', (root / 'outputs' / 'actions.csv').read_text(encoding='utf-8'))
 
     def test_runs_independent_tool_free_arms_and_scores_only_approved_checks(self):
         (self.active / 'empty.txt').touch()

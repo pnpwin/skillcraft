@@ -425,7 +425,10 @@ def _editable_script_context(config, name, target):
         relative = path.relative_to(source).as_posix()
         try:
             editable_path(source, relative, settings['editable'])
-            saved, _ = read_regular(path, max_bytes=24_000)
+            document = read_regular(path, max_bytes=24_000)
+            if document is None:
+                continue
+            saved, _ = document
             content = saved.decode('utf-8', errors='strict')
         except (OSError, UnicodeDecodeError, ValueError):
             continue
