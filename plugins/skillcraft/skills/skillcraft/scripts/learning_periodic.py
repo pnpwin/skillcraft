@@ -14,13 +14,13 @@ from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
 from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
-from scripts.learning_promotion import requires_code_verification
+from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
 from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _script_ab_attempts, _summary
 from scripts.learning_worker import (
     EDITABLE, REPLACEMENTS, SCHEDULED_DRAFT_EDITABLE, apply_replacements, approved_runner, fingerprint,
-    optimizer_profile, selected_files, source_identity, validate_proposal,
+    optimizer_profile, selected_files, source_identity, validate_proposal, _commit_activation_cases,
 )
 from scripts.runtime import require_model_consent, run_model
 from scripts.utils import digest, frontmatter, parse_json_response, read_json, tree_hash, write_json
@@ -198,6 +198,32 @@ def _has_scripts(snapshot):
     return scripts.is_dir() and any(path.is_file() for path in scripts.rglob('*'))
 
 
+def _protected_case_identity(case):
+    """Ignore only fixture source locations, which are regenerated per review attempt."""
+    if not isinstance(case, dict):
+        return None
+    identity = {key: value for key, value in case.items() if key != 'files'}
+    files = case.get('files', [])
+    if (not isinstance(files, list)
+            or any(not isinstance(item, dict) or not isinstance(item.get('source'), str)
+                   or not isinstance(item.get('destination'), str)
+                   or not isinstance(item.get('role'), str) for item in files)):
+        return None
+    identity['files'] = [
+        {key: value for key, value in item.items() if key != 'source'} for item in files
+    ]
+    return identity
+
+
+def _same_protected_cases(saved_cases, current_cases):
+    """Match cases exactly except for transient fixture source paths."""
+    if not isinstance(saved_cases, list) or not isinstance(current_cases, list):
+        return False
+    saved = [_protected_case_identity(row) for row in saved_cases]
+    current = [_protected_case_identity(row) for row in current_cases]
+    return None not in saved and saved == current
+
+
 def _qualify(config, db, entry, candidate, live, current, splits, evals, item_dir, options, repeats, timeout,
              *, settings, signals, key, guard, publication_guard):
     from scripts.learning_batch import publish_creation
@@ -249,6 +275,35 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
             ab_inputs = {'train': splits['train'], 'holdout': splits['holdout'],
                          'fixture_base': evals.parent, 'protected': protected,
                          'before_model': publication_guard}
+            protected_holdout = [
+                {**case, 'group': case.get('group') or f"protected:{case['id']}"}
+                for case in splits['holdout'] if case.get('protect')
+            ]
+            intent_path = item_dir / 'activation-intent.json'
+            if protected_holdout:
+                expected_intent = {
+                    'schema_version': 1, 'source': str(live.resolve()), 'name': entry['name'],
+                    'before_hash': candidate['source_hash'], 'after_hash': candidate['candidate_hash'],
+                    'protected_cases': protected_holdout,
+                }
+                if intent_path.is_symlink():
+                    raise ValueError('Periodic protected-case intent cannot be a symlink')
+                if intent_path.is_file():
+                    saved_intent = read_json(intent_path)
+                    if (any(saved_intent.get(key) != value for key, value in expected_intent.items()
+                            if key != 'protected_cases')
+                            or type(saved_intent.get('passed_ab')) is not bool
+                            or not _same_protected_cases(saved_intent.get('protected_cases'), protected_holdout)):
+                        raise ValueError('Saved periodic protected-case intent changed before recovery')
+                    # The new fixture copies match the approved hashes.
+                    # Record their paths while preserving the original verification state.
+                    write_recovery_record(intent_path, {
+                        **expected_intent, 'passed_ab': saved_intent['passed_ab'],
+                    })
+                else:
+                    write_recovery_record(intent_path, {**expected_intent, 'passed_ab': False})
+            elif intent_path.is_symlink() or intent_path.exists():
+                raise ValueError('Saved periodic protected-case intent no longer matches the validated holdout')
             try:
                 publication = publish_script_draft(config, candidate, settings, origin='periodic',
                                                    promotion_guard=guard_promotion, review_evidence=evidence,
@@ -260,6 +315,19 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
                 if tree_hash(live) != candidate['candidate_hash']:
                     raise ValueError('Live skill hash does not match the statically reviewed periodic candidate')
                 refreshed, _ = load_candidate(candidate_id=candidate['id'], state_dir=state)
+                if protected_holdout:
+                    receipt = refreshed.get('script_ab') or {}
+                    if (refreshed.get('candidate_hash') != candidate['candidate_hash']
+                            or receipt.get('status') != 'passed'):
+                        raise ValueError('Protected periodic holdout cases require a successful text-only script A/B')
+                    intent = read_json(intent_path)
+                    if intent['passed_ab'] is not True:
+                        intent['passed_ab'] = True
+                        write_recovery_record(intent_path, intent)
+                    promotion = {'source': str(live.resolve()), 'before_hash': candidate['source_hash'],
+                                 'after_hash': candidate['candidate_hash']}
+                    _commit_activation_cases(db, entry['name'], candidate['candidate_hash'], item_dir, promotion)
+                    db.commit()
                 entry['published_hash'] = candidate['candidate_hash']
                 entry['script_publication'] = publication
                 receipt = refreshed.get('script_ab') or {}
