@@ -86,6 +86,23 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         self.assertEqual("session-success", json.loads(rows[0]["payload"])["id"])
         self.assertTrue(json.loads((attempt / "activation-intent.json").read_text(encoding="utf-8"))["passed_ab"])
 
+        learning_observations.write_observation(
+            self.db, "codex", "session", "turn", "event", "failure", "topic", "new-training-family",
+            bindings={"example": candidate_hash}, details={
+                "proof": {"session_fixture_hashes": {}},
+                "case": {"prompt": "Resolve the new training failure.",
+                         "expectations": ["Create the expected output"],
+                         "checks": [{"type": "exists", "text": "Output exists", "file": "result.txt"}],
+                         "files": []},
+            },
+        )
+        train, holdout = learning_worker._scheduled_session_inputs(
+            {}, self.db, "example", candidate_hash,
+            [{"independent": "new-training-family", "reproducible": True, "kind": "failure"}],
+        )
+        self.assertIn("new-training-family", {case["group"] for case in train})
+        self.assertIn("session-success", {case["id"] for case in holdout})
+
         rejected_attempt = self.root / "rejected-attempt"
         rejected_attempt.mkdir()
         (rejected_attempt / "activation-intent.json").write_text(json.dumps(intent), encoding="utf-8")
