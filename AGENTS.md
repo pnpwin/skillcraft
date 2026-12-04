@@ -68,9 +68,11 @@ local Codex in ChatGPT Desktop, OpenCode V2, and Hermes Agent. See the
   tests in the configured offline environment for validation that executes
   candidate code. Treat missing permissions or isolation proof as a failed gate.
 - Learning may automatically publish enrolled script revisions through the
-  shared static review path when the approved policy sets `auto_apply: true`
-  and `ab_before_apply: false`. Use the explicit `editable` scope, independent
-  review of the exact diff, and native catalog verification. This path validates
+  shared static review path when the approved policy sets `auto_apply: true`.
+  Use the explicit `editable` scope, independent review of the exact diff, and
+  native catalog verification. If the policy requires A/B, compare both snapshots
+  as text using approved independent cases and disabled execution tools.
+  Bind successful A/B and review to the same snapshot. This path validates
   and publishes the snapshot without executing its scripts.
 - Keep configuration, profile trust, and plugin installations outside the test
   workspace untouched unless the user authorized the change. Report unavailable

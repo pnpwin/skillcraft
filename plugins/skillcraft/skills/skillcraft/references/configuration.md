@@ -125,7 +125,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | With `true`, eligible text drafts wait for A/B and native selection, and script changes stay in draft. With `false`, exact owner-authored text additions and eligible script revisions can publish as `applied_checked` under `auto_apply`. Periodic text A/B and protected text cases retain their evaluation requirements. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset sets `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, exact owner-authored text additions keep their fast path, and eligible script revisions use static validation and independent diff review. Periodic text and protected text cases retain their evaluation requirements. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -190,8 +190,8 @@ OpenCode, or `home` and `python` for Hermes. For an on-prem route, use a configu
 provider in the OpenCode server or a supported local endpoint in the Hermes profile.
 See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
 The periodic audit of active versions and regular text candidate A/B run
-independently of `ab_before_apply`. An eligible script candidate with
-`ab_before_apply: false` uses static review for publication.
+independently of `ab_before_apply`. With A/B required, the script publication
+path compares both snapshots as text before static review and application.
 
 ### Per-skill settings
 

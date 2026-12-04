@@ -1,0 +1,143 @@
+"""Text-only script A/B never attaches or executes either skill snapshot."""
+import json
+from contextlib import nullcontext
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import learning_script_ab as ab
+from scripts import learning_worker
+from scripts.utils import tree_hash
+
+
+class StaticScriptABTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.fixture_base = self.root / 'fixtures'
+        self.fixture_base.mkdir()
+        (self.fixture_base / 'input.txt').write_text('marker: approved\n', encoding='utf-8')
+        self.previous = self.skill('previous', 'Keep the original instruction.\n')
+        self.active = self.skill('active', 'Use the revised instruction.\n')
+        self.runner = self.enterContext(patch.object(learning_worker, 'approved_runner',
+                                                     side_effect=lambda *args, **kwargs: nullcontext()))
+        self.case = {
+            'id': 'case-one', 'prompt': 'Respond with the marker from the input file.',
+            'files': [{'source': str((self.fixture_base / 'input.txt').resolve()), 'destination': 'input.txt'}],
+            'expectations': ['response contains marker'],
+            'checks': [{'text': 'response contains marker', 'type': 'contains', 'file': '_response.txt',
+                        'value': 'marker: approved'}],
+        }
+
+    def skill(self, name, body):
+        root = self.root / name
+        root.mkdir()
+        (root / 'SKILL.md').write_text(body, encoding='utf-8')
+        return root
+
+    def fake_run(self, prompt, output, model, **kwargs):
+        output = Path(output)
+        output.mkdir(parents=True)
+        request = {
+            'mode': kwargs['mode'], 'operation': kwargs['operation'], 'text_only': kwargs['text_only'],
+            'attach_skill': kwargs['attach'], 'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}],
+            'preparation': kwargs['preparation'],
+        }
+        (output / 'request.json').write_text(json.dumps(request), encoding='utf-8')
+        (output / 'messages.json').write_text('[]', encoding='utf-8')
+        response = json.dumps({'answer': 'marker: approved\n', 'artifacts': []})
+        (output / 'response.txt').write_text(f'```json\n{response}\n```\n', encoding='utf-8')
+        return {'status': 'completed', 'attached': False, 'environment': {
+            'server_version': 'test-runtime', 'background': False, 'plugins': [],
+            'configuration_fingerprint': 'same-environment', 'controlled': True}}
+
+    def evaluate(self, *, before_model=None, cases=None):
+        return ab.evaluate_static_pair(
+            {}, 'fixture', {'with_skill': self.active, 'previous_skill': self.previous},
+            cases or [self.case], self.root / 'result', 'codex', {'model': 'test-model'},
+            repeats=2, timeout=1, fixture_base=self.fixture_base, before_model=before_model,
+        )
+
+    def test_runs_independent_tool_free_arms_and_scores_only_approved_checks(self):
+        (self.active / 'empty.txt').touch()
+        callback = []
+        with patch.object(ab, 'run_model', side_effect=self.fake_run) as model:
+            result = self.evaluate(before_model=lambda: callback.append('called'))
+        self.assertTrue(result['complete'])
+        self.assertEqual({'with_skill': tree_hash(self.active), 'previous_skill': tree_hash(self.previous)},
+                         result['snapshot_hashes'])
+        self.assertEqual(4, len(callback))
+        self.assertEqual(4, model.call_count)
+        self.assertEqual(1, self.runner.call_count)
+        self.assertEqual(({}, 'codex', {'model': 'test-model'}), self.runner.call_args.args)
+        self.assertEqual({'skill_name': 'fixture'}, self.runner.call_args.kwargs)
+        self.assertIn('"empty.txt":""', model.call_args_list[0].args[0])
+        for call in model.call_args_list:
+            prompt = call.args[0]
+            self.assertIn('marker: approved', prompt)
+            self.assertIn('"artifacts":[]', prompt)
+            self.assertNotIn('response contains marker', prompt)
+            self.assertIsNone(call.kwargs['skill'])
+            self.assertFalse(call.kwargs['attach'])
+            self.assertEqual((), call.kwargs['files'])
+            self.assertIsNone(call.kwargs['preparation'])
+            self.assertTrue(call.kwargs['text_only'])
+            self.assertEqual('optimizer', call.kwargs['mode'])
+        comparison = result['comparisons']['previous_skill']
+        self.assertEqual((2, 2), (comparison['paired'], comparison['expected']))
+        self.assertEqual([2], [row['active_passes'] for row in comparison['checks']])
+        saved = json.loads((self.root / 'result' / 'report.json').read_text(encoding='utf-8'))
+        self.assertEqual(result['snapshot_hashes'], saved['snapshot_hashes'])
+
+    def test_rejects_unscored_expectations_before_model_call(self):
+        bad = {**self.case, 'expectations': ['response exists', 'unscored']}
+        with patch.object(ab, 'run_model', side_effect=self.fake_run) as model:
+            with self.assertRaisesRegex(ValueError, 'unscored or mismatched'):
+                self.evaluate(cases=[bad])
+
+    def test_refuses_sensitive_projection_before_model_call(self):
+        marked = self.active / 'api-notes.txt'
+        marked.write_text('token = "synthetic-only"\n', encoding='utf-8')
+        with patch.object(ab, 'run_model', side_effect=self.fake_run) as model:
+            with self.assertRaisesRegex(ValueError, 'cannot be sent for script A/B'):
+                self.evaluate()
+        model.assert_not_called()
+
+    def test_rejects_preparation_and_binary_fixtures_before_model_call(self):
+        with patch.object(ab, 'run_model', side_effect=self.fake_run) as model:
+            with self.assertRaisesRegex(ValueError, 'Unsupported preparation'):
+                self.evaluate(cases=[{**self.case, 'preparation': [{'command': 'unsafe'}]}])
+            (self.fixture_base / 'input.txt').write_bytes(b'\x00binary')
+            with self.assertRaisesRegex(ValueError, 'binary'):
+                self.evaluate()
+        model.assert_not_called()
+
+    def test_incomplete_or_tool_using_receipt_fails_closed(self):
+        def tool_run(prompt, output, model, **kwargs):
+            result = self.fake_run(prompt, output, model, **kwargs)
+            (Path(output) / 'messages.json').write_text('[{"type":"tool"}]', encoding='utf-8')
+            return result
+
+        with patch.object(ab, 'run_model', side_effect=tool_run):
+            result = self.evaluate()
+        self.assertFalse(result['complete'])
+        self.assertEqual(0, result['comparisons']['previous_skill']['paired'])
+        self.assertTrue(all(not row['deterministic'] for row in result['comparisons']['previous_skill']['checks']))
+
+    def test_rejects_unsafe_model_artifact_paths(self):
+        def unsafe_run(prompt, output, model, **kwargs):
+            result = self.fake_run(prompt, output, model, **kwargs)
+            (Path(output) / 'response.txt').write_text(json.dumps({'answer': 'no', 'artifacts': [
+                {'path': '../escape.txt', 'text': 'no'}]}), encoding='utf-8')
+            return result
+
+        with patch.object(ab, 'run_model', side_effect=unsafe_run):
+            result = self.evaluate()
+        self.assertFalse(result['complete'])
+        self.assertTrue(any(row['status'] == 'error' for row in result['runs']))
+
+
+if __name__ == '__main__':
+    unittest.main()

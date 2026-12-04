@@ -68,6 +68,20 @@ class PeriodicReviewTest(unittest.TestCase):
         return candidates.apply_candidate(candidate_id=cid, state_dir=config['state'], project_root=self.project,
                                           manual=True)
 
+    def publish_with_script(self, body, script):
+        config = learning.config_for(self.project)
+        proposal = self.skill(self.home / 'proposal-with-script', body)
+        script_path = proposal / 'scripts' / 'check.sh'
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(script, encoding='utf-8')
+        cid = candidates.stage_candidate(
+            content_path=proposal, state_dir=config['state'], project_root=self.project, name='fixture-skill',
+            kind='revision' if self.live.exists() else 'new', source_path=self.live if self.live.exists() else None,
+        )['id']
+        with patch('scripts.learning_promotion.verify_code', return_value=True):
+            return candidates.apply_candidate(candidate_id=cid, state_dir=config['state'], project_root=self.project,
+                                              manual=True)
+
     def quality(self, skill, evals, workspace, model, *, previous=None, repeats=1, **kwargs):
         self.quality_calls.append((tree_hash(skill), tree_hash(previous) if previous else None))
         cases = load_evals(evals)
@@ -215,6 +229,94 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual([], self.review_evidence)
         self.assertEqual(record['candidate_hash'], tree_hash(self.live))
         self.assertEqual(before_marker, enabled_marker.read_bytes(), 'Periodic publication must not re-enable Learning')
+
+    def test_strict_periodic_script_revision_uses_static_audit_and_pre_apply_ab(self):
+        self.policy['automation']['ab_before_apply'] = True
+        self.policy['skills'] = {'fixture-skill': {'editable': ['scripts/*.sh']}}
+        for scenario in ('train', 'holdout'):
+            path = self.project / f'{scenario}.json'
+            data = json.loads(path.read_text(encoding='utf-8'))
+            data['evals'][0]['expectations'] = [check['text'] for check in data['evals'][0]['checks']]
+            write_json(path, data)
+        self.enroll()
+        self.publish_with_script('Use the word correct.', 'printf correct\\n\n')
+
+        static_calls = []
+
+        def static_pair(_config, _name, versions, cases, output, harness, models, *, repeats, timeout,
+                        fixture_base, before_model=None):
+            static_calls.append((versions, cases, output, fixture_base, before_model))
+            active = (versions['with_skill'] / 'SKILL.md').read_text(encoding='utf-8')
+            baseline_path = versions.get('previous_skill') or versions.get('without_skill')
+            baseline = baseline_path / 'SKILL.md' if baseline_path else None
+            old = baseline.read_text(encoding='utf-8') if baseline else ''
+            comparison = {'paired': len(cases) * repeats, 'expected': len(cases) * repeats,
+                          'checks': [{'case_id': case['id'], 'check': case['checks'][0]['text'],
+                                      'baseline_passes': repeats if 'Use the word correct' in old else 0,
+                                      'active_passes': repeats if 'Use the word correct' in active else 0,
+                                      'deterministic': True, 'protected': bool(case.get('protect'))}
+                                     for case in cases]}
+            output.mkdir(parents=True, exist_ok=True)
+            write_json(output / 'benchmark.json', {'complete': True})
+            return {'harness': harness, 'model': models['model'], 'complete': True, 'html': None,
+                    'report': str(output / 'benchmark.json'), 'report_hash': 'static-report',
+                    'comparisons': {'previous_skill' if baseline_path else 'without_skill': comparison},
+                    'resources': {'model_runs': 1, 'tokens': {'total': 1}}}
+
+        with patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=static_pair):
+            first = self.review(1)['items'][0]
+        self.assertEqual('audited', first['status'], (first.get('reason'), first.get('audit')))
+        self.publish_with_script('Use the word incorrect.', 'printf incorrect\\n\n')
+
+        def optimize(_prompt, output, *_args, **_kwargs):
+            write_json(output / 'response.txt', {'rationale': 'Correct the script.', 'changes': [
+                {'path': 'scripts/check.sh', 'content': 'printf correct\\n\n'},
+            ]})
+            return {'status': 'completed'}
+
+        def publish(_config, candidate, _settings, **kwargs):
+            inputs = kwargs['ab_inputs']
+            self.assertEqual({'train', 'holdout'}, set(inputs) - {'fixture_base', 'protected', 'before_model'})
+            self.assertEqual({'train'}, {row['id'] for row in inputs['train']})
+            self.assertEqual({'holdout'}, {row['id'] for row in inputs['holdout']})
+            self.assertEqual(set(), inputs['protected'])
+            self.assertTrue(Path(inputs['fixture_base']).is_dir())
+            self.assertTrue(callable(inputs['before_model']))
+            inputs['before_model']()
+            with kwargs['promotion_guard']():
+                pass
+            target = Path(candidate['target_path'])
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(candidate['candidate_path'], target)
+            candidate['status'] = 'applied_checked'
+            write_json(Path(candidate['candidate_path']).parent / 'candidate.json', candidate)
+            record = candidates.load_candidate(candidate_id=candidate['id'], state_dir=_config['state'])[0]
+            ab_report = Path(_config['state']) / 'unused.json'
+            write_json(ab_report, {'comparisons': {'codex': {
+                'paired': 2, 'expected': 2, 'checks': [
+                    {'case_id': 'holdout', 'check': 'literal', 'baseline_passes': 0, 'active_passes': 1},
+                ],
+            }}})
+            record['script_ab'] = {'status': 'passed', 'report': str(ab_report),
+                                   'report_hash': 'unused'}
+            # The periodic report retains the candidate comparison summary separately.
+            candidates._save_candidate(_config['state'], record['id'], record, record['record_revision'])
+            return {'status': 'applied_checked', 'code_verification': 'static_review'}
+
+        with (patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=static_pair),
+              patch.object(self, 'optimize', side_effect=optimize) as model,
+              patch('scripts.learning_script_apply.publish_script_draft', side_effect=publish) as script_apply):
+            report = self.review(2)
+        item = report['items'][0]
+        self.assertEqual('applied', item['status'], item.get('reason'))
+        self.assertEqual(2, len(static_calls), 'Both published script snapshots must use text-only audit')
+        self.assertIsNone(static_calls[0][0]['without_skill'])
+        self.assertIn('previous_skill', static_calls[1][0])
+        self.assertEqual(0, len(self.quality_calls), 'Strict script audits must not mount the skill natively')
+        self.assertIs(model.call_args.kwargs['text_only'], True)
+        self.assertIsNotNone(script_apply.call_args.kwargs['ab_inputs'])
+        self.assertIn('script_ab', item)
 
     def test_strict_pre_apply_setting_does_not_change_audit(self):
         self.policy['automation']['ab_before_apply'] = True

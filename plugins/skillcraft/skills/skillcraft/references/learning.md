@@ -316,9 +316,9 @@ path for an exact, owner-authored text addition keeps its existing checks.
 
 Scheduled revisions, Periodic Review in `improve` mode, and Reflect can
 add or update files under `scripts/` within an enrolled skill's explicit
-`editable` patterns. With `improve: true`, `auto_apply: true`, and
-`ab_before_apply: false`, they use the same automatic publication path under
-the current Learning approval. An explicit per-skill `auto_apply: false`
+`editable` patterns. With `improve: true` and `auto_apply: true`, they
+use the same automatic publication path under the current Learning approval.
+An explicit per-skill `auto_apply: false`
 keeps its candidates in review.
 
 Learning stages the complete revision privately and checks paths, permissions,
@@ -328,9 +328,18 @@ candidate script stays unexecuted during review and publication. A successful
 publication records `applied_checked` and `code_verification: static_review`.
 The publisher rechecks the approved policy and hashes and verifies the native
 catalog path. If validation or review fails, the draft remains available for
-review. Policies requiring A/B keep script candidates as drafts. Find the
-candidate ID in the report or in `candidates` and use it with explicit
-`apply` to run the isolated tests.
+review. With `ab_before_apply: true`, the publisher also requires text-only
+A/B. Independent model calls reason about each skill snapshot and the same
+approved scenario without execution tools. Deterministic checks score their
+answers and text artifacts. Publication requires a reproduced holdout gain,
+preserved protected cases, and complete comparisons across the configured
+harnesses. This measures predicted behavior from source. Use approved text
+fixtures and reproducible expectations. Cases requiring setup commands or
+unsupported inputs stay in review. Changes to the skill description can be
+reviewed separately with native selection checks.
+
+Find the candidate ID in the report or in `candidates` and use it with
+explicit `apply` to run the isolated tests.
 For other enrolled source directories, `apply` and `rollback --candidate`
 require the exact source to remain selected in the current Learning enrollment.
 
@@ -417,8 +426,8 @@ training failure tied to the comparison or a new approved training case witness.
 Holdout cases are withheld from the optimizer. Acceptance requires a holdout gain
 and protected checks across configured targets; publication also requires
 `auto_apply` and the existing publication checks. The audit and text
-candidate A/B run regardless of `ab_before_apply`. Eligible script candidates
-use the static publication procedure above when `ab_before_apply: false`.
+candidate A/B run regardless of `ab_before_apply`. For script revisions the
+shared publication path uses text-only A/B when the policy requires it.
 Inspect the review HTML report under
 `state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
 reports for outcomes and incomplete checks.

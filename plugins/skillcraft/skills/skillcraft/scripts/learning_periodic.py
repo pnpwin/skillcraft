@@ -13,11 +13,11 @@ from scripts.learning_automation import automation_approval
 from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
-from scripts.learning_periodic_evaluation import evaluate, review_inputs
+from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
 from scripts.learning_promotion import requires_code_verification
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
-from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _summary
+from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _script_ab_attempts, _summary
 from scripts.learning_worker import (
     EDITABLE, REPLACEMENTS, SCHEDULED_DRAFT_EDITABLE, apply_replacements, approved_runner, fingerprint,
     optimizer_profile, selected_files, source_identity, validate_proposal,
@@ -98,7 +98,7 @@ def _training_signals(audits, train, evidence, repeats):
     for audit in audits.values():
         comparisons = audit['comparisons']
         has_previous = 'previous_skill' in comparisons
-        reference = comparisons.get('previous_skill', comparisons['without_skill'])
+        reference = comparisons.get('previous_skill') or comparisons['without_skill']
         for check in reference['checks']:
             case_id = check['case_id']
             if case_id not in eligible or not check['deterministic'] or check['active_passes'] != 0:
@@ -152,7 +152,6 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
                 automation = config.get('automation') or {}
                 editable = settings.get('editable') or []
                 text_only = bool(automation.get('auto_apply')
-                                 and automation.get('ab_before_apply') is False
                                  and settings.get('auto_apply') is not False
                                  and any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable))
                 result = run_model(prompt, attempt, model, mode='optimizer', harness=harness,
@@ -193,6 +192,12 @@ def _script_changes(source, candidate):
     return any(path.startswith('scripts/') for path in _changed_files(source, candidate))
 
 
+def _has_scripts(snapshot):
+    """Whether an enrolled snapshot contains scripts that native evaluation could execute."""
+    scripts = Path(snapshot) / 'scripts'
+    return scripts.is_dir() and any(path.is_file() for path in scripts.rglob('*'))
+
+
 def _qualify(config, db, entry, candidate, live, current, splits, evals, item_dir, options, repeats, timeout,
              *, settings, signals, key, guard, publication_guard):
     from scripts.learning_batch import publish_creation
@@ -230,6 +235,37 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
                 entry['script_publication'] = publication
                 return 'applied', False
             entry['reason'] = 'Script publication did not complete its static review'
+        elif (_script_changes(current, snapshot)
+              and (config.get('automation') or {}).get('auto_apply')
+              and (config.get('automation') or {}).get('ab_before_apply') is True
+              and settings.get('auto_apply') is not False):
+            from scripts.learning_script_apply import publish_script_draft
+
+            write_json(item_dir / 'qualification.json', {'candidate_id': candidate['id'],
+                                                          'script_publication': True, 'ab_required': True})
+            protected = {case['id'] for case in splits['train'] + splits['holdout'] if case.get('protect')}
+            evidence = [f"{case['prompt']}\n{signals[case['id']]}"
+                        for case in splits['train'] if case['id'] in signals]
+            ab_inputs = {'train': splits['train'], 'holdout': splits['holdout'],
+                         'fixture_base': evals.parent, 'protected': protected,
+                         'before_model': publication_guard}
+            try:
+                publication = publish_script_draft(config, candidate, settings, origin='periodic',
+                                                   promotion_guard=guard_promotion, review_evidence=evidence,
+                                                   ab_inputs=ab_inputs)
+            except ERRORS as error:
+                entry['reason'] = sanitize(str(error))
+                return 'awaiting_checks', False
+            if publication.get('status') == 'applied_checked':
+                if tree_hash(live) != candidate['candidate_hash']:
+                    raise ValueError('Live skill hash does not match the statically reviewed periodic candidate')
+                refreshed, _ = load_candidate(candidate_id=candidate['id'], state_dir=state)
+                entry['published_hash'] = candidate['candidate_hash']
+                entry['script_publication'] = publication
+                receipt = refreshed.get('script_ab') or {}
+                entry['script_ab'] = {**receipt, 'comparisons': read_json(receipt['report']).get('comparisons', {})}
+                return 'applied', False
+            entry['reason'] = 'Script publication and text-only A/B did not complete'
         entry.setdefault('reason', 'Executable changes were saved as a draft for explicit apply with isolated tests')
         return 'awaiting_checks', False
     cases = splits['train'] + splits['holdout']
@@ -420,6 +456,7 @@ def _write_report(directory, report):
         item = directory / sha256(entry['target'].encode()).hexdigest()[:16]
         samples.extend(_attempts(item / 'optimizer', state, 'optimizer', None))
         samples.extend(_revision_review_attempts(entry.get('candidate_id'), state))
+        samples.extend(_script_ab_attempts(entry.get('candidate_id'), state))
         for workspace in sorted(item.iterdir()):
             phase, _, name = workspace.name.partition('-')
             harness = name.split('-', maxsplit=1)[0]
@@ -453,6 +490,14 @@ def _write_report(directory, report):
                 tokens = totals['tokens']['total']
                 token_label = str(tokens) if tokens is not None else 'unknown'
                 links.append(f"<p>{totals['model_runs']} model runs · {token_label} tokens</p>")
+        for harness, comparison in sorted((entry.get('script_ab') or {}).get('comparisons', {}).items()):
+            pairs = f"{comparison.get('paired', 0)}/{comparison.get('expected', 0)}"
+            changes = [check for check in comparison.get('checks', [])
+                       if check['active_passes'] != check['baseline_passes']]
+            lines = ''.join(f"<li>{escape(check['case_id'])} {escape(check['check'])} · "
+                            f"{check['baseline_passes']} → {check['active_passes']}</li>"
+                            for check in changes)
+            links.append(f'<p>candidate A/B · {escape(harness)} · {pairs} paired</p><ul>{lines}</ul>')
         sections.append(header + details + ''.join(links))
     summary = _summary(samples)
     report['resources'] = {'summary': summary, 'phases': _groups(samples, 'stage'),
@@ -520,13 +565,38 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     inputs_hash = fingerprint([{key: value for key, value in case.items() if key != 'files'} for case in cases])
     from scripts.compliance import runner_hash
 
+    strict_script_audit = bool((config.get('automation') or {}).get('auto_apply')
+                               and (config.get('automation') or {}).get('ab_before_apply') is True
+                               and (_has_scripts(current) or (previous and _has_scripts(previous))))
+    static_evaluator_hash = (digest(Path(__file__).with_name('learning_script_ab.py'))
+                             if strict_script_audit else None)
     audit_key = fingerprint([str(live), latest['after_hash'], start['before_hash'] if previous else None,
                              inputs_hash, fixtures, options, repeats, timeout,
+                             'strict-static' if strict_script_audit else 'native', static_evaluator_hash,
                              {runtime: runner_hash(runtime) for runtime in options}])
     for harness, models in options.items():
-        entry['audit'][harness] = _cached_evaluation(
-            config, name, current, previous, cases, evals, directory / f'audit-{harness}', harness, models,
-            key=audit_key, repeats=repeats, timeout=timeout, guard=guard)
+        if strict_script_audit:
+            workspace = directory / f'audit-{harness}'
+            shared = state / 'periodic-reviews' / 'artifacts' / audit_key
+            shared.mkdir(parents=True, exist_ok=True, mode=0o700)
+            pointer = shared / f'{harness}.json'
+            if pointer.is_file():
+                workspace = Path(read_json(pointer)['path']).resolve(strict=True)
+                if not workspace.is_relative_to(state / 'periodic-reviews'):
+                    raise ValueError('Saved evaluation is outside periodic review state')
+            versions = {'with_skill': current, 'without_skill': None}
+            if previous:
+                versions['previous_skill'] = previous
+            result = evaluate_static(config, name, versions, cases, workspace, harness, models,
+                                     repeats=repeats, timeout=timeout, fixture_base=inputs_directory,
+                                     before_model=guard)
+            if result.get('complete') and not pointer.is_file():
+                write_json(pointer, {'path': str(workspace)})
+            entry['audit'][harness] = result
+        else:
+            entry['audit'][harness] = _cached_evaluation(
+                config, name, current, previous, cases, evals, directory / f'audit-{harness}', harness, models,
+                key=audit_key, repeats=repeats, timeout=timeout, guard=guard)
     entry['regressions'] = [
         {'harness': harness, **check}
         for harness, audited in entry['audit'].items() if audited['complete']

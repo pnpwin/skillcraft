@@ -25,21 +25,26 @@ class ScriptApplyTests(unittest.TestCase):
         (self.source / 'SKILL.md').write_text(self.skill)
         self.original = '# Preserve this comment.\nVALUE = "old"\n'
         (self.source / 'scripts/fixture.py').write_text(self.original)
-        write_json(self.project / learning.CONFIG, {
+        self.definition = {
             'schema_version': 1, 'enabled': True,
             'skills': {self.name: {'source': relative, 'editable': ['scripts/*.py'],
                                    'harnesses': {'codex': {'model': 'test-model'}}}},
             'automation': {'improve': True, 'reflect': True, 'auto_apply': True, 'ab_before_apply': False},
-        })
+        }
+        self.enable_policy()
+        self.draft = home / 'draft'
+        (self.draft / 'scripts').mkdir(parents=True)
+        (self.draft / 'SKILL.md').write_text(self.skill)
+        self.enterContext(patch.object(learning_promotion, 'verify_code', side_effect=AssertionError('candidate execution')))
+
+    def enable_policy(self, *, requires_ab=False):
+        self.definition['automation']['ab_before_apply'] = requires_ab
+        write_json(self.project / learning.CONFIG, self.definition)
         self.assertEqual(learning.main(['enable', str(self.project)]), 0)
         self.config = learning.config_for(self.project)
         self.settings = self.config['skills'][self.name]
         self.marker = self.config['state'] / 'enabled'
         self.approval = digest(self.marker), self.marker.stat().st_mtime_ns
-        self.draft = home / 'draft'
-        (self.draft / 'scripts').mkdir(parents=True)
-        (self.draft / 'SKILL.md').write_text(self.skill)
-        self.enterContext(patch.object(learning_promotion, 'verify_code', side_effect=AssertionError('candidate execution')))
 
     def stage(self, **scripts):
         for name, body in scripts.items():
@@ -49,7 +54,7 @@ class ScriptApplyTests(unittest.TestCase):
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
         )
 
-    def apply(self, candidate, catalog=None, *, expect_review=True, origin='reflect'):
+    def apply(self, candidate, catalog=None, *, expect_review=True, origin='reflect', ab_inputs=None):
         def probe(*_args):
             return catalog or (lambda path, **_: {'path': str(path), 'hash': tree_hash(path), 'enabled': True})
 
@@ -58,7 +63,7 @@ class ScriptApplyTests(unittest.TestCase):
 
         with (patch.object(learning_worker, 'run_model', side_effect=review) as judge,
               patch.object(learning_candidates, 'native_catalog_probe', side_effect=probe)):
-            record = publish_script_draft(self.config, candidate, self.settings, origin=origin)
+            record = publish_script_draft(self.config, candidate, self.settings, origin=origin, ab_inputs=ab_inputs)
         if expect_review:
             self.assertTrue(judge.call_args.kwargs['text_only'])
         else:
@@ -75,6 +80,69 @@ class ScriptApplyTests(unittest.TestCase):
         self.assertEqual(self.approval, (digest(self.marker), self.marker.stat().st_mtime_ns))
         self.assertIn('# Preserve this comment.', (self.source / 'scripts/fixture.py').read_text())
         self.assertTrue((self.source / 'scripts/extra.py').is_file())
+
+    def test_strict_policy_publishes_after_independent_gain_and_reuses_bound_ab(self):
+        self.enable_policy(requires_ab=True)
+        candidate = self.stage(**{'extra.py': 'VALUE = "new"\n'})
+        inputs = {
+            'train': [{'id': 'train-script', 'prompt': 'Predict the existing fixture output.'}],
+            'holdout': [{'id': 'new-script', 'prompt': 'Predict the new helper output.'}],
+            'fixture_base': self.project,
+        }
+        with self.assertRaisesRegex(ValueError, 'approved training and independent holdout'):
+            self.apply(candidate)
+
+        def compared(_config, _name, snapshots, cases, _output, _harness, _models, *, repeats, **kwargs):
+            kwargs['before_model']()
+            return {
+                'complete': True,
+                'snapshot_hashes': {label: tree_hash(path) for label, path in snapshots.items()},
+                'comparisons': {'previous_skill': {'paired': len(cases) * repeats, 'checks': [
+                    {'case_id': row['id'], 'baseline_passes': repeats if row['id'] == 'train-script' else 0,
+                     'active_passes': repeats, 'deterministic': True, 'protected': row['id'] == 'train-script'}
+                    for row in cases
+                ]}},
+            }
+
+        def interrupt(_path, **_kwargs):
+            raise KeyboardInterrupt
+
+        with patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=compared) as evaluate:
+            with self.assertRaises(KeyboardInterrupt):
+                self.apply(candidate, ab_inputs=inputs, catalog=interrupt)
+            record = self.apply(candidate, expect_review=False)
+            evaluate.assert_called_once()
+        self.assertEqual('applied_checked', record['status'])
+        self.assertEqual('passed', record['script_ab']['status'])
+        self.assertEqual('static_review', record['code_verification'])
+        self.assertEqual(candidate['candidate_hash'], tree_hash(self.source))
+        self.assertEqual(self.approval, (digest(self.marker), self.marker.stat().st_mtime_ns))
+
+    def test_strict_policy_holds_drafts_without_holdout_gain_or_with_a_regression(self):
+        self.enable_policy(requires_ab=True)
+        candidate = self.stage(**{'extra.py': 'VALUE = "new"\n'})
+        inputs = {
+            'train': [{'id': 'train-script', 'prompt': 'Predict the existing fixture output.'}],
+            'holdout': [{'id': 'new-script', 'prompt': 'Predict the new helper output.'}],
+            'fixture_base': self.project,
+        }
+        for regression, reason in [(False, 'improvement on an independent holdout'),
+                                   (True, 'regression or failed a protected check')]:
+            with self.subTest(regression=regression):
+                result = {
+                    'complete': True,
+                    'snapshot_hashes': {'with_skill': candidate['candidate_hash'], 'previous_skill': candidate['source_hash']},
+                    'comparisons': {'previous_skill': {'paired': 6, 'checks': [
+                        {'case_id': 'train-script', 'baseline_passes': 3, 'active_passes': 0 if regression else 3,
+                         'deterministic': True, 'protected': True},
+                        {'case_id': 'new-script', 'baseline_passes': 0, 'active_passes': 3 if regression else 0,
+                         'deterministic': True, 'protected': False},
+                    ]}},
+                }
+                with (patch('scripts.learning_script_ab.evaluate_static_pair', return_value=result),
+                      self.assertRaisesRegex(ValueError, reason)):
+                    self.apply(candidate, ab_inputs=inputs)
+                self.assertEqual(candidate['source_hash'], tree_hash(self.source))
 
     def test_rejects_invalid_syntax_and_removed_comments_before_writing(self):
         for name, contents, reason in [

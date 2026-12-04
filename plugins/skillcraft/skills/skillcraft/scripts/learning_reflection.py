@@ -324,6 +324,11 @@ def plan(db, config, existing):
         statuses = {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}
         if cheap_autogate:
             statuses.add('applied_checked')
+        elif draft.get('requires_manual_apply'):
+            # The strict script gate records its A/B proof on the candidate.
+            # Keep applied receipts eligible so a scheduled Reflect batch can
+            # finish recording the exact publication after an interrupted run.
+            statuses.add('applied_checked')
         if draft['status'] not in statuses:
             continue
         name = draft['name']
@@ -332,11 +337,6 @@ def plan(db, config, existing):
         per_skill = (config.get('approval') or {}).get(name, {}).get('datasets', {})
         has_eval_pair = bool(approved or {'train', 'holdout'} <= per_skill.keys())
         if not automation.get(operation) or (not has_eval_pair and not cheap_autogate):
-            continue
-        if outcome.get('script_changes') and automation.get('ab_before_apply') is not False:
-            # Code snapshots cannot enter the regular evaluator: it executes
-            # candidate code. Keep the approved A/B policy intact and leave the
-            # script snapshot available for a human review.
             continue
         if draft['status'] in {'applied_verified', 'applied_checked'}:
             pending = _pending_publication(config, draft['id'])
@@ -1086,9 +1086,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if script_candidate and config['automation'].get('ab_before_apply') is not False:
+        if (script_candidate and config['automation'].get('ab_before_apply') is not False
+                and (focused_review or not config['automation'].get('auto_apply'))):
             result.update(status='awaiting_review',
-                          reason='Script changes remain staged because the approved policy requires A/B checks')
+                          reason='Focused Reflect stages script changes for the scheduled approved A/B checks')
         elif script_candidate:
             from contextlib import contextmanager
             from scripts.learning_script_apply import publish_script_draft
@@ -1109,11 +1110,57 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     db.commit()
 
             try:
-                result.update(publish_script_draft(
-                    config, candidate, skill or {}, origin='reflect',
-                    promotion_guard=publication_guard,
-                    review_evidence=[row['excerpt'] for row in rows if row['id'] in lesson['source_ids']],
-                ))
+                ab_inputs = None
+                if (config['automation'].get('ab_before_apply') is not False
+                        and not candidate.get('script_ab')
+                        and candidate['status'] not in {'applying', 'applied_checked'}):
+                    from scripts.learning_periodic_evaluation import review_inputs
+                    from scripts.utils import digest
+
+                    with tempfile.TemporaryDirectory(prefix='reflect-script-ab-', dir=config['state']) as frozen:
+                        frozen_root = Path(frozen).resolve()
+                        splits, expected_hashes = review_inputs(
+                            config, db, candidate['name'], Path(candidate['source_path']),
+                            candidate['source_hash'], frozen_root,
+                        )
+                        identity = {'name': candidate['name'], 'source_path': candidate['source_path'],
+                                    'source_hash': candidate['source_hash']}
+                        reason = independent_checks(db, identity, rows, splits)
+                        if reason:
+                            raise ValueError(reason)
+
+                        def before_model():
+                            for split in ('train', 'holdout'):
+                                for case in splits[split]:
+                                    for item in case.get('files', []):
+                                        source_path = Path(item['source'] if isinstance(item, dict) else item)
+                                        destination = item['destination'] if isinstance(item, dict) else source_path.name
+                                        expected = expected_hashes[case['id']].get(destination)
+                                        resolved = source_path.resolve(strict=True)
+                                        if (not source_path.is_absolute() or not resolved.is_relative_to(frozen_root)
+                                                or not expected or digest(resolved) != expected):
+                                            raise ValueError('Frozen approved fixtures changed before script A/B')
+
+                        ab_inputs = {
+                            'train': splits['train'],
+                            'holdout': splits['holdout'],
+                            'fixture_base': frozen_root,
+                            'protected': {case['id'] for split in splits.values() for case in split
+                                          if case.get('protect')},
+                            'before_model': before_model,
+                        }
+                        result.update(publish_script_draft(
+                            config, candidate, skill or {}, origin='reflect',
+                            promotion_guard=publication_guard,
+                            review_evidence=[row['excerpt'] for row in rows if row['id'] in lesson['source_ids']],
+                            ab_inputs=ab_inputs,
+                        ))
+                else:
+                    result.update(publish_script_draft(
+                        config, candidate, skill or {}, origin='reflect',
+                        promotion_guard=publication_guard,
+                        review_evidence=[row['excerpt'] for row in rows if row['id'] in lesson['source_ids']],
+                    ))
             except (OSError, ValueError, RuntimeError) as error:
                 result.update(status='needs_review', reason=sanitize(str(error))[:350])
         elif focused_review and config['automation'].get('ab_before_apply') is not False:

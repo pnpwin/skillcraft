@@ -203,8 +203,9 @@ before publication. The optimizer sees approved training evidence only. A/B
 validation withholds the independent holdout and protects
 previously confirmed behavior across configured runtimes. Explicit apply of
 executable changes requires owner-provided tests in the configured offline
-validation environment. With A/B disabled, eligible Learning script drafts can
-publish after static checks and independent review of the diff. Scheduled
+validation environment. Eligible Learning script drafts can publish after
+static checks and independent review of the diff. Policies requiring A/B also
+compare the snapshots as text without executing their scripts. Scheduled
 auto-publication additionally requires `auto_apply:
 true`, a writable local source, unchanged approval and hashes, and a successful
 native catalog check; a failed check rolls back the change. The ordinary
@@ -224,7 +225,7 @@ flowchart TD
     M -->|No| END["Keep the report"]
     M -->|Yes| O["Optimize on approved training evidence"]
     O -->|Text candidate| H["Check withheld holdout and protected cases across targets"]
-    O -->|Eligible script candidate with A/B disabled| SC["Check the staged scripts without running them"]
+    O -->|Eligible script candidate| SC["Run static checks and any required text-only A/B"]
     SC --> PRESERVE
     H --> G{"Gain, auto-apply, and publication checks pass?"}
     G -->|No| END
@@ -253,7 +254,7 @@ flowchart LR
     ST -->|Scheduled candidate or verify-now| PF{"Common preflight passes?"}
     GEN -->|Revision changes scripts| SCRIPT{"Approved static script publication?"}
     ST -->|Revision changes scripts| SCRIPT
-    SCRIPT -->|Yes| STATIC["Check scripts and independently review exact diff without execution"]
+    SCRIPT -->|Yes| STATIC["Run static checks, any required text-only A/B, and independent diff review"]
     STATIC -->|Pass| RECHECK
     STATIC -->|Fail| RPT
     SCRIPT -->|No| RPT

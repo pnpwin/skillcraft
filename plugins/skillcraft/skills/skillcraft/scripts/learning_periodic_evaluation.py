@@ -6,7 +6,7 @@ from scripts.inputs import input_specs, serial_inputs
 from scripts.learning import dataset_snapshot, local_path
 from scripts.learning_candidates import _check_matrix, _evaluation_hash, render_quality_review
 from scripts.learning_reflection import approved_cases, independent_checks
-from scripts.learning_resources import _eval_attempts, _summary
+from scripts.learning_resources import _attempts, _eval_attempts, _summary
 from scripts.learning_worker import approved_runner, families
 from scripts.run_quality_eval import run_quality
 from scripts.runtime import require_model_consent
@@ -120,3 +120,43 @@ def evaluate(config, name, current, previous, cases, evals, workspace, harness, 
             'complete': bool(complete and html), 'html': html, 'report': str(workspace / 'benchmark.json'),
             'report_hash': digest(benchmark) if benchmark.is_file() else None,
             'comparisons': comparisons, 'resources': _summary(list(_eval_attempts(workspace, config['state'], harness)))}
+
+
+def evaluate_static(config, name, versions, cases, workspace, harness, models, *, repeats, timeout,
+                    fixture_base, before_model=None):
+    """Adapt the static script evaluator to the periodic review result contract."""
+    from scripts.learning_script_ab import evaluate_static_pair
+
+    workspace = Path(workspace)
+    manifest = workspace / 'review-result.json'
+    if workspace.exists():
+        if not manifest.is_file():
+            raise ValueError('Prior static evaluation was interrupted; retry in the next window')
+        saved = read_json(manifest)
+        report = Path(saved['report']).resolve(strict=True)
+        if (not report.is_relative_to(config['state'] / 'periodic-reviews')
+                or digest(report) != saved['report_hash']):
+            raise ValueError('Saved static evaluation report changed')
+        raw = read_json(report)
+        result = {'complete': raw.get('complete'), 'comparisons': raw.get('comparisons', {}),
+                  'report': str(report), 'report_hash': saved['report_hash'],
+                  'harness': harness, 'model': models['model']}
+    else:
+        result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
+                                      repeats=repeats, timeout=timeout, fixture_base=fixture_base,
+                                      before_model=before_model)
+    report = Path(result.get('report') or (workspace / 'report.json'))
+    if not report.is_file():
+        report = workspace / 'report.json'
+    samples = []
+    runs = workspace / 'runs'
+    if runs.is_dir():
+        for marker in runs.rglob('run.json'):
+            samples.extend(_attempts(marker.parent, config['state'], 'main_ab', harness))
+    report_hash = digest(report) if report.is_file() else None
+    if report_hash and not manifest.is_file():
+        write_json(manifest, {'report': str(report), 'report_hash': report_hash})
+    return {'harness': result.get('harness', harness), 'model': result.get('model', models['model']),
+            'judge_model': None, 'complete': bool(result.get('complete')), 'html': None,
+            'report': str(report), 'report_hash': report_hash,
+            'comparisons': result.get('comparisons', {}), 'resources': _summary(samples)}
