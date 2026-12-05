@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { Plugin, Skill } from '@opencode/plugin';
@@ -23,21 +23,6 @@ function pythonExecutable() {
   return existsSync(candidate) ? candidate : (process.env.PYTHON || 'python3');
 }
 
-async function enabled(project) {
-  let directory = resolve(project);
-  while (true) {
-    try {
-      const config = JSON.parse(await readFile(resolve(directory, '.skillcraft/learning.json'), 'utf8'));
-      return config?.schema_version === 1 && config.enabled === true && (!Array.isArray(config.sources) || config.sources.includes('sessions'));
-    } catch (error) {
-      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return false;
-    }
-    const parent = dirname(directory);
-    if (parent === directory) return false;
-    directory = parent;
-  }
-}
-
 export async function observe(input) {
   const result = await spawnBounded(pythonExecutable(), ['-B', learningPath, 'observe'], {
     cwd: input.project,
@@ -47,8 +32,12 @@ export async function observe(input) {
   return result?.code === 0;
 }
 
+function projectInventoryArgs(project) {
+  return ['-B', learningPath, 'inventory', project];
+}
+
 export async function inventory(project) {
-  const result = await spawnBounded(pythonExecutable(), ['-B', learningPath, 'inventory', project], {
+  const result = await spawnBounded(pythonExecutable(), projectInventoryArgs(project), {
     cwd: project,
     stdio: ['ignore', 'pipe', 'ignore'],
     env: process.env,
@@ -70,6 +59,49 @@ function sessionState(messages, includePending = false, inboxID) {
     baselines: new Map(),
     pendingBaseline: null,
   };
+}
+
+function confirmedNewUserTurn(messages, state, event) {
+  const pending = turnsAfter(messages, state.cursor).filter((turn) => !turn.final);
+  const inboxID = event?.data?.inboxID;
+  const turn = inboxID
+    ? pending.find((item) => item.user.id === inboxID)
+    : pending.at(-1);
+  return turn?.user?.id ?? null;
+}
+
+function resolvedModelArgument(model) {
+  if (typeof model?.providerID !== 'string' || !model.providerID.trim()
+      || typeof model?.id !== 'string' || !model.id.trim()) return null;
+  return `${model.providerID}/${model.id}`;
+}
+
+function nativeInventoryArgs(project, model) {
+  const resolvedModel = resolvedModelArgument(model);
+  const args = ['-B', learningPath, 'native-inventory', project, 'opencode'];
+  if (resolvedModel) args.push('--model', resolvedModel);
+  return args;
+}
+
+function withScopeRoot(input, scopeRoot) {
+  return typeof scopeRoot === 'string' && scopeRoot ? { ...input, scope_root: scopeRoot } : input;
+}
+
+async function bootstrap(project, model) {
+  const args = nativeInventoryArgs(project, model);
+  const result = await spawnBounded(pythonExecutable(), args, {
+    cwd: project,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: process.env,
+  }, { captureStdout: true });
+  if (result?.code !== 0) return null;
+  try {
+    const inventory = JSON.parse(result.stdout);
+    return typeof inventory?.root === 'string' && isAbsolute(inventory.root)
+      && Array.isArray(inventory.versions) ? inventory : null;
+  } catch {
+    return null;
+  }
 }
 
 function baselineForTurn(state, userID, messages) {
@@ -95,24 +127,26 @@ async function rememberStart({ session, messages }, state, event) {
     const turn = turnsAfter(messages, state.cursor).find(({ user }) => user.id === inboxID);
     if (turn?.final || (!turn && event.type === 'session.inbox.delivered')) return;
     if (!turn && messages.some((message) => message.id === inboxID)) return;
-    state.baselines.set(inboxID, await enabled(project) ? await inventory(project) : null);
+    state.baselines.set(inboxID, await inventory(project));
     return;
   }
   const current = selectTurn(messages);
   if (current && !current.final) {
     baselineForTurn(state, current.user.id, messages);
     if (!state.baselines.has(current.user.id)) {
-      state.baselines.set(current.user.id, await enabled(project) ? await inventory(project) : null);
+      state.baselines.set(current.user.id, await inventory(project));
     }
-  } else if (!state.pendingBaseline && await enabled(project)) {
+  } else if (!state.pendingBaseline) {
     state.pendingBaseline = { afterUserID: current?.user.id, inventory: await inventory(project) };
   }
 }
 
-async function captureProjection(ctx, { session, messages }, state, { abandonedUserID, pendingOnly = false } = {}) {
+async function captureProjection(ctx, { session, messages }, state,
+                                 { abandonedUserID, pendingOnly = false, scopeRoot } = {}) {
   const sessionID = session.id;
   const project = session.location.directory;
-  if (!(await enabled(project))) return;
+  const now = await inventory(project);
+  if (!now) return;
   await reconcileProjection(messages, state, async (turn) => {
     if (pendingOnly && turn.final) return false;
     if (turn.user.id === abandonedUserID) {
@@ -120,7 +154,6 @@ async function captureProjection(ctx, { session, messages }, state, { abandonedU
       return true;
     }
     const bound = baselineForTurn(state, turn.user.id, messages);
-    const now = bound ? await inventory(project) : null;
     const baselineByPath = new Map((bound || []).map((entry) => [entry.path, entry.snapshot_hash]));
     const stable = now ? now.filter((entry) => baselineByPath.get(entry.path) === entry.snapshot_hash) : [];
     let loaded = [];
@@ -134,21 +167,21 @@ async function captureProjection(ctx, { session, messages }, state, { abandonedU
         ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
         : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
     }
-    const userRecorded = await observe({
+    const userRecorded = await observe(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
       text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn,
       defer_feedback: true,
       artifact_snapshot: !turn.final && completedToolEvents(turn.segment).length === 0,
       diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
-    });
+    }, scopeRoot));
     if (!userRecorded) return false;
     if (!turn.final) return true;
-    const assistantRecorded = await observe({
+    const assistantRecorded = await observe(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
       text: messageText(turn.final), loaded, diagnostic,
       tool_events: completedToolEvents(turn.segment),
       model_steps: completedModelSteps([...turn.segment, turn.final]),
-    });
+    }, scopeRoot));
     if (assistantRecorded) state.baselines.delete(turn.user.id);
     return assistantRecorded;
   });
@@ -188,6 +221,12 @@ export default Plugin.define({
     });
     const abort = new AbortController();
     const sessions = new Map();
+    const confirmedTurns = new Map();
+    const modelsByTurn = new Map();
+    const bootstrapInFlight = new Set();
+    const bootstrapAttempted = new Map();
+    const bootstrappedProjects = new Set();
+    const scopeRoots = new Map();
     const inspectSession = async (sessionID) => {
       const session = await ctx.session.get({ sessionID });
       if (!session?.id || session.parentID || session.metadata?.skillcraft === true) return null;
@@ -195,6 +234,50 @@ export default Plugin.define({
       if (resolve(session.location.directory) !== resolve(ctx.location.directory)) return null;
       return { session, messages: await ctx.session.context({ sessionID }) };
     };
+    const maybeBootstrap = async (sessionID, userID, model) => {
+      if (confirmedTurns.get(sessionID) !== userID) return;
+      const projection = await inspectSession(sessionID);
+      if (!projection || selectTurn(projection.messages)?.user.id !== userID) return;
+      const project = resolve(projection.session.location.directory);
+      const hasModel = Boolean(resolvedModelArgument(model));
+      if (bootstrappedProjects.has(project) || (!hasModel && scopeRoots.has(project))) return;
+      const key = `${project}\0${userID}`;
+      const turnKey = `${sessionID}\0${userID}`;
+      if (bootstrapInFlight.has(key) || bootstrapAttempted.get(turnKey) === hasModel) return;
+      bootstrapAttempted.set(turnKey, hasModel);
+      bootstrapInFlight.add(key);
+      try {
+        // The SDK exposes package/local source, not which config file registered it.
+        // A project-loaded package can share OpenCode's npm cache with a global package,
+        // so this adapter never opts into home activation.
+        const inventory = await bootstrap(project, model);
+        if (inventory) {
+          if (hasModel) bootstrappedProjects.add(project);
+          scopeRoots.set(project, inventory.root);
+          const state = sessions.get(sessionID);
+          if (state && (state.baselines.get(userID) === null || !state.baselines.has(userID))) {
+            state.baselines.set(userID, inventory.versions);
+          }
+        }
+      } catch {
+        // A missing model, disabled scope, or unavailable Python runtime never prompts the user.
+      } finally {
+        bootstrapInFlight.delete(key);
+        if (hasModel) modelsByTurn.delete(turnKey);
+      }
+      const lateModel = modelsByTurn.get(turnKey);
+      if (!hasModel && lateModel) await maybeBootstrap(sessionID, userID, lateModel);
+    };
+    const modelRegistration = await ctx.session.hook('experimental.model.resolve', async (input) => {
+      if (input.kind !== 'primary' || !resolvedModelArgument(input.model)) return;
+      const projection = await inspectSession(input.sessionID);
+      if (!projection) return;
+      const turn = selectTurn(projection.messages);
+      if (!turn || turn.final) return;
+      const key = `${input.sessionID}\0${turn.user.id}`;
+      modelsByTurn.set(key, input.model);
+      await maybeBootstrap(input.sessionID, turn.user.id, input.model);
+    });
     const reconcileAll = async () => {
       const listed = await listSessions(ctx);
       for (const session of listed) {
@@ -207,7 +290,9 @@ export default Plugin.define({
           state = sessionState(projection.messages);
           sessions.set(session.id, state);
         } else {
-          await captureProjection(ctx, projection, state);
+          await captureProjection(ctx, projection, state, {
+            scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
+          });
         }
       }
     };
@@ -229,23 +314,59 @@ export default Plugin.define({
           // user turn without recording an assistant completion for it.
           const current = projection.messages.findLast((message) => message.type === 'user');
           if (current) {
-            await captureProjection(ctx, projection, state, { abandonedUserID: current.id });
+            const confirmed = confirmedTurns.get(sessionID);
+            await captureProjection(ctx, projection, state, {
+              abandonedUserID: current.id,
+              scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
+            });
             state.cursor = current.id;
             state.pendingSeen.add(`${current.id}/pending`);
+            confirmedTurns.delete(sessionID);
+            if (confirmed) {
+              const turnKey = `${sessionID}\0${confirmed}`;
+              modelsByTurn.delete(turnKey);
+              bootstrapAttempted.delete(turnKey);
+            }
           }
           return;
         }
         if (phase === 'start') {
           await rememberStart(projection, state, event);
+          const userID = confirmedNewUserTurn(projection.messages, state, event);
+          if (userID) {
+            confirmedTurns.set(sessionID, userID);
+            const model = modelsByTurn.get(`${sessionID}\0${userID}`);
+            await maybeBootstrap(sessionID, userID, model);
+          }
           const current = selectTurn(projection.messages);
-          if (current && !current.final) await captureProjection(ctx, projection, state, { pendingOnly: true });
+          if (current && !current.final) await captureProjection(ctx, projection, state, {
+            pendingOnly: true,
+            scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
+          });
         } else {
-          await captureProjection(ctx, projection, state);
+          const userID = confirmedTurns.get(sessionID);
+          confirmedTurns.delete(sessionID);
+          if (userID) {
+            const turnKey = `${sessionID}\0${userID}`;
+            modelsByTurn.delete(turnKey);
+            bootstrapAttempted.delete(turnKey);
+          }
+          await captureProjection(ctx, projection, state, {
+            scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
+          });
         }
       },
       abort.signal,
       { onConnected: reconcileAll },
     );
-    return () => abort.abort();
+    return () => {
+      abort.abort();
+      void modelRegistration.dispose();
+      confirmedTurns.clear();
+      modelsByTurn.clear();
+      bootstrapAttempted.clear();
+      bootstrappedProjects.clear();
+      scopeRoots.clear();
+    };
   },
 });

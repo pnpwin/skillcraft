@@ -16,6 +16,8 @@ def cli_arguments(parser):
             command.add_argument('--model', help='Enroll a new automatic policy using this Hermes profile')
             command.add_argument('--auto-import', action='store_true',
                                  help='Forward completed experience to the project learning journal')
+            command.add_argument('--refresh-profile', action='store_true',
+                                 help='Reapprove the current shared policy and refresh this already-enrolled profile')
             command.add_argument('--preview-linked-roots', action='store_true',
                                  help='Preview linked project roots before enabling learning')
             command.add_argument('--approve-linked-root', action='append', default=[], metavar='ABS_PATH',
@@ -49,6 +51,8 @@ def journal_command(args):
                     raise ValueError('--linked-roots-preview-sha256 requires --approve-linked-root')
                 if args.auto_import:
                     options.append('--auto-import')
+                if args.refresh_profile:
+                    options.append('--refresh-profile')
                 if args.preview_linked_roots:
                     options.append('--preview-linked-roots')
                 for root in args.approve_linked_root:
@@ -58,6 +62,7 @@ def journal_command(args):
                 if args.model:
                     options.extend(('--harness', 'hermes', '--model', args.model))
                 interactive = (not args.model and not args.preview_linked_roots and not args.approve_linked_root
+                               and not args.refresh_profile
                                and sys.stdin.isatty() and sys.stderr.isatty())
             result = run_learning(home, args.learning_command, str(project), *options,
                                   interactive=interactive)

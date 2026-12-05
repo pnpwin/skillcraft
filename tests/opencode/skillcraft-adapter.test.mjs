@@ -5,6 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { consumeWithReconnect, initialCursor, messageText, reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills } from '../../plugins/skillcraft/src/opencode/learning.js';
+import tui from '../../plugins/skillcraft/src/opencode/tui.js';
+import gui from '../../plugins/skillcraft/src/opencode/gui-experimental.cjs';
+
+test('OpenCode clients show the Learning quota notice once within their stored scope', async () => {
+  for (const [entry, surface] of [[tui, 'terminal'], [gui.default, 'desktop']]) {
+    const state = { shown: false };
+    const notices = [];
+    const storage = () => [state, (mutate) => mutate(state)];
+    const toast = { show: (notice) => notices.push(notice) };
+    const ctx = { storage: { store: storage, memory: storage }, ui: { toast }, toast };
+    await entry.setup(ctx);
+    await entry.setup(ctx);
+    assert.equal(notices.length, 1, surface);
+    assert.match(notices[0].message ?? notices[0].description, /A\/B is off by default.*model quota/, surface);
+  }
+});
 
 test('failed stop does not complete a turn or become a feedback target during reconciliation', async () => {
   const messages = [

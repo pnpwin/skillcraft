@@ -1,0 +1,231 @@
+"""Owner-activated defaults for new Learning scopes.
+
+Native adapters enroll a scope. Readers and workers only load an existing
+record. An authored policy continues to use its explicit approval path.
+"""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+
+from scripts.harness import HARNESSES, model_ref
+from scripts.utils import safe_id
+
+
+RECORD = 'defaults-v1.json'
+PREFERENCES = Path('.config/skillcraft/learning-defaults.json')
+MODEL_NAME = re.compile(r'[A-Za-z0-9._:/#-]{1,160}\Z')
+
+
+def native_root(project):
+    from scripts.learning import PROJECT_MARKERS
+
+    path = Path(project).resolve(strict=True)
+    home = Path.home().resolve()
+    if not path.is_dir():
+        raise ValueError('Learning requires an existing workspace directory')
+    if path == home:
+        return path
+    fallback = None
+    for parent in (path, *path.parents):
+        if parent == home or parent.parent == parent:
+            break
+        if fallback is None and (parent / 'AGENTS.md').is_file():
+            fallback = parent
+        if any((parent / marker).exists() or (parent / marker).is_symlink()
+               for marker in PROJECT_MARKERS if marker != 'AGENTS.md'):
+            return parent
+        if parent.is_mount():
+            break
+    return fallback or path
+
+
+def _owner_file(path, *, owner_root=None):
+    from scripts.learning import read_regular
+
+    base = owner_root or Path.home().resolve()
+    relative = path.relative_to(base)
+    for parent in reversed(relative.parents):
+        current = base / parent
+        if current.is_symlink():
+            raise ValueError('Default Learning state cannot use a symbolic link')
+        if current.exists():
+            info = current.stat()
+            if not current.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError('Default Learning settings must be controlled by the local user')
+    snapshot = read_regular(path)
+    if snapshot is not None:
+        info = path.stat(follow_symlinks=False)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('Default Learning settings must be controlled by the local user')
+    return snapshot
+
+
+def preferences():
+    snapshot = _owner_file(Path.home().resolve() / PREFERENCES)
+    value = json.loads(snapshot[0]) if snapshot else {}
+    if not isinstance(value, dict) or set(value) - {'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots'}:
+        raise ValueError('Unsupported default Learning preferences')
+    if any(type(value[key]) is not bool for key in ('enabled', 'ab_before_apply') if key in value):
+        raise ValueError('Default Learning preferences must use boolean flags')
+    excluded = value.get('exclude', [])
+    if not isinstance(excluded, list) or any(not isinstance(name, str) or name != safe_id(name) for name in excluded):
+        raise ValueError('Default Learning exclude must contain exact skill IDs')
+    from scripts.learning import configured_linked_roots
+
+    configured_linked_roots(value, 'all')
+    return value
+
+
+def _native_model(harness, model):
+    if harness not in HARNESSES:
+        raise ValueError('Unsupported default Learning harness')
+    if not isinstance(model, str) or not MODEL_NAME.fullmatch(model):
+        raise ValueError('Invalid native Learning model')
+    model_ref(model, harness)
+    return model
+
+
+def default_snapshot(root, *, hermes_home=None):
+    from scripts.learning import learning_state
+    from scripts.learning_automation import default_automation
+    from scripts.learning_editable import DEFAULT_EDITABLE
+
+    state = learning_state(root)
+    snapshot = _owner_file(state / RECORD)
+    if snapshot is None:
+        return None
+    record = json.loads(snapshot[0])
+    if (not isinstance(record, dict) or set(record) - {'root', 'models', 'codex_profile', 'hermes_profile'}
+            or record['root'] != str(root) or not isinstance(record['models'], dict)):
+        raise ValueError('Invalid default Learning enrollment')
+    models = {harness: {'model': _native_model(harness, model)}
+              for harness, model in record['models'].items()}
+    codex_profile = record.get('codex_profile')
+    if codex_profile is not None:
+        if (not isinstance(codex_profile, str) or not Path(codex_profile).is_absolute()
+                or Path(codex_profile).resolve() != Path(codex_profile)):
+            raise ValueError('Invalid Codex profile in default Learning enrollment')
+        if 'codex' in models:
+            models['codex']['codex_home'] = codex_profile
+    profile = record.get('hermes_profile')
+    if hermes_home is not None:
+        active = hermes_home.resolve()
+        if (profile != str(active)
+                or _owner_file(learning_state(root, active) / 'enabled', owner_root=active) is not None):
+            return None
+    if profile is not None:
+        profile_path = Path(profile)
+        if not profile_path.is_absolute() or profile_path.resolve() != profile_path:
+            raise ValueError('Invalid Hermes profile in default Learning enrollment')
+        if 'hermes' in models:
+            models['hermes']['home'] = profile
+    options = preferences()
+    raw = {
+        'schema_version': 1, 'enabled': options.get('enabled', True),
+        'scope': 'home' if root == Path.home().resolve() else 'project',
+        'sources': ['sessions', 'evals'], 'selection': 'all',
+        'exclude': options.get('exclude', []), 'defaults': {'editable': list(DEFAULT_EDITABLE)},
+        'linked_skill_roots': options.get('linked_skill_roots', []),
+        'automation': default_automation(models),
+    }
+    if profile is not None:
+        raw['_managed_hermes_profile'] = profile
+    raw['automation']['ab_before_apply'] = options.get('ab_before_apply', False)
+    raw['automation']['periodic_review'] = {'mode': 'improve'}
+    return (json.dumps(raw, ensure_ascii=False, sort_keys=True).encode(), 0o600)
+
+
+def _authored_root(path):
+    from scripts.learning import read_learning_config
+
+    home = Path.home().resolve()
+    for root in (path, *path.parents):
+        if root == home and path != home:
+            break
+        if read_learning_config(root) is not None:
+            return root
+    return None
+
+
+@contextmanager
+def _enrollment_lock(state):
+    import fcntl
+
+    with os.fdopen(os.open(state / 'defaults.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                          0o600), 'w') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes_home=None):
+    from scripts.learning import INTERNAL, learning_state, write_enrollment
+
+    path = Path(project).resolve(strict=True)
+    if os.environ.get(INTERNAL) == '1':
+        return path
+    authored = _authored_root(path)
+    if authored is not None:
+        return authored
+    root = native_root(path)
+    stat = root.stat()
+    if stat.st_uid != os.getuid() or stat.st_mode & 0o022 or root.parent == root:
+        raise ValueError('Default Learning requires a workspace controlled by the local user')
+    if harness not in HARNESSES:
+        raise ValueError('Unsupported default Learning harness')
+    if (harness == 'hermes') != (hermes_home is not None):
+        raise ValueError('Native Hermes Learning requires its active profile')
+    if codex_home is not None:
+        if harness != 'codex' or not codex_home.is_absolute():
+            raise ValueError('Native Codex Learning requires an absolute profile path')
+        codex_home = codex_home.resolve(strict=True)
+        info = codex_home.stat()
+        if not codex_home.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('Default Learning requires a Codex profile controlled by the local user')
+    if hermes_home is not None:
+        hermes_home = hermes_home.resolve(strict=True)
+        if (_owner_file(learning_state(root, hermes_home) / 'enabled', owner_root=hermes_home) is not None
+                or not hermes_home.is_dir()):
+            return root
+    if model is not None:
+        model = _native_model(harness, model)
+    state = learning_state(root)
+    marker = state / RECORD
+    _owner_file(marker)  # Validate the state path before creating directories.
+    if preferences().get('enabled') is False:
+        return root
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with _enrollment_lock(state):
+        authored = _authored_root(path)
+        if authored is not None:
+            return authored
+        snapshot = _owner_file(marker)
+        if snapshot is None:
+            for name in ('enabled', 'journal.sqlite'):
+                prior = state / name
+                if prior.exists() or prior.is_symlink():
+                    return root
+        if snapshot is None:
+            record = {'root': str(root), 'models': {}}
+        else:
+            default_snapshot(root)  # Reject corrupt records before updating them.
+            record = json.loads(snapshot[0])
+        if codex_home is not None:
+            if record.get('codex_profile', str(codex_home)) != str(codex_home):
+                return root
+            record['codex_profile'] = str(codex_home)
+        if hermes_home is not None:
+            if record.get('hermes_profile', str(hermes_home)) != str(hermes_home):
+                return root
+            record['hermes_profile'] = str(hermes_home)
+        if model is not None and harness not in record['models']:
+            record['models'][harness] = model
+        contents = (json.dumps(record, sort_keys=True) + '\n').encode()
+        if snapshot is None or contents != snapshot[0]:
+            def verify():
+                if _authored_root(path) is not None or preferences().get('enabled') is False:
+                    raise ValueError('Default Learning policy changed during enrollment')
+            write_enrollment([(marker, snapshot, contents)], verify)
+    return root

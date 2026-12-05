@@ -18,6 +18,17 @@ SPEC.loader.exec_module(capture)
 
 
 class LearningCaptureTests(unittest.TestCase):
+    def test_native_inventory_passes_the_active_codex_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for variables, profile in (({}, root / '.codex'),
+                                       ({'CODEX_HOME': str(root / 'custom')}, root / 'custom')):
+                with mock.patch.dict(capture.os.environ, variables, clear=True), \
+                        mock.patch.object(capture.Path, 'home', return_value=root), \
+                        mock.patch.object(capture.subprocess, 'run', return_value=mock.Mock(stdout='{}')) as run:
+                    capture.inventory('python', 'learning.py', str(root), activate=True, model='test-model')
+                self.assertEqual(run.call_args.args[0][-4:], ['--codex-home', str(profile), '--model', 'test-model'])
+
     def test_hook_command_loads_relocated_implementation(self):
         hooks = json.loads((CAPTURE.parent / 'hooks.json').read_text())['hooks']
         command = hooks['UserPromptSubmit'][0]['hooks'][0]['command']
@@ -65,6 +76,34 @@ class LearningCaptureTests(unittest.TestCase):
     def invoke(self, event):
         with mock.patch.object(capture.sys, 'stdin', io.StringIO(json.dumps(event))):
             return capture.main()
+
+    def test_installed_default_capture_keeps_the_native_scope_across_the_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / 'project'
+            alternate = root / 'alternate'
+            project.mkdir()
+            alternate.mkdir()
+            rollout = root / 'rollout.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session'}},
+                {'type': 'turn_context', 'payload': {'turn_id': 'older', 'model': 'older-model'}},
+                {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'native-model'}},
+            ]
+            rollout.write_text(''.join(json.dumps(event) + '\n' for event in events))
+            base = {'cwd': str(project), 'session_id': 'session', 'turn_id': 't', 'transcript_path': str(rollout)}
+            with mock.patch.dict(capture.os.environ, {'PLUGIN_DATA': str(root / 'state')}), \
+                    mock.patch.object(capture, 'installed_user_plugin', return_value=True), \
+                    mock.patch.object(capture, 'inventory', return_value={
+                        'root': str(project), 'versions': [], 'automation': True}) as inventory, \
+                    mock.patch.object(capture, 'observe', return_value=True) as observe:
+                self.invoke({**base, 'hook_event_name': 'Stop', 'last_assistant_message': 'old'})
+                inventory.assert_not_called()
+                self.invoke({**base, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'test'})
+                self.invoke({**base, 'cwd': str(alternate), 'hook_event_name': 'Stop', 'last_assistant_message': 'ok'})
+            self.assertEqual([call.args[2] for call in inventory.call_args_list], [str(project)] * 2)
+            self.assertEqual([call.kwargs['model'] for call in inventory.call_args_list], ['native-model'] * 2)
+            self.assertEqual([call.args[2]['scope_root'] for call in observe.call_args_list], [str(project)] * 2)
 
     def test_pending_turn_suppresses_old_confirmation_target_and_late_stops(self):
         with tempfile.TemporaryDirectory() as directory:

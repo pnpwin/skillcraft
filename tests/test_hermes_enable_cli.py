@@ -62,8 +62,8 @@ class HermesEnableCliTest(unittest.TestCase):
         adapter = sys.modules[name + '.src.hermes.hermes_learning']
         self.assertTrue(adapter.SCRIPT.is_file())
         self.assertEqual(adapter.SCRIPT, plugin / 'skills/skillcraft/scripts/learning.py')
-        with self.assertRaisesRegex(RuntimeError, 'Project learning is not enabled'):
-            adapter.run_learning(self.home, 'status', str(self.project))
+        status = adapter.run_learning(self.home, 'status', str(self.project))
+        self.assertEqual(status['approvals']['profile_approval']['status'], 'missing')
 
     def test_enable_forwards_linked_root_approval_options_and_json(self):
         result = {'enabled': str(self.project), 'journal': '/journal'}
@@ -77,6 +77,13 @@ class HermesEnableCliTest(unittest.TestCase):
             self.home, 'enable', str(self.project.resolve()), '--auto-import', '--preview-linked-roots',
             '--approve-linked-root', '/linked/one', '--approve-linked-root', '/linked/two',
             '--linked-roots-preview-sha256', 'a' * 64, interactive=False,
+        )
+
+    def test_explicit_profile_refresh_flag_is_forwarded_to_shared_enrollment_path(self):
+        with patch.object(skillcraft, 'run_learning', return_value={'enabled': str(self.project)}) as run:
+            self.invoke(['enable', str(self.project), '--refresh-profile'])
+        run.assert_called_once_with(
+            self.home, 'enable', str(self.project.resolve()), '--refresh-profile', interactive=False,
         )
 
     def test_approval_digest_must_match_approval_paths(self):

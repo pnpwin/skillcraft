@@ -3,6 +3,75 @@
 For a compact field/default and precedence table, see the
 [configuration reference](configuration.md#learning-configuration).
 
+## Automatic Learning after activation
+
+A user-installed SkillCraft plugin activates Learning in a new project or at
+home on the first ordinary session turn when the installed adapter supports
+automatic enrollment. Codex requires normal hook trust. A standalone skill
+and existing enrollment policies continue to use explicit `enable`. An
+existing policy, including one that is disabled or needs fresh approval,
+takes precedence over the built-in policy. SkillCraft stores the built-in
+enrollment in its user state without writing a project policy file.
+
+New scopes collect session and evaluation evidence and select all eligible
+local skills. Reflect, scheduled creation and improvement, and automatic
+publication of eligible candidates are enabled. `ab_before_apply` is `false`
+for the built-in policy. Reflect and reviewers can spend native model quota.
+Enabling A/B adds comparison requests. Check `status` to see which runner
+has supplied a native model before expecting a background revision.
+
+In Codex, managed Learning uses the signed-in native profile's file-backed
+credentials for background model requests. It keeps the profile path in user
+state and uses `auth.json` in an isolated runner profile. Explicit
+`SKILLCRAFT_CODEX_HOME` or invocation-scoped `CODEX_API_KEY` still takes
+precedence. Use a file-backed profile or an explicit credential source for
+background requests when the native sign-in uses a keyring.
+
+A confirmed owner instruction can draft a new skill with up to eight Python
+or shell scripts. First review the files and compute the SHA-256 of their
+`scripts` directory. From the SkillCraft skill directory, run the snippet
+below with `CANDIDATE` set to the absolute path of the reviewed skill snapshot.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" -B -c 'from scripts.utils import tree_hash; import sys; print(tree_hash(sys.argv[1]))' "$CANDIDATE/scripts"
+```
+
+Put the digest at the start of the durable instruction in a completed native
+user turn. For example, use `How to do it: I approve automatic publication of
+the scripts directory with SHA-256 <digest>. Always use scripts/label.py to
+preserve the input label.` The digest covers every path and its exact bytes.
+SkillCraft saves the declaration in the evidence and renders the durable rule
+in the skill. The 360-character rule limit applies after removing the declaration.
+
+SkillCraft checks the bundle digest and the script syntax, reviews the exact
+package in a fresh model request without executing the scripts, and verifies
+the published package through the native catalog. A script bundle without
+the matching declaration from the original user turn stays private. Text-only
+creations and revisions to enrolled skills use their existing checks.
+
+To exclude skills by exact ID across scopes, set `exclude` in the local owner
+file `~/.config/skillcraft/learning-defaults.json`. Add `enabled: false` to
+disable Learning across scopes. The preference `ab_before_apply: true`
+requires A/B for the built-in policy. Approved independent cases can be
+configured in an explicit policy as described below.
+
+```json
+{
+  "exclude": ["private-skill"],
+  "ab_before_apply": false
+}
+```
+
+Use the optional `linked_skill_roots` list in the owner file to allow reading
+linked skill sources in built-in scopes. The project keeps linked sources
+read-only. Reflect can save a private, source-hash-bound patch for a confirmed
+additive owner instruction. An exact alias to an independently enrolled home
+or project skill can send a confirmed portable rule to the source's owning
+scope. The owning policy controls publication, and the project that loaded
+the alias writes only to its own Learning journal.
+
+## Explicit enrollment
+
 Enable learning for a project or for eligible local skill sources under home.
 Install the SkillCraft plugin in Codex or OpenCode to collect conversation
 events. Standalone SkillCraft can collect evaluation and review evidence.
@@ -211,6 +280,21 @@ profile for enrollment, the chat, and status.
 hermes skillcraft enable "$PWD"
 hermes skillcraft status "$PWD"
 ```
+
+Hermes status reports shared-policy and selected-profile approvals separately,
+including `status`, `reason`, approved `config_sha256`, the current
+`policy_sha256`, and a `remedial_command`. If both hashes are stale after
+reviewing a policy change, refresh both existing approvals in one explicit operation:
+
+```sh
+hermes -p work skillcraft enable "$PWD" --refresh-profile
+```
+
+This command requires both prior approval records to exist. It preserves the
+profile's automatic-import choice and the shared policy's model settings. If
+the shared approval is current and only the profile hash is stale, use the
+profile refresh command shown by `status`; if an approval is missing or invalid,
+enroll that scope again through its normal owner flow.
 
 Open a local chat in the project and ask Hermes to use `skill_view` to read the
 enrolled skill. After checking the answer, reply `I verified it works.`,

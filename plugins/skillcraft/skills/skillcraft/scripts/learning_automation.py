@@ -10,6 +10,15 @@ from scripts.utils import digest
 SKILL_NAME = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
 
+def default_automation(harnesses):
+    """The default Learning policy for an owner-activated installation."""
+    return {
+        'reflect': True, 'create': True, 'improve': True, 'auto_apply': True,
+        'ab_before_apply': False, 'interval_days': 7, 'max_candidates_per_batch': 3,
+        'harnesses': harnesses,
+    }
+
+
 def automatic_policy(scope, harness, model):
     from scripts.harness import model_ref
 
@@ -17,11 +26,7 @@ def automatic_policy(scope, harness, model):
     return {
         'schema_version': 1, 'enabled': True, 'scope': scope, 'selection': 'all',
         'sources': ['sessions', 'evals'],
-        'automation': {
-            'reflect': True, 'create': True, 'improve': True, 'auto_apply': True,
-            'ab_before_apply': False, 'interval_days': 7, 'max_candidates_per_batch': 3,
-            'harnesses': {harness: {'model': model}},
-        },
+        'automation': default_automation({harness: {'model': model}}),
     }
 
 

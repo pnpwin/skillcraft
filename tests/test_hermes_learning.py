@@ -25,6 +25,8 @@ class HermesLearningTest(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         base = Path(directory).resolve()
         self.home = base / 'profile'
+        self.owner = base / 'owner'
+        self.owner.mkdir()
         self.project = base / 'project'
         self.source = self.project / '.agents/skills/demo'
         self.source.mkdir(parents=True)
@@ -36,6 +38,11 @@ class HermesLearningTest(unittest.TestCase):
             'skills': {'demo': {'source': '.agents/skills/demo'}},
         })
         self.enterContext(patch.dict(os.environ, {learning.INTERNAL: '0'}))
+        self.enterContext(patch.dict(os.environ, {'HOME': str(self.owner)}))
+        self.enterContext(patch(
+            'plugins.skillcraft.src.hermes.hermes_learning._trusted_owner_plugin',
+            side_effect=lambda home: Path(home).resolve() == self.home.resolve(),
+        ))
         self.context = Mock()
         self.context.session_surface.return_value = 'cli'
         self.context.session_cwd.return_value = str(self.project)
@@ -101,6 +108,121 @@ class HermesLearningTest(unittest.TestCase):
             ('demo', tree_hash(self.source), 'success', 'hermes', 'session', 'minutes'),
         ])
 
+    def test_first_turn_enrolls_new_local_scope_before_inventory_without_unverified_model(self):
+        (self.project / learning.CONFIG).unlink()
+        self.home.mkdir(parents=True)
+        owner = self.project.parent / 'owner'
+        owner.mkdir(exist_ok=True)
+        calls = []
+        observations = []
+        original = hermes_learning.run_learning
+
+        def capture(home, verb, *args, **kwargs):
+            if verb == 'observe':
+                observations.append(kwargs.get('payload'))
+            calls.append((verb, args))
+            try:
+                result = original(home, verb, *args, **kwargs)
+            except Exception as error:
+                calls[-1] = (verb, args, repr(error))
+                raise
+            calls[-1] = (verb, args, result)
+            return result
+
+        with patch.dict(os.environ, HOME=str(owner)), patch(
+                'plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.start('first', 'Please use provider:model for this task.')
+            state = learning.learning_state(self.project)
+            self.assertTrue((state / 'defaults-v1.json').is_file(),
+                            f'missing {state / "defaults-v1.json"}; calls={calls}; owner={list(owner.rglob("*"))}')
+            self.assertTrue((learning.learning_state(owner) / 'defaults-v1.json').is_file())
+            inventory_call = next(args for verb, args, _ in calls if verb == 'native-inventory')
+            self.assertEqual(inventory_call, (str(self.project), 'hermes', '--include-home'))
+            self.assertTrue(any(verb == 'observe' for verb, _, _ in calls))
+            self.assertEqual(observations[0]['scope_root'], str(self.project))
+            result = original(self.home, 'native-inventory', str(self.project), 'hermes')
+            self.assertEqual(result['root'], str(self.project))
+            self.assertTrue(result['managed_defaults'])
+            self.assertTrue(result['auto_import'])
+            self.assertEqual(result['models'], [])
+            status = self.command('status')
+            self.assertEqual(status['managed_defaults']['status'], 'waiting_for_native_model')
+
+    def test_native_model_ref_uses_only_valid_provider_and_model(self):
+        self.assertEqual(hermes_learning._runtime_model_ref('openai-codex', 'gpt-6.2-sol'),
+                         'openai-codex:gpt-6.2-sol')
+        self.assertIsNone(hermes_learning._runtime_model_ref('openai-codex', None))
+        self.assertIsNone(hermes_learning._runtime_model_ref('openai-codex', 'bad model'))
+
+    def test_matching_runtime_model_is_enrolled_before_observe_and_late_event_is_ignored(self):
+        learner = Learning(self.context, lambda: self.home)
+        key = (self.home.resolve(), 'session')
+        turn = Turn('pending', self.project, {}, False, managed_defaults=True, model_missing=True)
+        learner.sessions[key] = turn
+        learner.model_finished(
+            session_id='session', turn_id='other', api_call_count=1,
+            provider='ignored-provider', model='ignored-model', finish_reason='stop',
+        )
+        self.assertIsNone(turn.runtime_model)
+        learner.model_finished(
+            session_id='session', turn_id='pending', api_call_count=1,
+            provider='openai-codex', model='gpt-6-luna', base_url='ignored-url',
+            response_model='ignored-response-model', finish_reason='stop',
+        )
+        self.assertEqual(turn.runtime_model, 'openai-codex:gpt-6-luna')
+
+        calls = []
+
+        def fake_run(home, verb, *args, payload=None, **kwargs):
+            calls.append((verb, args, payload))
+            return {'inserted': True} if verb == 'observe' else {'scheduled': True}
+
+        reply = {'role': 'assistant', 'content': 'Finished.'}
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=fake_run):
+            learner.finish(session_id='session', turn_id='pending', assistant_response='Finished.',
+                           conversation_history=[reply])
+            learner.model_finished(
+                session_id='session', turn_id='pending', api_call_count=2,
+                provider='other-provider', model='late-model', finish_reason='stop',
+            )
+
+        self.assertEqual(calls[0], ('native-inventory',
+                         (str(self.project), 'hermes', '--model', 'openai-codex:gpt-6-luna',
+                          '--include-home'), None))
+        self.assertEqual(calls[1][0], 'observe')
+        self.assertEqual(calls[1][2]['scope_root'], str(self.project))
+        self.assertEqual(turn.runtime_model, 'openai-codex:gpt-6-luna')
+        self.assertFalse(turn.model_missing)
+
+    def test_explicit_old_policy_remains_idempotent_on_native_first_turns(self):
+        self.command('enable')
+        state = learning.config_for(self.project, hermes_home=self.home)['state']
+        enabled_before = (state / 'enabled').read_bytes()
+        calls = []
+        original = hermes_learning.run_learning
+
+        def capture(home, verb, *args, **kwargs):
+            result = original(home, verb, *args, **kwargs)
+            calls.append((verb, result))
+            return result
+
+        with patch('plugins.skillcraft.src.hermes.hermes_learning._trusted_owner_plugin', return_value=False), \
+                patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.start('one')
+            self.start('two')
+        self.assertEqual([verb for verb, _ in calls if verb == 'inventory'], ['inventory', 'inventory'])
+        self.assertTrue(all(result['root'] == str(self.project)
+                            for verb, result in calls if verb == 'inventory'))
+        self.assertEqual((state / 'enabled').read_bytes(), enabled_before)
+        self.assertFalse((state / 'defaults-v1.json').exists())
+
+    def test_repository_copy_is_not_a_trusted_owner_plugin(self):
+        profile = self.home.with_name('profile-with-project-copy')
+        (profile / 'plugins/skillcraft').mkdir(parents=True)
+        (profile / 'plugins/skillcraft/plugin.yaml').write_text('name: skillcraft\n')
+        (profile / 'plugins/skillcraft/__init__.py').write_text('')
+        self.assertFalse(hermes_learning._trusted_owner_plugin(profile))
+
     def test_periodic_dispatch_follows_hermes_auto_import(self):
         for auto_import, expected in (
             (True, ['observe', 'sync-hermes', 'periodic-turn']),
@@ -158,6 +280,137 @@ class HermesLearningTest(unittest.TestCase):
         self.context.session_surface.return_value = 'cli'
         self.start('subagent', parent_session_id='parent')
         self.assertEqual(self.command('status')['messages'], 0)
+
+    def test_explicit_profile_refresh_reapproves_both_existing_markers_atomically(self):
+        owner = self.project.parent / 'owner'
+        owner.mkdir(exist_ok=True)
+        with patch('scripts.learning.Path.home', return_value=owner):
+            output = StringIO()
+            with redirect_stdout(output):
+                learning.main(['enable', str(self.project)])
+            self.command('enable', '--auto-import')
+            root = self.project.resolve()
+            shared_marker = learning.learning_state(root) / 'enabled'
+            profile_marker = learning.learning_state(root, self.home) / 'enabled'
+            shared_before = shared_marker.read_bytes()
+            profile_before = json.loads(profile_marker.read_text())
+            changed = json.loads((self.project / learning.CONFIG).read_text())
+            changed['sources'] = ['sessions', 'evals']
+            write_json(self.project / learning.CONFIG, changed)
+
+            both_stale = self.command('status')['approvals']
+            self.assertEqual(both_stale['shared_approval']['status'], 'stale')
+            self.assertEqual(both_stale['profile_approval']['status'], 'stale')
+            self.assertIn('--refresh-profile', both_stale['remedial_command'])
+            self.command('enable', '--refresh-profile')
+            self.assertEqual(self.command('status')['approvals']['profile_approval']['status'], 'current')
+            self.assertEqual(json.loads(shared_marker.read_text())['config_sha256'],
+                             both_stale['policy_sha256'])
+            self.assertNotEqual(shared_marker.read_bytes(), shared_before)
+
+            changed['sources'] = ['sessions']
+            write_json(self.project / learning.CONFIG, changed)
+            shared_output = StringIO()
+            with redirect_stdout(shared_output):
+                learning.main(['enable', str(self.project)])
+
+            before = self.command('status')['approvals']
+            self.assertEqual(before['shared_approval']['status'], 'current')
+            self.assertEqual(before['profile_approval']['status'], 'stale')
+            self.assertIn('--auto-import', before['remedial_command'])
+
+            refreshed = self.command('enable', '--auto-import')
+            self.assertEqual(refreshed['enabled'], str(root))
+            current_hash = before['policy_sha256']
+            shared_after = json.loads(shared_marker.read_text())
+            profile_after = json.loads(profile_marker.read_text())
+            self.assertEqual(shared_after['config_sha256'], current_hash)
+            self.assertEqual(profile_after['config_sha256'], current_hash)
+            self.assertEqual(profile_after['auto_import'], profile_before['auto_import'])
+            self.assertEqual(json.loads((self.project / learning.CONFIG).read_text()), changed)
+            self.assertEqual(self.command('status')['approvals']['profile_approval']['status'], 'current')
+
+    def test_profile_refresh_fails_closed_when_profile_approval_was_revoked(self):
+        owner = self.project.parent / 'owner'
+        owner.mkdir(exist_ok=True)
+        with patch('scripts.learning.Path.home', return_value=owner):
+            output = StringIO()
+            with redirect_stdout(output):
+                learning.main(['enable', str(self.project)])
+            self.command('enable')
+            root = self.project.resolve()
+            shared_marker = learning.learning_state(root) / 'enabled'
+            profile_marker = learning.learning_state(root, self.home) / 'enabled'
+            shared_before = shared_marker.read_bytes()
+            profile_marker.unlink()
+            with self.assertRaisesRegex(SystemExit, 'requires existing shared and Hermes approvals'):
+                self.command('enable', '--refresh-profile')
+            self.assertEqual(shared_marker.read_bytes(), shared_before)
+            self.assertFalse(profile_marker.exists())
+
+    def test_profile_refresh_detects_concurrent_approval_change(self):
+        owner = self.project.parent / 'owner'
+        owner.mkdir(exist_ok=True)
+        with patch('scripts.learning.Path.home', return_value=owner):
+            output = StringIO()
+            with redirect_stdout(output):
+                learning.main(['enable', str(self.project)])
+            self.command('enable')
+            root = self.project.resolve()
+            shared_marker = learning.learning_state(root) / 'enabled'
+            profile_marker = learning.learning_state(root, self.home) / 'enabled'
+            shared_before = shared_marker.read_bytes()
+            profile_before = profile_marker.read_bytes()
+            original = learning.write_enrollment
+
+            def race(changes, verify):
+                profile_marker.write_text('{"config_sha256":"' + 'a' * 64 + '","auto_import":false}')
+                return original(changes, verify)
+
+            with patch('scripts.learning.write_enrollment', side_effect=race):
+                errors = StringIO()
+                with redirect_stdout(StringIO()), patch('sys.stderr', errors):
+                    result = learning.main(['--hermes-home', str(self.home), 'enable', str(root),
+                                            '--refresh-profile'])
+                self.assertEqual(result, 1)
+                self.assertIn('approval changed during Hermes profile refresh', errors.getvalue())
+            self.assertEqual(shared_marker.read_bytes(), shared_before)
+            self.assertNotEqual(profile_marker.read_bytes(), profile_before)
+
+    def test_profile_refresh_rolls_back_shared_approval_when_profile_write_fails(self):
+        owner = self.project.parent / 'owner'
+        with patch('scripts.learning.Path.home', return_value=owner):
+            output = StringIO()
+            with redirect_stdout(output):
+                learning.main(['enable', str(self.project)])
+            self.command('enable')
+            root = self.project.resolve()
+            shared_marker = learning.learning_state(root) / 'enabled'
+            profile_marker = learning.learning_state(root, self.home) / 'enabled'
+            shared_before = shared_marker.read_bytes()
+            profile_before = profile_marker.read_bytes()
+            changed = json.loads((self.project / learning.CONFIG).read_text())
+            changed['sources'] = ['sessions', 'evals']
+            write_json(self.project / learning.CONFIG, changed)
+            original_replace = Path.replace
+            replace_count = 0
+
+            def fail_profile_write(path, target):
+                nonlocal replace_count
+                replace_count += 1
+                if replace_count == 2:
+                    raise OSError('simulated profile-marker write failure')
+                return original_replace(path, target)
+
+            errors = StringIO()
+            with patch.object(Path, 'replace', fail_profile_write), redirect_stdout(StringIO()), \
+                    patch('sys.stderr', errors):
+                result = learning.main(['--hermes-home', str(self.home), 'enable', str(root),
+                                        '--refresh-profile'])
+            self.assertEqual(result, 1)
+            self.assertIn('simulated profile-marker write failure', errors.getvalue())
+            self.assertEqual(shared_marker.read_bytes(), shared_before)
+            self.assertEqual(profile_marker.read_bytes(), profile_before)
 
     def test_completed_native_tool_ids_export_completion_separately_from_outcome(self):
         self.command('enable')

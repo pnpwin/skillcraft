@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -29,6 +30,216 @@ class LearningScopeTests(unittest.TestCase):
         source.mkdir(parents=True)
         (source / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: Test.\n---\n\nInstructions.\n')
         return source
+
+    def test_native_default_scopes_cover_home_git_and_markerless_projects(self):
+        from scripts.learning_defaults import RECORD, enroll_native_scope
+        from scripts.learning_editable import DEFAULT_EDITABLE
+
+        self.make_skill(self.home, 'home-skill')
+        self.make_skill(self.project, 'project-skill')
+        self.assertIsNone(learning.config_for(self.home))
+        self.assertIsNone(learning.config_for(self.project))
+        self.assertEqual(enroll_native_scope(self.home, 'codex'), self.home)
+        self.assertEqual(enroll_native_scope(self.project, 'codex', 'test-model'), self.project)
+        home, project = (learning.config_for(root) for root in (self.home, self.project))
+        self.assertNotEqual(home['state'], project['state'])
+        self.assertFalse((self.project / learning.CONFIG).exists())
+        self.assertFalse((self.home / learning.CONFIG).exists())
+        for config, name, scope in ((home, 'home-skill', 'home'), (project, 'project-skill', 'project')):
+            self.assertTrue(config['managed_defaults'])
+            self.assertEqual(config['scope'], scope)
+            self.assertEqual(config['selection'], 'all')
+            self.assertEqual(list(config['skills']), [name])
+            self.assertEqual(config['skills'][name]['editable'], DEFAULT_EDITABLE)
+            self.assertTrue(all(config['automation'][flag] for flag in ('create', 'improve', 'reflect', 'auto_apply')))
+            self.assertFalse(config['automation']['ab_before_apply'])
+            self.assertEqual(config['automation']['periodic_review']['mode'], 'improve')
+        marker = project['state'] / RECORD
+        snapshot = marker.read_bytes(), marker.stat().st_mtime_ns
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns), snapshot)
+        self.make_skill(self.project, 'discovered-later')
+        self.assertIn('discovered-later', learning.config_for(self.project)['skills'])
+        checkout = self.home / 'checkout'
+        subdir = checkout / 'nested'
+        subdir.mkdir(parents=True)
+        (checkout / '.git').write_text('gitdir: /worktrees/checkout\n')
+        (subdir / 'AGENTS.md').write_text('Instructions for this subtree.\n')
+        self.assertEqual(enroll_native_scope(subdir, 'codex'), checkout)
+        self.assertEqual(learning.config_for(subdir)['root'], checkout)
+
+    def test_native_codex_profile_repairs_managed_enrollment_and_authenticates_the_worker(self):
+        from shutil import rmtree
+        from scripts.codex_runner import _isolated_home
+        from scripts.learning_worker import approved_runner
+
+        profile = self.home / '.codex'
+        profile.mkdir(mode=0o700)
+        (profile / 'auth.json').write_text('{"fixture":true}', encoding='utf-8')
+        (profile / 'config.toml').write_text('fixture = true', encoding='utf-8')
+        learning.native_inventory(self.project, 'codex', 'test-model')
+        learning.native_inventory(self.project, 'codex', 'test-model', codex_home=profile, include_home=True)
+        for root in (self.project, self.home):
+            config = learning.config_for(root)
+            settings = config['automation']['harnesses']['codex']
+            self.assertEqual(settings['codex_home'], str(profile))
+            self.assertFalse(config['automation']['ab_before_apply'])
+            self.assertFalse((root / learning.CONFIG).exists())
+            with patch.dict('os.environ', {}, clear=True), approved_runner(config, 'codex', settings):
+                temporary, isolated = _isolated_home()
+                self.addCleanup(rmtree, temporary)
+                self.assertEqual([path.name for path in isolated.iterdir()], ['auth.json'])
+                self.assertEqual((isolated / 'auth.json').read_bytes(), (profile / 'auth.json').read_bytes())
+
+        other = self.home / 'other-profile'
+        other.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, 'another Codex profile'):
+            learning.native_inventory(self.project, 'codex', 'test-model', codex_home=other)
+        self.assertEqual(learning.config_for(self.project)['automation']['harnesses']['codex']['codex_home'],
+                         str(profile))
+
+    def test_managed_codex_worker_preserves_explicit_credential_sources(self):
+        from scripts.learning_worker import approved_runner
+
+        profile = self.home / '.codex'
+        settings = {'codex_home': str(profile)}
+        for key in ('SKILLCRAFT_CODEX_HOME', 'CODEX_API_KEY'):
+            with self.subTest(key=key), patch.dict('os.environ', {key: 'explicit-fixture'}, clear=True):
+                with approved_runner({'managed_defaults': True}, 'codex', settings):
+                    self.assertEqual(os.environ.get(key), 'explicit-fixture')
+                    self.assertNotEqual(os.environ.get('SKILLCRAFT_CODEX_HOME'), str(profile))
+
+    def test_authored_configuration_and_revocation_take_precedence_over_managed_defaults(self):
+        from scripts.learning_defaults import PREFERENCES, RECORD, enroll_native_scope
+
+        config_path = self.project / learning.CONFIG
+        self.configure(self.project, selection='all', enabled=False)
+        prior = config_path.read_bytes()
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        self.assertIsNone(learning.config_for(self.project))
+        self.assertEqual(config_path.read_bytes(), prior)
+        self.assertFalse((learning.learning_state(self.project) / RECORD).exists())
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        marker = learning.learning_state(self.project) / 'enabled'
+        marker.unlink()
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        self.assertIsNone(learning.config_for(self.project))
+        self.assertFalse(marker.exists())
+        self.assertFalse((marker.parent / RECORD).exists())
+        config_path.unlink()
+        write_json(self.home / PREFERENCES, {'enabled': False})
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        self.assertIsNone(learning.config_for(self.project))
+        self.assertFalse((marker.parent / RECORD).exists())
+
+    def test_managed_preferences_exclude_exact_ids_and_can_enable_ab(self):
+        from scripts.learning_defaults import PREFERENCES, enroll_native_scope
+
+        self.make_skill(self.project, 'demo')
+        self.make_skill(self.project, 'demo-other')
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        before = learning.config_for(self.project)
+        self.assertEqual(set(before['skills']), {'demo', 'demo-other'})
+        write_json(self.home / PREFERENCES, {'exclude': ['demo'], 'ab_before_apply': True})
+        after = learning.config_for(self.project)
+        self.assertNotEqual(after['fingerprint'], before['fingerprint'])
+        self.assertEqual(list(after['skills']), ['demo-other'])
+        self.assertTrue(after['automation']['ab_before_apply'])
+        self.assertEqual(after['automation']['cases'], {})
+
+    def test_owner_exclusion_applies_to_existing_explicit_enrollment_without_reapproval(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        source = self.make_skill(self.project)
+        self.configure(self.project, skills={'demo': {'source': source.relative_to(self.project).as_posix()}})
+        self.enable(self.project)
+        before = learning.config_for(self.project)
+        marker = before['state'] / 'enabled'
+        prior = marker.read_bytes(), marker.stat().st_mtime_ns
+        write_json(self.home / PREFERENCES, {'exclude': ['demo']})
+        blocked = learning.config_for(self.project)
+        self.assertEqual(blocked['excluded_skills'], ['demo'])
+        self.assertNotEqual(blocked['fingerprint'], before['fingerprint'])
+        self.assertEqual(blocked['authored_fingerprint'], before['fingerprint'])
+        self.assertEqual(blocked['skills'], {})
+        self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns), prior)
+
+    def test_completed_turn_with_an_excluded_skill_discards_pending_material(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        skip = self.make_skill(self.project, 'skip')
+        included = self.make_skill(self.project, 'include')
+        learning.native_inventory(self.project, 'codex', 'test-model')
+        write_json(self.home / PREFERENCES, {'exclude': ['skip']})
+        config = learning.config_for(self.project)
+        inventory = learning.source_inventory(config)
+        self.assertEqual({entry['path'] for entry in inventory},
+                         {str(skip / 'SKILL.md'), str(included / 'SKILL.md')})
+        with patch.object(learning, 'wake') as wake:
+            self.assertTrue(learning.observe(self.project, 'codex', 'session', 'mixed',
+                                             'user', 'Private instruction.', [], defer_feedback=True))
+            self.assertFalse(learning.observe(self.project, 'codex', 'session', 'mixed',
+                                              'assistant', 'Private result.', inventory))
+            wake.assert_not_called()
+            with learning.connection(config) as db:
+                for table in ('messages', 'observations', 'pending_feedback', 'artifact_turn_snapshots'):
+                    self.assertEqual(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
+            self.assertTrue(learning.observe(self.project, 'codex', 'session', 'allowed', 'user', 'Request.', []))
+            self.assertTrue(learning.observe(self.project, 'codex', 'session', 'allowed', 'assistant', 'Result.',
+                                             [v for v in inventory if v['path'] == str(included / 'SKILL.md')]))
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
+
+    def test_managed_hermes_import_works_with_periodic_schema_initialization(self):
+        profile = self.home / '.hermes'
+        profile.mkdir()
+        inventory = learning.native_inventory(self.project, 'hermes', 'test:model', hermes_home=profile)
+        self.assertTrue(inventory['auto_import'])
+        approvals = learning.hermes_approval_status(self.project, profile)
+        self.assertEqual('managed', approvals['shared_approval']['status'])
+        self.assertEqual('managed', approvals['profile_approval']['status'])
+        self.assertTrue(approvals['profile_approval']['auto_import'])
+        self.assertIsNone(approvals['remedial_command'])
+        sibling = profile / 'profiles/other'
+        sibling.mkdir(parents=True)
+        other = learning.hermes_approval_status(self.project, sibling)
+        self.assertEqual('inactive', other['profile_approval']['status'])
+        self.assertFalse(other['profile_approval']['auto_import'])
+        with patch.object(learning, 'wake'):
+            for role in ('user', 'assistant'):
+                self.assertTrue(learning.observe(self.project, 'hermes', 'session', 'turn', role,
+                                                 'Test turn.', [], hermes_home=profile))
+            learning.import_hermes(self.project, profile, completed_session='session', automatic=True)
+            learning.import_hermes(self.project, profile, completed_session='session', automatic=True)
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            self.assertEqual([row['role'] for row in db.execute('SELECT role FROM messages ORDER BY seq')],
+                             ['user', 'assistant'])
+
+    def test_native_runners_share_one_enrollment_without_losing_any_model(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        profile = self.home / '.hermes'
+        profile.mkdir()
+        gate = Barrier(3)
+        models = {'codex': 'test-model', 'opencode': 'test/model', 'hermes': 'test:model'}
+
+        def enroll(harness):
+            gate.wait(timeout=5)
+            return learning.native_inventory(self.project, harness, models[harness],
+                                             hermes_home=profile if harness == 'hermes' else None)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            opened = list(pool.map(enroll, models))
+        self.assertTrue(all(result['root'] == str(self.project) and result['managed_defaults'] for result in opened))
+        config = learning.config_for(self.project)
+        self.assertEqual(models, {harness: settings['model']
+                                  for harness, settings in config['automation']['harnesses'].items()})
+        self.assertIs(config['automation']['ab_before_apply'], False)
+        self.assertTrue(learning.config_for(self.project, hermes_home=profile)['auto_import'])
+        self.assertFalse((self.project / learning.CONFIG).exists())
 
     def test_empty_automatic_scope_accepts_new_skills_without_reenrollment(self):
         self.configure(self.project, selection='all')

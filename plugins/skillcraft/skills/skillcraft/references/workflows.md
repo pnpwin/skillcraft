@@ -58,8 +58,9 @@ flowchart TD
 
 ## Learning
 
-Use [project or home scope](learning.md) to choose the journal. Project
-configuration takes precedence; home collection stops at project boundaries.
+The [native session location](learning.md#automatic-learning-after-activation)
+selects the journal for a built-in policy. Authored project configuration
+takes precedence. Home collection stops at project boundaries.
 With `selection: explicit`, only enrolled skills are observed. With `selection:
 all`, eligible skills are discovered on each call, but discovery alone grants no
 model-work approval. Linked sources can contribute evidence and receive
@@ -72,7 +73,10 @@ flowchart TD
     PR -->|Yes| PEN{"Enabled and enrolled?"}
     PEN -->|Yes| PJ["Use project journal and policy"]
     PEN -->|No| DISABLED["Skip Learning; disabled config blocks home fallback"]
-    PR -->|No| HB{"Home fallback applies before a project boundary?"}
+    PR -->|No| DEFAULTS{"Activated native scope with built-in Learning?"}
+    DEFAULTS -->|Project| PJ
+    DEFAULTS -->|Home| HJ
+    DEFAULTS -->|No| HB{"Authored home fallback applies before a project boundary?"}
     HB -->|Yes| HJ["Use home journal and policy"]
     HB -->|No| B["Skip Learning"]
     PJ --> SEL{"Selection mode"}
@@ -119,7 +123,7 @@ flowchart TD
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
-    REFLECT --> DRAFT["Stage a private text draft or report a review decision"]
+    REFLECT --> DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
@@ -127,7 +131,10 @@ flowchart TD
     MODE -->|No| FOCUSED{"Focused review?"}
     FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
     FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
-    QUALIFY -->|Yes| CHECKS["Check cited confirmation, precise teaching details, and text-only restriction"]
+    QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Exact owner script digests, syntax, and independent package review pass?"}
+    BUNDLE -->|Yes| CHECKS
+    BUNDLE -->|No| PREVIEW
+    QUALIFY -->|Yes, text| CHECKS["Check cited confirmation and precise teaching details"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
     CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW
@@ -225,7 +232,10 @@ flowchart TD
     T["Completed turn or periodic-review-now"] --> D{"Periodic deadline due or forced?"}
     D -->|No| W["Keep the deadline"]
     D -->|Yes| P["Group pending SkillCraft publications by target"]
-    P --> A["Compare active version, predecessor when available, and clean baseline"]
+    P --> KIND{"Built-in review with A/B disabled?"}
+    KIND -->|Yes| EVIDENCE["Check the live version, snapshot, and new evidence"]
+    EVIDENCE --> QUEUE["Queue eligible corrections for Reflect and report zero A/B calls"]
+    KIND -->|No| A["Compare active version, predecessor when available, and clean baseline"]
     A --> R["Record audit and per-harness reports"]
     R --> M{"Improve mode and eligible training evidence?"}
     M -->|No| END["Keep the report"]

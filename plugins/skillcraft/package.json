@@ -1,11 +1,13 @@
 {
   "name": "opencode-skillcraft",
   "version": "0.1.0",
-  "description": "SkillCraft for OpenCode",
+  "description": "SkillCraft for OpenCode with automatic Learning. A/B is off by default; Reflect and reviews can use model quota.",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": "./opencode.js"
+    ".": "./opencode.js",
+    "./tui": "./src/opencode/tui.js",
+    "./gui-experimental": "./src/opencode/gui-experimental.cjs"
   },
   "files": [
     "opencode.js",
@@ -21,7 +23,9 @@
     "!skills/**/.DS_Store"
   ],
   "dependencies": {
+    "@opencode/client": "2.2.7",
     "@opencode/plugin": "2.2.7",
+    "tsx": "4.20.5",
     "yaml": "^2.8.2"
   }
 }

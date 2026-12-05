@@ -20,7 +20,8 @@ def _static_checks(source, snapshot, record, settings):
     patterns = settings.get('editable')
     if not isinstance(patterns, list) or not patterns or not all(isinstance(item, str) and item for item in patterns):
         raise ValueError('Automatic script publication needs explicitly approved editable paths')
-    if tree_hash(source) != record['source_hash'] or tree_hash(snapshot) != record['candidate_hash']:
+    if ((tree_hash(source) if source is not None else None) != record['source_hash']
+            or tree_hash(snapshot) != record['candidate_hash']):
         raise ValueError('Static review snapshots differ from the staged revision')
     changes = _changed_files(source, snapshot)
     script_changes = [path for path in changes if path.startswith('scripts/')]
@@ -32,7 +33,7 @@ def _static_checks(source, snapshot, record, settings):
     if other_changes:
         raise ValueError('Static publication cannot change unsupported paths')
     modes = record['candidate_modes_map']
-    if any(modes.get(relative) != mode for relative, mode in _mode_map(source).items()):
+    if source is not None and any(modes.get(relative) != mode for relative, mode in _mode_map(source).items()):
         raise ValueError('Automatic script publication cannot remove files or change existing permissions')
     for relative in changes:
         path = editable_path(snapshot, relative, patterns, limits=SCHEDULED_DRAFT_EDITABLE)
@@ -65,6 +66,17 @@ def _static_checks(source, snapshot, record, settings):
                 raise ValueError(f'Invalid shell syntax in {relative}')
     if reference_changes:
         _check_reference_snapshot(source, snapshot, reference_changes, changes)
+
+
+def check_new_script_bundle(snapshot, record, settings):
+    """Use the static checks for a new skill with explicitly taught scripts."""
+    files = _changed_files(None, snapshot)
+    scripts = [relative for relative in files if relative.startswith('scripts/')]
+    if (not scripts or len(scripts) > 8 or set(files) != {'SKILL.md', *scripts}
+            or any(Path(path).suffix not in {'.py', '.sh', '.bash'} for path in scripts)
+            or any(record['candidate_modes_map'][path] != 0o644 for path in scripts)):
+        raise ValueError('A new script bundle needs one to eight plain Python or shell scripts')
+    _static_checks(None, snapshot, record, settings)
 
 
 _LOCAL_LINK = re.compile(r'(?<!!)\[[^\]\n]+\]\(([^)]+)\)')

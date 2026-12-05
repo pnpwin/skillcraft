@@ -672,9 +672,10 @@ def _probe_codex(root: Path, target: Path, models: dict) -> dict:
 
 def _probe_opencode(root: Path, target: Path, models: dict) -> dict:
     import subprocess
+    from scripts.runtime import opencode_runner_executable
+
     script_root = Path(__file__).resolve().parent
     runner = script_root / "opencode-runner"
-    executable = runner / "node_modules" / ".bin" / "tsx"
     skill_file = target / "SKILL.md"
     try:
         relative_target = target.resolve().relative_to(root.resolve())
@@ -683,8 +684,10 @@ def _probe_opencode(root: Path, target: Path, models: dict) -> dict:
     source_prefix = relative_target.parts[:2]
     if source_prefix not in {(".agents", "skills"), (".opencode", "skills")}:
         raise RuntimeError("opencode_native_catalog_probe_unsupported_target: expected project .agents/skills or .opencode/skills")
-    if not executable.is_file():
-        raise RuntimeError("opencode_native_catalog_probe_unavailable: runner dependencies missing")
+    try:
+        executable = opencode_runner_executable(runner)
+    except RuntimeError as error:
+        raise RuntimeError(f"opencode_native_catalog_probe_unavailable: {error}") from error
     cli = (os.environ.get("SKILLCRAFT_OPENCODE_BINARY")
            or shutil.which("opencode")
            or "/Applications/OpenCode.app/Contents/Resources/opencode-cli")
@@ -954,14 +957,17 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     allowed_tests: list[list[str]] | None = None,
                     revision_review: Callable | None = None,
                     origin: str | None = None, enrolled_source: Path | None = None,
-                    static_script_review: bool = False) -> dict:
+                    static_script_review: bool = False, new_script_review: bool = False) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     if static_script_review and (manual or basic_review is not None or not record.get("requires_manual_apply")
                                  or record["kind"] != "revision" or enrolled_source is None
                                  or revision_review is None or promotion_guard is None):
         raise ValueError("static_review_required: script publication needs approved scope and review")
-    if record.get("requires_manual_apply") and not (manual or static_script_review):
+    if new_script_review and (manual or static_script_review or record["kind"] != "new"
+                              or basic_review is None or promotion_guard is None):
+        raise ValueError("static_review_required: new script publication needs approved scope and review")
+    if record.get("requires_manual_apply") and not (manual or static_script_review or new_script_review):
         raise ValueError("manual_apply_required: script drafts need explicit apply with isolated tests")
     prior_publication = record.get("publication") or {}
     if (str(record.get("status", "")).startswith("applied_")
@@ -1000,6 +1006,10 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         record = current
         if basic_review is not None:
             record["basic_checks"] = basic_review(record, candidate)
+        if new_script_review:
+            if record["basic_checks"].get("code_verification") != "static_review":
+                raise ValueError("static_review_required: new scripts have no matching independent review")
+            record["code_verification"] = "static_review"
         pending = record.get("promotion") if record.get("status") == "applying" else None
         allowed_source = record.get("source_path") if record["kind"] == "revision" else None
         source = Path(allowed_source) if allowed_source else None
@@ -1008,7 +1018,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if not pending or needs_review:
             if source is not None and _hash(source) != record["source_hash"]:
                 raise ValueError("candidate_source_hash_mismatch: revision source changed")
-            if not static_script_review:
+            if not (static_script_review or new_script_review):
                 code_checked = learning_promotion.verify_code(
                     source, candidate, allowed_tests or [], state / "code-tests",
                     allow_executable=manual, original_hash=record["source_hash"],

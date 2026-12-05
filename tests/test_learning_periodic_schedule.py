@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import sys
 import tempfile
@@ -69,13 +70,17 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         first = prepare(self.db, self.config, now=self.now)
         mark_handled(self.db, first['id'], self.config, {
             'status': 'done', 'report_html': '/private/report.html',
-            'items': [{'status': 'applied', 'audit': {'opencode': {'complete': True}},
-                       'verification': {'opencode': {}}, 'regressions': []}],
+            'items': [{'status': 'reviewed_evidence', 'audit': {}, 'verification': {}, 'regressions': [],
+                       'ab_calls': 0,
+                       'reflect_queue': {'status': 'enqueued', 'enqueued': 2, 'duplicates': 1}}],
         }, now=self.now)
         latest = status(self.db, self.config, now=self.now)
         self.assertEqual(first['id'], latest['last_review']['review_id'])
         self.assertEqual('/private/report.html', latest['last_review']['report_html'])
-        self.assertEqual(1, latest['last_review']['quality']['applied'])
+        self.assertEqual(0, latest['last_review']['quality']['applied'])
+        self.assertEqual(0, latest['last_review']['ab_calls'])
+        self.assertEqual({'enqueued': 2, 'duplicates': 1, 'by_status': {'enqueued': 1}},
+                         latest['last_review']['reflect_queue'])
         self.assertFalse(enqueue_completed_turn(
             self.db, self.config, 'hermes', 's2', 't2', now=self.now + timedelta(days=6, hours=23),
         ))
@@ -121,6 +126,59 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         self.assertEqual(['learning', 'periodic'], calls)
         self.assertEqual('done', report['learning']['status'])
         self.assertEqual('empty', report['periodic_review']['status'])
+
+    def test_worker_wakes_and_dispatches_reflect_queued_by_periodic_review(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        state = Path(temporary.name) / 'journal'
+        root = state.parent / 'project'
+        root.mkdir()
+        config = {
+            'root': root, 'state': state, 'automation_needs_approval': False,
+            'activity_v1': True, 'managed_defaults': True, 'automation': {
+                'reflect': True, 'improve': True, 'ab_before_apply': False,
+                'periodic_review': {'mode': 'improve', 'interval_days': 7,
+                                    'max_skills_per_batch': 3, 'harnesses': {}},
+            },
+        }
+        from scripts.learning import connection
+        from scripts.learning_after_turn import enqueue_observations
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+
+        def periodic_review(_config, db, _review_id, **_kwargs):
+            db.executescript(OBSERVATION_SCHEMA)
+            detail = {'prompt': 'Prepare the meeting action list.', 'review_turn': 'feedback',
+                      'answer': 'Keep the unresolved owner in the checklist.'}
+            cursor = db.execute(
+                "INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,independent,excerpt,details) "
+                "VALUES('managed-witness','codex','s','final','correction','meeting-actions','meeting-actions',"
+                "'version-hash','family-s','Always preserve the unresolved owner in the checklist.',?)",
+                (json.dumps(detail),),
+            )
+            enqueue_observations(db, [db.execute('SELECT * FROM observations WHERE id=?',
+                                                 (cursor.lastrowid,)).fetchone()])
+            return {'status': 'done', 'items': [{'status': 'reviewed_evidence', 'ab_calls': 0,
+                                                 'reflect_queue': {'status': 'enqueued', 'enqueued': 1,
+                                                                   'duplicates': 0}}]}
+
+        batch_calls = []
+        def batch(_config, _db, **kwargs):
+            batch_calls.append(kwargs)
+            return {'status': 'not_due'}
+
+        from unittest.mock import patch
+        with patch('scripts.learning_batch.run_batch', side_effect=batch), \
+             patch('scripts.learning_periodic.run_review', side_effect=periodic_review), \
+             patch('scripts.learning_worker.wake') as wake:
+            first = work(config)
+        self.assertIn('periodic_review', first)
+        wake.assert_called_once_with(config)
+        with patch('scripts.learning_batch.run_batch', side_effect=batch), \
+             patch('scripts.learning_periodic.run_review') as periodic, \
+             patch('scripts.learning_worker.wake'):
+            work(config)
+        self.assertIsNone(periodic.call_args)
+        self.assertTrue(any(call.get('after_turn_id') is not None for call in batch_calls))
 
     def test_manual_worker_run_dispatches_only_periodic_review(self):
         temporary = tempfile.TemporaryDirectory()

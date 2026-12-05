@@ -1,7 +1,7 @@
 {
   "name": "skillcraft",
   "version": "0.1.0",
-  "description": "Create, evaluate, and refine Agent Skills with paired tests and reports.",
+  "description": "Author and improve Agent Skills. Trusted hooks enable Learning and eligible automatic publication. A/B is off by default; Reflect and reviews can use model quota.",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json"
 }
