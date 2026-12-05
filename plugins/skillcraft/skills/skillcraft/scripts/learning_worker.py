@@ -22,6 +22,7 @@ from scripts.approved_binary import stage as stage_binary
 from scripts.learning import (AUTOMATION_APPROVAL_REQUIRED, CONFIG, INTERNAL, SECRET, _reject_out_of_project_fixtures, approval_still_current,
                               connection, dataset_snapshot, local_path, skill_source,
                               prompt_key, require_model_approval, sanitize, wake)
+from scripts.learning_editable import DEFAULT_EDITABLE
 from scripts.runtime import require_model_consent, run_model
 from scripts.run_quality_eval import run_quality
 from scripts.inputs import input_specs, serial_inputs
@@ -38,7 +39,7 @@ REPLACEMENTS = {
         }},
     },
 }
-EDITABLE = ['SKILL.md', 'references/*', 'assets/*', 'scripts/*', 'agents/*']
+EDITABLE = DEFAULT_EDITABLE
 SCHEDULED_EDITABLE = ['SKILL.md', 'references/*.md', 'references/*.txt', 'references/*.csv']
 SCHEDULED_DRAFT_EDITABLE = [*SCHEDULED_EDITABLE, 'scripts/*']
 SECRET_PATH = {'package-lock.json', 'npm-shrinkwrap.json'}
@@ -1552,6 +1553,10 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         return AUTOMATION_APPROVAL_REQUIRED.copy()
     if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
         raise ValueError('Early review needs an approved reflection policy')
+    if config.get('scope') == 'project' and not periodic_review_now and not retry_blocked:
+        from scripts.learning_home import dispatch
+
+        dispatch(config)
     previous = os.environ.get(INTERNAL)
     report = None
     os.environ[INTERNAL] = '1'

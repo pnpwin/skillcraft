@@ -15,6 +15,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.harness import HARNESSES
+from scripts.learning_editable import EDITABLE_DEFAULTS_APPROVAL_VERSION, effective_editable
 from scripts.utils import EXCLUDED, digest, read_json, safe_id, tree_hash
 
 CONFIG = Path('.skillcraft/learning.json')
@@ -390,10 +391,21 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
             automation_inputs = marker.get('automation')
             activity_v1 = True if marker.get('activity_v1') is True else None
             auto_import = hermes_home is not None and marker.get('auto_import') is True
+            editable_defaults_approved = (
+                hermes_home is None
+                and marker.get('editable_defaults') == EDITABLE_DEFAULTS_APPROVAL_VERSION
+            )
+        else:
+            editable_defaults_approved = False
         selection = raw.get('selection', 'explicit')
         linked_roots = configured_linked_roots(raw, selection)
         discovery_home = discovery_hermes_home(root, raw, scope, selection, hermes_home)
         skills = selected_skills(root, raw, scope, selection, linked_roots, hermes_home=discovery_home)
+        if editable_defaults_approved:
+            for settings in skills.values():
+                editable = effective_editable(settings, defaults_approved=True)
+                if editable is not None:
+                    settings['editable'] = editable
         from scripts.learning_automation import parse_automation
         # Profile-local Hermes markers authorize collection only. The shared
         # worker must see the automation section of a current owner approval.
@@ -480,7 +492,8 @@ def _reject_out_of_project_fixtures(items, base, root):
 
 
 def approval_record(config):
-    record = {'config_sha256': config['fingerprint'], 'validation': approval_inputs(config)}
+    record = {'config_sha256': config['fingerprint'], 'validation': approval_inputs(config),
+              'editable_defaults': EDITABLE_DEFAULTS_APPROVAL_VERSION}
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
@@ -808,6 +821,18 @@ def binding(config, loaded):
 
 
 def source_inventory(config, *, hermes=False):
+    from scripts.learning_home import home_configuration
+
+    versions = _scope_inventory(config, hermes=hermes)
+    home = home_configuration(config)
+    if home is not None:
+        known = {version['path'] for version in versions}
+        versions.extend(version for version in _scope_inventory(home, hermes=hermes)
+                        if version['path'] not in known and not version.get('linked'))
+    return versions
+
+
+def _scope_inventory(config, *, hermes):
     versions = []
     if 'sessions' not in config['sources']:
         return versions
@@ -936,7 +961,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     hermes_activity_enabled = (config.get('activity_v1') is True and auto
                                and (config.get('automation') or {}).get('reflect') is True
                                and config.get('auto_import') is True and hermes_home is not None)
+    from scripts import learning_home
+
     labels = binding(config, loaded)
+    home = learning_home.home_configuration(config) if role == 'assistant' else None
     case_key = prompt_key(text) if role == 'user' else None
     excerpt = retained_text(text) if auto else (sanitize(text)[:500] if role == 'assistant' and labels else None)
     after_turn_pending = False
@@ -988,20 +1016,36 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             elif hermes_activity_enabled and paired:
                 db.execute('INSERT OR IGNORE INTO hermes_activity_turns(session,turn,tool_calls) VALUES (?,?,?)',
                            (session, turn, tool_calls_added))
+            if paired and home is not None and loaded:
+                learning_home.remember_read(db, config, home, harness, session, turn, loaded, labels,
+                                            profile=hermes_home)
             feedback = db.execute(
                 'DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=? RETURNING target,text',
                 (harness, session, turn),
             ).fetchone()
             if feedback:
                 kind = observation_kind(feedback['text'], config)
-                record_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind=kind)
-                if auto and kind:
-                    save_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind,
-                                  reflect=config['automation'].get('reflect') is True)
+                home_feedback = bool(paired and auto and kind and config['scope'] == 'project'
+                                     and learning_home.record_feedback(db, config, harness, session, turn,
+                                                                       feedback['target'], feedback['text'], kind))
+                if not home_feedback:
+                    record_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind=kind)
+                    if auto and kind:
+                        save_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind,
+                                      reflect=config['automation'].get('reflect') is True)
             if paired and (activity_enabled or hermes_activity_enabled) and not defer_feedback:
                 if not feedback:
                     from scripts.learning_observations import save_standalone_rule
-                    save_standalone_rule(db, harness, session, turn)
+                    from scripts.learning_reflection import standalone_rule
+
+                    user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? "
+                                      "AND role='user'", (harness, session, turn)).fetchone()
+                    home_rule = (home is not None and user and user['excerpt']
+                                 and standalone_rule(user['excerpt'])
+                                 and learning_home.record_feedback(db, config, harness, session, turn, turn,
+                                                                   user['excerpt'], 'correction'))
+                    if not home_rule:
+                        save_standalone_rule(db, harness, session, turn)
                 if activity_enabled:
                     from scripts.learning_after_turn import enqueue_observations
                     fresh = db.execute("SELECT * FROM observations WHERE id>? AND harness=? AND session=? "
@@ -1031,6 +1075,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             pending = bool(pending) or due(db, config['automation'])
     if pending:
         wake(config)
+    if (role == 'assistant' and config['scope'] == 'project' and hermes_home is None
+            and (paired or not inserted)):
+        learning_home.dispatch(config)
     return bool(inserted)
 
 
@@ -1270,7 +1317,10 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                                 and (source.get('automation') or {}).get('reflect') is True
                                 and 'hermes_activity_turns' in source_tables)
             if activity_enabled:
+                from scripts.learning_home import import_profile_routes
+
                 db.execute('BEGIN IMMEDIATE')
+                import_profile_routes(db, hermes, completed_session)
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                                "AND name='observations'").fetchone())
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
@@ -1409,6 +1459,10 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                                                       entry['steps'], schedule=target.get('activity_v1') is None)
     if checkpoint:
         wake(target)
+    if automatic:
+        from scripts.learning_home import dispatch
+
+        dispatch(target)
     return counts
 
 
@@ -2074,6 +2128,10 @@ def main(argv=None):
                 }
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
+                if config['scope'] == 'project':
+                    from scripts.learning_home import route_status
+
+                    summary['home_lessons'] = route_status(db)
                 periodic_config = config_for(args.project) if config.get('hermes') else config
                 if ((periodic_config or {}).get('automation') or {}).get('periodic_review') is not None:
                     from scripts.learning_periodic_schedule import status as periodic_status
@@ -2106,6 +2164,8 @@ def main(argv=None):
                     preview['candidates'] = summary['candidates']
                 if 'lessons' in summary:
                     preview['lessons'] = summary['lessons']
+                if 'home_lessons' in summary:
+                    preview['home_lessons'] = summary['home_lessons']
                 print(json.dumps(preview, ensure_ascii=False))
             else:
                 print(json.dumps(summary, ensure_ascii=False))
