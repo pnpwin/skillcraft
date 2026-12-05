@@ -27,7 +27,7 @@ _REPLACEMENT = re.compile(
     r"и|или|но|затем|не|никогда|только|вместо|взамен|кроме|без|удал\w*|исключ\w*|замен\w*|отмен\w*)\b"
     r"|[.!?]\s+\S|[,;\u2014]", re.I)
 _SCRIPT_APPROVAL = re.compile(
-    r'I approve automatic publication of (scripts/[a-zA-Z0-9._/-]+) with SHA-256 ([0-9a-f]{64})\. '
+    r'I approve automatic publication of the scripts directory with SHA-256 ([0-9a-f]{64})\. '
 )
 
 
@@ -42,7 +42,7 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
     if any(item and item['kind'] == 'user_rule' and item['feedback'] not in cited_feedback
            for item in evidence.values()):
         raise ValueError('Uncited owner corrections in the same lesson require review before publication')
-    rule = None
+    binding = None
     for e in cited:
         feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
         # A standalone ACK request belongs to this chat. Keep all other
@@ -51,6 +51,10 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
         if close and (close.end() != len(feedback) or not close.start() or feedback[close.start() - 1] not in '.!?'):
             raise ValueError('The durable instruction cannot be separated from this chat reply')
         instruction = feedback[:close.start()].rstrip() if close else feedback
+        # Store approval metadata separately from the durable rule and its limit.
+        approval = _SCRIPT_APPROVAL.match(instruction) if original is None else None
+        if approval:
+            instruction = instruction[approval.end():]
         if _CHAT_REPLY.search(instruction):
             raise ValueError('The owner instruction includes an ambiguous request about this chat reply')
         if (not _DURABLE_RULE.search(instruction) or len(e['feedback']) >= 700
@@ -61,19 +65,15 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
             addition = _ADDITION.match(instruction)
             if not exact_source or not addition or _REPLACEMENT.search(instruction[addition.end():]):
                 raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
-        if rule is not None and rule != instruction:
+        current = (instruction, approval[1] if approval else None)
+        if binding is not None and binding != current:
             raise ValueError('Conflicting owner instructions require review')
-        rule = instruction
-    script_approvals = []
-    if original is None:
-        # Store approvals with the evidence. Render only the durable rule.
-        while match := _SCRIPT_APPROVAL.match(rule):
-            script_approvals.append(match.groups())
-            rule = rule[match.end():]
+        binding = current
+    rule, script_approval = binding
     proof = basic_evidence(rows, lesson, rule)
     proof['instruction'] = rule
-    if script_approvals:
-        proof['script_approvals'] = script_approvals
+    if script_approval:
+        proof['script_bundle_sha256'] = script_approval
     if original is not None:
         if rule in original:
             raise ValueError('The exact owner instruction is already present')
@@ -150,10 +150,9 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
 def _check_bundle(db, rows, proof, snapshot, record, settings):
     from scripts.learning_script_apply import check_new_script_bundle
 
-    paths = check_new_script_bundle(snapshot, record, settings)
-    approvals = proof.get('script_approvals', [])
-    if sorted(approvals) != sorted((path, digest(snapshot / path)) for path in paths):
-        raise ValueError('Every new script needs exact SHA-256 approval in a direct owner instruction')
+    check_new_script_bundle(snapshot, record, settings)
+    if proof.get('script_bundle_sha256') != tree_hash(snapshot / 'scripts'):
+        raise ValueError('The script bundle needs exact SHA-256 approval in a direct owner instruction')
 
     # A proposed lesson or an imported excerpt cannot grant permission. The
     # approval must start the original, completed user teaching turn.

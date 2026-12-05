@@ -77,7 +77,6 @@ def check_new_script_bundle(snapshot, record, settings):
             or any(record['candidate_modes_map'][path] != 0o644 for path in scripts)):
         raise ValueError('A new script bundle needs one to eight plain Python or shell scripts')
     _static_checks(None, snapshot, record, settings)
-    return scripts
 
 
 _LOCAL_LINK = re.compile(r'(?<!!)\[[^\]\n]+\]\(([^)]+)\)')

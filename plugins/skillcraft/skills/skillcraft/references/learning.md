@@ -27,21 +27,26 @@ state and uses `auth.json` in an isolated runner profile. Explicit
 precedence. Use a file-backed profile or an explicit credential source for
 background requests when the native sign-in uses a keyring.
 
-A confirmed owner instruction can draft a new skill with a Python or shell
-script. To publish the bundle automatically, review the script and put a
-declaration for each file at the start of the durable instruction in a
-completed native user turn. For example, use `How to do it: I approve automatic
-publication of scripts/label.py with SHA-256 <digest>. Always use
-scripts/label.py to preserve the input label.` Replace `<digest>` with the
-64 lowercase hexadecimal digits for the exact file bytes. Repeat the
-approval sentence before the durable rule for each additional file.
-SkillCraft keeps the declarations in the publication evidence. The skill
-receives the durable rule.
+A confirmed owner instruction can draft a new skill with up to eight Python
+or shell scripts. First review the files and compute the SHA-256 of their
+`scripts` directory. From the SkillCraft skill directory, run the snippet
+below with `CANDIDATE` set to the absolute path of the reviewed skill snapshot.
 
-SkillCraft checks every digest and the script syntax, reviews the exact
+```sh
+"$SKILLCRAFT_VENV/bin/python" -B -c 'from scripts.utils import tree_hash; import sys; print(tree_hash(sys.argv[1]))' "$CANDIDATE/scripts"
+```
+
+Put the digest at the start of the durable instruction in a completed native
+user turn. For example, use `How to do it: I approve automatic publication of
+the scripts directory with SHA-256 <digest>. Always use scripts/label.py to
+preserve the input label.` The digest covers every path and its exact bytes.
+SkillCraft saves the declaration in the evidence and renders the durable rule
+in the skill. The 360-character rule limit applies after removing the declaration.
+
+SkillCraft checks the bundle digest and the script syntax, reviews the exact
 package in a fresh model request without executing the scripts, and verifies
 the published package through the native catalog. A script bundle without
-matching declarations from the original user turn stays private. Text-only
+the matching declaration from the original user turn stays private. Text-only
 creations and revisions to enrolled skills use their existing checks.
 
 To exclude skills by exact ID across scopes, set `exclude` in the local owner

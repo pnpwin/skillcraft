@@ -2,7 +2,6 @@ import json
 import io
 import re
 from contextlib import nullcontext, redirect_stdout
-from hashlib import sha256
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -127,7 +126,15 @@ class BasicPublicationTests(unittest.TestCase):
         self.review_model.assert_called_once()
         self.evaluate.assert_not_called()
 
-    def draft_new_skill_with_script(self, feedback, script, *, direct=True):
+    def script_bundle_checksum(self, scripts):
+        reviewed = self.home / 'reviewed-bundle'
+        for path, content in scripts.items():
+            target = reviewed / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content.encode())
+        return tree_hash(reviewed / 'scripts')
+
+    def draft_new_skill_with_scripts(self, feedback, scripts, *, direct=True):
         learning.native_inventory(self.project, 'codex', 'fixture-model')
         config = learning.config_for(self.project)
         feedback = f'How to do it: {feedback}'
@@ -143,7 +150,7 @@ class BasicPublicationTests(unittest.TestCase):
             result = self.reflect(prompt, output, model, **kwargs)
             response = output / 'response.txt'
             proposal = json.loads(response.read_text())
-            proposal['script_changes'] = [{'path': 'scripts/label.py', 'content': script}]
+            proposal['script_changes'] = [{'path': path, 'content': content} for path, content in scripts.items()]
             response.write_text(json.dumps(proposal))
             return result
 
@@ -155,10 +162,11 @@ class BasicPublicationTests(unittest.TestCase):
 
     def test_builtin_scope_publishes_a_new_skill_with_a_statically_reviewed_script(self):
         script = '# Keep the user-provided label.\n\ndef label(value):\n    return value\n'
-        checksum = sha256(script.encode()).hexdigest()
-        result = self.draft_new_skill_with_script(
-            f'I approve automatic publication of scripts/label.py with SHA-256 {checksum}. '
-            'Always use scripts/label.py to preserve the owner label.', script,
+        scripts = {'scripts/label.py': script}
+        checksum = self.script_bundle_checksum(scripts)
+        result = self.draft_new_skill_with_scripts(
+            f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
+            'Always use scripts/label.py to preserve the owner label.', scripts,
         )
         self.assertEqual('applied_checked', result['status'], result)
         self.assertEqual('skipped', result['ab'])
@@ -175,38 +183,54 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertEqual(1, len(list(candidate.glob('creation-reviews/*/review/response.txt'))))
         self.review_model.assert_called_once()
 
+    def test_owner_approval_is_separate_from_the_length_limit_for_eight_scripts(self):
+        scripts = {f'scripts/field-{index}.py': f'FIELD = "field-{index}"\n' for index in range(8)}
+        checksum = self.script_bundle_checksum(scripts)
+        rule = ('Always use the following files to preserve the owner labels: ' + ', '.join(scripts)
+                + '. Output the label for each field in the original order and retain its exact spelling.')
+        approval = f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
+        self.assertLessEqual(len(rule), 360)
+        self.assertGreater(len(approval + rule), 360)
+        result = self.draft_new_skill_with_scripts(approval + rule, scripts)
+        self.assertEqual('applied_checked', result['status'], result)
+        self.assertEqual('skipped', result['ab'])
+        target = Path(result['candidate']['target_path'])
+        self.assertEqual(checksum, tree_hash(target / 'scripts'))
+        self.assertIn(rule, (target / 'SKILL.md').read_text())
+        self.assertNotIn(checksum, (target / 'SKILL.md').read_text())
+
     def test_script_name_alone_does_not_authorize_publication_in_a_new_skill(self):
-        result = self.draft_new_skill_with_script(
+        result = self.draft_new_skill_with_scripts(
             'Always use scripts/label.py to preserve the owner label.',
-            'def label(value):\n    return value\n',
+            {'scripts/label.py': 'def label(value):\n    return value\n'},
         )
         self.assert_unpublished_script_draft(result)
 
     def test_new_skill_script_change_invalidates_exact_owner_approval(self):
         approved_script = 'def label(value):\n    return value\n'
-        checksum = sha256(approved_script.encode()).hexdigest()
-        result = self.draft_new_skill_with_script(
-            f'I approve automatic publication of scripts/label.py with SHA-256 {checksum}. '
+        checksum = self.script_bundle_checksum({'scripts/label.py': approved_script})
+        result = self.draft_new_skill_with_scripts(
+            f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
             'Always use scripts/label.py to preserve the owner label.',
-            approved_script + '# A changed byte needs fresh approval.\n',
+            {'scripts/label.py': approved_script + '# A changed byte needs fresh approval.\n'},
         )
         self.assert_unpublished_script_draft(result)
 
     def test_quoted_script_approval_does_not_authorize_publication(self):
-        script = 'def label(value):\n    return value\n'
-        checksum = sha256(script.encode()).hexdigest()
-        result = self.draft_new_skill_with_script(
-            f'"I approve automatic publication of scripts/label.py with SHA-256 {checksum}." '
-            'Always use scripts/label.py to preserve the owner label.', script,
+        scripts = {'scripts/label.py': 'def label(value):\n    return value\n'}
+        checksum = self.script_bundle_checksum(scripts)
+        result = self.draft_new_skill_with_scripts(
+            f'"I approve automatic publication of the scripts directory with SHA-256 {checksum}." '
+            'Always use scripts/label.py to preserve the owner label.', scripts,
         )
         self.assert_unpublished_script_draft(result)
 
     def test_script_approval_requires_the_original_completed_user_message(self):
-        script = 'def label(value):\n    return value\n'
-        checksum = sha256(script.encode()).hexdigest()
-        result = self.draft_new_skill_with_script(
-            f'I approve automatic publication of scripts/label.py with SHA-256 {checksum}. '
-            'Always use scripts/label.py to preserve the owner label.', script, direct=False,
+        scripts = {'scripts/label.py': 'def label(value):\n    return value\n'}
+        checksum = self.script_bundle_checksum(scripts)
+        result = self.draft_new_skill_with_scripts(
+            f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
+            'Always use scripts/label.py to preserve the owner label.', scripts, direct=False,
         )
         self.assert_unpublished_script_draft(result, reason='original completed owner teaching turn')
 
