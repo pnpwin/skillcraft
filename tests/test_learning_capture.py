@@ -18,6 +18,17 @@ SPEC.loader.exec_module(capture)
 
 
 class LearningCaptureTests(unittest.TestCase):
+    def test_native_inventory_passes_the_active_codex_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for variables, profile in (({}, root / '.codex'),
+                                       ({'CODEX_HOME': str(root / 'custom')}, root / 'custom')):
+                with mock.patch.dict(capture.os.environ, variables, clear=True), \
+                        mock.patch.object(capture.Path, 'home', return_value=root), \
+                        mock.patch.object(capture.subprocess, 'run', return_value=mock.Mock(stdout='{}')) as run:
+                    capture.inventory('python', 'learning.py', str(root), activate=True, model='test-model')
+                self.assertEqual(run.call_args.args[0][-4:], ['--codex-home', str(profile), '--model', 'test-model'])
+
     def test_hook_command_loads_relocated_implementation(self):
         hooks = json.loads((CAPTURE.parent / 'hooks.json').read_text())['hooks']
         command = hooks['UserPromptSubmit'][0]['hooks'][0]['command']

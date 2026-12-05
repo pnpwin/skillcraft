@@ -57,6 +57,8 @@ def python_executable(plugin_root):
 
 def inventory(python, script, project, *, activate=False, model=None):
     args = ['native-inventory', project, 'codex', '--include-home'] if activate else ['inventory', project]
+    if activate:
+        args.extend(('--codex-home', str(codex_profile().resolve())))
     if activate and model:
         args.extend(('--model', model))
     try:
@@ -70,11 +72,15 @@ def inventory(python, script, project, *, activate=False, model=None):
         return None
 
 
-def installed_user_plugin(plugin_root):
+def codex_profile():
     configured_home = os.environ.get('CODEX_HOME')
-    codex_home = Path(configured_home).expanduser() if configured_home else Path.home() / '.codex'
+    return Path(configured_home).expanduser() if configured_home else Path.home() / '.codex'
+
+
+def installed_user_plugin(plugin_root):
+    codex_home = codex_profile()
     packaged_root = Path(__file__).resolve().parents[2]
-    return (plugin_root == packaged_root and bool(os.environ.get('PLUGIN_DATA'))
+    return (codex_home.is_absolute() and plugin_root == packaged_root and bool(os.environ.get('PLUGIN_DATA'))
             and packaged_root.is_relative_to((codex_home / 'plugins/cache').resolve()))
 
 

@@ -2127,22 +2127,26 @@ def staged_candidates(state, *, limit=20):
     return sorted(records, key=lambda item: item['created_at'] or 0, reverse=True)[:limit]
 
 
-def native_inventory(project, harness, model=None, *, include_home=False, hermes_home=None):
+def native_inventory(project, harness, model=None, *, include_home=False, codex_home=None, hermes_home=None):
     from scripts.learning_defaults import enroll_native_scope
 
-    root = enroll_native_scope(project, harness, model, hermes_home=hermes_home)
+    root = enroll_native_scope(project, harness, model, codex_home=codex_home, hermes_home=hermes_home)
     config = config_for(root, hermes_home=hermes_home)
     if not config or config['root'] != root:
         raise ValueError('Learning is disabled or requires a current enrollment')
     if 'sessions' not in config['sources']:
         raise ValueError('This Learning scope does not include sessions')
+    models = (config['automation'] or {}).get('harnesses', {})
+    codex_profile = models.get('codex', {}).get('codex_home')
+    if config['managed_defaults'] and codex_home is not None and codex_profile not in (None, str(codex_home.resolve())):
+        raise ValueError('Default Learning is enrolled in another Codex profile')
     if include_home and root != Path.home().resolve():
-        enroll_native_scope(Path.home(), harness, model, hermes_home=hermes_home)
+        enroll_native_scope(Path.home(), harness, model, codex_home=codex_home, hermes_home=hermes_home)
     return {'root': str(config['root']), 'versions': source_inventory(config, hermes=hermes_home is not None),
             'managed_defaults': config['managed_defaults'],
             'auto_import': config['auto_import'],
             'automation': bool(config['automation']),
-            'models': sorted((config['automation'] or {}).get('harnesses', {}))}
+            'models': sorted(models)}
 
 
 def main(argv=None):
@@ -2155,6 +2159,7 @@ def main(argv=None):
     activate.add_argument('harness', choices=HARNESSES)
     activate.add_argument('--model')
     activate.add_argument('--include-home', action='store_true')
+    activate.add_argument('--codex-home', type=Path, help=argparse.SUPPRESS)
     verify = sub.add_parser('verify-artifact', help='Recheck captured tool work against approved train checks')
     verify.add_argument('project', type=Path)
     verify.add_argument('harness', nargs='?', choices=HARNESSES)
@@ -2251,7 +2256,8 @@ def main(argv=None):
             return 0
         if args.command == 'native-inventory':
             print(json.dumps(native_inventory(args.project, args.harness, args.model,
-                                              include_home=args.include_home, hermes_home=home), ensure_ascii=False))
+                                              include_home=args.include_home, codex_home=args.codex_home,
+                                              hermes_home=home), ensure_ascii=False))
             return 0
         if args.command == 'verify-artifact':
             print(json.dumps(verify_artifact(args.project, args.harness, args.session, args.turn,

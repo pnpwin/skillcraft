@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -66,6 +67,47 @@ class LearningScopeTests(unittest.TestCase):
         (subdir / 'AGENTS.md').write_text('Instructions for this subtree.\n')
         self.assertEqual(enroll_native_scope(subdir, 'codex'), checkout)
         self.assertEqual(learning.config_for(subdir)['root'], checkout)
+
+    def test_native_codex_profile_repairs_managed_enrollment_and_authenticates_the_worker(self):
+        from shutil import rmtree
+        from scripts.codex_runner import _isolated_home
+        from scripts.learning_worker import approved_runner
+
+        profile = self.home / '.codex'
+        profile.mkdir(mode=0o700)
+        (profile / 'auth.json').write_text('{"fixture":true}', encoding='utf-8')
+        (profile / 'config.toml').write_text('fixture = true', encoding='utf-8')
+        learning.native_inventory(self.project, 'codex', 'test-model')
+        learning.native_inventory(self.project, 'codex', 'test-model', codex_home=profile, include_home=True)
+        for root in (self.project, self.home):
+            config = learning.config_for(root)
+            settings = config['automation']['harnesses']['codex']
+            self.assertEqual(settings['codex_home'], str(profile))
+            self.assertFalse(config['automation']['ab_before_apply'])
+            self.assertFalse((root / learning.CONFIG).exists())
+            with patch.dict('os.environ', {}, clear=True), approved_runner(config, 'codex', settings):
+                temporary, isolated = _isolated_home()
+                self.addCleanup(rmtree, temporary)
+                self.assertEqual([path.name for path in isolated.iterdir()], ['auth.json'])
+                self.assertEqual((isolated / 'auth.json').read_bytes(), (profile / 'auth.json').read_bytes())
+
+        other = self.home / 'other-profile'
+        other.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, 'another Codex profile'):
+            learning.native_inventory(self.project, 'codex', 'test-model', codex_home=other)
+        self.assertEqual(learning.config_for(self.project)['automation']['harnesses']['codex']['codex_home'],
+                         str(profile))
+
+    def test_managed_codex_worker_preserves_explicit_credential_sources(self):
+        from scripts.learning_worker import approved_runner
+
+        profile = self.home / '.codex'
+        settings = {'codex_home': str(profile)}
+        for key in ('SKILLCRAFT_CODEX_HOME', 'CODEX_API_KEY'):
+            with self.subTest(key=key), patch.dict('os.environ', {key: 'explicit-fixture'}, clear=True):
+                with approved_runner({'managed_defaults': True}, 'codex', settings):
+                    self.assertEqual(os.environ.get(key), 'explicit-fixture')
+                    self.assertNotEqual(os.environ.get('SKILLCRAFT_CODEX_HOME'), str(profile))
 
     def test_authored_configuration_and_revocation_take_precedence_over_managed_defaults(self):
         from scripts.learning_defaults import PREFERENCES, RECORD, enroll_native_scope

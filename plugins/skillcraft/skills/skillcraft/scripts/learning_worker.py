@@ -99,6 +99,9 @@ def approved_codex_binary(config, binary_path, *, skill_name=None):
 
 @contextmanager
 def approved_runner(config, harness, settings, *, skill_name=None):
+    if (harness == 'codex' and config.get('managed_defaults') and 'codex_home' in settings
+            and (os.environ.get('SKILLCRAFT_CODEX_HOME') or os.environ.get('CODEX_API_KEY'))):
+        settings = {key: value for key, value in settings.items() if key != 'codex_home'}
     if harness != 'codex' or 'binary' not in settings:
         with runner_environment(harness, settings):
             yield

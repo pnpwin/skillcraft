@@ -61,6 +61,9 @@ scopes. Reflection and independent review may use model quota even when A/B
 is off. A/B adds comparison requests. Dataset and fixture approval remains
 part of an authored policy.
 
+A managed Codex scope records its native profile for background authentication.
+See [native profile credentials](learning.md#automatic-learning-after-activation).
+
 Creating a skill with a script under the built-in policy requires direct
 owner approval of each script's exact bytes before automatic publication.
 See the [new script bundle instructions](learning.md#automatic-learning-after-activation).

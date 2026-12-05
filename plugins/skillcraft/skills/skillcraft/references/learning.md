@@ -20,6 +20,13 @@ for the built-in policy. Reflect and reviewers can spend native model quota.
 Enabling A/B adds comparison requests. Check `status` to see which runner
 has supplied a native model before expecting a background revision.
 
+In Codex, managed Learning uses the signed-in native profile's file-backed
+credentials for background model requests. It keeps the profile path in user
+state and uses `auth.json` in an isolated runner profile. Explicit
+`SKILLCRAFT_CODEX_HOME` or invocation-scoped `CODEX_API_KEY` still takes
+precedence. Use a file-backed profile or an explicit credential source for
+background requests when the native sign-in uses a keyring.
+
 A confirmed owner instruction can draft a new skill with a Python or shell
 script. To publish the bundle automatically, review the script and put a
 declaration for each file at the start of the durable instruction in a

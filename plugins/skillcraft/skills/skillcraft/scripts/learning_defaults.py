@@ -98,11 +98,18 @@ def default_snapshot(root, *, hermes_home=None):
     if snapshot is None:
         return None
     record = json.loads(snapshot[0])
-    if (not isinstance(record, dict) or set(record) - {'root', 'models', 'hermes_profile'}
+    if (not isinstance(record, dict) or set(record) - {'root', 'models', 'codex_profile', 'hermes_profile'}
             or record['root'] != str(root) or not isinstance(record['models'], dict)):
         raise ValueError('Invalid default Learning enrollment')
     models = {harness: {'model': _native_model(harness, model)}
               for harness, model in record['models'].items()}
+    codex_profile = record.get('codex_profile')
+    if codex_profile is not None:
+        if (not isinstance(codex_profile, str) or not Path(codex_profile).is_absolute()
+                or Path(codex_profile).resolve() != Path(codex_profile)):
+            raise ValueError('Invalid Codex profile in default Learning enrollment')
+        if 'codex' in models:
+            models['codex']['codex_home'] = codex_profile
     profile = record.get('hermes_profile')
     if hermes_home is not None:
         active = hermes_home.resolve()
@@ -153,7 +160,7 @@ def _enrollment_lock(state):
         yield
 
 
-def enroll_native_scope(project, harness, model=None, *, hermes_home=None):
+def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes_home=None):
     from scripts.learning import INTERNAL, learning_state, write_enrollment
 
     path = Path(project).resolve(strict=True)
@@ -170,6 +177,13 @@ def enroll_native_scope(project, harness, model=None, *, hermes_home=None):
         raise ValueError('Unsupported default Learning harness')
     if (harness == 'hermes') != (hermes_home is not None):
         raise ValueError('Native Hermes Learning requires its active profile')
+    if codex_home is not None:
+        if harness != 'codex' or not codex_home.is_absolute():
+            raise ValueError('Native Codex Learning requires an absolute profile path')
+        codex_home = codex_home.resolve(strict=True)
+        info = codex_home.stat()
+        if not codex_home.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('Default Learning requires a Codex profile controlled by the local user')
     if hermes_home is not None:
         hermes_home = hermes_home.resolve(strict=True)
         if (_owner_file(learning_state(root, hermes_home) / 'enabled', owner_root=hermes_home) is not None
@@ -198,6 +212,10 @@ def enroll_native_scope(project, harness, model=None, *, hermes_home=None):
         else:
             default_snapshot(root)  # Reject corrupt records before updating them.
             record = json.loads(snapshot[0])
+        if codex_home is not None:
+            if record.get('codex_profile', str(codex_home)) != str(codex_home):
+                return root
+            record['codex_profile'] = str(codex_home)
         if hermes_home is not None:
             if record.get('hermes_profile', str(hermes_home)) != str(hermes_home):
                 return root
