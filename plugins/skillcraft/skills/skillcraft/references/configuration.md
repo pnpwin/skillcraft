@@ -45,6 +45,12 @@ over home configuration: the closest `.skillcraft/learning.json` walking up
 from the current directory is used. An enabled project file is used, while a
 disabled project file stops home fallback. Home fallback also stops at a
 project marker (`.git`, `.hg`, `.svn`, or `AGENTS.md`) or a mount point.
+An approved project can forward a portable correction for a proven home skill to
+an independently enrolled home scope. Both policies must enable session learning,
+Reflect, and improvement. This forwards the eligible lesson while the project
+journal and its collection boundary stay in place. Home controls the writable
+paths and automatic publication.
+
 
 This project configuration enables capture for one skill.
 
@@ -195,6 +201,13 @@ path compares both snapshots as text before static review and application.
 
 ### Per-skill settings
 
+When the owner approves a Learning policy, the built-in editable list is
+`SKILL.md`, `references/*`, `assets/*`, `scripts/*`, and `agents/*`.
+A per-skill list overrides the entire inherited list. In `selection: all`,
+`defaults.editable` overrides the built-in list for skills without their own
+setting. Use `[]` to prevent edits. Older approvals retain their existing
+script-publishing permissions until the policy is approved again.
+
 Use these settings in a `skills` entry or in `defaults`, except `source`, which
 belongs in `skills` only.
 
@@ -213,7 +226,7 @@ belongs in `skills` only.
 | `harnesses.hermes.python` | Optional absolute Python path | Native hook runs reuse the active Hermes interpreter. Set this for manual workers invoked through a shell-wrapper installation. Use an interpreter from a trusted local installation. |
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
 | `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources force false. |
-| `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Automatic static script publication requires explicitly configured patterns covering each changed path. |
+| `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Automatic static script publication requires approved effective patterns covering each changed path. |
 | `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests during explicit apply of an executable change. |
 | `repeats` | Positive integer. Default `3` | Number of repeated quality runs per candidate. |
 | `timeout` | Positive number of seconds. Default `180` | Per-run limit. |

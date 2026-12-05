@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from urllib.parse import unquote, urlsplit
+import re
 
 from scripts.learning_promotion import _changed_files, tree_modes, write_recovery_record
 from scripts.utils import digest, tree_hash
@@ -21,22 +23,34 @@ def _static_checks(source, snapshot, record, settings):
     if tree_hash(source) != record['source_hash'] or tree_hash(snapshot) != record['candidate_hash']:
         raise ValueError('Static review snapshots differ from the staged revision')
     changes = _changed_files(source, snapshot)
-    if not any(path.startswith('scripts/') for path in changes):
-        raise ValueError('Static script publication requires a changed script')
+    script_changes = [path for path in changes if path.startswith('scripts/')]
+    reference_changes = [path for path in changes if path.startswith('references/')]
+    other_changes = [path for path in changes if path not in script_changes and path not in reference_changes
+                     and path != 'SKILL.md']
+    if not script_changes and not reference_changes:
+        raise ValueError('Static publication requires a changed script or reference')
+    if other_changes:
+        raise ValueError('Static publication cannot change unsupported paths')
     modes = record['candidate_modes_map']
     if any(modes.get(relative) != mode for relative, mode in _mode_map(source).items()):
         raise ValueError('Automatic script publication cannot remove files or change existing permissions')
     for relative in changes:
         path = editable_path(snapshot, relative, patterns, limits=SCHEDULED_DRAFT_EDITABLE)
-        if not path.is_file() or modes[relative] & 0o7000:
+        if not path.is_file() or path.is_symlink() or modes[relative] & 0o7000:
             raise ValueError(f'Unsupported entry for automatic script publication: {relative}')
         with path.open('rb') as stream:
             raw = stream.read(64_001)
         if not raw or len(raw) > 64_000 or b'\0' in raw:
             raise ValueError(f'Automatic script publication needs bounded text: {relative}')
         text = raw.decode('utf-8')
-        if not relative.startswith('scripts/'):
+        if relative in reference_changes:
+            if path.suffix.lower() not in {'.md', '.txt', '.csv'}:
+                raise ValueError(f'Unsupported reference format: {relative}')
             continue
+        if relative == 'SKILL.md':
+            continue
+        if not relative.startswith('scripts/'):
+            raise ValueError(f'Unsupported static publication path: {relative}')
         if path.suffix == '.py':
             try:
                 compile(text, relative, 'exec', dont_inherit=True)
@@ -49,6 +63,72 @@ def _static_checks(source, snapshot, record, settings):
                                     capture_output=True, timeout=5, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
             if result.returncode or result.stderr:
                 raise ValueError(f'Invalid shell syntax in {relative}')
+    if reference_changes:
+        _check_reference_snapshot(source, snapshot, reference_changes, changes)
+
+
+_LOCAL_LINK = re.compile(r'(?<!!)\[[^\]\n]+\]\(([^)]+)\)')
+_ADDITIVE_LINK = re.compile(r'\s*(?:[-*]\s+)?\[[^\]\n]+\]\((references/[A-Za-z0-9._/-]+)(?:#[A-Za-z0-9._-]+)?\)\s*')
+
+
+def _check_reference_snapshot(source, snapshot, changed_references, changes):
+    """Check local Markdown links and ensure edited references are reachable from SKILL.md."""
+    from scripts.utils import parse_frontmatter
+
+    before = (source / 'SKILL.md').read_text(encoding='utf-8')
+    after_path = snapshot / 'SKILL.md'
+    after = after_path.read_text(encoding='utf-8')
+    if parse_frontmatter(before, required=True)[0] != parse_frontmatter(after, required=True)[0]:
+        raise ValueError('Reference publication must preserve SKILL.md frontmatter')
+    if 'SKILL.md' in changes:
+        import difflib
+
+        prior_lines = before.splitlines(keepends=True)
+        next_lines = after.splitlines(keepends=True)
+        inserted = []
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=prior_lines, b=next_lines).get_opcodes():
+            if tag in {'delete', 'replace'}:
+                raise ValueError('Reference publication may only add a link line to SKILL.md')
+            if tag == 'insert':
+                inserted.extend(line.rstrip('\r\n') for line in next_lines[j1:j2] if line.strip())
+        linked = {_ADDITIVE_LINK.fullmatch(line).group(1) for line in inserted
+                  if _ADDITIVE_LINK.fullmatch(line)}
+        if (len(linked) != len(inserted) or not linked
+                or not linked <= set(changed_references)):
+            raise ValueError('SKILL.md may only add a Markdown link to a changed reference')
+
+    def local_targets(document):
+        text = document.read_text(encoding='utf-8')
+        targets = []
+        for raw in _LOCAL_LINK.findall(text):
+            value = raw.strip().strip('<>')
+            parsed = urlsplit(value)
+            if parsed.scheme or parsed.netloc or value.startswith('#'):
+                continue
+            if parsed.query:
+                raise ValueError(f'Unsupported local reference link in {document.relative_to(snapshot)}')
+            relative = unquote(parsed.path)
+            if not relative:
+                continue
+            target = (document.parent / relative).resolve()
+            if not target.is_relative_to(snapshot.resolve()) or not target.is_file() or target.is_symlink():
+                raise ValueError(f'Broken or unsafe local reference link in {document.relative_to(snapshot)}')
+            targets.append(target)
+        return targets
+
+    start = (snapshot / 'SKILL.md').resolve()
+    reachable, pending = set(), [start]
+    while pending:
+        document = pending.pop()
+        if document in reachable:
+            continue
+        reachable.add(document)
+        if document.suffix.lower() in {'.md', '.markdown'}:
+            pending.extend(local_targets(document))
+    for relative in changed_references:
+        path = (snapshot / relative).resolve()
+        if path not in reachable:
+            raise ValueError(f'Changed reference is not reachable from SKILL.md: {relative}')
 
 
 def _qualify_ab(config, name, source, snapshot, record, directory, harnesses, inputs, *,

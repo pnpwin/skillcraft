@@ -76,7 +76,7 @@ class LearningReflectionTests(unittest.TestCase):
         return self.db.execute("SELECT * FROM observations WHERE id=?", (cursor.lastrowid,)).fetchone()
 
     def proposal(self, row, *, name="meeting-actions", matches=None, old_text="", new_text="",
-                 decision="draft", script_changes=None):
+                 decision="draft", script_changes=None, reference_changes=None):
         skill_md = (
             "---\nname: meeting-actions\ndescription: Create an action list from meeting notes.\n---\n"
             "# Steps\n\n1. Preserve each owner label.\n"
@@ -95,13 +95,16 @@ class LearningReflectionTests(unittest.TestCase):
         }
         if script_changes is not None:
             proposal["script_changes"] = script_changes
+        if reference_changes is not None:
+            proposal["reference_changes"] = reference_changes
         return proposal
 
     def fake_model(self, proposal, calls):
         def run_model(prompt, output, model, **kwargs):
             schema = kwargs["output_schema"]
             self.assertCountEqual(schema["required"], schema["properties"])
-            self.assertEqual("script_changes" in schema["properties"], bool(kwargs.get("text_only")))
+            if kwargs.get("text_only"):
+                self.assertTrue({'script_changes', 'reference_changes'} & set(schema["properties"]))
             calls.append((prompt, output, model, kwargs))
             output.mkdir(parents=True, exist_ok=True)
             (output / "response.txt").write_text(json.dumps(proposal), encoding="utf-8")
@@ -364,6 +367,63 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual(replacement, (snapshot / "scripts/format.py").read_text())
         self.assertEqual("Keep this support file.\n", (snapshot / "README.txt").read_text())
         self.assertEqual("# Rules\n", (snapshot / "SKILL.md").read_text().split("---\n", 2)[-1])
+
+    def test_reflect_stages_reference_edit_with_exact_safe_skill_link(self):
+        source = self.root / ".agents/skills/meeting-actions"
+        (source / "references").mkdir(parents=True)
+        skill = "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n"
+        (source / "SKILL.md").write_text(skill, encoding="utf-8")
+        (source / "references/owners.md").write_text("# Owners\nKeep labels.\n", encoding="utf-8")
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": ".agents/skills/meeting-actions",
+            "editable": ["SKILL.md", "*/owners.md"],
+        }}
+        row = self.add_turn(skill="meeting-actions", version=version)
+        path = "references/owners.md"
+        content = "# Owners\nPreserve each owner label.\n"
+        proposal = self.proposal(row, matches=["meeting-actions"], old_text="# Rules",
+                                 new_text=f"# Rules\n\n- [Owner rules]({path})",
+                                 reference_changes=[{"path": path, "content": content}])
+        calls = []
+        result = self.reflect_with_model(row, proposal, calls)
+
+        self.assertEqual("awaiting_checks", result["status"], result.get("reason"))
+        self.assertTrue(calls[0][3]["text_only"])
+        self.assertIn("reference_changes", calls[0][3]["output_schema"]["required"])
+        self.assertIn('Permitted reference path patterns: ["*/owners.md"]', calls[0][0])
+        self.assertEqual(version, tree_hash(source))
+        candidate, snapshot = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertTrue(candidate["requires_manual_apply"])
+        self.assertEqual(content, (snapshot / path).read_text())
+        self.assertIn(f"]({path})", (snapshot / "SKILL.md").read_text())
+
+    def test_strict_ab_reference_candidate_stays_for_review(self):
+        source = self.root / ".agents/skills/meeting-actions"
+        (source / "references").mkdir(parents=True)
+        skill = "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n"
+        (source / "SKILL.md").write_text(skill, encoding="utf-8")
+        (source / "references/owners.md").write_text("# Owners\nKeep labels.\n", encoding="utf-8")
+        version = tree_hash(source)
+        self.config["skills"] = {"meeting-actions": {
+            "source": ".agents/skills/meeting-actions", "editable": ["SKILL.md", "references/*.md"],
+        }}
+        self.config["automation"]["ab_before_apply"] = True
+        row = self.add_turn(skill="meeting-actions", version=version)
+        path = "references/owners.md"
+        proposal = self.proposal(row, matches=["meeting-actions"], old_text="# Rules",
+                                 new_text=f"# Rules\n\n- [Owner rules]({path})",
+                                 reference_changes=[{"path": path, "content": "# Owners\nPreserve labels.\n"}])
+        reflected = self.reflect_with_model(row, proposal, [])
+        evaluated = learning_reflection.evaluate(self.config, self.db, reflected["lesson_id"], {}, [row], 19)
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertIn("strict A/B publication is not supported", evaluated["reason"])
+
+    def test_editable_resource_patterns_can_glob_the_resource_directory(self):
+        self.assertEqual(["*/format.py"], learning_reflection._script_patterns(
+            {"editable": ["*/format.py"]}))
+        self.assertEqual(["**/*.md"], learning_reflection._reference_patterns(
+            {"editable": ["**/*.md"]}))
 
     def test_reflect_skips_oversized_script_and_stages_text_lesson(self):
         source, _version, _row = self.make_script_skill()

@@ -163,8 +163,24 @@ configuration, or project marker (`.git`, `.hg`, `.svn`, or `AGENTS.md`) stops
 home fallback. A session
 at exactly `HOME` opts in even when `HOME` has a repository marker. The closest
 project configuration takes precedence; a disabled closest project
-configuration blocks home fallback. Home collection never uses a project's
-separate journal.
+configuration blocks home fallback. Home collection keeps its own journal.
+
+An enrolled project can improve an enrolled home skill after an ordinary turn
+proves which exact home skill version was loaded. Both the project and home
+policies must allow sessions, Reflect, and improvement. A portable future rule
+from confirmed user feedback can enter the home queue. The original conversation
+and project artifacts stay in their scope. Home Learning prepares the candidate
+and applies the home editable list and publication policy. Review project
+`home_lessons` in `status` or `preview` for routed corrections and the reasons
+other corrections were held.
+
+A combined or ambiguous skill read, a project-bound instruction, a stale skill
+version, or a stale approval keeps a correction from publishing. A route is
+rechecked before review and publication. A replay of the same lesson for the
+same home path does not draft another candidate. The existing no-A/B owner-rule
+and static revision checks govern publication. If the home policy requires
+A/B, a cross-scope lesson remains available for review.
+
 Home automatic selection includes `~/.codex/skills`, `~/.hermes/skills`, and
 `~/.config/opencode/skills`. The native Hermes plugin uses only the active
 profile's Hermes skill root, including one category level. Explicit selection
@@ -315,7 +331,7 @@ deletions or comment rewrites and apply it explicitly. The direct Reflect
 path for an exact, owner-authored text addition keeps its existing checks.
 
 Scheduled revisions, Periodic Review in `improve` mode, and Reflect can
-add or update files under `scripts/` within an enrolled skill's explicit
+add or update files under `scripts/` within an enrolled skill's approved
 `editable` patterns. With `improve: true` and `auto_apply: true`, they
 use the same automatic publication path under the current Learning approval.
 An explicit per-skill `auto_apply: false`

@@ -95,6 +95,12 @@ flowchart TD
     UQ -->|No| UD["Keep unbound observations for optional reflection"]
     UQ -->|Yes| OBS["Admit checked observation for creation"]
     G --> JOURNAL["Shared journal"]
+    G --> HOME_ROUTE{"Proven home skill and portable project correction?"}
+    U --> HOME_ROUTE
+    HOME_ROUTE -->|Both scopes approved| HOME_LESSON["Queue only the portable lesson in the home journal"]
+    HOME_ROUTE -->|Attribution or policy unresolved| HOME_PREVIEW["Keep the reason in project preview"]
+    HOME_LESSON --> JOURNAL
+
     I --> JOURNAL
     L --> JOURNAL
     UD --> JOURNAL

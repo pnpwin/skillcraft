@@ -55,6 +55,21 @@ class ScriptApplyTests(unittest.TestCase):
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
         )
 
+    def stage_reference(self, *, skill=None, **references):
+        (self.draft / 'references').mkdir(exist_ok=True)
+        for name, body in references.items():
+            path = self.draft / 'references' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        if skill is not None:
+            (self.draft / 'SKILL.md').write_text(skill)
+        self.definition['skills'][self.name]['editable'] = ['SKILL.md', 'references/*.md']
+        self.enable_policy()
+        return learning_candidates.stage_candidate(
+            content_path=self.draft, state_dir=self.config['state'], project_root=self.project, name=self.name,
+            kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
+        )
+
     def apply(self, candidate, catalog=None, *, expect_review=True, origin='reflect', ab_inputs=None):
         def probe(*_args):
             return catalog or (lambda path, **_: {'path': str(path), 'hash': tree_hash(path), 'enabled': True})
@@ -81,6 +96,32 @@ class ScriptApplyTests(unittest.TestCase):
         self.assertEqual(self.approval, (digest(self.marker), self.marker.stat().st_mtime_ns))
         self.assertIn('# Preserve this comment.', (self.source / 'scripts/fixture.py').read_text())
         self.assertTrue((self.source / 'scripts/extra.py').is_file())
+
+    def test_publishes_reachable_reference_and_safe_skill_link_without_execution(self):
+        reference = 'references/owner-rules.md'
+        linked_skill = self.skill + f'\n- [owner rules]({reference})\n'
+        candidate = self.stage_reference(skill=linked_skill, **{'owner-rules.md': '# Owner rules\nPreserve the exact label.\n'})
+        record = self.apply(candidate)
+        self.assertEqual('applied_checked', record['status'])
+        self.assertEqual('static_review', record['code_verification'])
+        self.assertEqual(candidate['candidate_hash'], tree_hash(self.source))
+        self.assertIn(f']({reference})', (self.source / 'SKILL.md').read_text())
+        self.assertTrue((self.source / reference).is_file())
+
+    def test_reference_publication_rejects_broken_or_unreachable_links_before_write(self):
+        cases = [
+            (self.skill + '\n- [owner rules](references/owner-rules.md)\n',
+             {'owner-rules.md': '[Missing](missing.md)\n'}, 'Broken or unsafe local reference link'),
+            (self.skill, {'owner-rules.md': '# Owner rules\n'}, 'not reachable from SKILL.md'),
+        ]
+        for skill, refs, reason in cases:
+            with self.subTest(reason=reason):
+                candidate = self.stage_reference(skill=skill, **refs)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.apply(candidate)
+                self.assertEqual(candidate['source_hash'], tree_hash(self.source))
+                for name in refs:
+                    (self.source / 'references' / name).unlink(missing_ok=True)
 
     def test_strict_policy_publishes_after_independent_gain_and_reuses_bound_ab(self):
         self.enable_policy(requires_ab=True)
