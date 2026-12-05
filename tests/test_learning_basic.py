@@ -2,6 +2,7 @@ import json
 import io
 import re
 from contextlib import nullcontext, redirect_stdout
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from plugins import skillcraft
 from scripts import learning, learning_batch, learning_reflection
 from scripts.learning_automation import parse_automation
 from scripts.learning_candidates import load_candidate, rollback_candidate
-from scripts.learning_observations import save_protected_cases, write_observation
+from scripts.learning_observations import save_completed_turn, save_protected_cases, write_observation
 from scripts.learning_worker import work
 from scripts.utils import tree_hash
 
@@ -126,11 +127,16 @@ class BasicPublicationTests(unittest.TestCase):
         self.review_model.assert_called_once()
         self.evaluate.assert_not_called()
 
-    def test_builtin_scope_publishes_a_new_skill_with_a_statically_reviewed_script(self):
+    def draft_new_skill_with_script(self, feedback, script, *, direct=True):
         learning.native_inventory(self.project, 'codex', 'fixture-model')
         config = learning.config_for(self.project)
-        self.add_lesson(config, feedback='How to do it: Always use scripts/label.py to preserve the owner label.')
-        script = '# Keep the user-provided label.\n\ndef label(value):\n    return value\n'
+        feedback = f'How to do it: {feedback}'
+        self.add_lesson(config, feedback=feedback)
+        if direct:
+            with learning.connection(config) as db:
+                db.execute('INSERT INTO messages(harness,session,turn,role,bindings,excerpt) '
+                           "VALUES ('codex','chat','review-1','user','{}',?)", (feedback,))
+                save_completed_turn(db, 'codex', 'chat', 'review-1', 'Acknowledged.', {}, [])
 
         def model(prompt, output, model, **kwargs):
             self.assertTrue(kwargs['text_only'])
@@ -143,7 +149,17 @@ class BasicPublicationTests(unittest.TestCase):
 
         with patch('scripts.runtime.run_model', side_effect=model) as reflect_calls:
             reports = work(config)
-        result = reports['learning']['items'][0]['result']['candidate']
+        self.assertEqual(1, reflect_calls.call_count)
+        self.evaluate.assert_not_called()
+        return reports['learning']['items'][0]['result']['candidate']
+
+    def test_builtin_scope_publishes_a_new_skill_with_a_statically_reviewed_script(self):
+        script = '# Keep the user-provided label.\n\ndef label(value):\n    return value\n'
+        checksum = sha256(script.encode()).hexdigest()
+        result = self.draft_new_skill_with_script(
+            f'I approve automatic publication of scripts/label.py with SHA-256 {checksum}. '
+            'Always use scripts/label.py to preserve the owner label.', script,
+        )
         self.assertEqual('applied_checked', result['status'], result)
         self.assertEqual('skipped', result['ab'])
         record = result['candidate']
@@ -154,9 +170,51 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertTrue(record['catalog']['verified'])
         candidate = Path(record['candidate_path']).parent
         self.assertEqual(1, len(list(candidate.glob('creation-reviews/*/review/response.txt'))))
-        self.assertEqual(1, reflect_calls.call_count)
         self.review_model.assert_called_once()
-        self.evaluate.assert_not_called()
+
+    def test_script_name_alone_does_not_authorize_publication_in_a_new_skill(self):
+        result = self.draft_new_skill_with_script(
+            'Always use scripts/label.py to preserve the owner label.',
+            'def label(value):\n    return value\n',
+        )
+        self.assert_unpublished_script_draft(result)
+
+    def test_new_skill_script_change_invalidates_exact_owner_approval(self):
+        approved_script = 'def label(value):\n    return value\n'
+        checksum = sha256(approved_script.encode()).hexdigest()
+        result = self.draft_new_skill_with_script(
+            f'I approve automatic publication of scripts/label.py with SHA-256 {checksum}. '
+            'Always use scripts/label.py to preserve the owner label.',
+            approved_script + '# A changed byte needs fresh approval.\n',
+        )
+        self.assert_unpublished_script_draft(result)
+
+    def test_quoted_script_approval_does_not_authorize_publication(self):
+        script = 'def label(value):\n    return value\n'
+        checksum = sha256(script.encode()).hexdigest()
+        result = self.draft_new_skill_with_script(
+            f'"I approve automatic publication of scripts/label.py with SHA-256 {checksum}." '
+            'Always use scripts/label.py to preserve the owner label.', script,
+        )
+        self.assert_unpublished_script_draft(result)
+
+    def test_script_approval_requires_the_original_completed_user_message(self):
+        script = 'def label(value):\n    return value\n'
+        checksum = sha256(script.encode()).hexdigest()
+        result = self.draft_new_skill_with_script(
+            f'I approve automatic publication of scripts/label.py with SHA-256 {checksum}. '
+            'Always use scripts/label.py to preserve the owner label.', script, direct=False,
+        )
+        self.assert_unpublished_script_draft(result, reason='original completed owner teaching turn')
+
+    def assert_unpublished_script_draft(self, result, *, reason='exact SHA-256 approval'):
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertIn(reason, result['reason'])
+        record, snapshot = load_candidate(candidate_id=result['candidate_id'],
+                                          state_dir=learning.config_for(self.project)['state'])
+        self.assertTrue((snapshot / 'scripts/label.py').is_file())
+        self.assertFalse(Path(record['target_path']).exists())
+        self.review_model.assert_not_called()
 
     def test_existing_lesson_for_excluded_skill_stays_out_of_reflector_model_input(self):
         from scripts.learning_defaults import PREFERENCES

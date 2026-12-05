@@ -61,6 +61,10 @@ scopes. Reflection and independent review may use model quota even when A/B
 is off. A/B adds comparison requests. Dataset and fixture approval remains
 part of an authored policy.
 
+Creating a skill with a script under the built-in policy requires direct
+owner approval of each script's exact bytes before automatic publication.
+See the [new script bundle instructions](learning.md#automatic-learning-after-activation).
+
 An approved project can forward a portable correction for a proven home skill to
 an independently enrolled home scope. Both policies must enable session learning,
 Reflect, and improvement. This forwards the eligible lesson while the project

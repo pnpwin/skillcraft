@@ -123,7 +123,7 @@ flowchart TD
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
-    REFLECT --> DRAFT["Stage a private text draft or report a review decision"]
+    REFLECT --> DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
@@ -131,7 +131,10 @@ flowchart TD
     MODE -->|No| FOCUSED{"Focused review?"}
     FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
     FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
-    QUALIFY -->|Yes| CHECKS["Check cited confirmation, precise teaching details, and text-only restriction"]
+    QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Exact owner script digests, syntax, and independent package review pass?"}
+    BUNDLE -->|Yes| CHECKS
+    BUNDLE -->|No| PREVIEW
+    QUALIFY -->|Yes, text| CHECKS["Check cited confirmation and precise teaching details"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
     CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW

@@ -20,11 +20,20 @@ for the built-in policy. Reflect and reviewers can spend native model quota.
 Enabling A/B adds comparison requests. Check `status` to see which runner
 has supplied a native model before expecting a background revision.
 
-A confirmed owner instruction can create a new skill with a Python or shell
-script when it names the script under `scripts/` and states its purpose.
-SkillCraft checks the syntax and has a fresh model request review the exact
-package as text. It publishes the skill and script together after the review
-passes and verifies the installed package through the native catalog.
+A confirmed owner instruction can draft a new skill with a Python or shell
+script. To publish the bundle automatically, review the script and put a
+declaration for each file at the start of the durable instruction in a
+completed native user turn. For example, use `How to do it: I approve automatic
+publication of scripts/label.py with SHA-256 <digest>. Always use
+scripts/label.py to preserve the input label.` Replace `<digest>` with the
+64 lowercase hexadecimal digits for the exact file bytes. Repeat the
+approval sentence before the durable rule for each additional file.
+
+SkillCraft checks every digest and the script syntax, reviews the exact
+package in a fresh model request without executing the scripts, and verifies
+the published package through the native catalog. A script bundle without
+matching declarations from the original user turn stays private. Text-only
+creations and revisions to enrolled skills use their existing checks.
 
 To exclude skills by exact ID across scopes, set `exclude` in the local owner
 file `~/.config/skillcraft/learning-defaults.json`. Add `enabled: false` to

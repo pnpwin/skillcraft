@@ -26,6 +26,9 @@ _REPLACEMENT = re.compile(
     r"rather than|in place of|in lieu of|stop|unless|don't|change|substitute|"
     r"и|или|но|затем|не|никогда|только|вместо|взамен|кроме|без|удал\w*|исключ\w*|замен\w*|отмен\w*)\b"
     r"|[.!?]\s+\S|[,;\u2014]", re.I)
+_SCRIPT_APPROVAL = re.compile(
+    r'I approve automatic publication of (scripts/[a-zA-Z0-9._/-]+) with SHA-256 ([0-9a-f]{64})\. '
+)
 
 
 def owner_bound_text(rows, lesson, name, *, original=None, version=None):
@@ -131,17 +134,37 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
         verify_revision_receipt(config, settings, baseline, candidate, receipt, scheduled=False)
         identity['creation_review'] = receipt
         if lesson.get('script_changes'):
-            _check_bundle(candidate, record, settings, proof['instruction'])
+            _check_bundle(db, rows, proof, candidate, record, settings)
             identity['code_verification'] = 'static_review'
     return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
 
 
-def _check_bundle(snapshot, record, settings, instruction):
+def _check_bundle(db, rows, proof, snapshot, record, settings):
     from scripts.learning_script_apply import check_new_script_bundle
 
-    for path in check_new_script_bundle(snapshot, record, settings):
-        if not re.search(r'(?<![\w./-])' + re.escape(path) + r'(?![\w/-]|\.[\w/])', instruction):
-            raise ValueError('Every new script must be named in the durable owner instruction')
+    paths = check_new_script_bundle(snapshot, record, settings)
+    instruction = proof['instruction']
+    approvals = []
+    while match := _SCRIPT_APPROVAL.match(instruction):
+        approvals.append(match.groups())
+        instruction = instruction[match.end():]
+    if sorted(approvals) != sorted((path, digest(snapshot / path)) for path in paths):
+        raise ValueError('Every new script needs exact SHA-256 approval in a direct owner instruction')
+
+    # A proposed lesson or an imported excerpt cannot grant permission. The
+    # approval must start the original, completed user teaching turn.
+    for row in rows:
+        if row['id'] not in proof['source_ids']:
+            continue
+        turn = json.loads(row['details']).get('review_turn')
+        native = db.execute(
+            'SELECT m.excerpt, t.prompt FROM messages m JOIN observed_turns t USING (harness, session, turn) '
+            "WHERE m.harness=? AND m.session=? AND m.turn=? AND m.role='user'",
+            (row['harness'], row['session'], turn),
+        ).fetchone()
+        if (not native or native['excerpt'] != row['excerpt'] or native['prompt'] != row['excerpt']
+                or not _TEACHING_PREFIX.match(native['excerpt']) or '[redacted]' in native['excerpt']):
+            raise ValueError('New script approval needs the original completed owner teaching turn')
 
 
 def _new_skill_settings(config, name):
@@ -169,7 +192,7 @@ def _publish_new_skill(config, db, rows, lesson, record, harnesses, roots, promo
     has_scripts = bool(lesson.get('script_changes'))
     _, proof = owner_bound_text(rows, lesson, name)
     if has_scripts:
-        _check_bundle(snapshot, current, settings, proof['instruction'])
+        _check_bundle(db, rows, proof, snapshot, current, settings)
     elif set(current['candidate_modes_map']) != {'.', 'SKILL.md'}:
         raise ValueError('A text-only new skill must contain only SKILL.md')
 
