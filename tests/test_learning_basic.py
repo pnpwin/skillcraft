@@ -165,6 +165,9 @@ class BasicPublicationTests(unittest.TestCase):
         record = result['candidate']
         target = Path(record['target_path'])
         self.assertEqual(script, (target / 'scripts/label.py').read_text())
+        installed_instructions = (target / 'SKILL.md').read_text()
+        self.assertIn('Always use scripts/label.py to preserve the owner label.', installed_instructions)
+        self.assertNotIn(checksum, installed_instructions)
         self.assertEqual('static_review', record['code_verification'])
         self.assertEqual(record['candidate_hash'], tree_hash(target))
         self.assertTrue(record['catalog']['verified'])

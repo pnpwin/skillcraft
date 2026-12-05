@@ -64,8 +64,16 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
         if rule is not None and rule != instruction:
             raise ValueError('Conflicting owner instructions require review')
         rule = instruction
+    script_approvals = []
+    if original is None:
+        # Store approvals with the evidence. Render only the durable rule.
+        while match := _SCRIPT_APPROVAL.match(rule):
+            script_approvals.append(match.groups())
+            rule = rule[match.end():]
     proof = basic_evidence(rows, lesson, rule)
     proof['instruction'] = rule
+    if script_approvals:
+        proof['script_approvals'] = script_approvals
     if original is not None:
         if rule in original:
             raise ValueError('The exact owner instruction is already present')
@@ -143,11 +151,7 @@ def _check_bundle(db, rows, proof, snapshot, record, settings):
     from scripts.learning_script_apply import check_new_script_bundle
 
     paths = check_new_script_bundle(snapshot, record, settings)
-    instruction = proof['instruction']
-    approvals = []
-    while match := _SCRIPT_APPROVAL.match(instruction):
-        approvals.append(match.groups())
-        instruction = instruction[match.end():]
+    approvals = proof.get('script_approvals', [])
     if sorted(approvals) != sorted((path, digest(snapshot / path)) for path in paths):
         raise ValueError('Every new script needs exact SHA-256 approval in a direct owner instruction')
 

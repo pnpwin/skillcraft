@@ -28,6 +28,8 @@ publication of scripts/label.py with SHA-256 <digest>. Always use
 scripts/label.py to preserve the input label.` Replace `<digest>` with the
 64 lowercase hexadecimal digits for the exact file bytes. Repeat the
 approval sentence before the durable rule for each additional file.
+SkillCraft keeps the declarations in the publication evidence. The skill
+receives the durable rule.
 
 SkillCraft checks every digest and the script syntax, reviews the exact
 package in a fresh model request without executing the scripts, and verifies
