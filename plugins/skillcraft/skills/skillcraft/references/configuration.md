@@ -64,8 +64,10 @@ part of an authored policy.
 A managed Codex scope records its native profile for background authentication.
 See [native profile credentials](learning.md#automatic-learning-after-activation).
 
-Creating a skill with scripts under the built-in policy requires direct owner
-approval of the scripts directory digest before automatic publication.
+The active Learning policy also covers automatic creation of new skills with
+template-generated or custom scripts. New script bundles inherit `defaults.editable`.
+An explicit empty list denies every path in such a bundle. The built-in policy includes
+`scripts/*` and enables creation, Reflect, and auto-apply with A/B disabled.
 See the [new script bundle instructions](learning.md#automatic-learning-after-activation).
 
 An approved project can forward a portable correction for a proven home skill to

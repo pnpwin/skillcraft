@@ -736,11 +736,15 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
             raise ValueError('Skill changed during reflection')
         original = (source / 'SKILL.md').read_text(encoding='utf-8')
     grounded = None
-    if config['automation'].get('ab_before_apply') is False and config['automation'].get('auto_apply'):
+    if (config['automation'].get('ab_before_apply') is False
+            and (config['automation'].get('auto_apply') or (source is None and script_changes))):
         from scripts.learning_basic import owner_bound_text
 
         try:
-            grounded, proof = owner_bound_text(rows, lesson, name, original=original, version=version)
+            paths = [item['path'] for item in script_changes] if source is None else ()
+            templates = [spec['path'] for spec in lesson.get('script_templates', ())] if source is None else ()
+            grounded, proof = owner_bound_text(rows, lesson, name, original=original,
+                                               version=version, script_paths=paths, template_paths=templates)
             lesson['rule'] = proof['instruction']
         except ValueError:
             pass  # Keep the proposed draft for preview; basic review will refuse publication.
@@ -987,9 +991,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     )
     script_files = _editable_script_context(config, skill_name, targets.get(skill_name)) if skill_name else None
     reference_files = _editable_reference_context(config, skill_name, targets.get(skill_name)) if skill_name else None
-    new_scripts = (not skill_name and config.get('managed_defaults') and config['automation']['create']
-                   and config['automation'].get('ab_before_apply') is False
-                   and any(path.startswith('scripts/') for path in _required_teaching_details(evidence)))
+    new_scripts = (not skill_name and config['automation']['create']
+                   and config['automation'].get('ab_before_apply') is False)
     if script_files:
         prompt += (
             '\nThe selected enrolled skill has these current script files explicitly covered by its editable '
@@ -1002,10 +1005,19 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             + json.dumps(script_files['files'], ensure_ascii=False)
         )
     if new_scripts:
-        prompt += ('\nIf no existing skill covers the lesson and the complete durable owner instruction names '
-                   'a script under scripts/, you may include that script in a new skill using script_changes. '
-                   'Use only named .py, .sh, or .bash paths. Keep the path and its purpose in the verbatim rule. '
-                   'Do not execute the script. Otherwise return script_changes as [].')
+        from scripts.learning_script_templates import SCRIPT_TEMPLATES
+
+        prompt += (
+            '\nFor a new skill, include scripts only when they implement the complete durable owner instruction. '
+            'Prefer script_templates when a built-in template fits. Each item takes path, template and parameters. '
+            'Use a .py path under scripts/ and parameters as an ordered array of strings. '
+            'normalize-text takes strip, lower, upper or collapse-whitespace operations. '
+            'json-select takes top-level object field names. csv-select takes column names from the header. '
+            'Each template reads stdin and writes stdout. For tasks requiring custom code, use script_changes '
+            'with path and complete content under scripts/ (.py, .sh or .bash). '
+            'Use at most eight unique paths across both arrays and preserve paths the user gave. '
+            'Leave either array empty if unused. The skill will link to the resulting files. Do not execute code.'
+        )
     if reference_files:
         prompt += (
             '\nThe selected enrolled skill has these current reference files explicitly covered by its editable '
@@ -1022,11 +1034,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         )
     output_schema = RESPONSE_SCHEMA
     if script_files or new_scripts or reference_files:
-        # Codex requires every declared property in required. Only advertise
-        # script changes for the enrolled skill and its approved paths.
+        # Codex requires every declared property in required. Advertise only
+        # changes supported by the current policy and target scope.
         output_schema = {
             **RESPONSE_SCHEMA,
             'required': [*FIELDS, *(('script_changes',) if script_files or new_scripts else ()),
+                         *(('script_templates',) if new_scripts else ()),
                          *(('reference_changes',) if reference_files else ())],
             'properties': {
                 **RESPONSE_SCHEMA['properties'],
@@ -1034,6 +1047,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     'type': 'object', 'additionalProperties': False, 'required': ['path', 'content'],
                     'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
                 }}} if script_files or new_scripts else {}),
+                **({'script_templates': {'type': 'array', 'maxItems': 8, 'items': {
+                    'type': 'object', 'additionalProperties': False,
+                    'required': ['path', 'template', 'parameters'],
+                    'properties': {'path': {'type': 'string'},
+                                   'template': {'type': 'string', 'enum': list(SCRIPT_TEMPLATES)},
+                                   'parameters': {'type': 'array', 'items': {'type': 'string'}}},
+                }}} if new_scripts else {}),
                 **({'reference_changes': {'type': 'array', 'maxItems': 8, 'items': {
                     'type': 'object', 'additionalProperties': False, 'required': ['path', 'content'],
                     'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
@@ -1118,6 +1138,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     allowed_proposals = {frozenset(FIELDS)}
     if script_files or new_scripts:
         allowed_proposals.add(frozenset((*FIELDS, 'script_changes')))
+    if new_scripts:
+        allowed_proposals.update((frozenset((*FIELDS, 'script_templates')),
+                                  frozenset((*FIELDS, 'script_changes', 'script_templates'))))
     if reference_files:
         allowed_proposals.add(frozenset((*FIELDS, 'reference_changes')))
     if script_files and reference_files:
@@ -1136,6 +1159,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         return result
 
     script_changes = proposal.get('script_changes', [])
+    script_templates = proposal.get('script_templates', [])
     reference_changes = proposal.get('reference_changes', [])
     if (not isinstance(script_changes, list) or len(script_changes) > 8
             or any(not isinstance(item, dict) or set(item) != {'path', 'content'}
@@ -1143,6 +1167,17 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                    for item in script_changes)):
         result = {'status': 'blocked', 'reason': 'Reflection script changes do not match the proposal schema',
                   'lesson_id': identity}
+        _persist(db, identity, topic, rows, result)
+        return result
+    try:
+        if not isinstance(script_templates, list) or len(script_changes) + len(script_templates) > 8:
+            raise ValueError('A script reflection needs at most eight files, including templates')
+        if script_templates:
+            from scripts.learning_script_templates import render_script_template
+
+            script_changes = [*script_changes, *(render_script_template(spec) for spec in script_templates)]
+    except ValueError as error:
+        result = {'status': 'blocked', 'reason': sanitize(str(error))[:350], 'lesson_id': identity}
         _persist(db, identity, topic, rows, result)
         return result
     if (not isinstance(reference_changes, list) or len(reference_changes) > 8
@@ -1196,6 +1231,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     elif ((matches and not config['automation']['improve'])
           or (not matches and not config['automation']['create'])):
         status = 'action_disabled'
+    elif matches and script_templates:
+        status = 'needs_review'
+        lesson['reason'] = 'Script templates can only create files in a new skill'
     elif (script_changes or reference_changes) and (len(matches) != 1 or name not in targets) and not (
             new_scripts and script_changes and not reference_changes and not matches):
         status = 'needs_review'
@@ -1215,10 +1253,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         else:
             require_model_consent()
             try:
-                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows,
-                                   script_changes=script_changes, reference_changes=reference_changes)
                 if script_changes:
                     lesson['script_changes'] = [item['path'] for item in script_changes]
+                if script_templates:
+                    lesson['script_templates'] = script_templates
+                candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows,
+                                   script_changes=script_changes, reference_changes=reference_changes)
                 if reference_changes:
                     lesson['reference_changes'] = [item['path'] for item in reference_changes]
                 status = 'awaiting_checks'

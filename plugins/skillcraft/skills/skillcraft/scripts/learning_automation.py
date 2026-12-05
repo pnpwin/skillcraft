@@ -55,7 +55,7 @@ def parse_automation(raw):
     if policy['create'] and raw.get('selection') != 'all':
         raise ValueError('Automatic creation requires selection all')
     # Before installation a draft has no per-skill settings to inherit from.
-    policy['new_skill'] = {key: defaults[key] for key in ('repeats', 'timeout') if key in defaults}
+    policy['new_skill'] = {key: defaults[key] for key in ('repeats', 'timeout', 'editable') if key in defaults}
     if policy['auto_apply'] and not (policy['create'] or policy['improve']):
         raise ValueError('automation.auto_apply requires create or improve')
     if not isinstance(policy['harnesses'], dict) or set(policy['harnesses']) - {'codex', 'opencode', 'hermes'}:

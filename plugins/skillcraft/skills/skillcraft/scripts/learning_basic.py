@@ -4,6 +4,7 @@ import re
 import tempfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from urllib.parse import quote
 
 from scripts.learning import SECRET
 from scripts.learning_reflection import _DURABLE_RULE, _evidence, basic_evidence
@@ -26,12 +27,12 @@ _REPLACEMENT = re.compile(
     r"rather than|in place of|in lieu of|stop|unless|don't|change|substitute|"
     r"и|или|но|затем|не|никогда|только|вместо|взамен|кроме|без|удал\w*|исключ\w*|замен\w*|отмен\w*)\b"
     r"|[.!?]\s+\S|[,;\u2014]", re.I)
-_SCRIPT_APPROVAL = re.compile(
-    r'I approve automatic publication of the scripts directory with SHA-256 ([0-9a-f]{64})\. '
+_LEGACY_SCRIPT_APPROVAL = re.compile(
+    r'I approve automatic publication of the scripts directory with SHA-256 [0-9a-f]{64}\. '
 )
 
 
-def owner_bound_text(rows, lesson, name, *, original=None, version=None):
+def owner_bound_text(rows, lesson, name, *, original=None, version=None, script_paths=(), template_paths=()):
     """Render only a verbatim owner instruction. Model suggestions remain private."""
     source_ids = set(lesson['source_ids'])
     evidence = {row['id']: _evidence(row) for row in rows}
@@ -42,7 +43,7 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
     if any(item and item['kind'] == 'user_rule' and item['feedback'] not in cited_feedback
            for item in evidence.values()):
         raise ValueError('Uncited owner corrections in the same lesson require review before publication')
-    binding = None
+    rule = None
     for e in cited:
         feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
         # A standalone ACK request belongs to this chat. Keep all other
@@ -51,8 +52,8 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
         if close and (close.end() != len(feedback) or not close.start() or feedback[close.start() - 1] not in '.!?'):
             raise ValueError('The durable instruction cannot be separated from this chat reply')
         instruction = feedback[:close.start()].rstrip() if close else feedback
-        # Store approval metadata separately from the durable rule and its limit.
-        approval = _SCRIPT_APPROVAL.match(instruction) if original is None else None
+        # Render the same durable rule for teaching turns saved before this update.
+        approval = _LEGACY_SCRIPT_APPROVAL.match(instruction) if original is None else None
         if approval:
             instruction = instruction[approval.end():]
         if _CHAT_REPLY.search(instruction):
@@ -65,23 +66,32 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None):
             addition = _ADDITION.match(instruction)
             if not exact_source or not addition or _REPLACEMENT.search(instruction[addition.end():]):
                 raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
-        current = (instruction, approval[1] if approval else None)
-        if binding is not None and binding != current:
+        if rule is not None and rule != instruction:
             raise ValueError('Conflicting owner instructions require review')
-        binding = current
-    rule, script_approval = binding
+        rule = instruction
     proof = basic_evidence(rows, lesson, rule)
     proof['instruction'] = rule
-    if script_approval:
-        proof['script_bundle_sha256'] = script_approval
     if original is not None:
         if rule in original:
             raise ValueError('The exact owner instruction is already present')
         separator = '\n' if original.endswith('\n') else '\n\n'
         return original + separator + rule + '\n', proof
     description = json.dumps(rule, ensure_ascii=False)
-    return (f'---\nname: {name}\ndescription: {description}\n---\n\n'
-            f'# {name.replace("-", " ").capitalize()}\n\n{rule}\n'), proof
+    text = (f'---\nname: {name}\ndescription: {description}\n---\n\n'
+            f'# {name.replace("-", " ").capitalize()}\n\n{rule}\n')
+    if script_paths:
+        text += '\n## Scripts\n\n'
+        for path in sorted(script_paths):
+            link = quote(path)
+            label = ' (Python template)' if path in template_paths else ''
+            text += f'- [{link}]({link}){label}\n'
+        if template_paths:
+            text += '\nRun Python templates with `python3 -I`. Send input to stdin and read stdout.\n'
+    return text, proof
+
+
+def _has_scripts(record):
+    return any(path.startswith('scripts/') for path in record['candidate_modes_map'])
 
 
 def review(config, db, rows, lesson, record, candidate, *, creation_review=None):
@@ -111,8 +121,9 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
     if modes['SKILL.md'] & 0o111 or SECRET.search(text) or '[redacted]' in text:
         raise ValueError('Automatic publication requires a plain text skill without sensitive values')
     original = None
+    new_scripts = record['kind'] == 'new' and _has_scripts(record)
     if record['kind'] == 'new':
-        if not (creation_review and lesson.get('script_changes')) and set(modes) != {'.', 'SKILL.md'}:
+        if not (creation_review and new_scripts) and set(modes) != {'.', 'SKILL.md'}:
             raise ValueError('New reflected skills may contain only SKILL.md')
     else:
         name, version = record['name'], record['source_hash']
@@ -132,7 +143,11 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
                 raise ValueError('A reflected revision may change only SKILL.md')
         if protected_success_cases(db, name, version) or protected_session_cases(db, name, version):
             raise ValueError('Protected behavior checks require an A/B run before this revision can publish')
-    expected, proof = owner_bound_text(rows, lesson, record['name'], original=original, version=record['source_hash'])
+    staged_lesson = (record.get('lesson') or {}) if new_scripts else {}
+    template_paths = _check_bundle(candidate, record, creation_review[0]) if new_scripts else ()
+    expected, proof = owner_bound_text(rows, lesson, record['name'], original=original,
+                                      version=record['source_hash'], script_paths=staged_lesson.get('script_changes', ()),
+                                      template_paths=template_paths)
     if text != expected:
         raise ValueError('The snapshot is not the deterministic rendering of the owner instruction')
     if creation_review is not None:
@@ -141,33 +156,34 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
 
         verify_revision_receipt(config, settings, baseline, candidate, receipt, scheduled=False)
         identity['creation_review'] = receipt
-        if lesson.get('script_changes'):
-            _check_bundle(db, rows, proof, candidate, record, settings)
+        if new_scripts:
+            identity['script_bundle_sha256'] = tree_hash(candidate / 'scripts')
             identity['code_verification'] = 'static_review'
     return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
 
 
-def _check_bundle(db, rows, proof, snapshot, record, settings):
+def _check_bundle(snapshot, record, settings):
     from scripts.learning_script_apply import check_new_script_bundle
+    from scripts.learning_script_templates import render_script_template
 
-    check_new_script_bundle(snapshot, record, settings)
-    if proof.get('script_bundle_sha256') != tree_hash(snapshot / 'scripts'):
-        raise ValueError('The script bundle needs exact SHA-256 approval in a direct owner instruction')
-
-    # A proposed lesson or an imported excerpt cannot grant permission. The
-    # approval must start the original, completed user teaching turn.
-    for row in rows:
-        if row['id'] not in proof['source_ids']:
-            continue
-        turn = json.loads(row['details']).get('review_turn')
-        native = db.execute(
-            'SELECT m.excerpt, t.prompt FROM messages m JOIN observed_turns t USING (harness, session, turn) '
-            "WHERE m.harness=? AND m.session=? AND m.turn=? AND m.role='user'",
-            (row['harness'], row['session'], turn),
-        ).fetchone()
-        if (not native or native['excerpt'] != row['excerpt'] or native['prompt'] != row['excerpt']
-                or not _TEACHING_PREFIX.match(native['excerpt']) or '[redacted]' in native['excerpt']):
-            raise ValueError('New script approval needs the original completed owner teaching turn')
+    paths = check_new_script_bundle(snapshot, record, settings)
+    lesson = record.get('lesson') or {}
+    declared_paths = lesson.get('script_changes', paths)
+    if (not isinstance(declared_paths, list) or not all(isinstance(path, str) for path in declared_paths)
+            or sorted(declared_paths) != sorted(paths)):
+        raise ValueError('New script paths differ from the staged lesson')
+    templates = lesson.get('script_templates', [])
+    if not isinstance(templates, list) or len(templates) > len(paths):
+        raise ValueError('Invalid template provenance for the staged lesson')
+    template_paths = set()
+    for spec in templates:
+        rendered = render_script_template(spec)
+        path = rendered['path']
+        if (path not in paths or path in template_paths
+                or (snapshot / path).read_bytes() != rendered['content'].encode('utf-8')):
+            raise ValueError('Staged script bytes differ from the trusted template')
+        template_paths.add(path)
+    return template_paths
 
 
 def _new_skill_settings(config, name):
@@ -175,12 +191,12 @@ def _new_skill_settings(config, name):
     from scripts.learning_editable import DEFAULT_EDITABLE
 
     policy = config.get('automation') or {}
-    if (not config.get('managed_defaults') or name in config.get('excluded_skills', ())
-            or not policy.get('create') or not policy.get('reflect') or not policy.get('auto_apply')
+    if (name in config.get('excluded_skills', ())
+            or not policy.get('create') or not policy.get('reflect')
             or policy.get('ab_before_apply') is not False
             or automation_approval(config) != config.get('automation_inputs')):
-        raise ValueError('Independent creation review requires active default Learning without A/B')
-    return {**policy.get('new_skill', {}), 'editable': DEFAULT_EDITABLE}
+        raise ValueError('New scripts require approved create and Reflect with ab_before_apply false')
+    return {'editable': DEFAULT_EDITABLE, **policy.get('new_skill', {})}
 
 
 def _publish_new_skill(config, db, rows, lesson, record, harnesses, roots, promotion_guard):
@@ -192,10 +208,10 @@ def _publish_new_skill(config, db, rows, lesson, record, harnesses, roots, promo
     name = record['name']
     settings = _new_skill_settings(config, name)
     current, snapshot = load_candidate(state_dir=config['state'], candidate_id=record['id'])
-    has_scripts = bool(lesson.get('script_changes'))
+    has_scripts = _has_scripts(current)
     _, proof = owner_bound_text(rows, lesson, name)
     if has_scripts:
-        _check_bundle(db, rows, proof, snapshot, current, settings)
+        _check_bundle(snapshot, current, settings)
     elif set(current['candidate_modes_map']) != {'.', 'SKILL.md'}:
         raise ValueError('A text-only new skill must contain only SKILL.md')
 
@@ -250,7 +266,7 @@ def publish(config, db, rows, lesson, record, *, promotion_guard=None):
         try:
             require_model_consent()
             roots = collision_roots(config)
-            if record['kind'] == 'new' and config.get('managed_defaults'):
+            if record['kind'] == 'new' and (config.get('managed_defaults') or _has_scripts(record)):
                 record = _publish_new_skill(config, db, rows, lesson, record, harnesses, roots, promotion_guard)
             else:
                 record = publish_creation(

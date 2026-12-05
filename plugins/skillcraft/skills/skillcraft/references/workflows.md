@@ -131,7 +131,7 @@ flowchart TD
     MODE -->|No| FOCUSED{"Focused review?"}
     FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
     FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
-    QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Exact owner script digests, syntax, and independent package review pass?"}
+    QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Learning policy, script syntax, template bytes, and independent package review pass?"}
     BUNDLE -->|Yes| CHECKS
     BUNDLE -->|No| PREVIEW
     QUALIFY -->|Yes, text| CHECKS["Check cited confirmation and precise teaching details"]
