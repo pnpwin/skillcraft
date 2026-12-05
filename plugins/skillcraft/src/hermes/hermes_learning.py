@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from threading import Lock
@@ -16,6 +17,7 @@ import yaml
 SCRIPT = Path(__file__).resolve().parents[2] / 'skills/skillcraft/scripts/learning.py'
 LOCAL_SURFACES = {'cli', 'tui', 'desktop'}
 MAX_SESSIONS = 128
+RUNTIME_MODEL = re.compile(r'[A-Za-z0-9._:/#-]{1,160}\Z')
 LOG = logging.getLogger(__name__)
 
 
@@ -71,12 +73,43 @@ def prior_reply_uid(history, prompt):
     return None
 
 
+def _trusted_owner_plugin(home):
+    """The hook must come from the loaded profile-owned plugin, never a project copy."""
+    try:
+        profile = Path(home).resolve(strict=True)
+        expected = profile / 'plugins' / 'skillcraft'
+        package = Path(__file__).resolve().parents[2]
+        if expected.is_symlink() or expected.resolve(strict=True) != package:
+            return False
+        for path in (profile, profile / 'plugins', expected):
+            if path.is_symlink():
+                return False
+            info = path.stat()
+            if not path.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return False
+        return (expected / 'plugin.yaml').is_file() and (expected / '__init__.py').is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _runtime_model_ref(provider, model):
+    """Build a model reference only from Hermes' native provider/model fields."""
+    if (not isinstance(provider, str) or not isinstance(model, str)
+            or not RUNTIME_MODEL.fullmatch(provider) or not RUNTIME_MODEL.fullmatch(model)):
+        return None
+    return f'{provider}:{model}'
+
+
 @dataclass
 class Turn:
     id: str
     project: Path
     inventory: dict
     auto_import: bool
+    managed_defaults: bool = False
+    model_missing: bool = False
+    runtime_model: str = None
+    runtime_model_conflict: bool = False
     loaded: dict = field(default_factory=dict)
     tool_events: dict = field(default_factory=dict)
     model_steps: set = field(default_factory=set)
@@ -99,7 +132,7 @@ class Learning:
         return (self.get_home().resolve(), session_id)
 
     def record(self, key, turn_id, project, role, text, *, loaded=(), target=None, uid=None,
-               model_steps=0, tool_events=()):
+               model_steps=0, tool_events=(), scope_root=None):
         payload = {
             'harness': 'hermes', 'session': key[1], 'turn': turn_id,
             'project': str(project), 'role': role, 'text': text,
@@ -108,6 +141,8 @@ class Learning:
         }
         if role == 'assistant':
             payload['tool_events'] = list(tool_events)
+        if scope_root is not None:
+            payload['scope_root'] = str(scope_root)
         return run_learning(key[0], 'observe', payload=payload)['inserted']
 
     def start(self, *, session_id=None, turn_id=None, user_message=None,
@@ -115,6 +150,7 @@ class Learning:
         key = self.key(session_id, turn_id)
         if not key or parent_session_id:
             return
+        trusted_plugin = _trusted_owner_plugin(key[0])
         cwd = self.context.session_cwd()
         with self.lock:
             prior = self.sessions.get(key)
@@ -124,24 +160,29 @@ class Learning:
                 self.sessions.pop(key, None)
                 return
             project = Path(cwd).resolve()
-            if not any((root / '.skillcraft/learning.json').is_file()
-                       for root in (project, *project.parents)):
-                self.sessions.pop(key, None)
-                return
             try:
-                enrollment = run_learning(key[0], 'inventory', str(project))
+                options = []
+                command = 'native-inventory' if trusted_plugin else 'inventory'
+                args = (str(project), 'hermes', '--include-home') if trusted_plugin else (str(project),)
+                enrollment = run_learning(key[0], command, *args)
+                if not enrollment:
+                    self.sessions.pop(key, None)
+                    return
                 project = Path(enrollment['root'])
                 uid = prior_reply_uid(conversation_history, user_message)
                 target = (prior.id if conversation_history is None and prior and prior.finished
                           and prior.project == project else None)
-                if not self.record(key, turn_id, project, 'user', user_message, target=target, uid=uid):
+                managed = enrollment.get('managed_defaults') is True
+                if not self.record(key, turn_id, project, 'user', user_message, target=target, uid=uid,
+                                   scope_root=project if managed else None):
                     return
             except (OSError, RuntimeError, ValueError, KeyError):
                 self.sessions.pop(key, None)
                 LOG.debug('Could not record the Hermes prompt in SkillCraft', exc_info=True)
                 return
             self.sessions[key] = Turn(turn_id, project, {v['path']: v for v in enrollment['versions']},
-                                      enrollment.get('auto_import', False))
+                                      enrollment.get('auto_import', False), managed_defaults=managed,
+                                      model_missing=(managed and 'hermes' not in enrollment.get('models', [])))
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
                 self.sessions.popitem(last=False)
@@ -206,6 +247,13 @@ class Learning:
             turn = self.sessions.get(key)
             if turn and turn.id == turn_id and not turn.finished:
                 turn.model_steps.add(step)
+                runtime_model = _runtime_model_ref(kwargs.get('provider'), kwargs.get('model'))
+                if turn.managed_defaults and runtime_model:
+                    if turn.runtime_model is None and not turn.runtime_model_conflict:
+                        turn.runtime_model = runtime_model
+                    elif turn.runtime_model != runtime_model:
+                        turn.runtime_model = None
+                        turn.runtime_model_conflict = True
 
     def finish(self, *, session_id=None, turn_id=None, assistant_response=None,
                conversation_history=None, **kwargs):
@@ -222,12 +270,20 @@ class Learning:
             if not turn or turn.id != turn_id or turn.finished:
                 return
             try:
+                if turn.managed_defaults and turn.model_missing and turn.runtime_model:
+                    try:
+                        run_learning(key[0], 'native-inventory', str(turn.project), 'hermes',
+                                     '--model', turn.runtime_model, '--include-home')
+                        turn.model_missing = False
+                    except (OSError, RuntimeError, ValueError, KeyError):
+                        LOG.warning('Could not enroll the Hermes runtime model for managed Learning', exc_info=True)
                 uid = last.get('message_uid')
                 turn.finished = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
                                             loaded=turn.loaded.values(),
                                             uid=uid if isinstance(uid, str) and uid else None,
                                             model_steps=len(turn.model_steps),
-                                            tool_events=turn.tool_events.values())
+                                            tool_events=turn.tool_events.values(),
+                                            scope_root=turn.project if turn.managed_defaults else None)
             except (OSError, RuntimeError, ValueError, KeyError):
                 LOG.debug('Could not record the Hermes reply in SkillCraft', exc_info=True)
                 return

@@ -183,7 +183,7 @@ def approved_catalog_probe(config, harnesses, skill_name):
 
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
-                     promotion_guard=None, origin=None, review_evidence=()):
+                     promotion_guard=None, origin=None, review_evidence=(), new_script_review=False):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
@@ -243,7 +243,8 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
                            project_root=config['root'], collision_roots=collision_roots,
                            catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
                            harness=next(iter(harnesses)),
-                           promotion_guard=promotion_guard, revision_review=review_revision, **approval)
+                           promotion_guard=promotion_guard, revision_review=review_revision,
+                           new_script_review=new_script_review, **approval)
 
 
 def resume_verified_creation(candidate, attempt, cases, harness, model, settings, models):
@@ -733,11 +734,12 @@ def _create_groups(db, automation, *, config=None):
 
 
 def _filter_reflection_holdout(config, db, observations):
-    """Apply reflection's approved-holdout exclusion before ordinary training."""
-    from scripts.learning_reflection import _holdout_cases, _without_holdout
+    """Apply reflection's evidence exclusions before ordinary training."""
+    from scripts.learning_reflection import _holdout_cases, _without_excluded, _without_holdout
 
     try:
-        return _without_holdout(db, observations, _holdout_cases(config, db))
+        allowed = _without_holdout(db, observations, _holdout_cases(config, db))
+        return _without_excluded(db, allowed, set(config.get('excluded_skills', ())))
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
         raise ValueError('Unable to verify approved reflection holdouts') from error
 

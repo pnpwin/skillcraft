@@ -349,16 +349,43 @@ def discovery_hermes_home(root, raw, scope, selection, active_profile):
     return active_profile if active_profile is not None else configured
 
 
+def learning_policy_source(path, *, allow_defaults, hermes_home=None):
+    home = Path.home().resolve()
+    authored = None
+    for root in (path, *path.parents):
+        snapshot = read_learning_config(root)
+        if snapshot is not None:
+            authored = (root, snapshot, False)
+            break
+    if allow_defaults and path.is_dir() and (authored is None or (authored[0] == home and path != home)):
+        from scripts.learning_defaults import default_snapshot, native_root
+
+        root = native_root(path)
+        if root != home or authored is None:
+            snapshot = default_snapshot(root, hermes_home=hermes_home)
+            if snapshot is not None:
+                return root, snapshot, True
+    return authored
+
+
 def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=None):
     if os.environ.get(INTERNAL) == '1' and not trusted_internal:
         return None
     path = Path(project).resolve()
-    for root in (path, *path.parents):
-        snapshot = read_learning_config(root)
-        if snapshot is None:
-            continue
+    source = learning_policy_source(path, allow_defaults=not enrolling, hermes_home=hermes_home)
+    if source is not None:
+        root, snapshot, managed = source
+        from scripts.learning_defaults import preferences
+
+        owner_options = {} if enrolling or managed else preferences()
+        if owner_options.get('enabled') is False:
+            return None
         contents, _ = snapshot
-        fingerprint = sha256(contents).hexdigest()
+        authored_hash = sha256(contents).hexdigest()
+        fingerprint = authored_hash
+        if owner_options.get('exclude'):
+            effective = [authored_hash, sorted(set(owner_options['exclude']))]
+            fingerprint = sha256(json.dumps(effective).encode()).hexdigest()
         raw = json.loads(contents)
         if not isinstance(raw, dict) or raw.get('schema_version') != 1:
             raise ValueError('Expected learning config schema_version 1')
@@ -380,9 +407,17 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         automation_inputs = None
         activity_v1 = None
         auto_import = False
-        if not enrolling:
+        if managed:
+            from scripts.learning_automation import automation_approval, parse_automation
+
+            approval = {}
+            automation_inputs = automation_approval({'root': root, 'automation': parse_automation(raw)})
+            activity_v1 = True
+            editable_defaults_approved = True
+            auto_import = hermes_home is not None
+        elif not enrolling:
             try:
-                marker = matching_marker(read_regular(state / 'enabled'), fingerprint)
+                marker = matching_marker(read_regular(state / 'enabled'), authored_hash)
             except (OSError, ValueError, TypeError):
                 return None
             if marker is None:
@@ -400,7 +435,16 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         selection = raw.get('selection', 'explicit')
         linked_roots = configured_linked_roots(raw, selection)
         discovery_home = discovery_hermes_home(root, raw, scope, selection, hermes_home)
+        if managed and raw.get('_managed_hermes_profile') is not None:
+            discovery_home = Path(raw['_managed_hermes_profile'])
         skills = selected_skills(root, raw, scope, selection, linked_roots, hermes_home=discovery_home)
+        excluded = list(dict.fromkeys((*raw.get('exclude', []), *owner_options.get('exclude', []))))
+        excluded_sources = {name: settings for name, settings in skills.items() if name in excluded}
+        if selection == 'all' and raw.get('exclude'):
+            discoverable = selected_skills(root, {**raw, 'exclude': []}, scope, selection,
+                                           linked_roots, hermes_home=discovery_home)
+            excluded_sources.update((name, discoverable[name]) for name in excluded if name in discoverable)
+        skills = {name: settings for name, settings in skills.items() if name not in excluded}
         if editable_defaults_approved:
             for settings in skills.values():
                 editable = effective_editable(settings, defaults_approved=True)
@@ -425,11 +469,12 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         return {'root': root, 'state': state, 'skills': skills, 'sources': sources,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
+                'authored_fingerprint': authored_hash if not managed else None,
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
                 'automation': automation, 'automation_inputs': automation_inputs,
-                'activity_v1': activity_v1,
+                'activity_v1': activity_v1, 'managed_defaults': managed,
                 'automation_needs_approval': needs_automation_approval,
-                'excluded_skills': raw.get('exclude', [])}
+                'excluded_skills': excluded, 'excluded_sources': excluded_sources}
     return None
 
 
@@ -836,7 +881,8 @@ def _scope_inventory(config, *, hermes):
     versions = []
     if 'sessions' not in config['sources']:
         return versions
-    for settings in config['skills'].values():
+    settings_by_name = {**config['skills'], **config.get('excluded_sources', {})}
+    for settings in settings_by_name.values():
         try:
             source = skill_source(config, settings)
             markdown = source / 'SKILL.md'
@@ -854,6 +900,17 @@ def _scope_inventory(config, *, hermes):
             # A source being edited can still be observed as an unbound turn.
             continue
     return versions
+
+
+def _excluded_binding(config, home, loaded):
+    if binding({**config, 'skills': config.get('excluded_sources', {})}, loaded):
+        return True
+    if home is None:
+        return False
+    excluded = set(config.get('excluded_skills', ())) | set(home.get('excluded_skills', ()))
+    sources = {**home['skills'], **home.get('excluded_sources', {})}
+    relevant = {name: item for name, item in sources.items() if name in excluded}
+    return bool(binding({**home, 'skills': relevant}, loaded))
 
 
 def selected_version(config, name, versions):
@@ -939,9 +996,10 @@ def add_model_steps(db, harness, session, turn, steps, *, schedule):
 
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
-            model_steps=0, defer_feedback=False, tool_events=None, artifact_snapshot=True):
+            model_steps=0, defer_feedback=False, tool_events=None, artifact_snapshot=True, scope_root=None):
     config = config_for(project, hermes_home=hermes_home)
-    if not config or 'sessions' not in config['sources']:
+    if (not config or 'sessions' not in config['sources']
+            or scope_root is not None and str(config['root']) != scope_root):
         return False
     allowed = {'hermes'} if hermes_home is not None else {'codex', 'opencode'}
     if harness not in allowed or role not in {'user', 'assistant'}:
@@ -963,8 +1021,20 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                                and config.get('auto_import') is True and hermes_home is not None)
     from scripts import learning_home
 
-    labels = binding(config, loaded)
     home = learning_home.home_configuration(config) if role == 'assistant' else None
+    if role == 'assistant' and _excluded_binding(config, home, loaded):
+        with connection(config) as db:
+            # Native adapters capture the prompt at turn start. Discard its pending
+            # material before it can become evaluation or reflection evidence.
+            key = (harness, session, turn)
+            final_exists = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
+                                      key).fetchone()
+            if not final_exists:
+                db.execute("DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'", key)
+                db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
+                db.execute('DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?', key)
+        return False
+    labels = binding(config, loaded)
     case_key = prompt_key(text) if role == 'user' else None
     excerpt = retained_text(text) if auto else (sanitize(text)[:500] if role == 'assistant' and labels else None)
     after_turn_pending = False
@@ -1016,7 +1086,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             elif hermes_activity_enabled and paired:
                 db.execute('INSERT OR IGNORE INTO hermes_activity_turns(session,turn,tool_calls) VALUES (?,?,?)',
                            (session, turn, tool_calls_added))
-            if paired and home is not None and loaded:
+            if paired and config['scope'] == 'project' and loaded:
                 learning_home.remember_read(db, config, home, harness, session, turn, loaded, labels,
                                             profile=hermes_home)
             feedback = db.execute(
@@ -1040,7 +1110,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
 
                     user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? "
                                       "AND role='user'", (harness, session, turn)).fetchone()
-                    home_rule = (home is not None and user and user['excerpt']
+                    home_rule = (config['scope'] == 'project' and user and user['excerpt']
                                  and standalone_rule(user['excerpt'])
                                  and learning_home.record_feedback(db, config, harness, session, turn, turn,
                                                                    user['excerpt'], 'correction'))
@@ -1319,6 +1389,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             if activity_enabled:
                 from scripts.learning_home import import_profile_routes
 
+                # Periodic schema initialization can have opened a transaction.
+                # Commit that setup before reserving the import transaction.
+                db.commit()
                 db.execute('BEGIN IMMEDIATE')
                 import_profile_routes(db, hermes, completed_session)
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -1679,8 +1752,89 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
     return result
 
 
+def hermes_approval_status(project, hermes_home):
+    """Report shared and selected-profile approvals against the live policy hash."""
+    import shlex
+
+    path = Path(project).resolve(strict=True)
+    home = Path(hermes_home).resolve()
+    source = learning_policy_source(path, allow_defaults=False)
+    if source is not None:
+        root, snapshot, _ = source
+        current_hash = sha256(snapshot[0]).hexdigest()
+    else:
+        from scripts.learning_defaults import default_snapshot, native_root
+
+        root = native_root(path)
+        snapshot = default_snapshot(root)
+        current_hash = sha256(snapshot[0]).hexdigest() if snapshot else None
+        if snapshot is not None:
+            shared = config_for(root, trusted_internal=True)
+            profile = config_for(root, hermes_home=home, trusted_internal=True)
+            return {
+                'root': str(root), 'policy_sha256': current_hash,
+                'shared_approval': {'status': 'managed' if shared else 'disabled',
+                                    'reason': 'Native Learning enrollment in user state',
+                                    'config_sha256': current_hash},
+                'profile_approval': {'status': 'managed' if profile else 'inactive',
+                                     'reason': 'Native enrollment for the selected Hermes profile',
+                                     'config_sha256': current_hash if profile else None,
+                                     'auto_import': bool(profile and profile.get('auto_import'))},
+                'remedial_command': None,
+            }
+
+    def inspect(marker_path, *, profile_marker=False):
+        try:
+            marker = read_regular(marker_path)
+            if marker is None:
+                return {'status': 'missing', 'reason': 'no approval record', 'config_sha256': None}
+            value = json.loads(marker[0])
+            digest = value.get('config_sha256') if isinstance(value, dict) else value
+            if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                return {'status': 'invalid', 'reason': 'approval record has no valid SHA-256',
+                        'config_sha256': None}
+            details = {}
+            if profile_marker:
+                auto_import = value.get('auto_import', False) if isinstance(value, dict) else False
+                if type(auto_import) is not bool:
+                    return {'status': 'invalid', 'reason': 'profile auto_import setting is invalid',
+                            'config_sha256': None}
+                details['auto_import'] = auto_import
+            state = 'current' if digest == current_hash else 'stale'
+            reason = 'approved hash matches current policy' if state == 'current' else \
+                     'approved hash differs from current policy hash'
+            return {'status': state, 'reason': reason, 'config_sha256': digest, **details}
+        except (OSError, ValueError, TypeError):
+            return {'status': 'invalid', 'reason': 'approval record cannot be read or parsed',
+                    'config_sha256': None}
+
+    shared = inspect(learning_state(root) / 'enabled')
+    profile = inspect(learning_state(root, home) / 'enabled', profile_marker=True)
+    prefix = f'HERMES_HOME={shlex.quote(str(home))} hermes skillcraft enable {shlex.quote(str(root))}'
+    if shared['status'] == 'current' and profile['status'] == 'current':
+        remedy = None
+    elif shared['status'] == 'stale' and profile['status'] == 'stale':
+        remedy = prefix + ' --refresh-profile'
+    elif shared['status'] == 'current':
+        remedy = prefix + (' --auto-import' if profile.get('auto_import') is True else '')
+    elif shared['status'] == 'stale' and profile['status'] == 'current':
+        remedy = f'"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" enable {shlex.quote(str(root))}'
+    else:
+        shared_command = (f'"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" '
+                          f'enable {shlex.quote(str(root))}')
+        remedy = shared_command + ' && ' + prefix
+    return {
+        'root': str(root), 'policy_sha256': current_hash,
+        'shared_approval': shared, 'profile_approval': profile,
+        'remedial_command': remedy,
+    }
+
+
 def enable_learning(args, home):
     harness, model = getattr(args, 'harness', None), getattr(args, 'model', None)
+    refresh_profile = getattr(args, 'refresh_profile', False)
+    if refresh_profile and (harness or model):
+        raise ValueError('--refresh-profile cannot be combined with model enrollment')
     if harness or model:
         if (not (harness and model) or (home is not None or args.auto_import) and harness != 'hermes'
                 or args.preview_linked_roots or args.approve_linked_root or args.linked_roots_preview_sha256):
@@ -1696,6 +1850,11 @@ def enable_learning(args, home):
         raise ValueError('Hermes requires sessions in the learning sources')
     if args.auto_import and home is None:
         raise ValueError('Use hermes skillcraft enable to enroll a source profile for automatic import')
+    if refresh_profile and home is None:
+        raise ValueError('--refresh-profile is available only through the Hermes profile CLI')
+    if refresh_profile and (args.harness or args.model or args.preview_linked_roots
+                            or args.approve_linked_root or args.linked_roots_preview_sha256):
+        raise ValueError('--refresh-profile cannot be combined with model enrollment or linked-root approval')
     preview_only = args.preview_linked_roots
     roots = args.approve_linked_root
     if bool(roots) != (args.linked_roots_preview_sha256 is not None):
@@ -1733,10 +1892,45 @@ def enable_learning(args, home):
     shared_state = learning_state(root)
     with enrollment_lock(root):
         verify()
+        shared_config = config
+        if refresh_profile:
+            shared_config = config_for(root, enrolling=True)
+            if (not shared_config or shared_config['root'] != root
+                    or shared_config['fingerprint'] != config['fingerprint']):
+                raise ValueError('Shared Learning policy differs from the selected Hermes profile policy')
         shared_path = shared_state / 'enabled'
         shared_original = read_regular(shared_path) if home is not None and (entries or args.auto_import) else None
         shared = matching_marker(shared_original, config['fingerprint'])
-        if args.auto_import and shared is None:
+        profile_path = config['state'] / 'enabled'
+        profile_original = read_regular(profile_path)
+        if refresh_profile:
+            # This explicit operation reapproves the current shared policy for
+            # the already-connected profile. Missing or revoked markers require
+            # the ordinary enrollment path instead of silently restoring trust.
+            shared_original = read_regular(shared_path)
+            profile_original = read_regular(profile_path)
+            def prior_digest(contents):
+                if contents is None:
+                    return None
+                try:
+                    value = json.loads(contents[0])
+                    digest = value.get('config_sha256') if isinstance(value, dict) else value
+                except (ValueError, TypeError):
+                    return None
+                return digest if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) else None
+
+            prior_shared = prior_digest(shared_original)
+            try:
+                prior_profile = json.loads(profile_original[0]) if profile_original else None
+            except (ValueError, TypeError):
+                prior_profile = None
+            if prior_shared is None or not isinstance(prior_profile, dict) or prior_digest(profile_original) is None:
+                raise ValueError('Profile refresh requires existing shared and Hermes approvals; enroll missing approvals explicitly first')
+            if type(prior_profile.get('auto_import', False)) is not bool:
+                raise ValueError('Existing Hermes profile approval is invalid; enroll the profile explicitly')
+            if not args.auto_import:
+                args.auto_import = prior_profile.get('auto_import', False)
+        if args.auto_import and shared is None and not refresh_profile:
             raise ValueError('Enable regular SkillCraft session learning before automatic import')
         changes = []
         if entries:
@@ -1763,16 +1957,33 @@ def enable_learning(args, home):
                 changes.append((shared_path, shared_original, (json.dumps(refreshed) + '\n').encode()))
 
         marker = config['state'] / 'enabled'
-        if home is None:
-            approval = approval_record(config)
+        if home is None or refresh_profile:
+            approval = approval_record(shared_config if refresh_profile else config)
+            if refresh_profile:
+                changes.append((shared_path, shared_original,
+                                (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
         else:
             approval = {'config_sha256': config['fingerprint'], 'auto_import': args.auto_import}
             if (args.auto_import and shared is not None and shared.get('activity_v1') is True
                     and config.get('automation') is not None
                     and config['automation'].get('reflect') is True):
                 approval['activity_v1'] = True
-        changes.append((marker, read_regular(marker), (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
-        write_enrollment(changes, verify)
+        if home is None:
+            changes.append((marker, read_regular(marker), (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
+        else:
+            profile_approval = {'config_sha256': config['fingerprint'], 'auto_import': args.auto_import}
+            if args.auto_import and approval.get('activity_v1') is True:
+                profile_approval['activity_v1'] = True
+            changes.append((marker, profile_original if refresh_profile else read_regular(marker),
+                            (json.dumps(profile_approval, ensure_ascii=False) + '\n').encode()))
+
+        def verify_all():
+            verify()
+            if refresh_profile:
+                if read_regular(shared_path) != shared_original or read_regular(marker) != profile_original:
+                    raise ValueError('Learning approval changed during Hermes profile refresh')
+
+        write_enrollment(changes, verify_all)
     return {'enabled': str(root), 'journal': str(config['state'])}
 
 
@@ -1832,7 +2043,7 @@ def candidate_action(args, config):
 
         tests = []
         snapshot = read_learning_config(root) if config.get('fingerprint') else None
-        if snapshot is not None and sha256(snapshot[0]).hexdigest() == config['fingerprint']:
+        if snapshot is not None and sha256(snapshot[0]).hexdigest() == config.get('authored_fingerprint', config['fingerprint']):
             policy = json.loads(snapshot[0])
             # A new skill is not yet discoverable by selection=all. Its approved
             # defaults and same-name override are already bound to this policy.
@@ -1916,11 +2127,34 @@ def staged_candidates(state, *, limit=20):
     return sorted(records, key=lambda item: item['created_at'] or 0, reverse=True)[:limit]
 
 
+def native_inventory(project, harness, model=None, *, include_home=False, hermes_home=None):
+    from scripts.learning_defaults import enroll_native_scope
+
+    root = enroll_native_scope(project, harness, model, hermes_home=hermes_home)
+    config = config_for(root, hermes_home=hermes_home)
+    if not config or config['root'] != root:
+        raise ValueError('Learning is disabled or requires a current enrollment')
+    if 'sessions' not in config['sources']:
+        raise ValueError('This Learning scope does not include sessions')
+    if include_home and root != Path.home().resolve():
+        enroll_native_scope(Path.home(), harness, model, hermes_home=hermes_home)
+    return {'root': str(config['root']), 'versions': source_inventory(config, hermes=hermes_home is not None),
+            'managed_defaults': config['managed_defaults'],
+            'auto_import': config['auto_import'],
+            'automation': bool(config['automation']),
+            'models': sorted((config['automation'] or {}).get('harnesses', {}))}
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
+    activate = sub.add_parser('native-inventory', help=argparse.SUPPRESS)
+    activate.add_argument('project', type=Path)
+    activate.add_argument('harness', choices=HARNESSES)
+    activate.add_argument('--model')
+    activate.add_argument('--include-home', action='store_true')
     verify = sub.add_parser('verify-artifact', help='Recheck captured tool work against approved train checks')
     verify.add_argument('project', type=Path)
     verify.add_argument('harness', nargs='?', choices=HARNESSES)
@@ -1939,6 +2173,7 @@ def main(argv=None):
         if verb == 'enable':
             parser.add_argument('--harness', choices=HARNESSES, help='Runner for a new automatic Learning policy')
             parser.add_argument('--model', help='Model for a new automatic Learning policy')
+            parser.add_argument('--refresh-profile', action='store_true', help=argparse.SUPPRESS)
             parser.add_argument('--auto-import', action='store_true',
                                 help='Forward completed experience from this enrolled Hermes profile')
             linking = parser.add_mutually_exclusive_group()
@@ -2003,7 +2238,7 @@ def main(argv=None):
     try:
         home = args.hermes_home
         if home is not None:
-            journal_commands = {'enable', 'inventory', 'observe', 'status', 'preview', 'sync-hermes',
+            journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
                                 'recover-hermes', 'periodic-turn'}
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
@@ -2013,6 +2248,10 @@ def main(argv=None):
             inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot)
             if home is not None:
                 print(json.dumps({'inserted': inserted}))
+            return 0
+        if args.command == 'native-inventory':
+            print(json.dumps(native_inventory(args.project, args.harness, args.model,
+                                              include_home=args.include_home, hermes_home=home), ensure_ascii=False))
             return 0
         if args.command == 'verify-artifact':
             print(json.dumps(verify_artifact(args.project, args.harness, args.session, args.turn,
@@ -2057,6 +2296,8 @@ def main(argv=None):
                 wake(config)
             print(json.dumps({'scheduled': scheduled}))
             return 0
+        hermes_approvals = (hermes_approval_status(args.project, home)
+                            if home is not None and args.command == 'status' else None)
         config = config_for(args.project, hermes_home=home)
         if args.command == 'rollback' and (args.revision is None) == (args.candidate is None):
             raise ValueError('Choose a numeric revision or --candidate ID')
@@ -2064,6 +2305,9 @@ def main(argv=None):
             print(json.dumps(candidate_action(args, config or candidate_config(args.project)), ensure_ascii=False))
             return 0
         if not config:
+            if hermes_approvals is not None:
+                print(json.dumps({'approvals': hermes_approvals}, ensure_ascii=False))
+                return 0
             if home is None and args.command in {'status', 'preview'}:
                 candidates = staged_candidates(candidate_config(args.project)['state'])
                 if candidates:
@@ -2126,6 +2370,20 @@ def main(argv=None):
                     'checkpoints': {r[0]: r[1] for r in db.execute('SELECT status,COUNT(*) FROM checkpoints GROUP BY status')},
                     'revisions': [dict(r) for r in db.execute('SELECT * FROM revisions ORDER BY id DESC LIMIT 20')],
                 }
+                if hermes_approvals is not None:
+                    summary['approvals'] = hermes_approvals
+                if config.get('managed_defaults'):
+                    from scripts.learning_defaults import PREFERENCES
+
+                    rules = config['automation']
+                    summary['managed_defaults'] = {
+                        'preferences': str(Path.home() / PREFERENCES),
+                        'ab_before_apply': rules['ab_before_apply'],
+                        'auto_apply': rules['auto_apply'],
+                        'models': {harness: profile['model'] for harness, profile in rules['harnesses'].items()},
+                        'status': 'ready' if rules['harnesses'] else 'waiting_for_native_model',
+                        'cost': 'Reflect and review can use model quota. A/B adds separate model calls.',
+                    }
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':

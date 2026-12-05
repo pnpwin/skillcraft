@@ -154,6 +154,8 @@ def status(db, config, *, now=None):
             by_status = {}
             audit_harnesses = verification_harnesses = 0
             regression_count = applied_count = 0
+            ab_calls = reflect_enqueued = reflect_duplicates = 0
+            reflect_queue_status = {}
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -169,6 +171,14 @@ def status(db, config, *, now=None):
                 regressions = item.get('regressions', [])
                 regression_count += len(regressions) if isinstance(regressions, list) else 0
                 applied_count += item_status == 'applied'
+                ab_calls += item.get('ab_calls', 0) if type(item.get('ab_calls', 0)) is int else 0
+                queue = item.get('reflect_queue', {})
+                if isinstance(queue, dict):
+                    reflect_enqueued += queue.get('enqueued', 0) if type(queue.get('enqueued', 0)) is int else 0
+                    reflect_duplicates += queue.get('duplicates', 0) if type(queue.get('duplicates', 0)) is int else 0
+                    queue_status = queue.get('status')
+                    if isinstance(queue_status, str):
+                        reflect_queue_status[queue_status] = reflect_queue_status.get(queue_status, 0) + 1
             last = {
                 'review_id': row['id'], 'mode': row['mode'], 'batch_status': row['status'],
                 'status': report.get('status') if isinstance(report, dict) else None,
@@ -177,6 +187,9 @@ def status(db, config, *, now=None):
                 'phases': {'audit_harnesses': audit_harnesses,
                            'verification_harnesses': verification_harnesses},
                 'quality': {'regressions': regression_count, 'applied': applied_count},
+                'ab_calls': ab_calls,
+                'reflect_queue': {'enqueued': reflect_enqueued, 'duplicates': reflect_duplicates,
+                                  'by_status': reflect_queue_status},
             }
     recent = db.execute(
         'SELECT id,mode,status,forced,source_harness,created_at,updated_at FROM periodic_review_batches '

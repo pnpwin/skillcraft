@@ -66,6 +66,34 @@ class LearningCaptureTests(unittest.TestCase):
         with mock.patch.object(capture.sys, 'stdin', io.StringIO(json.dumps(event))):
             return capture.main()
 
+    def test_installed_default_capture_keeps_the_native_scope_across_the_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / 'project'
+            alternate = root / 'alternate'
+            project.mkdir()
+            alternate.mkdir()
+            rollout = root / 'rollout.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session'}},
+                {'type': 'turn_context', 'payload': {'turn_id': 'older', 'model': 'older-model'}},
+                {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'native-model'}},
+            ]
+            rollout.write_text(''.join(json.dumps(event) + '\n' for event in events))
+            base = {'cwd': str(project), 'session_id': 'session', 'turn_id': 't', 'transcript_path': str(rollout)}
+            with mock.patch.dict(capture.os.environ, {'PLUGIN_DATA': str(root / 'state')}), \
+                    mock.patch.object(capture, 'installed_user_plugin', return_value=True), \
+                    mock.patch.object(capture, 'inventory', return_value={
+                        'root': str(project), 'versions': [], 'automation': True}) as inventory, \
+                    mock.patch.object(capture, 'observe', return_value=True) as observe:
+                self.invoke({**base, 'hook_event_name': 'Stop', 'last_assistant_message': 'old'})
+                inventory.assert_not_called()
+                self.invoke({**base, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'test'})
+                self.invoke({**base, 'cwd': str(alternate), 'hook_event_name': 'Stop', 'last_assistant_message': 'ok'})
+            self.assertEqual([call.args[2] for call in inventory.call_args_list], [str(project)] * 2)
+            self.assertEqual([call.kwargs['model'] for call in inventory.call_args_list], ['native-model'] * 2)
+            self.assertEqual([call.args[2]['scope_root'] for call in observe.call_args_list], [str(project)] * 2)
+
     def test_pending_turn_suppresses_old_confirmation_target_and_late_stops(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory) / 'project'

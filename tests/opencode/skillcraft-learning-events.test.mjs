@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { completedModelSteps, completedToolEvents, initialCursor, learningEventPhase, learningEventTypes } from '../../plugins/skillcraft/src/opencode/learning.js';
+
+test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary capture', async () => {
+  const adapter = await readFile(new URL('../../plugins/skillcraft/opencode.js', import.meta.url), 'utf8');
+  assert.match(adapter, /confirmedNewUserTurn\(projection\.messages, state, event\)/);
+  assert.match(adapter, /if \(phase === 'start'\)[\s\S]*?confirmedNewUserTurn/);
+  assert.match(adapter, /input\.kind !== 'primary' \|\| !resolvedModelArgument\(input\.model\)/);
+  assert.match(adapter, /'native-inventory', project, 'opencode'\]/);
+  assert.match(adapter, /if \(resolvedModel\) args\.push\('--model', resolvedModel\)/);
+  assert.match(adapter, /if \(!hasModel && lateModel\) await maybeBootstrap/);
+  assert.match(adapter, /const model = modelsByTurn\.get\([^\n]+\n\s*await maybeBootstrap\(sessionID, userID, model\)/);
+  assert.match(adapter, /'inventory', project/);
+  assert.match(adapter, /scope_root: scopeRoot/);
+  assert.doesNotMatch(adapter, /--include-home/);
+});
 
 test('learns from native OpenCode execution and inbox events without a legacy status event', () => {
   const sessionID = 'test-session';

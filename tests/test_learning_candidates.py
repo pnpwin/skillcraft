@@ -13,6 +13,25 @@ from tests.revision_review_fixtures import approve
 
 
 class LearningCandidates(unittest.TestCase):
+    def test_opencode_runner_is_available_from_installed_plugin_dependencies(self):
+        from scripts.runtime import opencode_runner_executable
+
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            runner = package / 'skills/skillcraft/scripts/opencode-runner'
+            runner.mkdir(parents=True)
+            executable = package / 'node_modules/.bin/tsx'
+            executable.parent.mkdir(parents=True)
+            executable.write_text('fixture')
+            self.assertEqual(opencode_runner_executable(runner), executable)
+            installed = package / 'isolated/node_modules/opencode-skillcraft'
+            installed_runner = installed / 'skills/skillcraft/scripts/opencode-runner'
+            installed_runner.mkdir(parents=True)
+            hoisted = installed.parent / '.bin/tsx'
+            hoisted.parent.mkdir()
+            hoisted.write_text('fixture')
+            self.assertEqual(opencode_runner_executable(installed_runner), hoisted)
+
     def tree(self, path, text):
         path.mkdir(parents=True)
         (path / "SKILL.md").write_text(text, encoding="utf-8")

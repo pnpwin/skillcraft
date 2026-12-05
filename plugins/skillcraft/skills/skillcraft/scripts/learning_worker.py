@@ -300,7 +300,7 @@ def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_pa
 
 
 def judge_revision(config, name, settings, options, original, candidate, output, *, scheduled,
-                   supplied_paths, evidence=(), text_only=False):
+                   supplied_paths, evidence=(), text_only=False, new_skill=False):
     from scripts.learning_revision_review import REVIEW_INSTRUCTIONS, REVIEW_SCHEMA, review_revision
 
     verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths)
@@ -310,7 +310,12 @@ def judge_revision(config, name, settings, options, original, candidate, output,
     def review(payload):
         if any(SECRET.search(content) for file in payload['files'].values() for content in file.values()):
             raise ValueError('Revision contains material that cannot be sent for independent review')
-        prompt = REVIEW_INSTRUCTIONS + '\n' + json.dumps({
+        instructions = REVIEW_INSTRUCTIONS
+        if new_skill:
+            instructions += (' The source is intentionally empty. Check that the new skill has a narrow, '
+                             'recognizable selection trigger for the recurring task in the owner evidence. '
+                             'Check that its instructions and any scripts serve that task.')
+        prompt = instructions + '\n' + json.dumps({
             **{key: value for key, value in payload.items() if key not in {'instructions', 'schema'}},
             'task_evidence': [sanitize(note) for note in evidence],
         }, ensure_ascii=False)

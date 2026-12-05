@@ -58,8 +58,9 @@ flowchart TD
 
 ## Learning
 
-Use [project or home scope](learning.md) to choose the journal. Project
-configuration takes precedence; home collection stops at project boundaries.
+The [native session location](learning.md#automatic-learning-after-activation)
+selects the journal for a built-in policy. Authored project configuration
+takes precedence. Home collection stops at project boundaries.
 With `selection: explicit`, only enrolled skills are observed. With `selection:
 all`, eligible skills are discovered on each call, but discovery alone grants no
 model-work approval. Linked sources can contribute evidence and receive
@@ -72,7 +73,10 @@ flowchart TD
     PR -->|Yes| PEN{"Enabled and enrolled?"}
     PEN -->|Yes| PJ["Use project journal and policy"]
     PEN -->|No| DISABLED["Skip Learning; disabled config blocks home fallback"]
-    PR -->|No| HB{"Home fallback applies before a project boundary?"}
+    PR -->|No| DEFAULTS{"Activated native scope with built-in Learning?"}
+    DEFAULTS -->|Project| PJ
+    DEFAULTS -->|Home| HJ
+    DEFAULTS -->|No| HB{"Authored home fallback applies before a project boundary?"}
     HB -->|Yes| HJ["Use home journal and policy"]
     HB -->|No| B["Skip Learning"]
     PJ --> SEL{"Selection mode"}
@@ -225,7 +229,10 @@ flowchart TD
     T["Completed turn or periodic-review-now"] --> D{"Periodic deadline due or forced?"}
     D -->|No| W["Keep the deadline"]
     D -->|Yes| P["Group pending SkillCraft publications by target"]
-    P --> A["Compare active version, predecessor when available, and clean baseline"]
+    P --> KIND{"Built-in review with A/B disabled?"}
+    KIND -->|Yes| EVIDENCE["Check the live version, snapshot, and new evidence"]
+    EVIDENCE --> QUEUE["Queue eligible corrections for Reflect and report zero A/B calls"]
+    KIND -->|No| A["Compare active version, predecessor when available, and clean baseline"]
     A --> R["Record audit and per-harness reports"]
     R --> M{"Improve mode and eligible training evidence?"}
     M -->|No| END["Keep the report"]

@@ -19,8 +19,9 @@ for setup and verification in a local ChatGPT desktop chat.
 - Python **3.11+** and the dependencies in the skill's `requirements.txt`.
 - For Codex, a CLI with the required App Server APIs, Git and an authorized model connection. See the
   [Codex runner guide](plugins/skillcraft/skills/skillcraft/references/codex-runner.md).
-- For OpenCode, a server with the required V2 APIs, a configured model, Node.js **22+** and the
-  locked dependencies under `scripts/opencode-runner/`. The server and runner share absolute paths.
+- For OpenCode, a server with the required V2 APIs, a configured model, and Node.js **22+**.
+  The plugin package declares the runner dependencies. A standalone checkout uses the
+  lockfile under `scripts/opencode-runner/`. The server and runner share absolute paths.
   See the [OpenCode runner guide](plugins/skillcraft/skills/skillcraft/references/opencode-runner.md).
 - For Hermes file A/B, a local signed-in Hermes Chat CLI, macOS, and
   `/usr/bin/sandbox-exec`. See the
@@ -34,8 +35,12 @@ the versions it observes and checks the runtime interfaces it uses.
 The Git plugin contains the same `skillcraft` skill for all three harnesses.
 Choose the installer for your harness. Authoring is available once the skill is
 discovered. The standard Git installation follows the latest revision of
-`main`. Set up a runner when you want to run an evaluation, and enroll your
-project separately when you want Learning to collect feedback.
+`main`. The installed plugin enables Learning for new eligible scopes as
+you use them. Learning can use native model quota for Reflect and review, and
+can publish eligible skill and script changes. **Automatic A/B is off by
+default.** Enable it explicitly when you want to spend quota on independent
+comparisons. Existing explicit policies retain their settings. See
+[Learning defaults and exclusions](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-learning-after-activation).
 
 **Codex CLI or local Codex in ChatGPT desktop**
 
@@ -43,6 +48,8 @@ project separately when you want Learning to collect feedback.
 codex plugin marketplace add pnpwin/skillcraft --ref main
 codex plugin add skillcraft@pnpwin
 ```
+
+Review and trust the plugin hooks through Codex before the first session.
 
 Update with `codex plugin marketplace upgrade pnpwin`.
 
@@ -63,7 +70,10 @@ source to `#main::path:plugins/skillcraft` before running the update command.
 
 The OpenCode package registers the same skill directory used by the Codex plugin.
 The shared package declares Codex hooks in `.codex-plugin/plugin.json` and
-the OpenCode entry point in `package.json`.
+the OpenCode entry points in `package.json`. The terminal shows the A/B and
+model-quota notice on first plugin activation. The Desktop plugin supplies the
+same notice when it loads in a window. OpenCode activates a new scope from its
+own Location. Open a session in the home Location to activate home Learning.
 
 **Hermes Agent**
 
@@ -95,7 +105,7 @@ To return a pinned Hermes installation to branch updates, run
 commands above in the same profile.
 
 Open the shared skill with `skill_view("skillcraft:skillcraft")`. Hermes supports
-skill authoring and an [opt-in learning journal](plugins/skillcraft/skills/skillcraft/references/learning.md#local-hermes-chats).
+skill authoring and a [profile-local learning journal](plugins/skillcraft/skills/skillcraft/references/learning.md#local-hermes-chats).
 For file-based quality A/B on macOS, install and sign in to the native Hermes
 Chat CLI, then follow the [Hermes runner guide](plugins/skillcraft/skills/skillcraft/references/hermes-runner.md).
 

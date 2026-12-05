@@ -97,15 +97,39 @@ def _source(home, name):
     return source
 
 
+def _linked_project_owner(project, bindings):
+    from scripts.learning import config_for, skill_source
+
+    if project.get('scope') != 'project' or len(bindings) != 1 or not _enabled(project):
+        return None
+    name = next(iter(bindings))
+    settings = project['skills'].get(name, {})
+    if 'linked_target' not in settings:
+        return None
+    try:
+        source = skill_source(project, settings)
+        owner = config_for(source, trusted_internal=True)
+        if (_enabled(owner) and owner['scope'] == 'project' and owner['root'] != project['root']
+                and _source(owner, name) == source):
+            return owner
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def remember_read(db, project, home, harness, session, turn, loaded, local_bindings, *, profile=None):
     """Keep immutable native attribution in the original journal only."""
-    from scripts.learning import binding, config_for
+    from scripts.learning import binding, config_for, skill_source
 
-    matches = binding(home, loaded)
+    matches = binding(home, loaded) if home is not None else {}
+    owner = home
+    if not matches:
+        owner = _linked_project_owner(project, local_bindings)
+        matches = binding(owner, loaded) if owner is not None else {}
     if not matches:
         return
     _schema(db)
-    if len(matches) != 1 or local_bindings:
+    if len(matches) != 1:
         target = {'reason': 'Several skill sources were loaded in the original turn'}
     else:
         name, version = next(iter(matches.items()))
@@ -113,11 +137,26 @@ def remember_read(db, project, home, harness, session, turn, loaded, local_bindi
             shared = config_for(project['root'], trusted_internal=True) if profile is not None else project
             if not _enabled(shared) or (profile is not None and not project.get('auto_import')):
                 return
-            target = {'name': name, 'version': version, 'path': str(_source(home, name)),
-                      'project_root': str(shared['root']), 'project_policy': _policy_identity(shared),
-                      'home_policy': _policy_identity(home)}
-            if profile is not None:
-                target['profile'] = str(profile)
+            if name in shared.get('excluded_skills', ()):
+                return
+            source = _source(owner, name)
+            local = project['skills'].get(name, {})
+            alias_of_owner = (local_bindings == {name: version} and 'linked_target' in local
+                              and skill_source(project, local) == source)
+            if local_bindings and not alias_of_owner:
+                target = {'reason': 'Several skill sources were loaded in the original turn'}
+            else:
+                target = {'name': name, 'version': version, 'path': str(source),
+                          'project_root': str(shared['root']), 'project_policy': _policy_identity(shared),
+                          'home_policy': _policy_identity(owner)}
+                if owner['scope'] == 'project':
+                    if not alias_of_owner or _linked_project_owner(shared, {name: version}) != owner:
+                        raise ValueError('The linked source is not independently enrolled')
+                    target['owner_root'] = str(owner['root'])
+                if alias_of_owner:
+                    target['project_link'] = local['source']
+                if profile is not None:
+                    target['profile'] = str(profile)
         except (OSError, KeyError, TypeError, ValueError):
             target = {'reason': 'The source or its Learning approval changed'}
     db.execute('INSERT OR IGNORE INTO home_skill_reads VALUES(?,?,?,?)',
@@ -191,19 +230,23 @@ def import_profile_routes(db, profile_db, session):
 
 
 def _check_target(home, route, *, check_version):
-    from scripts.learning import config_for
+    from scripts.learning import config_for, skill_source
     from scripts.utils import tree_hash
 
     target = route['target']
-    current_home = config_for(Path.home(), trusted_internal=True)
+    owner_path = Path(target['owner_root']) if 'owner_root' in target else Path.home().resolve()
+    current_home = config_for(owner_path, trusted_internal=True)
     if (not _enabled(current_home) or current_home['root'] != home['root']
+            or current_home['root'] != owner_path or current_home['scope'] != ('project' if 'owner_root' in target else 'home')
             or _policy_identity(current_home) != target['home_policy']):
-        raise ValueError('Home Learning approval changed before the lesson could be used')
+        raise ValueError('Destination Learning approval changed before the lesson could be used')
     path = Path(target['project_root'])
     project = config_for(path, trusted_internal=True)
     if (not _enabled(project) or project['scope'] != 'project' or project['root'] != path
             or _policy_identity(project) != target['project_policy']):
         raise ValueError('Project Learning approval changed before the home lesson could be used')
+    if 'owner_root' in target and (owner_path == path or 'project_link' not in target):
+        raise ValueError('A cross-project lesson requires an approved link to its owning project')
     if 'profile' in target:
         profile = config_for(path, hermes_home=Path(target['profile']), trusted_internal=True)
         if not _enabled(profile) or not profile.get('auto_import'):
@@ -211,6 +254,11 @@ def _check_target(home, route, *, check_version):
     source = _source(current_home, target['name'])
     if str(source) != target['path'] or (check_version and tree_hash(source) != target['version']):
         raise ValueError('The originally loaded home skill moved or changed')
+    if 'project_link' in target:
+        settings = project['skills'].get(target['name'], {})
+        if ('linked_target' not in settings or settings.get('source') != target['project_link']
+                or skill_source(project, settings) != source):
+            raise ValueError('The original project link to the home skill changed')
     if route['rule'] != _portable_rule(route['rule'], path):
         raise ValueError('The project lesson is not portable')
     return project
@@ -224,7 +272,7 @@ def _forward(home, entry, route):
     target = route['target']
     # Preserve the trusted user directive. Only a fixed, generic request is
     # synthesized for Reflect; the original prompt/answer never leaves its scope.
-    details = {'prompt': 'Apply the confirmed reusable rule to the loaded home skill.',
+    details = {'prompt': 'Apply the confirmed reusable rule to the loaded skill.',
                'review_turn': entry['turn'], 'home_route': route}
     with connection(home) as db:
         _schema(db)
@@ -246,11 +294,10 @@ def _forward(home, entry, route):
 
 
 def dispatch(project):
-    from scripts.learning import connection, wake
+    from scripts.learning import config_for, connection, wake
 
     if project.get('scope') != 'project':
         return
-    home = home_configuration(project)
     with connection(project) as origin:
         if not origin.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_lesson_routes'").fetchone():
@@ -260,8 +307,10 @@ def dispatch(project):
     for entry in entries:
         route = {'id': entry['witness'], 'target': json.loads(entry['target']), 'rule': entry['rule']}
         try:
+            owner_root = route['target'].get('owner_root')
+            home = (config_for(Path(owner_root), trusted_internal=True) if owner_root else home_configuration(project))
             if home is None:
-                raise ValueError('Home Learning is no longer approved')
+                raise ValueError('Destination Learning is no longer approved')
             _check_target(home, route, check_version=True)
             status, should_wake = _forward(home, entry, route)
         except sqlite3.OperationalError:

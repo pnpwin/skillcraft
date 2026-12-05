@@ -28,7 +28,7 @@ from scripts.utils import digest, frontmatter, parse_json_response, read_json, t
 ERRORS = (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
-def _require_current(config, *, publish=False, reload_config=None):
+def _require_current(config, *, publish=False, reload_config=None, skill_name=None):
     current = reload_config() if reload_config else config_for(config['root'], trusted_internal=True)
     policy = (current or {}).get('automation') or {}
     review = policy.get('periodic_review') or {}
@@ -36,6 +36,8 @@ def _require_current(config, *, publish=False, reload_config=None):
             or current.get('automation_inputs') != config.get('automation_inputs')
             or automation_approval(current) != config.get('automation_inputs')):
         raise ValueError('Periodic review approval changed; re-enable Learning')
+    if skill_name is not None and skill_name in current.get('excluded_skills', ()):
+        raise ValueError('Periodic review skill is excluded')
     if publish and not (policy.get('improve') and policy.get('auto_apply') and review.get('mode') == 'improve'):
         raise ValueError('Periodic publication is outside the approved policy')
 
@@ -464,7 +466,7 @@ def _plans(config, db, policy):
         events = group['events']
         latest = events[-1]
         name = latest['name']
-        if name not in config.get('skills', {}):
+        if name not in config.get('skills', {}) or name in config.get('excluded_skills', ()):
             continue
         evidence = _evidence(db, config, name, latest['after_hash'])
         evidence_hash = fingerprint(evidence)
@@ -534,6 +536,11 @@ def _write_report(directory, report):
         header = f"<h2>{escape(entry['name'])}</h2><p>{escape(entry['status'])}</p>"
         messages = [entry.get('reason'), entry.get('baseline_note'), entry.get('rationale')]
         details = ''.join(f'<p>{escape(message)}</p>' for message in messages if message)
+        if entry.get('review_kind') == 'managed_default_static':
+            queue = entry.get('reflect_queue') or {}
+            details += (f"<p>Managed evidence review · {entry.get('signal_count', 0)} signals · "
+                        f"A/B calls {entry.get('ab_calls', 0)} · Reflect queue {escape(str(queue.get('status', 'unknown')))} "
+                        f"({queue.get('enqueued', 0)} enqueued, {queue.get('duplicates', 0)} duplicates)</p>")
         optimizer = entry.get('optimizer')
         if optimizer:
             usage = optimizer['resources']
@@ -582,18 +589,19 @@ def _write_report(directory, report):
 
 
 def _review_item(config, db, plan, entry, directory, policy, report_ready, reload_config):
+    name = plan['name']
+
     def guard():
-        _require_current(config, reload_config=reload_config)
+        _require_current(config, reload_config=reload_config, skill_name=name)
 
     def publication_guard():
-        _require_current(config, publish=True, reload_config=reload_config)
+        _require_current(config, publish=True, reload_config=reload_config, skill_name=name)
 
     guard()
     if reason := plan.get('blocked_reason'):
         raise ValueError(reason)
     state = config['state']
     latest, start = plan['latest'], plan['start']
-    name = plan['name']
     settings = config.get('skills', {}).get(name)
     if not settings:
         raise ValueError('Periodic review skill is outside the current enrolled selection')
@@ -707,6 +715,85 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     return retry
 
 
+def _managed_default_review(config, policy):
+    automation = config.get('automation') or {}
+    return (config.get('managed_defaults') is True
+            and automation.get('ab_before_apply') is False
+            and policy.get('mode') == 'improve')
+
+
+def _review_managed_default(config, db, plan, entry, reload_config):
+    """Record version-bound evidence without evaluating or proposing a candidate."""
+    name = plan['name']
+
+    def guard():
+        _require_current(config, reload_config=reload_config, skill_name=name)
+
+    guard()
+    if reason := plan.get('blocked_reason'):
+        raise ValueError(reason)
+    settings = config.get('skills', {}).get(name)
+    if not settings:
+        raise ValueError('Periodic review skill is outside the current enrolled selection')
+    live, linked = source_identity(config, settings)
+    if linked or str(live) != plan['target']:
+        raise ValueError('Periodic review source changed or is read-only')
+    latest = plan['latest']
+    snapshot = _snapshot(latest['after_path'], latest['after_hash'], config['state'])
+    live_hash = tree_hash(live)
+    if live_hash != latest['after_hash']:
+        raise ValueError('Active skill changed since selecting the managed periodic cohort')
+
+    evidence = plan.get('evidence') or []
+    observation_ids = {
+        int(item['id'].split(':', 1)[1])
+        for item in evidence
+        if isinstance(item, dict) and isinstance(item.get('id'), str)
+        and item['id'].startswith('observation:') and item['id'].split(':', 1)[1].isdecimal()
+    }
+    observations = []
+    if observation_ids:
+        rows = db.execute(
+            "SELECT * FROM observations WHERE skill=? AND version=? AND kind='correction' ORDER BY id",
+            (name, latest['after_hash']),
+        ).fetchall()
+        # `_evidence` already excludes protected cases. Repeat the check at the
+        # queue boundary so a changed holdout or an outdated cohort cannot leak.
+        from scripts.learning_reflection import _holdout_cases, _without_holdout, early_evidence
+
+        eligible = _without_holdout(db, [row for row in rows if row['id'] in observation_ids],
+                                    _holdout_cases(config, db))
+        observations = [row for row in eligible
+                        if row['harness'] != 'hermes' and early_evidence(row)]
+
+    guard()
+    if tree_hash(live) != latest['after_hash'] or tree_hash(snapshot) != latest['after_hash']:
+        raise ValueError('Managed periodic source or frozen snapshot changed during review')
+
+    queue = {'status': 'no_eligible_signal', 'eligible': len(observations), 'enqueued': 0,
+             'duplicates': 0}
+    automation = config.get('automation') or {}
+    if observations and config.get('activity_v1') is True and automation.get('reflect') is True:
+        from scripts.learning_after_turn import enqueue_observations
+
+        queued = enqueue_observations(db, observations)
+        queue.update(status='enqueued' if queued else 'duplicate', enqueued=len(queued),
+                     duplicates=len(observations) - len(queued))
+    elif observations:
+        queue.update(status='reflect_unavailable', reason='Scheduled Reflect queue is not enabled')
+
+    entry.update(
+        status='reviewed_evidence',
+        review_kind='managed_default_static',
+        signal_count=len(evidence),
+        ab_calls=0,
+        reflect_queue=queue,
+        reason=('Version-bound signals were checked; no eligible correction was available'
+                if not evidence else 'Version-bound signals were checked; no A/B or candidate generation was run'),
+    )
+    return False
+
+
 def run_review(config, db, review_id, *, reload_config=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
     policy = config['automation']['periodic_review']
@@ -742,13 +829,17 @@ def run_review(config, db, review_id, *, reload_config=None):
                  'status': 'checking', 'audit': {}}
         report['items'][index:index + 1] = [entry]
         try:
-            retry = _review_item(config, db, plan, entry, item_directory, policy,
-                                 lambda: _write_report(directory, report), reload_config)
+            if _managed_default_review(config, policy):
+                retry = _review_managed_default(config, db, plan, entry, reload_config)
+            else:
+                retry = _review_item(config, db, plan, entry, item_directory, policy,
+                                     lambda: _write_report(directory, report), reload_config)
         except ERRORS as error:
             entry.update(status='blocked', reason=sanitize(str(error))[:350])
             retry = True
         if not retry or entry.get('regressions'):
-            considered = policy['mode'] == 'improve' and config['automation']['improve'] and not retry
+            considered = (policy['mode'] == 'improve' and config['automation']['improve'] and not retry
+                          and not _managed_default_review(config, policy))
             regressed = bool(entry.get('regressions'))
             db.executemany(
                 '''INSERT OR REPLACE INTO learning_periodic_seen

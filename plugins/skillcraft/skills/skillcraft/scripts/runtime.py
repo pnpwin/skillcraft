@@ -37,6 +37,19 @@ def require_model_consent():
         check()
 
 
+def opencode_runner_executable(runner):
+    """Use standalone runner dependencies or the installed OpenCode package."""
+    package = runner.parents[3]
+    installations = [runner / 'node_modules', package / 'node_modules']
+    if package.parent.name == 'node_modules':
+        installations.append(package.parent)
+    for installation in installations:
+        executable = installation / '.bin/tsx'
+        if executable.is_file():
+            return executable
+    raise RuntimeError('OpenCode runner dependencies are missing; install the OpenCode plugin or run npm ci in scripts/opencode-runner/')
+
+
 def rules(skill_id=None):
     result = [{'action': '*', 'resource': '*', 'effect': 'deny'}]
     for resource in ['inputs', 'inputs/*', 'outputs', 'outputs/*']:
@@ -221,9 +234,8 @@ def run_model(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     elif harness == 'codex':
         command = [sys.executable, '-B', '-m', 'scripts.codex_runner', str(output / 'request.json')]
     else:
-        command = [str(ROOT / 'scripts/opencode-runner' / 'node_modules' / '.bin' / 'tsx'), str(ROOT / 'scripts/opencode-runner' / 'src' / 'main.ts'), str(output / 'request.json')]
-        if not Path(command[0]).exists():
-            raise RuntimeError('OpenCode runner dependencies missing; run npm ci in scripts/opencode-runner/')
+        runner = ROOT / 'scripts/opencode-runner'
+        command = [str(opencode_runner_executable(runner)), str(runner / 'src/main.ts'), str(output / 'request.json')]
     require_model_consent()
     proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:

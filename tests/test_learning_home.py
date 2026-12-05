@@ -90,6 +90,71 @@ class HomeLearningTest(unittest.TestCase):
         self.use_and_correct(session='only-home')
         self.assertEqual(len(self.home_rows()), 1)
 
+    def test_allowed_project_alias_routes_to_the_independently_enrolled_home_source(self):
+        link = self.project / '.agents/skills' / self.source.name
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.source, target_is_directory=True)
+        policy_path = self.project / learning.CONFIG
+        raw = json.loads(policy_path.read_bytes())
+        raw['linked_skill_roots'] = [str(self.source.parent)]
+        write_json(policy_path, raw)
+        self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.use_and_correct()
+        self.assertEqual([row['status'] for row in self.routes()], ['forwarded'])
+        rows = self.home_rows()
+        self.assertEqual([row['skill'] for row in rows], [self.source.name])
+        self.assertTrue(link.is_symlink())
+        link.unlink()
+        with self.assertRaisesRegex(ValueError, 'project link'):
+            learning_home.validate_routes(learning.config_for(self.home), rows)
+
+    def test_project_exclusion_prevents_routing_a_loaded_home_skill(self):
+        policy_path = self.project / learning.CONFIG
+        raw = json.loads(policy_path.read_bytes())
+        raw['exclude'] = [self.source.name]
+        write_json(policy_path, raw)
+        self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.use_and_correct()
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.home_rows(), [])
+
+    def test_allowed_alias_routes_to_an_independently_enrolled_project_owner(self):
+        owner = self.home / 'work' / 'owner'
+        owned = owner / '.agents/skills' / self.source.name
+        owned.mkdir(parents=True)
+        markdown = owned / 'SKILL.md'
+        markdown.write_bytes((self.source / 'SKILL.md').read_bytes())
+        link = self.project / '.agents/skills' / self.source.name
+        link.parent.mkdir(parents=True)
+        link.symlink_to(owned, target_is_directory=True)
+        policy_path = self.project / learning.CONFIG
+        raw = json.loads(policy_path.read_bytes())
+        write_json(owner / learning.CONFIG, raw)
+        self.assertEqual(learning.main(['enable', str(owner)]), 0)
+        raw['linked_skill_roots'] = [str(owned.parent)]
+        write_json(policy_path, raw)
+        self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+
+        active = learning.config_for(self.project)
+        loaded = [entry for entry in learning.source_inventory(active) if Path(entry['path']) == markdown]
+        self.assertEqual(len(loaded), 1)
+        for session in ('one', 'two'):
+            self.turn(session, 'read', 'A private project prompt for this example.', loaded=loaded)
+            self.turn(session, 'correction', 'Correction: Always also include the original label.', previous='read')
+        self.assertEqual({row['status'] for row in self.routes()}, {'forwarded', 'duplicate'})
+        self.assertEqual(self.home_rows(), [])
+        owner_policy = learning.config_for(owner)
+        with learning.connection(owner_policy) as db:
+            rows = db.execute('SELECT * FROM observations').fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['excerpt'], 'Correction: Always also include the original label.')
+            self.assertNotIn('private project', rows[0]['details'])
+            learning_home.validate_routes(owner_policy, rows)
+        self.assertTrue(link.is_symlink())
+        (owner_policy['state'] / 'enabled').unlink()
+        with self.assertRaisesRegex(ValueError, 'Destination Learning approval changed'):
+            learning_home.validate_routes(owner_policy, rows)
+
     def test_cannot_forward_after_origin_changes_or_retarget_after_source_changes(self):
         self.use_and_correct()
         rows = self.home_rows()

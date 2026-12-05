@@ -26,6 +26,7 @@ class BasicPublicationTests(unittest.TestCase):
         (self.project / '.git').mkdir()
         self.enterContext(patch.object(Path, 'home', return_value=self.home))
         self.run_model = self.enterContext(patch('scripts.runtime.run_model', side_effect=self.reflect))
+        self.review_model = self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.approve_review))
         self.enterContext(patch('scripts.learning_worker.approved_runner', return_value=nullcontext()))
         self.evaluate = self.enterContext(patch('scripts.learning_candidates.verify_candidate',
                                                side_effect=AssertionError('Unexpected A/B')))
@@ -78,6 +79,19 @@ class BasicPublicationTests(unittest.TestCase):
     def native_probe(target, *, harness):
         return {'harness': harness, 'path': str(target), 'hash': tree_hash(target), 'enabled': True}
 
+    def approve_review(self, prompt, output, model, **kwargs):
+        self.assertTrue(kwargs['text_only'])
+        request = json.loads(prompt.split('\n', 1)[1])
+        proposal = {'verdict': 'approve', 'summary': 'The complete new package implements the rule.',
+                    'coverage': [
+                        {**{key: change[key] for key in ('change_id', 'source_anchor', 'candidate_anchor')},
+                         'verdict': 'approve', 'rationale': 'The addition implements the supplied rule.'}
+                        for change in request['changes']
+                    ]}
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'response.txt').write_text(json.dumps(proposal))
+        return {'status': 'completed'}
+
     def test_new_policy_improves_by_default_and_old_policy_requires_ab(self):
         config = self.enroll(self.project)
         self.assertEqual('all', config['selection'])
@@ -94,6 +108,99 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertNotEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(basic))
         with_defaults = {**strict, 'automation': {**strict['automation'], 'new_skill': {'timeout': 360}}}
         self.assertEqual(learning_batch._scope_hash(original), learning_batch._scope_hash(with_defaults))
+
+    def test_builtin_scope_publishes_a_new_skill_without_enable_or_ab(self):
+        enrollment = learning.native_inventory(self.project, 'codex', 'fixture-model', include_home=True)
+        self.assertTrue(enrollment['managed_defaults'])
+        self.assertFalse((self.project / learning.CONFIG).exists())
+        config = learning.config_for(self.project)
+        self.add_lesson(config)
+        reports = work(config)
+        result = reports['learning']['items'][0]['result']['candidate']
+        self.assertTrue(all(item.get('ab_calls') == 0 for item in reports['periodic_review']['items']))
+        self.assertEqual(result['status'], 'applied_checked')
+        self.assertEqual(result['ab'], 'skipped')
+        installed = Path(result['candidate']['target_path']) / 'SKILL.md'
+        self.assertIn('always preserve the owner label for every action.', installed.read_text())
+        self.assertTrue(result['candidate']['catalog']['verified'])
+        self.review_model.assert_called_once()
+        self.evaluate.assert_not_called()
+
+    def test_builtin_scope_publishes_a_new_skill_with_a_statically_reviewed_script(self):
+        learning.native_inventory(self.project, 'codex', 'fixture-model')
+        config = learning.config_for(self.project)
+        self.add_lesson(config, feedback='How to do it: Always use scripts/label.py to preserve the owner label.')
+        script = '# Keep the user-provided label.\n\ndef label(value):\n    return value\n'
+
+        def model(prompt, output, model, **kwargs):
+            self.assertTrue(kwargs['text_only'])
+            result = self.reflect(prompt, output, model, **kwargs)
+            response = output / 'response.txt'
+            proposal = json.loads(response.read_text())
+            proposal['script_changes'] = [{'path': 'scripts/label.py', 'content': script}]
+            response.write_text(json.dumps(proposal))
+            return result
+
+        with patch('scripts.runtime.run_model', side_effect=model) as reflect_calls:
+            reports = work(config)
+        result = reports['learning']['items'][0]['result']['candidate']
+        self.assertEqual('applied_checked', result['status'], result)
+        self.assertEqual('skipped', result['ab'])
+        record = result['candidate']
+        target = Path(record['target_path'])
+        self.assertEqual(script, (target / 'scripts/label.py').read_text())
+        self.assertEqual('static_review', record['code_verification'])
+        self.assertEqual(record['candidate_hash'], tree_hash(target))
+        self.assertTrue(record['catalog']['verified'])
+        candidate = Path(record['candidate_path']).parent
+        self.assertEqual(1, len(list(candidate.glob('creation-reviews/*/review/response.txt'))))
+        self.assertEqual(1, reflect_calls.call_count)
+        self.review_model.assert_called_once()
+        self.evaluate.assert_not_called()
+
+    def test_existing_lesson_for_excluded_skill_stays_out_of_reflector_model_input(self):
+        from scripts.learning_defaults import PREFERENCES
+        from scripts.utils import write_json
+
+        learning.native_inventory(self.project, 'codex', 'fixture-model')
+        self.add_lesson(learning.config_for(self.project), bound={self.target_name: 'a' * 64})
+        write_json(self.home / PREFERENCES, {'exclude': [self.target_name]})
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            rows = db.execute('SELECT * FROM observations').fetchall()
+            result = learning_reflection.reflect(config, db, self.target_name, rows, 1, 'reflect')
+        self.assertEqual(result['status'], 'no_evidence')
+        self.run_model.assert_not_called()
+
+    def test_builtin_linked_skill_creates_private_patch_without_writing_the_source(self):
+        from scripts.learning_defaults import PREFERENCES
+        from scripts.utils import write_json
+
+        approved_root = self.home / 'linked-catalog'
+        source = approved_root / self.target_name
+        source.mkdir(parents=True)
+        markdown = source / 'SKILL.md'
+        markdown.write_text(f'---\nname: {self.target_name}\ndescription: Report meeting actions.\n---\n\nList each action.\n')
+        link = self.project / '.agents/skills' / self.target_name
+        link.parent.mkdir(parents=True)
+        link.symlink_to(source, target_is_directory=True)
+        write_json(self.home / PREFERENCES, {'linked_skill_roots': [str(approved_root)]})
+        learning.native_inventory(self.project, 'codex', 'fixture-model')
+        config = learning.config_for(self.project)
+        version = tree_hash(source)
+        self.add_lesson(config, bound={self.target_name: version},
+                        feedback='How to do it: Always also preserve the owner label for every action.')
+        with learning.connection(config) as db:
+            rows = db.execute('SELECT * FROM observations').fetchall()
+            result = learning_reflection.reflect(config, db, self.target_name, rows, 1, 'reflect')
+        self.assertEqual(result['status'], 'linked_patch_ready')
+        patch = json.loads(Path(result['patch']).read_bytes())
+        self.assertEqual(patch['source_hash'], version)
+        self.assertIn('+Always also preserve the owner label for every action.', patch['diff'])
+        self.assertEqual(tree_hash(source), version)
+        self.assertTrue(link.is_symlink())
+        self.run_model.assert_not_called()
+        self.evaluate.assert_not_called()
 
     def test_hermes_preset_enrolls_shared_state_and_only_the_active_profile(self):
         profile = self.home / '.hermes/profiles/acceptance'

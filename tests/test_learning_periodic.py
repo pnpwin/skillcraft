@@ -162,6 +162,115 @@ class PeriodicReviewTest(unittest.TestCase):
               patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             return periodic.run_review(config, db, review_id)
 
+    def test_exact_exclusion_skips_periodic_plans_and_saved_cohort_retries(self):
+        self.policy['exclude'] = ['fixture-skill']
+        self.enroll()
+        config = learning.config_for(self.project)
+        event = {'name': 'fixture-skill', 'event_id': 'published-event', 'origin': 'manual',
+                 'created_at': '2026-01-01T00:00:00Z', 'before_hash': None, 'before_path': None,
+                 'after_hash': 'published-hash', 'after_path': str(self.live)}
+        group = {'target': str(self.live), 'events': [event]}
+
+        directory = config['state'] / 'periodic-reviews' / '8'
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json(directory / 'cohort.json', {
+            'plans': [{'name': 'fixture-skill', 'target': str(self.live),
+                       'latest': {'after_hash': 'published-hash'},
+                       'start': {'before_hash': None, 'before_path': None},
+                       'events': ['published-event']}],
+            'policy_hash': config['fingerprint'],
+        })
+
+        with (learning.connection(config) as db,
+              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]),
+              patch('scripts.learning_periodic._evidence') as evidence):
+            periodic._ensure_review_state(db)
+            self.assertEqual([], periodic._plans(config, db, config['automation']['periodic_review']))
+            evidence.assert_not_called()
+            report = periodic.run_review(config, db, 8)
+
+        self.assertEqual('blocked', report['items'][0]['status'])
+        self.assertIn('excluded', report['items'][0]['reason'])
+        self.assertEqual([], self.quality_calls)
+        self.assertEqual([], self.optimizer_calls)
+
+    def test_managed_default_review_skips_ab_and_queues_only_version_bound_corrections(self):
+        self.policy['automation']['reflect'] = True
+        self.enroll()
+        published = self.publish('Use the word correct.')
+        config = learning.config_for(self.project)
+        config['managed_defaults'] = True
+        config['activity_v1'] = True
+        config['automation']['reflect'] = True
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+
+        with learning.connection(config) as db:
+            db.executescript(OBSERVATION_SCHEMA)
+            for case_id, session in (('train', 'approved'), ('holdout', 'protected')):
+                details = {'prompt': 'Prepare the separate fixture report.', 'review_turn': 'feedback',
+                           'answer': 'Preserve the expected rule.'}
+                db.execute(
+                    'INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,independent,'
+                    'excerpt,case_id,details) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (session, 'codex', session, 'final', 'correction', 'fixture-topic', 'fixture-skill',
+                     published['candidate_hash'], session, 'Always preserve the verified rule for this task.',
+                     case_id, json.dumps(details)),
+                )
+            with patch('scripts.learning_periodic.evaluate', side_effect=AssertionError('A/B must not run')), \
+                 patch('scripts.learning_periodic.evaluate_static', side_effect=AssertionError('A/B must not run')), \
+                 patch('scripts.learning_periodic.run_model', side_effect=AssertionError('models must not run')):
+                report = periodic.run_review(config, db, 20, reload_config=lambda: config)
+                self.assertEqual('reviewed_evidence', report['items'][0]['status'])
+                self.assertEqual('managed_default_static', report['items'][0]['review_kind'])
+                self.assertEqual(0, report['items'][0]['ab_calls'])
+                self.assertEqual('enqueued', report['items'][0]['reflect_queue']['status'])
+                self.assertEqual(1, report['items'][0]['reflect_queue']['enqueued'])
+                self.assertEqual(0, report['items'][0]['reflect_queue']['duplicates'])
+                queued = db.execute('SELECT row_ids FROM after_turn_queue').fetchall()
+                self.assertEqual(1, len(queued))
+                self.assertIn('1', queued[0]['row_ids'])
+                plan = json.loads((config['state'] / 'periodic-reviews' / '20' / 'cohort.json').read_text())['plans'][0]
+                duplicate = {'name': 'fixture-skill', 'target': str(self.live), 'active_hash': published['candidate_hash']}
+                periodic._review_managed_default(config, db, plan, duplicate, lambda: config)
+                self.assertEqual('duplicate', duplicate['reflect_queue']['status'])
+                self.assertEqual(1, duplicate['reflect_queue']['duplicates'])
+        self.assertEqual([], self.quality_calls)
+        self.assertEqual([], self.optimizer_calls)
+
+    def test_managed_default_saved_cohort_refuses_new_exclusion(self):
+        self.publish('Use the word correct.')
+        self.policy['exclude'] = ['fixture-skill']
+        self.enroll()
+        config = learning.config_for(self.project)
+        config['managed_defaults'] = True
+        event = {'name': 'fixture-skill', 'event_id': 'managed-event', 'origin': 'manual',
+                 'created_at': '2026-01-01T00:00:00Z', 'before_hash': None, 'before_path': None,
+                 'after_hash': tree_hash(self.live), 'after_path': str(self.live)}
+        plan = {'name': 'fixture-skill', 'target': str(self.live), 'latest': event,
+                'start': event, 'events': ['managed-event'], 'evidence': []}
+        config['excluded_skills'] = ['fixture-skill']
+        entry = {'name': 'fixture-skill'}
+        with learning.connection(config) as db:
+            with self.assertRaisesRegex(ValueError, 'excluded'):
+                periodic._review_managed_default(config, db, plan, entry, lambda: config)
+
+    def test_managed_default_refuses_changed_frozen_snapshot(self):
+        published = self.publish('Use the word correct.')
+        config = learning.config_for(self.project)
+        config['managed_defaults'] = True
+        snapshot = config['state'] / 'periodic-reviews' / 'source-snapshot'
+        import shutil
+        shutil.copytree(self.live, snapshot)
+        event = {'name': 'fixture-skill', 'event_id': 'managed-snapshot-event', 'origin': 'manual',
+                 'created_at': '2026-01-01T00:00:00Z', 'before_hash': None, 'before_path': None,
+                 'after_hash': published['candidate_hash'], 'after_path': str(snapshot)}
+        (snapshot / 'SKILL.md').write_text('tampered after publication\n', encoding='utf-8')
+        plan = {'name': 'fixture-skill', 'target': str(self.live), 'latest': event,
+                'start': event, 'events': ['managed-snapshot-event'], 'evidence': []}
+        with learning.connection(config) as db:
+            with self.assertRaisesRegex(ValueError, 'snapshot changed'):
+                periodic._review_managed_default(config, db, plan, {'name': 'fixture-skill'}, lambda: config)
+
     def test_audit_and_automatic_successor_without_pre_apply_ab(self):
         prior = self.publish('Use the word correct.')
         self.assertEqual(self.review(1)['items'][0]['status'], 'audited')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservatively observe Codex hook messages for opt-in SkillCraft learning."""
+"""Collect SkillCraft evidence from trusted Codex hook events."""
 
 import fcntl
 import hashlib
@@ -55,16 +55,56 @@ def python_executable(plugin_root):
     return str(next((candidate for candidate in candidates if candidate.is_file()), Path(sys.executable)))
 
 
-def inventory(python, script, project):
+def inventory(python, script, project, *, activate=False, model=None):
+    args = ['native-inventory', project, 'codex', '--include-home'] if activate else ['inventory', project]
+    if activate and model:
+        args.extend(('--model', model))
     try:
         result = subprocess.run(
-            [python, '-B', str(script), 'inventory', project],
+            [python, '-B', str(script), *args],
             cwd=project, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=SUBPROCESS_TIMEOUT_SECONDS, check=True, text=True,
         )
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def installed_user_plugin(plugin_root):
+    configured_home = os.environ.get('CODEX_HOME')
+    codex_home = Path(configured_home).expanduser() if configured_home else Path.home() / '.codex'
+    packaged_root = Path(__file__).resolve().parents[2]
+    return (plugin_root == packaged_root and bool(os.environ.get('PLUGIN_DATA'))
+            and packaged_root.is_relative_to((codex_home / 'plugins/cache').resolve()))
+
+
+def native_model(path, session, turn):
+    if not isinstance(path, str):
+        return None
+    try:
+        with Path(path).open('rb') as stream:
+            first = json.loads(stream.readline(65536))
+            if first.get('type') != 'session_meta' or first.get('payload', {}).get('id') != session:
+                return None
+            offset = stream.tell()
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(offset, size - 1024 * 1024))
+            if stream.tell() > offset:
+                stream.readline()
+            for line in stream:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get('type') != 'turn_context':
+                    continue
+                payload = entry.get('payload')
+                if isinstance(payload, dict) and payload.get('turn_id') == turn:
+                    model = payload.get('model')
+                    return model if isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,160}', model) else None
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def observe(python, script, payload):
@@ -396,13 +436,16 @@ def main():
     event_name = event.get('hook_event_name')
     if not script.is_file() or not isinstance(project, str) or not isinstance(session, str) or not isinstance(turn, str):
         return 0
-    if not enabled(project, automation=event_name == 'PostToolUse'):
-        return 0
     data_root = os.environ.get('PLUGIN_DATA')
     data_dir = Path(data_root).resolve() if data_root else None
     session_key = hashlib.sha256(session.encode()).hexdigest()
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path) if state_path else {}
+    automatic = installed_user_plugin(plugin_root) and not (event.get('agent_id') or event.get('agent_type'))
+    if automatic and isinstance(state.get('learning_root'), str):
+        project = state['learning_root']
+    if not automatic and not enabled(project, automation=event_name == 'PostToolUse'):
+        return 0
     if event_name == 'PostToolUse':
         post_tool_use(event, state_path, turn, state)
         return 0
@@ -410,9 +453,23 @@ def main():
         if state_path:
             completed_model_request(event, project, session, turn, state_path, state)
         return 0
+    if event_name not in {'UserPromptSubmit', 'Stop'} or (automatic and not state_path):
+        return 0
+    if automatic and event_name == 'Stop' and (state.get('pending_turn') != turn
+            or aborted_turn(event.get('transcript_path'), session, turn)):
+        return 0
 
     python = python_executable(plugin_root)
-    versions = inventory(python, script, project) if python else None
+    if not python:
+        return 0
+    if automatic:
+        model = native_model(event.get('transcript_path'), session, turn)
+        resolved = inventory(python, script, project, activate=True, model=model)
+        if not isinstance(resolved, dict):
+            return 0
+        project, versions = resolved['root'], resolved['versions']
+    else:
+        versions = inventory(python, script, project)
     if versions is None:
         return 0
     loaded = []
@@ -429,6 +486,7 @@ def main():
         target_turn = None if state.get('pending_turn') else state.get('last_assistant_turn')
         accepted = observe(python, script, {
             'project': project,
+            **({'scope_root': project} if automatic else {}),
             'harness': 'codex',
             'session': session,
             'turn': turn,
@@ -444,6 +502,7 @@ def main():
             recent_turns = [item for item in prompt_turns if isinstance(item, str)] + [turn]
             write_state(state_path, {
                 **state,
+                **({'learning_root': project} if automatic else {}),
                 'pending_turn': turn,
                 'completed_model_requests': {},
                 'versions': versions,
@@ -460,7 +519,8 @@ def main():
         unchanged = [version for version in versions if version in state.get('versions', [])]
         loaded = confirmed_reads(event.get('transcript_path'), session, turn, unchanged)
         tool_events = {}
-        if enabled(project, automation=True):
+        automation_active = resolved.get('automation') if automatic else enabled(project, automation=True)
+        if automation_active:
             tool_events = {item['id']: item for item in completed_tool_events(event.get('transcript_path'), session, turn)}
             if state_path:
                 for identity, item in read_state(tool_state_path(state_path, turn)).items():
@@ -473,6 +533,7 @@ def main():
             model_steps = completed_model_steps(event.get('transcript_path'), session, turn)
         accepted = observe(python, script, {
             'project': project,
+            **({'scope_root': project} if automatic else {}),
             'harness': 'codex',
             'session': session,
             'turn': turn,
@@ -488,6 +549,7 @@ def main():
             if not isinstance(prompt_turns, list):
                 prompt_turns = []
             write_state(state_path, {
+                **({'learning_root': project} if automatic else {}),
                 'last_assistant_turn': turn,
                 'prompt_turns': prompt_turns,
             })
