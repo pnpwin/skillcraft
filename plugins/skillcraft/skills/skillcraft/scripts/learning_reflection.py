@@ -674,7 +674,7 @@ def _catalog(config, bound, evidence):
             descriptions.append({'description': description, 'excerpt': sanitize(body)[:1000] if include_body else ''})
             excerpts += bool(include_body)
         source, opts = selected.get(name, (None, {}))
-        script_patterns = _script_patterns(opts)
+        resource_editable = bool(_script_patterns(opts) or _reference_patterns(opts))
         instruction_editable = False
         if source is not None:
             try:
@@ -685,7 +685,7 @@ def _catalog(config, bound, evidence):
         editable = (source is not None and len(choices[name]) == 1 and 'linked_target' not in opts
                     and source.is_relative_to(root) and name not in config.get('excluded_skills', ())
                     and os.access(source, os.W_OK)
-                    and ((instruction_editable and os.access(source / 'SKILL.md', os.W_OK)) or script_patterns))
+                    and ((instruction_editable and os.access(source / 'SKILL.md', os.W_OK)) or resource_editable))
         catalog[name] = {'name': name, 'skills': descriptions, 'ambiguous': len(choices[name]) != 1,
                          'editable': editable}
         if editable:

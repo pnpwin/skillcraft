@@ -398,23 +398,29 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual(content, (snapshot / path).read_text())
         self.assertIn(f"]({path})", (snapshot / "SKILL.md").read_text())
 
-    def test_strict_ab_reference_candidate_stays_for_review(self):
+    def test_strict_ab_reference_only_scope_stages_candidate_for_review(self):
         source = self.root / ".agents/skills/meeting-actions"
         (source / "references").mkdir(parents=True)
-        skill = "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n"
+        skill = "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n\n- [Owner rules](references/owners.md)\n"
         (source / "SKILL.md").write_text(skill, encoding="utf-8")
         (source / "references/owners.md").write_text("# Owners\nKeep labels.\n", encoding="utf-8")
         version = tree_hash(source)
         self.config["skills"] = {"meeting-actions": {
-            "source": ".agents/skills/meeting-actions", "editable": ["SKILL.md", "references/*.md"],
+            "source": ".agents/skills/meeting-actions", "editable": ["references/*.md"],
         }}
         self.config["automation"]["ab_before_apply"] = True
         row = self.add_turn(skill="meeting-actions", version=version)
         path = "references/owners.md"
-        proposal = self.proposal(row, matches=["meeting-actions"], old_text="# Rules",
-                                 new_text=f"# Rules\n\n- [Owner rules]({path})",
+        proposal = self.proposal(row, matches=["meeting-actions"],
                                  reference_changes=[{"path": path, "content": "# Owners\nPreserve labels.\n"}])
-        reflected = self.reflect_with_model(row, proposal, [])
+        calls = []
+        reflected = self.reflect_with_model(row, proposal, calls)
+        self.assertEqual("awaiting_checks", reflected["status"], reflected.get("reason"))
+        self.assertIn("reference_changes", calls[0][3]["output_schema"]["required"])
+        self.assertNotIn("script_changes", calls[0][3]["output_schema"]["properties"])
+        _, snapshot = load_candidate(candidate_id=reflected["candidate_id"], state_dir=self.state)
+        self.assertEqual(skill, (snapshot / "SKILL.md").read_text())
+        self.assertEqual("# Owners\nPreserve labels.\n", (snapshot / path).read_text())
         evaluated = learning_reflection.evaluate(self.config, self.db, reflected["lesson_id"], {}, [row], 19)
         self.assertEqual("awaiting_review", evaluated["status"])
         self.assertIn("strict A/B publication is not supported", evaluated["reason"])
