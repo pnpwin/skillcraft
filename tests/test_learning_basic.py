@@ -27,15 +27,20 @@ class BasicPublicationTests(unittest.TestCase):
         self.enterContext(patch.object(Path, 'home', return_value=self.home))
         self.run_model = self.enterContext(patch('scripts.runtime.run_model', side_effect=self.reflect))
         self.review_model = self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.approve_review))
-        self.enterContext(patch('scripts.learning_worker.approved_runner', return_value=nullcontext()))
+        self.approved_runner = self.enterContext(
+            patch('scripts.learning_worker.approved_runner', return_value=nullcontext()))
         self.evaluate = self.enterContext(patch('scripts.learning_candidates.verify_candidate',
                                                side_effect=AssertionError('Unexpected A/B')))
+        self.test_execution = self.enterContext(
+            patch('scripts.learning_promotion._run_isolated_tests',
+                  side_effect=AssertionError('Candidate scripts must not execute during publication.')))
         self.catalog = self.enterContext(patch('scripts.learning_candidates.native_catalog_probe',
                                               return_value=self.native_probe))
         self.target_name = 'meeting-actions'
         self.suffix = 'preserve the owner label'
         self.old_line = 'List each action.'
         self.revision = False
+        self.draft_counter = 0
 
     def enroll(self, root, harness='codex'):
         model = {'codex': 'fixture-model', 'opencode': 'test/model', 'hermes': 'test:model'}[harness]
@@ -125,32 +130,33 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertTrue(result['candidate']['catalog']['verified'])
         self.review_model.assert_called_once()
         self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
 
-    def script_bundle_checksum(self, scripts):
-        reviewed = self.home / 'reviewed-bundle'
-        for path, content in scripts.items():
-            target = reviewed / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content.encode())
-        return tree_hash(reviewed / 'scripts')
-
-    def draft_new_skill_with_scripts(self, feedback, scripts, *, direct=True):
-        learning.native_inventory(self.project, 'codex', 'fixture-model')
-        config = learning.config_for(self.project)
+    def draft_new_skill_with_scripts(self, feedback, scripts=None, *, templates=None, root=None, direct=True):
+        self.draft_counter += 1
+        draft_number = self.draft_counter
+        root = root or self.project
+        learning.native_inventory(root, 'codex', 'fixture-model')
+        config = learning.config_for(root)
         feedback = f'How to do it: {feedback}'
-        self.add_lesson(config, feedback=feedback)
+        self.add_lesson(config, index=draft_number, feedback=feedback)
         if direct:
             with learning.connection(config) as db:
+                session = f'chat-{draft_number}'
+                turn = f'review-{draft_number}'
                 db.execute('INSERT INTO messages(harness,session,turn,role,bindings,excerpt) '
-                           "VALUES ('codex','chat','review-1','user','{}',?)", (feedback,))
-                save_completed_turn(db, 'codex', 'chat', 'review-1', 'Acknowledged.', {}, [])
+                           "VALUES ('codex',?,?, 'user','{}',?)", (session, turn, feedback))
+                save_completed_turn(db, 'codex', session, turn, 'Acknowledged.', {}, [])
 
         def model(prompt, output, model, **kwargs):
             self.assertTrue(kwargs['text_only'])
             result = self.reflect(prompt, output, model, **kwargs)
             response = output / 'response.txt'
             proposal = json.loads(response.read_text())
-            proposal['script_changes'] = [{'path': path, 'content': content} for path, content in scripts.items()]
+            if scripts is not None:
+                proposal['script_changes'] = [{'path': path, 'content': content} for path, content in scripts.items()]
+            if templates is not None:
+                proposal['script_templates'] = templates
             response.write_text(json.dumps(proposal))
             return result
 
@@ -158,90 +164,206 @@ class BasicPublicationTests(unittest.TestCase):
             reports = work(config)
         self.assertEqual(1, reflect_calls.call_count)
         self.evaluate.assert_not_called()
-        return reports['learning']['items'][0]['result']['candidate']
+        self.test_execution.assert_not_called()
+        learning_report = reports.get('learning', reports)
+        result = learning_report['items'][0]['result']
+        if result is None:
+            return {'status': learning_report.get('status'), 'report': reports}
+        return result.get('candidate') or result
 
-    def test_builtin_scope_publishes_a_new_skill_with_a_statically_reviewed_script(self):
+    def test_builtin_scope_publishes_arbitrary_script_without_hash_or_extra_approval(self):
         script = '# Keep the user-provided label.\n\ndef label(value):\n    return value\n'
         scripts = {'scripts/label.py': script}
-        checksum = self.script_bundle_checksum(scripts)
         result = self.draft_new_skill_with_scripts(
-            f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
-            'Always use scripts/label.py to preserve the owner label.', scripts,
+            'Always use a helper script to preserve the owner label when formatting each action.', scripts,
         )
         self.assertEqual('applied_checked', result['status'], result)
         self.assertEqual('skipped', result['ab'])
         record = result['candidate']
         target = Path(record['target_path'])
         self.assertEqual(script, (target / 'scripts/label.py').read_text())
+        self.assertEqual(['scripts/label.py'], record['lesson']['script_changes'])
+        self.assertEqual(tree_hash(target / 'scripts'), record['basic_checks']['script_bundle_sha256'])
         installed_instructions = (target / 'SKILL.md').read_text()
-        self.assertIn('Always use scripts/label.py to preserve the owner label.', installed_instructions)
-        self.assertNotIn(checksum, installed_instructions)
+        self.assertIn('Always use a helper script to preserve the owner label when formatting each action.',
+                      installed_instructions)
+        self.assertNotIn('SHA-256', installed_instructions)
         self.assertEqual('static_review', record['code_verification'])
         self.assertEqual(record['candidate_hash'], tree_hash(target))
         self.assertTrue(record['catalog']['verified'])
         candidate = Path(record['candidate_path']).parent
         self.assertEqual(1, len(list(candidate.glob('creation-reviews/*/review/response.txt'))))
         self.review_model.assert_called_once()
+        self.evaluate.assert_not_called()
 
-    def test_owner_approval_is_separate_from_the_length_limit_for_eight_scripts(self):
-        scripts = {f'scripts/field-{index}.py': f'FIELD = "field-{index}"\n' for index in range(8)}
-        checksum = self.script_bundle_checksum(scripts)
-        rule = ('Always use the following files to preserve the owner labels: ' + ', '.join(scripts)
-                + '. Output the label for each field in the original order and retain its exact spelling.')
-        approval = f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
-        self.assertLessEqual(len(rule), 360)
-        self.assertGreater(len(approval + rule), 360)
-        result = self.draft_new_skill_with_scripts(approval + rule, scripts)
+    def test_maximum_eight_script_files_are_accepted_and_nine_are_blocked(self):
+        scripts = {f'scripts/field-{index}.py': f'FIELD = "field-{index}"\n' for index in range(4)}
+        templates = [
+            {'path': f'scripts/normalize-{index}.py', 'template': 'normalize-text',
+             'parameters': ['strip', 'lower']}
+            for index in range(4)
+        ]
+        result = self.draft_new_skill_with_scripts(
+            'Preserve the owner labels by using the supplied deterministic helpers.', scripts, templates=templates)
         self.assertEqual('applied_checked', result['status'], result)
         self.assertEqual('skipped', result['ab'])
         target = Path(result['candidate']['target_path'])
-        self.assertEqual(checksum, tree_hash(target / 'scripts'))
-        self.assertIn(rule, (target / 'SKILL.md').read_text())
-        self.assertNotIn(checksum, (target / 'SKILL.md').read_text())
+        self.assertEqual(8, len(list((target / 'scripts').glob('*.py'))))
+        self.assertEqual('static_review', result['candidate']['code_verification'])
+        self.review_model.assert_called_once()
+        blocked_root = self.home / 'over-limit-project'
+        blocked_root.mkdir()
+        (blocked_root / '.git').mkdir()
+        too_many = {**scripts, 'scripts/field-4.py': 'FIELD = "field-4"\n'}
+        blocked = self.draft_new_skill_with_scripts(
+            'Preserve the owner labels by using the supplied deterministic helpers.', too_many,
+            templates=templates, root=blocked_root)
+        self.assertEqual('blocked', blocked['status'], blocked)
+        self.assertFalse((blocked_root / '.agents/skills' / self.target_name).exists())
+        self.catalog.assert_called_once()
 
-    def test_script_name_alone_does_not_authorize_publication_in_a_new_skill(self):
+    def test_trusted_template_renders_exact_bytes_in_home_and_project_scope(self):
+        for scope in ('home', 'project'):
+            with self.subTest(scope=scope):
+                selected_home = self.home / f'template-{scope}'
+                selected_home.mkdir()
+                root = selected_home if scope == 'home' else selected_home / 'project'
+                root.mkdir(exist_ok=True)
+                if scope == 'project':
+                    (root / '.git').mkdir()
+                template = {'path': 'scripts/normalize.py', 'template': 'normalize-text',
+                            'parameters': ['strip', 'lower']}
+                result = self.draft_new_skill_with_scripts(
+                    'Always preserve the owner label for every action. Normalize incoming text consistently '
+                    'before comparing owner labels.',
+                    templates=[template], root=root)
+                self.assertEqual('applied_checked', result['status'], result)
+                self.assertEqual('skipped', result['ab'])
+                target = Path(result['candidate']['target_path'])
+                script = target / template['path']
+                self.assertTrue(script.is_file())
+                self.assertEqual(
+                    b'import sys\n\ntext = sys.stdin.read()\ntext = text.strip()\ntext = text.lower()\n'
+                    b'sys.stdout.write(text)\n', script.read_bytes())
+                record, snapshot = load_candidate(candidate_id=result['candidate_id'],
+                                                  state_dir=learning.config_for(root)['state'])
+                self.assertEqual([template], record['lesson']['script_templates'])
+                self.assertEqual(script.read_bytes(), (snapshot / template['path']).read_bytes())
+                self.assertEqual('static_review', record['code_verification'])
+                self.assertEqual('skipped', result['ab'])
+        self.evaluate.assert_not_called()
+
+    def test_restricted_default_editable_blocks_script_outside_enrolled_scope(self):
+        for allowed in (True, False):
+            with self.subTest(allowed=allowed):
+                root = self.project if allowed else self.project / 'restricted'
+                root.mkdir(exist_ok=True)
+                (root / '.git').mkdir(exist_ok=True)
+                self.enroll(root)
+                policy = json.loads((root / learning.CONFIG).read_text(encoding='utf-8'))
+                policy['defaults'] = {'editable': ['SKILL.md', 'scripts/allowed.py']}
+                (root / learning.CONFIG).write_text(json.dumps(policy), encoding='utf-8')
+                self.change_policy(root)
+                path = 'scripts/allowed.py' if allowed else 'scripts/blocked.py'
+                result = self.draft_new_skill_with_scripts(
+                    'Preserve the owner labels using the project helper.',
+                    {path: 'def label(value):\n    return value\n'}, root=root)
+                target = root / '.agents/skills' / self.target_name
+                if allowed:
+                    self.assertEqual('applied_checked', result['status'], result)
+                    self.assertTrue((target / path).is_file())
+                else:
+                    self.assertNotEqual('applied_checked', result['status'], result)
+                    self.assertFalse(target.exists())
+        self.catalog.assert_called_once()
+
+    def test_script_bundle_review_rejection_keeps_candidate_private(self):
+        self.review_model.side_effect = self.reject_review
         result = self.draft_new_skill_with_scripts(
-            'Always use scripts/label.py to preserve the owner label.',
-            {'scripts/label.py': 'def label(value):\n    return value\n'},
-        )
-        self.assert_unpublished_script_draft(result)
-
-    def test_new_skill_script_change_invalidates_exact_owner_approval(self):
-        approved_script = 'def label(value):\n    return value\n'
-        checksum = self.script_bundle_checksum({'scripts/label.py': approved_script})
-        result = self.draft_new_skill_with_scripts(
-            f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
-            'Always use scripts/label.py to preserve the owner label.',
-            {'scripts/label.py': approved_script + '# A changed byte needs fresh approval.\n'},
-        )
-        self.assert_unpublished_script_draft(result)
-
-    def test_quoted_script_approval_does_not_authorize_publication(self):
-        scripts = {'scripts/label.py': 'def label(value):\n    return value\n'}
-        checksum = self.script_bundle_checksum(scripts)
-        result = self.draft_new_skill_with_scripts(
-            f'"I approve automatic publication of the scripts directory with SHA-256 {checksum}." '
-            'Always use scripts/label.py to preserve the owner label.', scripts,
-        )
-        self.assert_unpublished_script_draft(result)
-
-    def test_script_approval_requires_the_original_completed_user_message(self):
-        scripts = {'scripts/label.py': 'def label(value):\n    return value\n'}
-        checksum = self.script_bundle_checksum(scripts)
-        result = self.draft_new_skill_with_scripts(
-            f'I approve automatic publication of the scripts directory with SHA-256 {checksum}. '
-            'Always use scripts/label.py to preserve the owner label.', scripts, direct=False,
-        )
-        self.assert_unpublished_script_draft(result, reason='original completed owner teaching turn')
-
-    def assert_unpublished_script_draft(self, result, *, reason='exact SHA-256 approval'):
+            'Preserve owner labels with the supplied helper.',
+            {'scripts/label.py': 'def label(value):\n    return value\n'})
         self.assertEqual('needs_review', result['status'], result)
-        self.assertIn(reason, result['reason'])
         record, snapshot = load_candidate(candidate_id=result['candidate_id'],
                                           state_dir=learning.config_for(self.project)['state'])
         self.assertTrue((snapshot / 'scripts/label.py').is_file())
         self.assertFalse(Path(record['target_path']).exists())
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
+
+    def test_scope_policy_revoked_during_review_blocks_publication(self):
+        def approve_then_revoke(prompt, output, model, **kwargs):
+            reviewed = self.approve_review(prompt, output, model, **kwargs)
+            self.change_policy(self.project, auto_apply=False)
+            return reviewed
+
+        self.review_model.side_effect = approve_then_revoke
+        result = self.draft_new_skill_with_scripts(
+            'Preserve owner labels with the supplied helper.',
+            {'scripts/label.py': 'def label(value):\n    return value\n'})
+        self.assertNotEqual('applied_checked', result['status'], result)
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.review_model.assert_called_once()
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
+
+    def test_template_snapshot_mutation_after_review_blocks_catalog_publication(self):
+        def approve_then_mutate(prompt, output, model, **kwargs):
+            reviewed = self.approve_review(prompt, output, model, **kwargs)
+            state = learning.config_for(self.project, trusted_internal=True)['state']
+            staged_scripts = list(state.rglob('scripts/normalize.py'))
+            self.assertEqual(1, len(staged_scripts), staged_scripts)
+            script = staged_scripts[0]
+            original_mode = script.stat().st_mode & 0o777
+            script.chmod(original_mode | 0o200)
+            script.write_bytes(script.read_bytes() + b'# changed after review\n')
+            script.chmod(original_mode)
+            return reviewed
+
+        self.review_model.side_effect = approve_then_mutate
+        result = self.draft_new_skill_with_scripts(
+            'Always preserve the owner label for every action. Normalize incoming text consistently.',
+            templates=[{'path': 'scripts/normalize.py', 'template': 'normalize-text',
+                        'parameters': ['strip', 'lower']}])
+        self.assertEqual('needs_review', result['status'], result)
+        self.assertRegex(result.get('reason', ''), r'(?i)(snapshot|hash|template|changed)')
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
+        self.review_model.assert_called_once()
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
+
+    def test_auto_apply_false_keeps_script_candidate_without_review_or_publish(self):
+        self.enroll(self.project)
+        self.change_policy(self.project, auto_apply=False)
+        result = self.draft_new_skill_with_scripts(
+            'Preserve owner labels with the supplied helper.',
+            {'scripts/label.py': 'def label(value):\n    return value\n'})
+        self.assertEqual('awaiting_checks', result['status'], result)
+        record, snapshot = load_candidate(candidate_id=result['candidate_id'],
+                                          state_dir=learning.config_for(self.project)['state'])
+        self.assertTrue((snapshot / 'scripts/label.py').is_file())
+        self.assertFalse((self.project / '.agents/skills' / self.target_name).exists())
         self.review_model.assert_not_called()
+        self.catalog.assert_not_called()
+        self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
+
+    @staticmethod
+    def reject_review(prompt, output, model, **kwargs):
+        if not kwargs.get('text_only'):
+            raise AssertionError('The script bundle review must be text-only.')
+        request = json.loads(prompt.split('\n', 1)[1])
+        proposal = {'verdict': 'reject', 'summary': 'The script bundle is incomplete.',
+                    'coverage': [
+                        {**{key: change[key] for key in ('change_id', 'source_anchor', 'candidate_anchor')},
+                         'verdict': 'reject', 'rationale': 'The bundle does not meet the rule.'}
+                        for change in request['changes']
+                    ]}
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'response.txt').write_text(json.dumps(proposal))
+        return {'status': 'completed'}
 
     def test_existing_lesson_for_excluded_skill_stays_out_of_reflector_model_input(self):
         from scripts.learning_defaults import PREFERENCES

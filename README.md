@@ -37,8 +37,8 @@ Choose the installer for your harness. Authoring is available once the skill is
 discovered. The standard Git installation follows the latest revision of
 `main`. The installed plugin enables Learning for new eligible scopes as
 you use them. Learning can use native model quota for Reflect and review, and
-can publish eligible skill and script changes. **Automatic A/B is off by
-default.** Enable it explicitly when you want to spend quota on independent
+can publish new skills with built-in template scripts or reviewed custom code.
+**Automatic A/B is off by default.** Enable it explicitly when you want to spend quota on independent
 comparisons. Existing explicit policies retain their settings. See
 [Learning defaults and exclusions](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-learning-after-activation).
 

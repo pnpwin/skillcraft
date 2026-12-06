@@ -27,27 +27,28 @@ state and uses `auth.json` in an isolated runner profile. Explicit
 precedence. Use a file-backed profile or an explicit credential source for
 background requests when the native sign-in uses a keyring.
 
-A confirmed owner instruction can draft a new skill with up to eight Python
-or shell scripts. First review the files and compute the SHA-256 of their
-`scripts` directory. From the SkillCraft skill directory, run the snippet
-below with `CANDIDATE` set to the absolute path of the reviewed skill snapshot.
+A durable owner instruction can create a skill with up to eight scripts.
+The instruction can contain up to 360 characters.
+SkillCraft prefers built-in Python templates when they fit the lesson.
+`normalize-text` applies ordered trim, case, or whitespace operations.
+`json-select` and `csv-select` keep specified fields in order. The model
+supplies the template name, destination, and parameters. SkillCraft validates
+the parameters, renders the bytes, and compares them with the staged files.
+Run the Python templates under `python3 -I` with input on stdin and output on stdout.
 
-```sh
-"$SKILLCRAFT_VENV/bin/python" -B -c 'from scripts.utils import tree_hash; import sys; print(tree_hash(sys.argv[1]))' "$CANDIDATE/scripts"
-```
+When a built-in template cannot implement the lesson, Reflect may propose a
+custom Python or shell script. The active project or home Learning policy
+authorizes publication when `create`, `reflect`, and `auto_apply` are true
+and `ab_before_apply` is false. These settings are built in after native
+activation. `defaults.editable`, scope exclusions, and approved policy changes
+also apply to new packages.
 
-Put the digest at the start of the durable instruction in a completed native
-user turn. For example, use `How to do it: I approve automatic publication of
-the scripts directory with SHA-256 <digest>. Always use scripts/label.py to
-preserve the input label.` The digest covers every path and its exact bytes.
-SkillCraft saves the declaration in the evidence and renders the durable rule
-in the skill. The 360-character rule limit applies after removing the declaration.
-
-SkillCraft checks the bundle digest and the script syntax, reviews the exact
-package in a fresh model request without executing the scripts, and verifies
-the published package through the native catalog. A script bundle without
-the matching declaration from the original user turn stays private. Text-only
-creations and revisions to enrolled skills use their existing checks.
+SkillCraft records the exact package and script hashes, checks paths and
+syntax, reviews the package in an independent model request, and verifies
+the published path and hash in the native catalog. Publication checks leave
+the scripts unexecuted. Custom scripts can use the permissions available
+when a later agent runs them. To retain text creation while blocking script
+creation, set `defaults.editable` to `["SKILL.md"]` in an authored policy.
 
 To exclude skills by exact ID across scopes, set `exclude` in the local owner
 file `~/.config/skillcraft/learning-defaults.json`. Add `enabled: false` to
