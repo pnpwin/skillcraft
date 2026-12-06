@@ -49,6 +49,10 @@ _ODBC_CREDENTIAL = re.compile(
     r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)'
     r'|(?=[^ \t"\'{\r\n])(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^;\r\n'"\\])+)""", re.I,
 )
+_PGPASS_HOST = r"""(?:\\[^\r\n]|[^:\s`'"\\]){1,512}"""
+_PGPASS_FIELD = r'(?:\\[^\r\n]|[^:\\\r\n])*'
+_PGPASS_RECORD = re.compile(r'(?<![\w/])' + _PGPASS_HOST + r':(?:[0-9]{1,5}|\*):'
+                            + _PGPASS_FIELD + ':' + _PGPASS_FIELD + r':[^\r\n]+')
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
@@ -116,6 +120,7 @@ def _excerpt(raw):
     netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
+    scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     scrubbed = _RAW_PROVIDER_TOKEN.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
