@@ -1,0 +1,133 @@
+import json
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
+
+from scripts.learning import SCHEMA as JOURNAL_SCHEMA
+from scripts.learning_history import _check_session_scope, history_observations, _store_observations
+from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+from scripts.learning_reflection import _evidence, basic_evidence
+
+
+def session(*turns):
+    return {'session': 'session-1', 'turns': [
+        {'id': turn_id, 'user': user, 'assistant': answer}
+        for turn_id, user, answer in turns
+    ]}
+
+
+def evidence_row(observation):
+    return {'id': 42, 'kind': 'correction', 'skill': None, 'version': None,
+            'excerpt': observation['excerpt'], 'details': json.dumps(observation['details'])}
+
+
+class LearningHistoryTests(unittest.TestCase):
+    def test_import_requires_the_native_cwd_to_use_the_same_policy(self):
+        root = Path('/home/owner')
+        config = {'root': root, 'scope': 'home', 'fingerprint': 'home-policy'}
+        with patch('scripts.learning_history.config_for', return_value=config):
+            _check_session_scope(config, root / 'notes')
+        nested = {'root': root / 'project', 'scope': 'project', 'fingerprint': 'project-policy'}
+        for policy in (nested, None):
+            with patch('scripts.learning_history.config_for', return_value=policy):
+                with self.assertRaisesRegex(ValueError, 'different or disabled Learning scope'):
+                    _check_session_scope(config, root / 'project')
+
+    def test_explicit_standalone_rule_preserves_its_own_provenance(self):
+        text = 'Remember this rule: Always preserve the owner label in meeting action lists.'
+        rows, inspected = history_observations([session(('turn-1', text, 'I will remember.'))])
+        self.assertEqual(inspected, 1)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['session'], 'session-1')
+        self.assertEqual(row['turn'], 'turn-1')
+        self.assertEqual(row['feedback_turn'], 'turn-1')
+        self.assertEqual(row['details']['review_turn'], 'turn-1')
+        self.assertFalse(row['details']['historical_context'])
+        self.assertIn('preserve the owner', row['excerpt'])
+
+    def test_unselected_task_and_assistant_recommendation_are_not_rules(self):
+        data = [session(('task', 'Make an action list for this meeting.',
+                         'For future meetings, always preserve the owner label.'),
+                        ('question', 'Should we always preserve the owner label?', 'Yes.'))]
+        rows, inspected = history_observations(data)
+        self.assertEqual(inspected, 2)
+        self.assertEqual(rows, [])
+
+    def test_explicit_selection_is_context_not_proof_for_automatic_publication(self):
+        text = 'Always preserve the owner label in this meeting action list.'
+        data = [session(('task', text, 'Completed.'), ('other', 'Another task.', 'Done.'))]
+        rows, _ = history_observations(data, turn_ids=['task'])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['turn'], 'task')
+        self.assertTrue(rows[0]['details']['historical_context'])
+        row = evidence_row(rows[0])
+        self.assertEqual(_evidence(row)['kind'], 'historical_context')
+        with self.assertRaises(ValueError):
+            basic_evidence([row], {'source_ids': [42], 'rule': text}, text)
+
+    def test_unknown_selection_fails_instead_of_silently_importing(self):
+        with self.assertRaises(ValueError):
+            history_observations([session(('known', 'Make an action list.', 'Done.'))],
+                                 turn_ids=['missing'])
+
+    def test_sensitive_or_truncated_rule_is_never_automatic(self):
+        for text in (
+            'Remember this rule: Always use api_key=sk-secret123456789 for meeting summaries.',
+            'Remember this rule: Always preserve the owner label in meeting summaries. ' + 'x' * 2000,
+        ):
+            with self.subTest(text=text[:80]):
+                rows, _ = history_observations([session(('sensitive', text, 'Done.'))])
+                self.assertEqual(rows, [])
+
+    def test_selected_context_redacts_secrets_in_all_exported_fields(self):
+        secret = 'sk-secret123456789'
+        data = [session(('sensitive', f'Investigate api_key={secret} in this report.',
+                         f'The api_key={secret} was exposed.'))]
+        rows, _ = history_observations(data, turn_ids=['sensitive'])
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]['details']['historical_context'])
+        self.assertNotIn(secret, json.dumps(rows))
+
+    def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
+        rows, _ = history_observations([session((
+            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))])
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript(JOURNAL_SCHEMA)
+        db.executescript(OBSERVATION_SCHEMA)
+        inserted, queued = _store_observations(db, rows)
+        self.assertEqual(inserted, 1)
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(_store_observations(db, rows), (0, queued))
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 1)
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
+        db.execute("UPDATE after_turn_queue SET status='done'")
+        self.assertEqual(_store_observations(db, rows), (0, []))
+
+    def test_context_is_invisible_to_older_feedback_processing(self):
+        rows, _ = history_observations([session(('task', 'Make an action list for this meeting.', 'Done.'))],
+                                       turn_ids=['task'])
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript(JOURNAL_SCHEMA)
+        db.executescript(OBSERVATION_SCHEMA)
+        inserted, queued = _store_observations(db, rows)
+        self.assertEqual((inserted, len(queued)), (1, 1))
+        row = db.execute('SELECT * FROM observations').fetchone()
+        self.assertEqual(row['kind'], 'historical_context')
+        details = json.loads(row['details'])
+        self.assertNotIn('review_turn', details)
+        self.assertEqual(details['history_feedback_turn'], 'task')
+        self.assertEqual(_evidence(row)['kind'], 'historical_context')
+
+
+if __name__ == '__main__':
+    unittest.main()

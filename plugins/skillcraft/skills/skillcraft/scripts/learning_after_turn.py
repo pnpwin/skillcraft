@@ -81,7 +81,8 @@ def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None):
             if not early_evidence(row):
                 continue
             detail = json.loads(row['details'] or '{}')
-            trigger_turn = (detail.get('review_turn') or row['turn']) if isinstance(detail, dict) else row['turn']
+            trigger_turn = (detail.get('review_turn') or detail.get('history_feedback_turn')
+                            or row['turn']) if isinstance(detail, dict) else row['turn']
             if row['harness'] == 'hermes':
                 if trigger_turn not in allowed_hermes_turns:
                     continue

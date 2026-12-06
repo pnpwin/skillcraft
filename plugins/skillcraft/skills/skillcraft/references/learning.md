@@ -354,6 +354,33 @@ follow that reply in the native transcript and belong to a completed turn.
 The command reports skipped and duplicate records, including chats without a
 verifiable version binding.
 
+## Historical Codex dialogues
+
+Use the owner-enrolled project's exact path and native session IDs. Pick local
+working sessions that contain decisions or corrections worth revisiting. For a
+dialogue without explicit durable teaching, select the completed turn that
+provides the relevant context. Repeat `--session` or `--turn` to select more.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
+  "$PWD" --session SESSION_ID --turn TURN_ID --preview
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
+  "$PWD" --session SESSION_ID --turn TURN_ID --run
+```
+
+The preview reports counts after reading the local Codex history. The import
+stores bounded, redacted dialogue excerpts with their native turn IDs. It uses
+the exact project enrollment and keeps previously recorded feedback deduplicated.
+Without turn selection, it imports only explicit durable owner teaching. A
+selected contextual turn can produce a private draft for review. A historical
+assistant reply supplies context and cannot prove that a tool or script worked.
+
+`--run` processes only the selected imported work through the existing Reflect
+queue and model budget. A due scheduled batch keeps priority. Qualified explicit
+teaching follows the current publication policy, including `ab_before_apply`
+and the checks for scripts. Import with no mode flag saves eligible observations
+for ordinary Learning. Historical inputs come from local Codex sessions.
+
 ## Collection and promotion
 
 After enrollment in event-driven Reflect, the shared journal tracks three

@@ -1660,6 +1660,33 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         return report
 
 
+def work_imported_history(config, db, queue_ids):
+    """Run selected historical queue entries while the caller owns the worker lock."""
+    from scripts.learning import config_for, sanitize
+    from scripts.learning_batch import run_batch
+
+    def reload_config():
+        return config_for(config['root'], trusted_internal=True)
+
+    def update(name, settings, rows, batch_id):
+        return scheduled_candidate(config, db, name, settings, rows, batch_id)
+
+    results = []
+    for queue_id in queue_ids:
+        batch = run_batch(config, db, update=update, reload_config=reload_config, after_turn_id=queue_id)
+        items = []
+        for item in batch['items']:
+            outcome = item.get('result') or {}
+            candidate = outcome.get('candidate') or {}
+            reason = candidate.get('reason') or outcome.get('reason') or item.get('error')
+            items.append({'status': outcome.get('status') or item['status'],
+                          'candidate_id': candidate.get('candidate_id'),
+                          'reason': sanitize(reason)[:350] if isinstance(reason, str) else None})
+        results.append({'queue_id': queue_id, 'batch_id': batch.get('batch_id'),
+                        'status': batch['status'], 'items': items})
+    return results
+
+
 def repair_legacy_exchanges(config):
     """Archive old exchange copies only when completed revision records verify them."""
     from scripts.learning_candidates import _rename_noreplace

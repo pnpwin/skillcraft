@@ -83,7 +83,9 @@ def _evidence(row):
     answer = detail.get('answer', '')
     if not isinstance(answer, str):
         answer = ''
-    if isinstance(proof, dict) and proof.get('provenance') == 'native':
+    if detail.get('historical_context') is True:
+        authority = 'historical_context'
+    elif isinstance(proof, dict) and proof.get('provenance') == 'native':
         authority = 'verified_result'
     elif detail.get('review_turn') and row['excerpt'].strip():
         if row['kind'] == 'success' and not answer.strip():
@@ -115,16 +117,25 @@ def standalone_rule(text):
                 and '?' not in rule.splitlines()[0])
 
 
+def historical_rule(text):
+    """Treat only explicit durable teaching as evidence of owner authorization."""
+    current_only = re.search(r'\b(?:this (?:reply|chat|turn)|текущ\w+ (?:ответ|чат|ход)|'
+                             r'в этом (?:ответе|чате|сообщении))\b', text, re.I)
+    return not current_only and standalone_rule(text)
+
+
 def early_evidence(row):
     """Admit concrete, confirmed evidence to the one-lesson after-turn path."""
     from scripts.learning import SUCCESS
 
-    if row['kind'] not in {'success', 'correction'} or not row['topic']:
+    if row['kind'] not in {'success', 'correction', 'historical_context'} or not row['topic']:
         return None
     item = _evidence(row)
     if item is None or item['ambiguous_use']:
         return None
     detail = json.loads(row['details'])
+    if item['kind'] == 'historical_context':
+        return item if detail.get('history_import') is True and detail.get('history_feedback_turn') else None
     if item['kind'] == 'verified_result':
         proof = detail['proof']
         return item if (item['answer'] and item.get('verified_expectations') and proof.get('case_id')
@@ -281,7 +292,8 @@ def plan(db, config, existing):
     cheap_autogate = automation.get('ab_before_apply') is False and automation.get('auto_apply') is True
     occupied = {name for item in existing for name in (item['name'], item['topic'])}
     rows = db.execute(
-        "SELECT * FROM observations WHERE kind IN ('success','correction') AND topic <> '' ORDER BY id"
+        "SELECT * FROM observations WHERE kind IN ('success','correction','historical_context') "
+        "AND topic <> '' ORDER BY id"
     ).fetchall()
     lessons = db.execute('SELECT * FROM learning_lessons ORDER BY rowid').fetchall()
     from scripts.learning import staged_candidates
@@ -918,6 +930,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     evidence = [item for row in rows if (item := _evidence(row))]
     if not evidence:
         return {'status': 'no_evidence'}
+    historical_context = any(item['kind'] == 'historical_context' for item in evidence)
     identity = sha256(json.dumps(sorted(_key(row) for row in rows)).encode()).hexdigest()
     # After-turn work can reach reflection before the first scheduled plan.
     db.execute(SCHEMA)
@@ -989,6 +1002,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         + json.dumps({'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior},
                      ensure_ascii=False)
     )
+    if historical_context:
+        prompt += ('\nHistorical context can suggest a draft for review. A session-specific instruction, '
+                   'an assistant claim, or a successful-looking output alone does not establish a '
+                   'reusable rule. Skip when the user messages do not support a lesson beyond one task.')
     script_files = _editable_script_context(config, skill_name, targets.get(skill_name)) if skill_name else None
     reference_files = _editable_reference_context(config, skill_name, targets.get(skill_name)) if skill_name else None
     new_scripts = (not skill_name and config['automation']['create']
@@ -1115,7 +1132,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                             'reason': 'This affirmed lesson already used its after-turn model attempt'}
             run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
                            'output_schema': output_schema}
-            if script_files or new_scripts or reference_files:
+            if script_files or new_scripts or reference_files or historical_context:
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
         if early_witness and run.get('status') == 'preflight_error':
@@ -1208,6 +1225,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
               'reason': sanitize(proposal['reason'])[:350], 'applies_when': sanitize(proposal['applies_when'])[:350],
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
     origins = [json.loads(row['details']).get('home_route') for row in rows if row['id'] in cited]
+    source_details = {row['id']: json.loads(row['details']) for row in rows if row['id'] in cited}
+    for source in lesson['sources']:
+        detail = source_details[source['id']]
+        if detail.get('history_import') is True:
+            source['feedback_turn'] = detail.get('history_feedback_turn') or detail['review_turn']
     home_origins = [{'project': item['target']['project_root'], 'witness': item['id']}
                     for item in origins if item]
     if home_origins:
@@ -1484,7 +1506,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if from_home_route and config['automation'].get('ab_before_apply') is not False:
+        if any((item := _evidence(source)) and item['kind'] == 'historical_context'
+               for source in rows if source['id'] in lesson['source_ids']):
+            result.update(status='needs_review', reason='Historical context lacks explicit owner teaching')
+        elif from_home_route and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review',
                           reason='The home policy requires A/B for this cross-scope lesson')
         elif reference_candidate and config['automation'].get('ab_before_apply') is not False:
