@@ -111,6 +111,8 @@ class LearningHistoryTests(unittest.TestCase):
             ("curl --user \\\n  'account:LONG_CONTINUATION_FIXTURE'", ('LONG_CONTINUATION_FIXTURE',)),
             ('psql postgres://owner:\\\nURL_PASSWORD_FIXTURE@localhost/demo', ('URL_PASSWORD_FIXTURE',)),
             ('\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"', ('QUOTED',)),
+            ('{\"client_secret\":\n \"JSON_CLIENT_SECRET_FIXTURE\"}', ('JSON_CLIENT_SECRET_FIXTURE',)),
+            ('{\"AWS_SECRET_ACCESS_KEY\":\n \"JSON_ACCESS_KEY_FIXTURE\"}', ('JSON_ACCESS_KEY_FIXTURE',)),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
         )
         for raw, markers in fixtures:
