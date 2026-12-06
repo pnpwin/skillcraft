@@ -362,6 +362,8 @@ dialogue without explicit durable teaching, select the completed turn that
 provides the relevant context. Repeat `--session` or `--turn` to select more.
 The enrolled policy must include a Codex harness. History uses its configured
 canonical local profile path, or `~/.codex` when the policy leaves it unset.
+For a CLI outside the standard installation locations, enroll its absolute
+`binary` path in the Codex harness settings.
 
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
@@ -376,9 +378,11 @@ the exact project enrollment and keeps previously recorded feedback deduplicated
 It checks complete source text for approved holdouts before retaining excerpts.
 When the policy excludes skills, each source turn needs recorded skill bindings
 that rule out those exclusions.
-Without turn selection, it imports only explicit durable owner teaching. A
-selected contextual turn can produce a private draft for review. A historical
-assistant reply supplies context and cannot prove that a tool or script worked.
+Without turn selection, it imports only explicit durable owner teaching using
+the teaching turn alone. A selected contextual turn can produce a private draft
+for review. Reflect holds that draft before automatic verification and publication.
+A historical assistant reply supplies context and cannot prove that a tool or
+script worked.
 
 `--run` processes only the selected imported work through the existing Reflect
 queue and model budget. A due scheduled batch keeps priority. Qualified explicit

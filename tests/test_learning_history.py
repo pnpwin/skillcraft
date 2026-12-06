@@ -60,6 +60,23 @@ class LearningHistoryTests(unittest.TestCase):
         rows, inspected = history_observations([session(*turns)], ['quoted'], holdout=holdout)
         self.assertEqual((rows, inspected), ([], 1))
 
+    def test_imported_history_covers_candidate_holdout_subset_without_group_identity(self):
+        holdout = ({'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'},
+                   {'id': 'case-2', 'prompt': 'Count the reports in the last operating period.'})
+        rule = 'Remember this rule: Always preserve the owner label in meeting action lists.'
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            rows, _ = history_observations([session(('teaching', rule, 'Understood.'))], holdout=holdout)
+            _store_observations(db, rows)
+            saved = db.execute('SELECT * FROM observations').fetchall()
+            self.assertEqual(len(saved), 1)
+            case = {**holdout[0], 'group': holdout[0]['id']}
+            self.assertEqual(_without_holdout(db, saved, [case]), saved)
+            new_negative = {**case, 'trigger_negatives': ['Write a sample case instead.']}
+            self.assertEqual(_without_holdout(db, saved, [new_negative]), [])
+
     def test_rejects_unproven_or_excluded_historical_skill_use(self):
         data = [session(('prior', 'Check this report.', 'Reviewed.'),
                         ('next', 'Update the report for the latest figures.', 'Updated.'))]
@@ -79,11 +96,14 @@ class LearningHistoryTests(unittest.TestCase):
     def test_historical_excerpt_removes_credential_formats_from_both_speakers(self):
         sensitive = ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----',
                      'Authorization: Basic B64_FIXTURE', 'Set-Cookie: SID=COOKIE_FIXTURE',
+                     'AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', 'AWS_SESSION_TOKEN=SESSION_FIXTURE',
+                     '\"client_secret\": \"CLIENT FIXTURE\"',
                      'eyJHEADER.password.signature')
         text = '\n'.join(sensitive)
         rows, _ = history_observations([session(('selected', text, text))], ['selected'])
         serialized = json.dumps(rows)
-        for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'eyJHEADER'):
+        for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'ACCESS_FIXTURE',
+                      'SESSION_FIXTURE', 'CLIENT FIXTURE', 'eyJHEADER'):
             self.assertNotIn(value, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
@@ -116,14 +136,18 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_explicit_standalone_rule_preserves_its_own_provenance(self):
         text = 'Remember this rule: Always preserve the owner label in meeting action lists.'
-        rows, inspected = history_observations([session(('turn-1', text, 'I will remember.'))])
-        self.assertEqual(inspected, 1)
+        data = [session(('unrelated', 'Look up internal inventory figures.', 'Here are the internal figures.'),
+                        ('turn-1', text, 'I will remember.'))]
+        rows, inspected = history_observations(data)
+        self.assertEqual(inspected, 2)
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row['session'], 'session-1')
         self.assertEqual(row['turn'], 'turn-1')
         self.assertEqual(row['feedback_turn'], 'turn-1')
         self.assertEqual(row['details']['review_turn'], 'turn-1')
+        self.assertEqual(row['details']['prompt'], text)
+        self.assertEqual(row['details']['answer'], '')
         self.assertFalse(row['details']['historical_context'])
         self.assertIn('preserve the owner', row['excerpt'])
 

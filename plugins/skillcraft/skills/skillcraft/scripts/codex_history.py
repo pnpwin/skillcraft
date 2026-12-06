@@ -7,8 +7,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-import shutil
+import stat
 import subprocess
+import sys
+
+try:
+    import grp
+except ImportError:  # pragma: no cover - non-POSIX hosts do not use Homebrew
+    grp = None
 
 from scripts.codex_runner import _Rpc
 
@@ -23,6 +29,7 @@ _MAX_MESSAGE_CHARS = 2_000_000
 _NORMAL_SOURCES = {"appServer", "cli", "vscode"}
 _AUTOMATED_ORIGIN = re.compile(r"(?:automation|scheduled|codex[_ -]?exec|subagent|sub-agent)", re.I)
 _CHILD_ENV_KEYS = ("TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM")
+_HOMEBREW_GROUP_WRITABLE = {Path("/opt/homebrew/bin"), Path("/opt/homebrew/Caskroom")}
 
 
 def _bounded_int(settings, key, default, maximum):
@@ -95,26 +102,85 @@ def _normal_thread(thread, requested_id, project):
         raise ValueError(f"Codex thread {requested_id!r} is active; retry after it becomes idle")
 
 
-def _safe_search_path(project):
-    """Keep absolute, existing PATH entries that cannot select project files."""
-    project = project.resolve(strict=True)
-    entries = []
-    seen = set()
-    for value in os.environ.get("PATH", "").split(os.pathsep):
-        if not value:
-            continue
-        entry = Path(value).expanduser()
-        if not entry.is_absolute():
-            continue
+def _known_codex_locations(home):
+    return (
+        (Path("/opt/homebrew/bin/codex"),
+         (Path("/opt/homebrew/bin"), Path("/opt/homebrew/Caskroom/codex"))),
+        (Path("/usr/local/bin/codex"),
+         (Path("/usr/local/bin"), Path("/usr/local/Cellar/codex"),
+          Path("/usr/local/Caskroom/codex"))),
+        (Path("/usr/bin/codex"), (Path("/usr/bin"),)),
+        (home / ".local/bin/codex", (home / ".local/bin",)),
+    )
+
+
+def _safe_path_permissions(path):
+    try:
+        metadata = path.stat()
+    except OSError:
+        return False
+    mode = metadata.st_mode
+    owner = metadata.st_uid
+    if owner not in {0, os.getuid()}:
+        return False
+    if mode & stat.S_IWOTH:
+        return False
+    if mode & stat.S_IWGRP:
+        if (sys.platform != "darwin" or grp is None or path not in _HOMEBREW_GROUP_WRITABLE
+                or owner != os.getuid()):
+            return False
         try:
-            resolved = entry.resolve(strict=True)
+            if grp.getgrgid(metadata.st_gid).gr_name != "admin":
+                return False
+        except KeyError:
+            return False
+    return True
+
+
+def _safe_install_root(root):
+    current = root
+    while True:
+        if not _safe_path_permissions(current):
+            return False
+        if current == Path("/"):
+            return True
+        current = current.parent
+
+
+def _safe_install_tree(binary, root):
+    """Reject install trees with world-writable or unexpected group-writable paths."""
+    current = binary
+    while True:
+        if not _safe_path_permissions(current):
+            return False
+        if current == root:
+            return True
+        if root not in current.parents:
+            return False
+        current = current.parent
+
+
+def _discovered_codex_binary(home):
+    for entrypoint, allowed_roots in _known_codex_locations(home):
+        source_root = entrypoint.parent
+        try:
+            if source_root.resolve(strict=True) != source_root or not _safe_install_root(source_root):
+                continue
         except (OSError, RuntimeError):
             continue
-        if not resolved.is_dir() or resolved.is_relative_to(project) or resolved in seen:
-            continue
-        seen.add(resolved)
-        entries.append(str(resolved))
-    return os.pathsep.join(entries)
+        for root in allowed_roots:
+            try:
+                if root.resolve(strict=True) != root or not _safe_install_root(root):
+                    continue
+                binary = entrypoint.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if (not binary.is_file() or not os.access(binary, os.X_OK)
+                    or not binary.is_relative_to(root)
+                    or not _safe_install_tree(binary, root)):
+                continue
+            return binary
+    return None
 
 
 def _codex_profile(settings, project):
@@ -136,23 +202,21 @@ def _codex_profile(settings, project):
 
 
 def _open_server(project, settings):
+    project = project.resolve(strict=True)
     home, codex_home = _codex_profile(settings, project)
-    safe_path = _safe_search_path(project)
     binary = settings.get("binary")
     if "binary" in settings:
         if not isinstance(binary, str) or not Path(binary).expanduser().is_absolute():
             raise ValueError("Codex history requires an absolute configured executable path")
     else:
-        binary = shutil.which("codex", path=safe_path)
-        if binary and not Path(binary).expanduser().is_absolute():
-            raise RuntimeError("Codex CLI discovery returned a non-absolute executable path")
+        binary = _discovered_codex_binary(home)
     if not binary or not Path(binary).expanduser().is_file():
         raise RuntimeError("Codex CLI was not found; configure binary or install Codex CLI")
     binary = Path(binary).expanduser().resolve(strict=True)
-    if "binary" not in settings and binary.is_relative_to(project):
+    if "binary" not in settings and project != home and binary.is_relative_to(project):
         raise RuntimeError("Codex CLI discovery selected an executable inside the project")
     env = {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
-    env.update({"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": safe_path})
+    env.update({"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": os.defpath})
     process = subprocess.Popen(
         [str(binary), "app-server", "--listen", "stdio://"], cwd=project,
         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

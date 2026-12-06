@@ -10,7 +10,7 @@ from scripts.learning import CASE_TAG, config_for, connection, prompt_key, sanit
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
-from scripts.learning_reflection import _holdout_cases, historical_rule, holdout_identity
+from scripts.learning_reflection import _holdout_cases, historical_rule, holdout_identities
 
 
 _PRIVATE_VALUE = re.compile(
@@ -23,6 +23,9 @@ _EXCERPT_LIMIT = 700
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
     r'|\b(?:proxy-authorization|authorization|set-cookie|cookie)["\']?\s*:[^\r\n]*'
+    r'|\b(?:[\w-]+[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret'
+    r'|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?\s*[:=]\s*'
+    r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;\]}]+)'
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
 
@@ -74,7 +77,7 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
     observations = []
     inspected = 0
     heldout_ids, heldout_prompts = _holdout_terms(holdout)
-    kept_holdout = holdout_identity(holdout)
+    kept_holdout = sorted(holdout_identities(holdout))
     for session in sessions:
         previous = None
         for turn in session['turns']:
@@ -86,25 +89,29 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                 inspected += 1
                 rule = bool(excerpt and excerpt == raw and historical_rule(excerpt))
                 if excerpt and (rule or selected):
-                    # The prior request gives a correction its context. Retain the
-                    # final reply only as dialogue, never as proof of execution.
-                    prior = previous or turn
-                    source = (prior['user'], raw, prior['assistant'])
-                    bindings = _history_bindings(db, session['session'], (prior['id'], turn_id)) if excluded else None
+                    # A standalone rule needs only its teaching turn. For selected
+                    # context, keep the preceding exchange as dialogue, not proof.
+                    anchor = turn if rule else (previous or turn)
+                    answer = '' if rule else anchor['assistant']
+                    source = (anchor['user'], raw, answer)
+                    control_fields = source + (turn['assistant'],)
+                    if rule and previous is not None:
+                        control_fields += (previous['user'], previous['assistant'])
+                    bindings = _history_bindings(db, session['session'], (anchor['id'], turn_id)) if excluded else None
                     if ((excluded and (not bindings or set(excluded).intersection(bindings)))
-                            or (holdout and _matches_holdout(source, heldout_ids, heldout_prompts))):
+                            or (holdout and _matches_holdout(control_fields, heldout_ids, heldout_prompts))):
                         previous = turn
                         continue
-                    prompt = _excerpt(prior['user']) or excerpt
+                    prompt = excerpt if anchor is turn else (_excerpt(anchor['user']) or excerpt)
                     key = prompt_key(prompt)
                     # Preserve the existing holdout identities before the history
                     # redactor and excerpt limit change the journal text.
                     source_keys = [prompt_key(value) for value in source]
                     topic = topic_for(prompt, excerpt) or f'conversation-{key[:16]}'
                     observations.append({
-                        'session': session['session'], 'turn': prior['id'], 'feedback_turn': turn_id,
+                        'session': session['session'], 'turn': anchor['id'], 'feedback_turn': turn_id,
                         'topic': topic, 'excerpt': excerpt,
-                        'details': {'prompt': prompt, 'answer': '' if rule else _excerpt(prior['assistant']),
+                        'details': {'prompt': prompt, 'answer': _excerpt(answer),
                                     'review_turn': turn_id, 'history_import': True,
                                     'history_prompt_keys': source_keys,
                                     'history_holdout': kept_holdout, 'history_bindings': bindings,

@@ -284,11 +284,10 @@ def _holdout_cases(config, db):
     return cases
 
 
-def holdout_identity(cases):
-    """Record which protected inputs were checked without retaining their text."""
-    values = {json.dumps([case['id'], case.get('group'), case['prompt'], case.get('trigger_negatives')],
-                         ensure_ascii=False) for case in cases}
-    return sha256(json.dumps(sorted(values), ensure_ascii=False).encode()).hexdigest()
+def holdout_identities(cases):
+    """Hash the actual protected inputs, independently of evaluation grouping."""
+    return {sha256(json.dumps([case['id'], case['prompt'], sorted(set(case.get('trigger_negatives') or ()))],
+                              ensure_ascii=False).encode()).hexdigest() for case in cases}
 
 
 def _without_holdout(db, observations, holdout):
@@ -306,7 +305,7 @@ def _without_holdout(db, observations, holdout):
     keys = {key for prompt in prompts if (key := prompt_key(prompt))}
     withheld = {value for kind, value in families([{'prompt': sanitize(prompt)} for prompt in prompts]) if value}
     witnesses = groups | {f'group:{group}' for group in groups} | {f'prompt:{key}' for key in keys}
-    identity = holdout_identity(holdout)
+    identities = holdout_identities(holdout)
     eligible = []
     for row in observations:
         if row['case_id'] in ids or row['independent'] in witnesses:
@@ -314,7 +313,9 @@ def _without_holdout(db, observations, holdout):
         details = json.loads(row['details'])
         if details.get('history_import') is True:
             source_keys = details.get('history_prompt_keys')
-            if details.get('history_holdout') != identity:
+            checked = details.get('history_holdout')
+            if (not isinstance(checked, list) or not all(isinstance(value, str) for value in checked)
+                    or not identities.issubset(checked)):
                 continue
             if not isinstance(source_keys, list) or any(key is not None and not isinstance(key, str)
                                                        for key in source_keys):
