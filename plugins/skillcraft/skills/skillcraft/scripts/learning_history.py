@@ -42,6 +42,11 @@ _ARCHIVE_SECRET = re.compile(
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
+_CREDENTIAL_HEREDOC = re.compile(
+    rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*(?P<shell>\$\([ \t]*cat[ \t]+)?<<(?P<stripped>-)?[ \t]*'
+    r'(?P<quote>["\']?)(?P<delimiter>[A-Za-z_][\w.-]*)(?P=quote)[ \t]*(?:\r\n|[\r\n])'
+    r'[\s\S]*?(?:(?<![^\r\n])(?(stripped)(?(shell)\t*|[ \t]*))(?-i:(?P=delimiter))(?=[\r\n]|\Z)|\Z)', re.I,
+)
 _YAML_CREDENTIAL_FIELD = re.compile(
     rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
     r'[ \t]*:[ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
@@ -89,7 +94,8 @@ def _redact_yaml_fields(text):
 
 def _excerpt(raw):
     folded = _SHELL_CONTINUATION.sub('', raw)
-    scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_yaml_fields(folded))
+    scrubbed = _CREDENTIAL_HEREDOC.sub('[redacted]', folded)
+    scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_yaml_fields(scrubbed))
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
     netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
