@@ -20,15 +20,17 @@ _PRIVATE_VALUE = re.compile(
     re.I,
 )
 _EXCERPT_LIMIT = 700
-# Values may be JSON strings, shell-quoted arguments or unquoted assignments.
-_CREDENTIAL_VALUE = r'(?:"(?:\\.|[^"\\\r\n])*"|\'[^\'\r\n]*\'|(?:\\.|[^\s,;\]}])+)'
+# A shell argument can concatenate quoted, escaped and unquoted segments.
+_CREDENTIAL_VALUE = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\[\s\S]|[^\s,;\]}'"\\])+"""
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
     r'|\b(?:proxy-authorization|authorization|set-cookie|cookie)["\']?\s*:[^\r\n]*'
     r'|\b(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret|cookie'
     r'|pgpassword|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?[ \t]*[:=][ \t]*'
     + _CREDENTIAL_VALUE
-    + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|password|token)(?:[ \t]+|=)'
+    + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
+    + _CREDENTIAL_VALUE
+    + r'|\bcurl\b[^;\r\n]*?(?<!\S)-(?:b|u)[ \t]*'
     + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )

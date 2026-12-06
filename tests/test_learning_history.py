@@ -98,13 +98,16 @@ class LearningHistoryTests(unittest.TestCase):
                      'Authorization: Basic B64_FIXTURE', 'Set-Cookie: SID=COOKIE_FIXTURE',
                      'AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', 'AWS_SESSION_TOKEN=SESSION_FIXTURE',
                      'PGPASSWORD=DATABASE_FIXTURE', 'curl --cookie "sid=CLI COOKIE FIXTURE" https://example.invalid/',
+                     r"PGPASSWORD='first'\''CONCATENATED_TAIL'", "curl -b 'sid=SHORT_COOKIE_FIXTURE'",
+                     "curl -u 'account:XAUTH_FIXTURE'",
                      '\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"',
                      'eyJHEADER.password.signature')
         text = '\n'.join(sensitive)
         rows, _ = history_observations([session(('selected', text, text))], ['selected'])
         serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
         for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'ACCESS_FIXTURE', 'SESSION_FIXTURE',
-                      'DATABASE_FIXTURE', 'CLI COOKIE FIXTURE', 'QUOTED', 'eyJHEADER'):
+                      'DATABASE_FIXTURE', 'CLI COOKIE FIXTURE', 'CONCATENATED_TAIL', 'SHORT_COOKIE_FIXTURE',
+                      'XAUTH_FIXTURE', 'QUOTED', 'eyJHEADER'):
             self.assertNotIn(value, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
