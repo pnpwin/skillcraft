@@ -2,6 +2,7 @@ import json
 import sqlite3
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_history import _check_session_scope, history_observations, _store_observations
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
-from scripts.learning_reflection import _evidence, basic_evidence
+from scripts.learning_reflection import _evidence, _without_holdout, basic_evidence
 
 
 def session(*turns):
@@ -27,6 +28,23 @@ def evidence_row(observation):
 
 
 class LearningHistoryTests(unittest.TestCase):
+    def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
+        for prompt in (
+            'Check every archived worksheet and explain the result. ' + 'Keep all evidence independent. ' * 34,
+            'Check the file under /home/example/workbook.xlsx and explain the result.',
+        ):
+            with self.subTest(prompt=prompt[:50]), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                rows, _ = history_observations([session(('holdout', prompt, 'Review finished.'))],
+                                               turn_ids=['holdout'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchall()
+                self.assertEqual(len(saved), 1)
+                self.assertNotEqual(json.loads(saved[0]['details'])['prompt'], prompt)
+                self.assertEqual(_without_holdout(db, saved, [{'id': 'case-1', 'prompt': prompt}]), [])
+
     def test_import_requires_the_native_cwd_to_use_the_same_policy(self):
         root = Path('/home/owner')
         config = {'root': root, 'scope': 'home', 'fingerprint': 'home-policy'}

@@ -45,12 +45,16 @@ def history_observations(sessions, turn_ids=()):
                     prior = previous or turn
                     prompt = _excerpt(prior['user']) or excerpt
                     key = prompt_key(prompt)
+                    # Preserve the existing holdout identities before the history
+                    # redactor and excerpt limit change the journal text.
+                    source_keys = [prompt_key(value) for value in (prior['user'], raw, prior['assistant'])]
                     topic = topic_for(prompt, excerpt) or f'conversation-{key[:16]}'
                     observations.append({
                         'session': session['session'], 'turn': prior['id'], 'feedback_turn': turn_id,
                         'topic': topic, 'excerpt': excerpt,
                         'details': {'prompt': prompt, 'answer': _excerpt(prior['assistant']),
                                     'review_turn': turn_id, 'history_import': True,
+                                    'history_prompt_keys': source_keys,
                                     'historical_context': not rule},
                     })
             previous = turn
@@ -100,7 +104,7 @@ def _store_observations(db, observations):
         if not existing:
             inserted += write_observation(
                 db, 'codex', session, turn, feedback, kind, item['topic'],
-                f'prompt:{prompt_key(details["prompt"])}', excerpt=item['excerpt'], details=details,
+                f'prompt:{details["history_prompt_keys"][0]}', excerpt=item['excerpt'], details=details,
             )
         row = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
         for queued in enqueue_observations(db, [row]):

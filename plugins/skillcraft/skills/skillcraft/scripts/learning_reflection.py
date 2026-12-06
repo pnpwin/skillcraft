@@ -268,6 +268,13 @@ def _without_holdout(db, observations, holdout):
         if row['case_id'] in ids or row['independent'] in witnesses:
             continue
         details = json.loads(row['details'])
+        if details.get('history_import') is True:
+            source_keys = details.get('history_prompt_keys')
+            if not isinstance(source_keys, list) or any(key is not None and not isinstance(key, str)
+                                                       for key in source_keys):
+                continue
+            if not any(source_keys) or keys.intersection(source_keys):
+                continue
         case = details.get('case')
         if isinstance(case, dict) and (case.get('id') in ids or str(case.get('group')) in groups):
             continue
