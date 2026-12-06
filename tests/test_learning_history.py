@@ -101,6 +101,7 @@ class LearningHistoryTests(unittest.TestCase):
                      r"PGPASSWORD='first'\''CONCATENATED_TAIL'",
                      "curl -b 'sid=SHORT_COOKIE_FIXTURE' -u 'account:XAUTH_FIXTURE'",
                      "curl -u 'account:REVERSE_AUTH_FIXTURE' \\\n -b 'sid:REVERSE_COOKIE_FIXTURE'",
+                     "curl --user \\\n  'account:LONG_CONTINUATION_FIXTURE'",
                      '\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"',
                      'eyJHEADER.password.signature')
         text = '\n'.join(sensitive)
@@ -108,7 +109,8 @@ class LearningHistoryTests(unittest.TestCase):
         serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
         for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'ACCESS_FIXTURE', 'SESSION_FIXTURE',
                       'DATABASE_FIXTURE', 'CLI COOKIE FIXTURE', 'CONCATENATED_TAIL', 'SHORT_COOKIE_FIXTURE',
-                      'XAUTH_FIXTURE', 'REVERSE_AUTH_FIXTURE', 'REVERSE_COOKIE_FIXTURE', 'QUOTED', 'eyJHEADER'):
+                      'XAUTH_FIXTURE', 'REVERSE_AUTH_FIXTURE', 'REVERSE_COOKIE_FIXTURE', 'LONG_CONTINUATION_FIXTURE',
+                      'QUOTED', 'eyJHEADER'):
             self.assertNotIn(value, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):

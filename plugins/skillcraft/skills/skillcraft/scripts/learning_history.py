@@ -33,14 +33,18 @@ _ARCHIVE_SECRET = re.compile(
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
 _CURL_COMMAND = re.compile(r'\bcurl\b')
-_CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*(?:\\\r?\n[ \t]*)*' + _CREDENTIAL_VALUE)
+_CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
+_SHELL_CONTINUATION = re.compile(r'\\\r?\n')
 
 
 def _excerpt(raw):
-    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', raw)
-    if _CURL_COMMAND.search(raw):
+    folded = _SHELL_CONTINUATION.sub('', raw)
+    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', folded)
+    if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
+    if scrubbed == folded:
+        scrubbed = raw
     return sanitize(_PRIVATE_VALUE.sub('[redacted]', scrubbed))[:_EXCERPT_LIMIT]
 
 
