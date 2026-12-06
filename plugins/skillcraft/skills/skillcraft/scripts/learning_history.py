@@ -42,35 +42,55 @@ _ARCHIVE_SECRET = re.compile(
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
-_YAML_CREDENTIAL_BLOCK = re.compile(
+_YAML_CREDENTIAL_FIELD = re.compile(
     rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
-    r'[ \t]*:[ \t]*(?:[!&][^ \t\r\n]+[ \t]+)*[|>](?:[1-9][+-]?|[+-][1-9]?)?'
-    r'[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n]|$)', re.I,
+    r'[ \t]*:[ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
+)
+_YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
+    rf'(?<=[{{,])[ \t]*["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?[ \t]*:'
+    r'[ \t]*(?=[^ \t\r\n"\'{\[])[^,}]+(?=[,}])', re.I,
 )
 _YAML_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
+_XML_CREDENTIAL = re.compile(
+    rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}))(?=[\s>])'
+    r'''(?:[^>"']|"[^"]*"|'[^']*')*(?<!/)>[\s\S]*?(?:</(?P=tag)\s*>|$)''', re.I,
+)
+_NETRC_HINT = re.compile(r'(?<!\w)\.netrc\b|\bmachine[ \t]+\S+|\bdefault\s+(?:login|account|password)\b', re.I)
+_NETRC_PASSWORD = re.compile(r'(?<![\w-])password(?!\s*[:=])\s+' + _CREDENTIAL_VALUE, re.I)
+_NETRC_PASSWORD_LINE = re.compile(r'(?<![^\r\n])[ \t]*password(?!\s*[:=])[ \t]+' + _CREDENTIAL_VALUE, re.I)
 
 
-def _redact_yaml_blocks(text):
+def _redact_yaml_fields(text):
     """Consume a credential scalar without dropping its sibling fields."""
     parts = []
     end = 0
-    for header in _YAML_CREDENTIAL_BLOCK.finditer(text):
+    for header in _YAML_CREDENTIAL_FIELD.finditer(text):
         if header.start() < end:
             continue
-        parts.extend((text[end:header.start()], '[redacted]\n'))
         indent = header.start('key') - header.start()
-        end = header.end()
-        for line in _YAML_LINE.finditer(text, end):
+        value = header['value'].strip()
+        value_end = header.end()
+        for line in _YAML_LINE.finditer(text, value_end):
             content = line[0]
-            if content.strip() and len(content) - len(content.lstrip(' ')) <= indent:
-                break
-            end = line.end()
+            if content.strip():
+                if len(content) - len(content.lstrip(' ')) <= indent:
+                    break
+                value_end = line.end()
+        # A quoted JSON value may start on the next line without extra indentation.
+        if (not value or value.startswith('#')) and value_end == header.end():
+            continue
+        parts.extend((text[end:header.start()], '[redacted]\n'))
+        end = value_end
     return ''.join(parts) + text[end:]
 
 
 def _excerpt(raw):
     folded = _SHELL_CONTINUATION.sub('', raw)
-    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', _redact_yaml_blocks(folded))
+    scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_yaml_fields(folded))
+    scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
+    netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
+    scrubbed = netrc_password.sub('[redacted]', scrubbed)
+    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
@@ -252,10 +272,20 @@ def _store_observations(db, observations):
             )
         else:
             saved_details = json.loads(existing['details'])
+            changed = False
             if saved_details.get('history_holdout') != details['history_holdout']:
-                # The source was re-read and rechecked against current approved inputs.
-                # Refresh this proof alone; keep the observation and queue identity.
                 saved_details['history_holdout'] = details['history_holdout']
+                changed = True
+            bindings = details.get('history_bindings')
+            if (isinstance(bindings, list) and bindings
+                    and all(isinstance(name, str) for name in bindings)
+                    and saved_details.get('history_bindings') != bindings):
+                # history_observations only supplies bindings after checking
+                # the current native assistant turns for this unchanged source.
+                saved_details['history_bindings'] = bindings
+                changed = True
+            if changed:
+                # Refresh checked proofs alone; keep the observation and queue identity.
                 db.execute('UPDATE observations SET details=? WHERE id=?',
                            (json.dumps(saved_details, ensure_ascii=False), existing['id']))
         row = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()

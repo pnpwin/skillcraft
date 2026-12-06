@@ -16,7 +16,7 @@ from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_history import _check_session_scope, _scope, history_observations, import_history, _store_observations
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_observations import save_feedback
-from scripts.learning_reflection import _evidence, _without_holdout, basic_evidence
+from scripts.learning_reflection import _evidence, _without_excluded, _without_holdout, basic_evidence
 
 
 def session(*turns):
@@ -137,6 +137,17 @@ class LearningHistoryTests(unittest.TestCase):
             ('password: |- # literal credential\n  YAML_COMMENT_FIXTURE', ('YAML_COMMENT_FIXTURE',)),
             ('password: &field >- # folded credential\n\n  YAML_BLANK_START_FIXTURE\n\n  YAML_BLANK_MIDDLE_FIXTURE',
              ('YAML_BLANK_START_FIXTURE', 'YAML_BLANK_MIDDLE_FIXTURE')),
+            ('password: first YAML_PLAIN_SUFFIX_FIXTURE\n  YAML_PLAIN_CONTINUATION_FIXTURE',
+             ('YAML_PLAIN_SUFFIX_FIXTURE', 'YAML_PLAIN_CONTINUATION_FIXTURE')),
+            ('settings: {password: first YAML_FLOW_SUFFIX_FIXTURE, type: private}', ('YAML_FLOW_SUFFIX_FIXTURE',)),
+            ('{\n\"client_secret\":\n\"JSON_SAME_INDENT_FIXTURE\"\n}', ('JSON_SAME_INDENT_FIXTURE',)),
+            ('<server><username>owner</username><password>MAVEN_PASSWORD_FIXTURE</password></server>',
+             ('MAVEN_PASSWORD_FIXTURE',)),
+            ('<m:password><![CDATA[XML MULTILINE\nPASSWORD_FIXTURE]]></m:password>', ('PASSWORD_FIXTURE',)),
+            ('machine example.invalid login owner password NETRC_PASSWORD_FIXTURE', ('NETRC_PASSWORD_FIXTURE',)),
+            ('default login owner\n  password "NETRC QUOTED FIXTURE"', ('NETRC QUOTED FIXTURE',)),
+            ('password NETRC_STANDALONE_FIXTURE', ('NETRC_STANDALONE_FIXTURE',)),
+            ('machine example.invalid login owner\npassword = NETRC_ASSIGNMENT_FIXTURE', ('NETRC_ASSIGNMENT_FIXTURE',)),
             (f'Encoded key: {encoded_pem}', (encoded_pem,)),
             *(('Encoded key:\n' + '\n'.join(lines), lines) for lines in wrapped_pems),
             ('client-key-data: >-\n  ' + '\n  '.join(wrapped_pems[0]), wrapped_pems[0]),
@@ -366,6 +377,47 @@ class LearningHistoryTests(unittest.TestCase):
                 self.assertEqual((after['id'], after['witness'], after['excerpt'], after['details']),
                                  (before['id'], before['witness'], before['excerpt'], before['details']))
                 db.close()
+
+    def test_replay_refreshes_checked_exclusion_bindings_and_preserves_them_without_recheck(self):
+        source = [session((
+            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))]
+        holdout = [{'id': 'case-1', 'prompt': 'Review a separate independent report.'}]
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                       "VALUES('codex','session-1','rule','assistant',?)",
+                       (json.dumps({'meeting-actions': 'current-version'}),))
+
+            initial, _ = history_observations(source, holdout=holdout)
+            self.assertIsNone(initial[0]['details']['history_bindings'])
+            inserted, queued = _store_observations(db, initial)
+            self.assertEqual((inserted, len(queued)), (1, 1))
+            original = db.execute('SELECT * FROM observations').fetchone()
+            self.assertIsNone(json.loads(original['details'])['history_bindings'])
+
+            # A fresh native read under an unrelated exclusion confirms the
+            # actual assistant binding for this source turn.
+            replay, _ = history_observations(source, holdout=holdout,
+                                             excluded={'opted-out-skill'}, db=db)
+            self.assertEqual(replay[0]['details']['history_bindings'], ['meeting-actions'])
+            self.assertEqual(_store_observations(db, replay), (0, queued))
+            refreshed = db.execute('SELECT * FROM observations').fetchone()
+            details = json.loads(refreshed['details'])
+            self.assertEqual(details['history_bindings'], ['meeting-actions'])
+            self.assertEqual((refreshed['id'], refreshed['witness'], refreshed['excerpt']),
+                             (original['id'], original['witness'], original['excerpt']))
+            self.assertEqual(_without_excluded(db, [refreshed], {'opted-out-skill'}), [refreshed])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
+
+            db.execute("UPDATE after_turn_queue SET status='done'")
+            unchecked, _ = history_observations(source, holdout=holdout)
+            self.assertIsNone(unchecked[0]['details']['history_bindings'])
+            self.assertEqual(_store_observations(db, unchecked), (0, []))
+            final = db.execute('SELECT * FROM observations').fetchone()
+            self.assertEqual(json.loads(final['details'])['history_bindings'], ['meeting-actions'])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
 
     def test_context_is_invisible_to_older_feedback_processing(self):
         rows, _ = history_observations([session(('task', 'Make an action list for this meeting.', 'Done.'))],
