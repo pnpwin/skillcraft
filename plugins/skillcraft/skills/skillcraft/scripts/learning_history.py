@@ -29,15 +29,18 @@ _ARCHIVE_SECRET = re.compile(
     r'|pgpassword|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?[ \t]*[:=][ \t]*'
     + _CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
-    + _CREDENTIAL_VALUE
-    + r'|\bcurl\b[^;\r\n]*?(?<!\S)-(?:b|u)[ \t]*'
     + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
+_CURL_COMMAND = re.compile(r'\bcurl\b')
+_CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*(?:\\\r?\n[ \t]*)*' + _CREDENTIAL_VALUE)
 
 
 def _excerpt(raw):
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', raw)
+    if _CURL_COMMAND.search(raw):
+        # Keep command matching separate so every short option can be redacted.
+        scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
     return sanitize(_PRIVATE_VALUE.sub('[redacted]', scrubbed))[:_EXCERPT_LIMIT]
 
 
