@@ -56,8 +56,11 @@ _XML_CREDENTIAL = re.compile(
     r'''(?:[^>"']|"[^"]*"|'[^']*')*(?<!/)>[\s\S]*?(?:</(?P=tag)\s*>|$)''', re.I,
 )
 _NETRC_HINT = re.compile(r'(?<!\w)\.netrc\b|\bmachine[ \t]+\S+|\bdefault\s+(?:login|account|password)\b', re.I)
-_NETRC_PASSWORD = re.compile(r'(?<![\w-])password(?!\s*[:=])\s+' + _CREDENTIAL_VALUE, re.I)
-_NETRC_PASSWORD_LINE = re.compile(r'(?<![^\r\n])[ \t]*password(?!\s*[:=])[ \t]+' + _CREDENTIAL_VALUE, re.I)
+# The unquoted netrc token ends at whitespace, including when it contains punctuation.
+_NETRC_VALUE = r'(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?:\\(?:[\s\S]|$)|[^ \t\r\n\\])+)'
+_NETRC_KEY = r'password(?!\s*[:=][ \t\r\n])'
+_NETRC_PASSWORD = re.compile(r'(?<![\w-])' + _NETRC_KEY + r'[ \t\r\n]+' + _NETRC_VALUE, re.I)
+_NETRC_PASSWORD_LINE = re.compile(r'(?<![^\r\n])[ \t]*' + _NETRC_KEY + r'[ \t]+' + _NETRC_VALUE, re.I)
 
 
 def _redact_yaml_fields(text):
