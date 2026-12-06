@@ -197,6 +197,7 @@ class LearningHistoryTests(unittest.TestCase):
              ('GOOGLE_OAUTH_FIXTURE', 'HUGGINGFACE_FIXTURE')),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
+            ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),
         )
         for raw, markers in fixtures:
             with self.subTest(markers=markers):
