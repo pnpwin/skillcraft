@@ -119,6 +119,12 @@ class LearningHistoryTests(unittest.TestCase):
             ('//registry.npmjs.org/:_authToken=NPM_AUTH_TOKEN_FIXTURE', ('NPM_AUTH_TOKEN_FIXTURE',)),
             ('//registry.example.invalid/:_auth=NPM_AUTH_FIXTURE', ('NPM_AUTH_FIXTURE',)),
             ('{\"refreshToken\": \"REFRESH_TOKEN_FIXTURE\"}', ('REFRESH_TOKEN_FIXTURE',)),
+            ('DefaultEndpointsProtocol=https;AccountName=example;AccountKey=ACCOUNT_KEY_FIXTURE==;EndpointSuffix=example.invalid',
+             ('ACCOUNT_KEY_FIXTURE',)),
+            ('AccountName=example;SharedAccessSignature=sv=fixture&sig=SHARED_SIGNATURE_FIXTURE;',
+             ('SHARED_SIGNATURE_FIXTURE',)),
+            ('Endpoint=sb://example.invalid/;SharedAccessKeyName=example;SharedAccessKey=SHARED_KEY_FIXTURE==;',
+             ('SHARED_KEY_FIXTURE',)),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
         )
         for raw, markers in fixtures:
