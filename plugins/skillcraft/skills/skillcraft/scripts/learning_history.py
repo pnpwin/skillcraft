@@ -43,10 +43,11 @@ _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
 _CREDENTIAL_HEREDOC = re.compile(
-    rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*(?P<shell>\$\([ \t]*cat[ \t]+)?<<(?P<stripped>-)?[ \t]*'
-    r'(?P<quote>["\']?)(?P<delimiter>[A-Za-z_][\w.-]*)(?P=quote)[ \t]*(?:\r\n|[\r\n])'
-    r'[\s\S]*?(?:(?<![^\r\n])(?(stripped)(?(shell)\t*|[ \t]*))(?-i:(?P=delimiter))(?=[\r\n]|\Z)|\Z)', re.I,
+    rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*<<(?P<stripped>-)?[ \t]*'
+    r'(?P<quote>["\']?)(?P<delimiter>[A-Za-z_][\w.-]*)(?P=quote)[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n])'
+    r'[\s\S]*?(?:(?<![^\r\n])(?(stripped)[ \t]*)(?-i:(?P=delimiter))(?=[\r\n]|\Z)|\Z)', re.I,
 )
+_SHELL_CREDENTIAL_SUBSTITUTION = re.compile(rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*"?\$\([\s\S]*\Z', re.I)
 _YAML_CREDENTIAL_FIELD = re.compile(
     rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
     r'[ \t]*:[ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
@@ -93,8 +94,11 @@ def _redact_yaml_fields(text):
 
 
 def _excerpt(raw):
-    folded = _SHELL_CONTINUATION.sub('', raw)
-    scrubbed = _CREDENTIAL_HEREDOC.sub('[redacted]', folded)
+    # Find heredoc boundaries on physical lines. A fold can create a false delimiter.
+    protected = _CREDENTIAL_HEREDOC.sub('[redacted]', raw)
+    folded = _SHELL_CONTINUATION.sub('', protected)
+    # A credential substitution can contain nested commands and multiple heredocs.
+    scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
     scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_yaml_fields(scrubbed))
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
     netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
@@ -104,7 +108,7 @@ def _excerpt(raw):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
     scrubbed = _PRIVATE_VALUE.sub('[redacted]', scrubbed)
-    if scrubbed == folded and not SECRET.search(scrubbed):
+    if protected == raw and scrubbed == folded and not SECRET.search(scrubbed):
         scrubbed = raw
     return sanitize(scrubbed)[:_EXCERPT_LIMIT]
 
