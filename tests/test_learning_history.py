@@ -97,7 +97,10 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertEqual(rows[0]['details']['history_bindings'], ['allowed', 'other'])
 
     def test_historical_excerpt_removes_credential_formats_from_both_speakers(self):
-        encoded_pem = base64.b64encode(b'-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----').decode()
+        pem = b'-----BEGIN PRIVATE KEY-----\n' + b'private-material-fixture-' * 6 + b'\n-----END PRIVATE KEY-----'
+        encoded_pem = base64.b64encode(pem).decode()
+        wrapped_pems = [tuple(encoded_pem[i:i + width] for i in range(0, len(encoded_pem), width))
+                        for width in (64, 76)]
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
@@ -129,7 +132,11 @@ class LearningHistoryTests(unittest.TestCase):
              ('SHARED_KEY_FIXTURE',)),
             ('users:\n- name: admin\n  user:\n    client-key-data: KUBECONFIG_KEY_FIXTURE', ('KUBECONFIG_KEY_FIXTURE',)),
             ('{\"clientKeyData\": \"KUBECONFIG_JSON_KEY_FIXTURE\"}', ('KUBECONFIG_JSON_KEY_FIXTURE',)),
+            ('client-key-data: |-\n  KUBECONFIG_BLOCK_FIXTURE\n  SECOND_BLOCK_LINE_FIXTURE',
+             ('KUBECONFIG_BLOCK_FIXTURE', 'SECOND_BLOCK_LINE_FIXTURE')),
             (f'Encoded key: {encoded_pem}', (encoded_pem,)),
+            *(('Encoded key:\n' + '\n'.join(lines), lines) for lines in wrapped_pems),
+            ('client-key-data: >-\n  ' + '\n  '.join(wrapped_pems[0]), wrapped_pems[0]),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
         )
         for raw, markers in fixtures:

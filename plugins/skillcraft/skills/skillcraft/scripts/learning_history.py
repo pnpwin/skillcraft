@@ -22,17 +22,18 @@ _PRIVATE_VALUE = re.compile(
 _EXCERPT_LIMIT = 700
 # A shell argument can concatenate quoted, escaped and unquoted segments.
 _CREDENTIAL_VALUE = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\[\s\S]|[^\s,;\]}'"\\])+"""
+_CONFIG_CREDENTIAL_VALUE = r'(?:[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*(?:\r?\n[ \t]+[^\r\n]*)+|' + _CREDENTIAL_VALUE + ')'
 _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
-    r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}'
+    r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*'
     + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
     + r'|\b' + _HEADER_CREDENTIALS + r'\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
     + r'|\b_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
     r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
     r'|pgpassword|password|passwd|passphrase|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)["\']?\s*[:=]\s*'
-    + _CREDENTIAL_VALUE
+    + _CONFIG_CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
     + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
