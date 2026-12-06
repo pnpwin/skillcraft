@@ -97,13 +97,14 @@ class LearningHistoryTests(unittest.TestCase):
         sensitive = ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----',
                      'Authorization: Basic B64_FIXTURE', 'Set-Cookie: SID=COOKIE_FIXTURE',
                      'AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', 'AWS_SESSION_TOKEN=SESSION_FIXTURE',
-                     '\"client_secret\": \"CLIENT FIXTURE\"',
+                     'PGPASSWORD=DATABASE_FIXTURE', 'curl --cookie "sid=CLI COOKIE FIXTURE" https://example.invalid/',
+                     '\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"',
                      'eyJHEADER.password.signature')
         text = '\n'.join(sensitive)
         rows, _ = history_observations([session(('selected', text, text))], ['selected'])
-        serialized = json.dumps(rows)
-        for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'ACCESS_FIXTURE',
-                      'SESSION_FIXTURE', 'CLIENT FIXTURE', 'eyJHEADER'):
+        serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+        for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'ACCESS_FIXTURE', 'SESSION_FIXTURE',
+                      'DATABASE_FIXTURE', 'CLI COOKIE FIXTURE', 'QUOTED', 'eyJHEADER'):
             self.assertNotIn(value, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
@@ -176,6 +177,13 @@ class LearningHistoryTests(unittest.TestCase):
             history_observations([session(('known', 'Make an action list.', 'Done.'))],
                                  turn_ids=['missing'])
 
+    def test_selected_turn_without_prompt_identity_does_not_abort_import(self):
+        data = [session(('reaction', '👍', 'Understood.'),
+                        ('task', 'Make an action list for this meeting.', 'Done.'))]
+        rows, inspected = history_observations(data, ['reaction', 'task'])
+        self.assertEqual(inspected, 2)
+        self.assertEqual([row['turn'] for row in rows], ['task'])
+
     def test_sensitive_or_truncated_rule_is_never_automatic(self):
         for text in (
             'Remember this rule: Always use api_key=sk-secret123456789 for meeting summaries.',
@@ -210,6 +218,76 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
         db.execute("UPDATE after_turn_queue SET status='done'")
         self.assertEqual(_store_observations(db, rows), (0, []))
+
+    def test_reimport_refreshes_only_holdout_proof_for_unchanged_pending_and_done_sources(self):
+        source = [session((
+            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))]
+        old_holdout = [{'id': 'case-old', 'prompt': 'Review the prior independent report.'}]
+        new_holdout = [{'id': 'case-new', 'prompt': 'Count the unrelated archived entries.'}]
+        completed_holdout = [{'id': 'case-later', 'prompt': 'Format a separate sample worksheet.'}]
+        rows, _ = history_observations(source, holdout=old_holdout)
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript(JOURNAL_SCHEMA)
+        db.executescript(OBSERVATION_SCHEMA)
+
+        inserted, queued = _store_observations(db, rows)
+        self.assertEqual((inserted, len(queued)), (1, 1))
+        original = db.execute('SELECT * FROM observations').fetchone()
+        original_details = json.loads(original['details'])
+        new_rows, _ = history_observations(source, holdout=new_holdout)
+        self.assertEqual(new_rows[0]['excerpt'], original['excerpt'])
+        self.assertEqual(new_rows[0]['details']['history_prompt_keys'],
+                         original_details['history_prompt_keys'])
+
+        self.assertEqual(_store_observations(db, new_rows), (0, queued))
+        refreshed = db.execute('SELECT * FROM observations').fetchone()
+        refreshed_details = json.loads(refreshed['details'])
+        expected = dict(original_details)
+        expected['history_holdout'] = new_rows[0]['details']['history_holdout']
+        self.assertEqual(refreshed_details, expected)
+        self.assertEqual((refreshed['id'], refreshed['witness'], refreshed['excerpt']),
+                         (original['id'], original['witness'], original['excerpt']))
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
+
+        db.execute("UPDATE after_turn_queue SET status='done'")
+        later_rows, _ = history_observations(source, holdout=completed_holdout)
+        self.assertEqual(_store_observations(db, later_rows), (0, []))
+        final_details = json.loads(db.execute('SELECT details FROM observations').fetchone()[0])
+        self.assertEqual(final_details['history_holdout'], later_rows[0]['details']['history_holdout'])
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
+
+    def test_reimport_does_not_refresh_proof_when_source_or_native_witness_differs(self):
+        holdout = [{'id': 'case-old', 'prompt': 'Review the prior independent report.'}]
+        changed_holdout = [{'id': 'case-new', 'prompt': 'Count the unrelated archived entries.'}]
+        source = [session((
+            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))]
+        original_rows, _ = history_observations(source, holdout=holdout)
+        changed_source, _ = history_observations([session((
+            'rule', 'Remember this rule: Always preserve owner labels in weekly meeting action lists.',
+            'Understood.'))], holdout=changed_holdout)
+
+        for mismatch in ('source', 'witness'):
+            with self.subTest(mismatch=mismatch):
+                db = sqlite3.connect(':memory:')
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                _store_observations(db, original_rows)
+                before = db.execute('SELECT * FROM observations').fetchone()
+                if mismatch == 'witness':
+                    db.execute("UPDATE observations SET witness='not-the-native-witness'")
+                    before = db.execute('SELECT * FROM observations').fetchone()
+                    incoming = history_observations(source, holdout=changed_holdout)[0]
+                else:
+                    incoming = changed_source
+
+                self.assertEqual(_store_observations(db, incoming), (0, []))
+                after = db.execute('SELECT * FROM observations').fetchone()
+                self.assertEqual((after['id'], after['witness'], after['excerpt'], after['details']),
+                                 (before['id'], before['witness'], before['excerpt'], before['details']))
+                db.close()
 
     def test_context_is_invisible_to_older_feedback_processing(self):
         rows, _ = history_observations([session(('task', 'Make an action list for this meeting.', 'Done.'))],

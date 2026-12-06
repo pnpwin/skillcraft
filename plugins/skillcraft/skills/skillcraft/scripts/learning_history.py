@@ -20,12 +20,16 @@ _PRIVATE_VALUE = re.compile(
     re.I,
 )
 _EXCERPT_LIMIT = 700
+# Values may be JSON strings, shell-quoted arguments or unquoted assignments.
+_CREDENTIAL_VALUE = r'(?:"(?:\\.|[^"\\\r\n])*"|\'[^\'\r\n]*\'|(?:\\.|[^\s,;\]}])+)'
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
     r'|\b(?:proxy-authorization|authorization|set-cookie|cookie)["\']?\s*:[^\r\n]*'
-    r'|\b(?:[\w-]+[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret'
-    r'|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?\s*[:=]\s*'
-    r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;\]}]+)'
+    r'|\b(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret|cookie'
+    r'|pgpassword|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?[ \t]*[:=][ \t]*'
+    + _CREDENTIAL_VALUE
+    + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|password|token)(?:[ \t]+|=)'
+    + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
 
@@ -92,6 +96,14 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                     # A standalone rule needs only its teaching turn. For selected
                     # context, keep the preceding exchange as dialogue, not proof.
                     anchor = turn if rule else (previous or turn)
+                    prompt = excerpt if anchor is turn else _excerpt(anchor['user'])
+                    key = prompt_key(prompt)
+                    if not key and anchor is not turn:
+                        anchor, prompt = turn, excerpt
+                        key = prompt_key(prompt)
+                    if not key:
+                        previous = turn
+                        continue
                     answer = '' if rule else anchor['assistant']
                     source = (anchor['user'], raw, answer)
                     control_fields = source + (turn['assistant'],)
@@ -102,8 +114,6 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                             or (holdout and _matches_holdout(control_fields, heldout_ids, heldout_prompts))):
                         previous = turn
                         continue
-                    prompt = excerpt if anchor is turn else (_excerpt(anchor['user']) or excerpt)
-                    key = prompt_key(prompt)
                     # Preserve the existing holdout identities before the history
                     # redactor and excerpt limit change the journal text.
                     source_keys = [prompt_key(value) for value in source]
@@ -159,6 +169,21 @@ def _observations_for(config, db, sessions, turn_ids, preview):
     return observations, report
 
 
+def _same_history_source(existing, item, details, kind, witness):
+    """Allow a proof refresh only for the unchanged native observation."""
+    if (existing['witness'] != witness or existing['kind'] != kind
+            or existing['excerpt'] != item['excerpt']):
+        return False
+    try:
+        saved = json.loads(existing['details'])
+    except (TypeError, ValueError):
+        return False
+    feedback_key = 'history_feedback_turn' if kind == 'historical_context' else 'review_turn'
+    return (isinstance(saved, dict) and saved.get('history_import') is True
+            and all(saved.get(key) == details.get(key)
+                    for key in ('prompt', 'answer', 'history_prompt_keys', feedback_key)))
+
+
 def _store_observations(db, observations):
     inserted = 0
     queued_ids = set()
@@ -172,19 +197,26 @@ def _store_observations(db, observations):
         witness = json.dumps(['codex', session, turn, feedback, kind])
         # Live capture may have filed this feedback against another preceding turn.
         existing = db.execute(
-            "SELECT id, witness, details FROM observations WHERE harness='codex' AND session=? "
+            "SELECT id, witness, kind, excerpt, details FROM observations WHERE harness='codex' AND session=? "
             "AND kind IN ('correction','historical_context') AND (witness=? "
             "OR json_extract(details,'$.review_turn')=? OR json_extract(details,'$.history_feedback_turn')=?) "
             "ORDER BY id LIMIT 1", (session, witness, feedback, feedback),
         ).fetchone()
-        if existing and (existing['witness'] != witness
-                         or json.loads(existing['details']).get('history_import') is not True):
+        if existing and not _same_history_source(existing, item, details, kind, witness):
             continue
         if not existing:
             inserted += write_observation(
                 db, 'codex', session, turn, feedback, kind, item['topic'],
                 f'prompt:{details["history_prompt_keys"][0]}', excerpt=item['excerpt'], details=details,
             )
+        else:
+            saved_details = json.loads(existing['details'])
+            if saved_details.get('history_holdout') != details['history_holdout']:
+                # The source was re-read and rechecked against current approved inputs.
+                # Refresh this proof alone; keep the observation and queue identity.
+                saved_details['history_holdout'] = details['history_holdout']
+                db.execute('UPDATE observations SET details=? WHERE id=?',
+                           (json.dumps(saved_details, ensure_ascii=False), existing['id']))
         row = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
         for queued in enqueue_observations(db, [row]):
             queued_ids.add(queued['id'])
