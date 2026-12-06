@@ -6,7 +6,7 @@ import re
 import sqlite3
 from contextlib import closing
 
-from scripts.learning import CASE_TAG, config_for, connection, prompt_key, sanitize
+from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key, sanitize
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
@@ -43,9 +43,10 @@ def _excerpt(raw):
     if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
-    if scrubbed == folded:
+    scrubbed = _PRIVATE_VALUE.sub('[redacted]', scrubbed)
+    if scrubbed == folded and not SECRET.search(scrubbed):
         scrubbed = raw
-    return sanitize(_PRIVATE_VALUE.sub('[redacted]', scrubbed))[:_EXCERPT_LIMIT]
+    return sanitize(scrubbed)[:_EXCERPT_LIMIT]
 
 
 def _holdout_text(raw):

@@ -94,24 +94,30 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertEqual(rows[0]['details']['history_bindings'], ['allowed', 'other'])
 
     def test_historical_excerpt_removes_credential_formats_from_both_speakers(self):
-        sensitive = ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----',
-                     'Authorization: Basic B64_FIXTURE', 'Set-Cookie: SID=COOKIE_FIXTURE',
-                     'AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', 'AWS_SESSION_TOKEN=SESSION_FIXTURE',
-                     'PGPASSWORD=DATABASE_FIXTURE', 'curl --cookie "sid=CLI COOKIE FIXTURE" https://example.invalid/',
-                     r"PGPASSWORD='first'\''CONCATENATED_TAIL'",
-                     "curl -b 'sid=SHORT_COOKIE_FIXTURE' -u 'account:XAUTH_FIXTURE'",
-                     "curl -u 'account:REVERSE_AUTH_FIXTURE' \\\n -b 'sid:REVERSE_COOKIE_FIXTURE'",
-                     "curl --user \\\n  'account:LONG_CONTINUATION_FIXTURE'",
-                     '\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"',
-                     'eyJHEADER.password.signature')
-        text = '\n'.join(sensitive)
-        rows, _ = history_observations([session(('selected', text, text))], ['selected'])
-        serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
-        for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'ACCESS_FIXTURE', 'SESSION_FIXTURE',
-                      'DATABASE_FIXTURE', 'CLI COOKIE FIXTURE', 'CONCATENATED_TAIL', 'SHORT_COOKIE_FIXTURE',
-                      'XAUTH_FIXTURE', 'REVERSE_AUTH_FIXTURE', 'REVERSE_COOKIE_FIXTURE', 'LONG_CONTINUATION_FIXTURE',
-                      'QUOTED', 'eyJHEADER'):
-            self.assertNotIn(value, serialized)
+        fixtures = (
+            ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
+            ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
+            ('Set-Cookie: SID=COOKIE_FIXTURE', ('COOKIE_FIXTURE',)),
+            ('AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', ('ACCESS_FIXTURE',)),
+            ('AWS_SESSION_TOKEN=SESSION_FIXTURE', ('SESSION_FIXTURE',)),
+            ('PGPASSWORD=DATABASE_FIXTURE', ('DATABASE_FIXTURE',)),
+            ('curl --cookie "sid=CLI COOKIE FIXTURE" https://example.invalid/', ('CLI COOKIE FIXTURE',)),
+            (r"PGPASSWORD='first'\''CONCATENATED_TAIL'", ('CONCATENATED_TAIL',)),
+            ("curl -b 'sid=SHORT_COOKIE_FIXTURE' -u 'account:XAUTH_FIXTURE'", ('SHORT_COOKIE_FIXTURE', 'XAUTH_FIXTURE')),
+            ("curl -u 'account:REVERSE_AUTH_FIXTURE' \\\n -b 'sid=REVERSE_COOKIE_FIXTURE'",
+             ('REVERSE_AUTH_FIXTURE', 'REVERSE_COOKIE_FIXTURE')),
+            ("curl --user \\\n  'account:LONG_CONTINUATION_FIXTURE'", ('LONG_CONTINUATION_FIXTURE',)),
+            ('psql postgres://owner:\\\nURL_PASSWORD_FIXTURE@localhost/demo', ('URL_PASSWORD_FIXTURE',)),
+            ('\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"', ('QUOTED',)),
+            ('eyJHEADER.password.signature', ('eyJHEADER',)),
+        )
+        for raw, markers in fixtures:
+            with self.subTest(markers=markers):
+                text = 'Review the configuration.\n' + raw
+                rows, _ = history_observations([session(('selected', text, text))], ['selected'])
+                serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+                for marker in markers:
+                    self.assertNotIn(marker, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (
