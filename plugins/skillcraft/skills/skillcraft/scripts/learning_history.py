@@ -47,7 +47,9 @@ _CREDENTIAL_HEREDOC = re.compile(
     r'(?P<quote>["\']?)(?P<delimiter>[A-Za-z_][\w.-]*)(?P=quote)[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n])'
     r'[\s\S]*?(?:(?<![^\r\n])(?(stripped)[ \t]*)(?-i:(?P=delimiter))(?=[\r\n]|\Z)|\Z)', re.I,
 )
-_SHELL_CREDENTIAL_SUBSTITUTION = re.compile(rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*"?\$\([\s\S]*\Z', re.I)
+_SHELL_CREDENTIAL_SUBSTITUTION = re.compile(
+    rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*["\']?(?:[$<>]\(|\x60)[\s\S]*\Z', re.I,
+)
 _YAML_CREDENTIAL_FIELD = re.compile(
     rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
     r'[ \t]*:[ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
