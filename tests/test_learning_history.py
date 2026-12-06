@@ -116,6 +116,9 @@ class LearningHistoryTests(unittest.TestCase):
             ('{\"Cookie\":\n \"sid=JSON_COOKIE_FIXTURE\"}', ('JSON_COOKIE_FIXTURE',)),
             ('{\"Authorization\":\n \"Basic JSON_AUTH_FIXTURE\"}', ('JSON_AUTH_FIXTURE',)),
             ('Proxy-Authorization: Basic\r\n FOLDED_AUTH_FIXTURE', ('FOLDED_AUTH_FIXTURE',)),
+            ('//registry.npmjs.org/:_authToken=NPM_AUTH_TOKEN_FIXTURE', ('NPM_AUTH_TOKEN_FIXTURE',)),
+            ('//registry.example.invalid/:_auth=NPM_AUTH_FIXTURE', ('NPM_AUTH_FIXTURE',)),
+            ('{\"refreshToken\": \"REFRESH_TOKEN_FIXTURE\"}', ('REFRESH_TOKEN_FIXTURE',)),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
         )
         for raw, markers in fixtures:

@@ -27,8 +27,9 @@ _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
     + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
     + r'|\b' + _HEADER_CREDENTIALS + r'\s*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
-    + r'|\b(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret|cookie'
-    r'|pgpassword|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?\s*[:=]\s*'
+    + r'|\b_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|auth|client[_-]?secret|cookie'
+    r'|pgpassword|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret'
+    r'|(?:(?:access|auth|id|oauth|refresh)[_-]?)?token)["\']?\s*[:=]\s*'
     + _CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
     + _CREDENTIAL_VALUE +
