@@ -136,6 +136,8 @@ class LearningHistoryTests(unittest.TestCase):
             ('Server=example.invalid;Pwd=prefix ODBC_LAST_SUFFIX_FIXTURE', ('ODBC_LAST_SUFFIX_FIXTURE',)),
             ('Server=example.invalid;Pwd={start;ODBC_BRACE_FIXTURE}}end};Encrypt=yes', ('ODBC_BRACE_FIXTURE',)),
             ('Server=example.invalid;Password="start;ODBC_QUOTED_FIXTURE";Encrypt=yes', ('ODBC_QUOTED_FIXTURE',)),
+            (r'export PASSWORD=prefix\;SHELL_ESCAPED_SEPARATOR_FIXTURE', ('SHELL_ESCAPED_SEPARATOR_FIXTURE',)),
+            ("export PASSWORD=prefix';SHELL_QUOTED_SEPARATOR_FIXTURE'", ('SHELL_QUOTED_SEPARATOR_FIXTURE',)),
             ('users:\n- name: admin\n  user:\n    client-key-data: KUBECONFIG_KEY_FIXTURE', ('KUBECONFIG_KEY_FIXTURE',)),
             ('{\"clientKeyData\": \"KUBECONFIG_JSON_KEY_FIXTURE\"}', ('KUBECONFIG_JSON_KEY_FIXTURE',)),
             ('client-key-data: |-\n  KUBECONFIG_BLOCK_FIXTURE\n  SECOND_BLOCK_LINE_FIXTURE',

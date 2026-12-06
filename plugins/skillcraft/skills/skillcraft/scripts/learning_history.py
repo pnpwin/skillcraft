@@ -21,7 +21,8 @@ _PRIVATE_VALUE = re.compile(
 )
 _EXCERPT_LIMIT = 700
 # A shell argument can concatenate quoted, escaped and unquoted segments.
-_CREDENTIAL_VALUE = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\[\s\S]|[^\s,;\]}'"\\])+"""
+_QUOTED_CREDENTIAL = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'[^']*(?:'|\Z))"""
+_CREDENTIAL_VALUE = r'(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^\s,;\]}'"\\])+"""
 _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _CREDENTIAL_FIELD = (
     r'_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
@@ -45,7 +46,8 @@ _RAW_PROVIDER_TOKEN = re.compile(
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])',
 )
 _ODBC_CREDENTIAL = re.compile(
-    r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)|(?=[^ \t"\'{\r\n])[^;\r\n]+)', re.I,
+    r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)'
+    r'|(?=[^ \t"\'{\r\n])(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^;\r\n'"\\])+)""", re.I,
 )
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
