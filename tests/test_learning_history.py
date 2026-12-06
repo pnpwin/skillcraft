@@ -172,6 +172,13 @@ class LearningHistoryTests(unittest.TestCase):
             *(('Encoded key:\n' + '\n'.join(lines), lines) for lines in wrapped_pems),
             ('client-key-data: >-\n  ' + '\n  '.join(wrapped_pems[0]), wrapped_pems[0]),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
+            ('Stripe returned sk_live_STRIPE_SECRET_FIXTURE and rk_test_STRIPE_RESTRICTED_FIXTURE',
+             ('STRIPE_SECRET_FIXTURE', 'STRIPE_RESTRICTED_FIXTURE')),
+            ('Webhook secret whsec_WEBHOOK_SECRET_FIXTURE', ('WEBHOOK_SECRET_FIXTURE',)),
+            ('Token xoxb-SLACK_FIXTURE, npm_NPM_TOKEN_FIXTURE, glpat-GITLAB_FIXTURE, pypi-PYPI_FIXTURE',
+             ('SLACK_FIXTURE', 'NPM_TOKEN_FIXTURE', 'GITLAB_FIXTURE', 'PYPI_FIXTURE')),
+            ('Token ya29.GOOGLE_OAUTH_FIXTURE and hf_HUGGINGFACE_FIXTURE',
+             ('GOOGLE_OAUTH_FIXTURE', 'HUGGINGFACE_FIXTURE')),
         )
         for raw, markers in fixtures:
             with self.subTest(markers=markers):

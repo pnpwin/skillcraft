@@ -39,6 +39,11 @@ _ARCHIVE_SECRET = re.compile(
     + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
+_RAW_PROVIDER_TOKEN = re.compile(
+    r'(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
+    r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_)[A-Za-z0-9_-]{8,}(?![\w-])'
+    r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])',
+)
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
@@ -106,6 +111,7 @@ def _excerpt(raw):
     netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
+    scrubbed = _RAW_PROVIDER_TOKEN.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
