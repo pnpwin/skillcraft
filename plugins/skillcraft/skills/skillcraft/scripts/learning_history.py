@@ -26,7 +26,7 @@ _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _CREDENTIAL_FIELD = (
     r'_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
     r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
-    r'|pgpassword|password|passwd|passphrase|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
+    r'|pgpassword|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
 _ARCHIVE_SECRET = re.compile(
@@ -43,6 +43,9 @@ _RAW_PROVIDER_TOKEN = re.compile(
     r'(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
     r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_)[A-Za-z0-9_-]{8,}(?![\w-])'
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])',
+)
+_ODBC_CREDENTIAL = re.compile(
+    r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)|(?=[^ \t"\'{\r\n])[^;\r\n]+)', re.I,
 )
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
@@ -110,6 +113,7 @@ def _excerpt(raw):
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
     netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
+    scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     scrubbed = _RAW_PROVIDER_TOKEN.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
