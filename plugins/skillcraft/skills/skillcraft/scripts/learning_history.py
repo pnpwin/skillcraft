@@ -22,10 +22,12 @@ _PRIVATE_VALUE = re.compile(
 _EXCERPT_LIMIT = 700
 # A shell argument can concatenate quoted, escaped and unquoted segments.
 _CREDENTIAL_VALUE = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\[\s\S]|[^\s,;\]}'"\\])+"""
+_HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
-    r'|\b(?:proxy-authorization|authorization|set-cookie|cookie)["\']?\s*:[^\r\n]*'
-    r'|\b(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret|cookie'
+    + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
+    + r'|\b' + _HEADER_CREDENTIALS + r'\s*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
+    + r'|\b(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|api[_-]?key|client[_-]?secret|cookie'
     r'|pgpassword|password|passwd|private[_-]?key|secret[_-]?access[_-]?key|secret|token)["\']?\s*[:=]\s*'
     + _CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'

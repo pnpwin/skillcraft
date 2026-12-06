@@ -113,6 +113,9 @@ class LearningHistoryTests(unittest.TestCase):
             ('\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"', ('QUOTED',)),
             ('{\"client_secret\":\n \"JSON_CLIENT_SECRET_FIXTURE\"}', ('JSON_CLIENT_SECRET_FIXTURE',)),
             ('{\"AWS_SECRET_ACCESS_KEY\":\n \"JSON_ACCESS_KEY_FIXTURE\"}', ('JSON_ACCESS_KEY_FIXTURE',)),
+            ('{\"Cookie\":\n \"sid=JSON_COOKIE_FIXTURE\"}', ('JSON_COOKIE_FIXTURE',)),
+            ('{\"Authorization\":\n \"Basic JSON_AUTH_FIXTURE\"}', ('JSON_AUTH_FIXTURE',)),
+            ('Proxy-Authorization: Basic\r\n FOLDED_AUTH_FIXTURE', ('FOLDED_AUTH_FIXTURE',)),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
         )
         for raw, markers in fixtures:
