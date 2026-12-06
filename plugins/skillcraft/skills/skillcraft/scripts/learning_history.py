@@ -22,18 +22,19 @@ _PRIVATE_VALUE = re.compile(
 _EXCERPT_LIMIT = 700
 # A shell argument can concatenate quoted, escaped and unquoted segments.
 _CREDENTIAL_VALUE = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\[\s\S]|[^\s,;\]}'"\\])+"""
-_CONFIG_CREDENTIAL_VALUE = r'(?:[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*(?:\r?\n[ \t]+[^\r\n]*)+|' + _CREDENTIAL_VALUE + ')'
 _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
+_CREDENTIAL_FIELD = (
+    r'_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
+    r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
+    r'|pgpassword|password|passwd|passphrase|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
+    r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
+)
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
     r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*'
     + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
     + r'|\b' + _HEADER_CREDENTIALS + r'\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
-    + r'|\b_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
-    r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
-    r'|pgpassword|password|passwd|passphrase|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
-    r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)["\']?\s*[:=]\s*'
-    + _CONFIG_CREDENTIAL_VALUE
+    + r'|\b' + _CREDENTIAL_FIELD + r'["\']?\s*[:=]\s*' + _CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
     + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
@@ -41,11 +42,35 @@ _ARCHIVE_SECRET = re.compile(
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
+_YAML_CREDENTIAL_BLOCK = re.compile(
+    rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
+    r'[ \t]*:[ \t]*(?:[!&][^ \t\r\n]+[ \t]+)*[|>](?:[1-9][+-]?|[+-][1-9]?)?'
+    r'[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n]|$)', re.I,
+)
+_YAML_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
+
+
+def _redact_yaml_blocks(text):
+    """Consume a credential scalar without dropping its sibling fields."""
+    parts = []
+    end = 0
+    for header in _YAML_CREDENTIAL_BLOCK.finditer(text):
+        if header.start() < end:
+            continue
+        parts.extend((text[end:header.start()], '[redacted]\n'))
+        indent = header.start('key') - header.start()
+        end = header.end()
+        for line in _YAML_LINE.finditer(text, end):
+            content = line[0]
+            if content.strip() and len(content) - len(content.lstrip(' ')) <= indent:
+                break
+            end = line.end()
+    return ''.join(parts) + text[end:]
 
 
 def _excerpt(raw):
     folded = _SHELL_CONTINUATION.sub('', raw)
-    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', folded)
+    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', _redact_yaml_blocks(folded))
     if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)

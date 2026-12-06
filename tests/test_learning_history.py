@@ -134,6 +134,9 @@ class LearningHistoryTests(unittest.TestCase):
             ('{\"clientKeyData\": \"KUBECONFIG_JSON_KEY_FIXTURE\"}', ('KUBECONFIG_JSON_KEY_FIXTURE',)),
             ('client-key-data: |-\n  KUBECONFIG_BLOCK_FIXTURE\n  SECOND_BLOCK_LINE_FIXTURE',
              ('KUBECONFIG_BLOCK_FIXTURE', 'SECOND_BLOCK_LINE_FIXTURE')),
+            ('password: |- # literal credential\n  YAML_COMMENT_FIXTURE', ('YAML_COMMENT_FIXTURE',)),
+            ('password: &field >- # folded credential\n\n  YAML_BLANK_START_FIXTURE\n\n  YAML_BLANK_MIDDLE_FIXTURE',
+             ('YAML_BLANK_START_FIXTURE', 'YAML_BLANK_MIDDLE_FIXTURE')),
             (f'Encoded key: {encoded_pem}', (encoded_pem,)),
             *(('Encoded key:\n' + '\n'.join(lines), lines) for lines in wrapped_pems),
             ('client-key-data: >-\n  ' + '\n  '.join(wrapped_pems[0]), wrapped_pems[0]),
@@ -146,6 +149,16 @@ class LearningHistoryTests(unittest.TestCase):
                 serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
                 for marker in markers:
                     self.assertNotIn(marker, serialized)
+
+    def test_historical_excerpt_preserves_yaml_siblings_outside_credential_blocks(self):
+        text = ('- password: |-\n    FIRST_PRIVATE_FIXTURE\n  task: KEEP_TASK_FIXTURE\n'
+                '  apiKey: >- # second block\n    SECOND_PRIVATE_FIXTURE\n  owner: KEEP_OWNER_FIXTURE')
+        rows, _ = history_observations([session(('selected', text, text))], ['selected'])
+        serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+        for marker in ('FIRST_PRIVATE_FIXTURE', 'SECOND_PRIVATE_FIXTURE'):
+            self.assertNotIn(marker, serialized)
+        for marker in ('KEEP_TASK_FIXTURE', 'KEEP_OWNER_FIXTURE'):
+            self.assertIn(marker, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (
