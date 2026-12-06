@@ -11,8 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
+from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_history import _check_session_scope, _scope, history_observations, import_history, _store_observations
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+from scripts.learning_observations import save_feedback
 from scripts.learning_reflection import _evidence, _without_holdout, basic_evidence
 
 
@@ -230,6 +232,31 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
         db.execute("UPDATE after_turn_queue SET status='done'")
         self.assertEqual(_store_observations(db, rows), (0, []))
+
+    def test_selected_feedback_is_not_reimported_when_live_capture_already_saved_it(self):
+        prompt = 'Make an action list for this meeting.'
+        answer = 'The action list includes the owner and deadline of each decision.'
+        for kind, feedback in (('success', 'Confirmed: the action list preserves owner labels.'),
+                               ('failure', 'Confirmed: the list is incorrect and omits the owner labels.')):
+            with self.subTest(kind=kind), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('codex','session-1','task','assistant',?)",
+                           (json.dumps({'meeting-actions': 'current-version'}),))
+                db.execute("INSERT INTO observed_turns VALUES ('codex','session-1','task',?,?)", (prompt, answer))
+                save_feedback(db, 'codex', 'session-1', 'review', 'task', feedback, kind, reflect=True)
+                live = db.execute('SELECT * FROM observations').fetchall()
+                self.assertEqual([row['kind'] for row in live], [kind])
+                enqueue_observations(db, live)
+                queued = db.execute('SELECT * FROM after_turn_queue').fetchall()
+                data = [session(('task', prompt, answer), ('review', feedback, 'Understood.'))]
+                rows, _ = history_observations(data, ['review'])
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(_store_observations(db, rows), (0, []))
+                self.assertEqual(db.execute('SELECT * FROM observations').fetchall(), live)
+                self.assertEqual(db.execute('SELECT * FROM after_turn_queue').fetchall(), queued)
 
     def test_reimport_refreshes_only_holdout_proof_for_unchanged_pending_and_done_sources(self):
         source = [session((

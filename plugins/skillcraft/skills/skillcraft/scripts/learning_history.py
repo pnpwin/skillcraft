@@ -208,7 +208,7 @@ def _store_observations(db, observations):
         # Live capture may have filed this feedback against another preceding turn.
         existing = db.execute(
             "SELECT id, witness, kind, excerpt, details FROM observations WHERE harness='codex' AND session=? "
-            "AND kind IN ('correction','historical_context') AND (witness=? "
+            "AND kind IN ('correction','success','failure','historical_context') AND (witness=? "
             "OR json_extract(details,'$.review_turn')=? OR json_extract(details,'$.history_feedback_turn')=?) "
             "ORDER BY id LIMIT 1", (session, witness, feedback, feedback),
         ).fetchone()
