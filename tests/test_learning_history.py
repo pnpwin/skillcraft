@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 import sys
@@ -96,6 +97,7 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertEqual(rows[0]['details']['history_bindings'], ['allowed', 'other'])
 
     def test_historical_excerpt_removes_credential_formats_from_both_speakers(self):
+        encoded_pem = base64.b64encode(b'-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----').decode()
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
@@ -125,6 +127,9 @@ class LearningHistoryTests(unittest.TestCase):
              ('SHARED_SIGNATURE_FIXTURE',)),
             ('Endpoint=sb://example.invalid/;SharedAccessKeyName=example;SharedAccessKey=SHARED_KEY_FIXTURE==;',
              ('SHARED_KEY_FIXTURE',)),
+            ('users:\n- name: admin\n  user:\n    client-key-data: KUBECONFIG_KEY_FIXTURE', ('KUBECONFIG_KEY_FIXTURE',)),
+            ('{\"clientKeyData\": \"KUBECONFIG_JSON_KEY_FIXTURE\"}', ('KUBECONFIG_JSON_KEY_FIXTURE',)),
+            (f'Encoded key: {encoded_pem}', (encoded_pem,)),
             ('eyJHEADER.password.signature', ('eyJHEADER',)),
         )
         for raw, markers in fixtures:

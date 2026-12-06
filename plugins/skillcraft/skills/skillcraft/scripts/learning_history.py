@@ -25,11 +25,13 @@ _CREDENTIAL_VALUE = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\[\s\S]|[
 _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _ARCHIVE_SECRET = re.compile(
     r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
+    r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}'
     + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
-    + r'|\b' + _HEADER_CREDENTIALS + r'\s*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
+    + r'|\b' + _HEADER_CREDENTIALS + r'\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
     + r'|\b_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
-    r'|auth|client[_-]?secret|cookie|pgpassword|password|passwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
-    r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security)[_-]?)?token)["\']?\s*[:=]\s*'
+    r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
+    r'|pgpassword|password|passwd|passphrase|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
+    r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)["\']?\s*[:=]\s*'
     + _CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
     + _CREDENTIAL_VALUE +
