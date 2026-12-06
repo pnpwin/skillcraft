@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import unittest
 from contextlib import closing
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
-from scripts.learning_history import _check_session_scope, history_observations, _store_observations
+from scripts.learning_history import _check_session_scope, history_observations, import_history, _store_observations
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_reflection import _evidence, _without_holdout, basic_evidence
 
@@ -28,6 +29,23 @@ def evidence_row(observation):
 
 
 class LearningHistoryTests(unittest.TestCase):
+    def test_import_reads_history_with_the_approved_runner_snapshot(self):
+        root = Path('/home/owner/project')
+        settings = {'binary': '/opt/bin/codex'}
+        config = {'root': root, 'automation': {'harnesses': {'codex': settings}}}
+
+        @contextmanager
+        def approved(instance, harness, supplied):
+            self.assertEqual((instance, harness, supplied), (config, 'codex', settings))
+            with patch.dict('os.environ', {'SKILLCRAFT_CODEX': '/tmp/approved/codex'}):
+                yield
+
+        with (patch('scripts.learning_history._scope', return_value=config),
+              patch('scripts.learning_worker.approved_runner', approved),
+              patch('scripts.codex_history.read_codex_history', return_value=[]) as read):
+            import_history(root, ['thread-1'], preview=True)
+        self.assertEqual(read.call_args.args[2]['binary'], '/tmp/approved/codex')
+
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (
             'Check every archived worksheet and explain the result. ' + 'Keep all evidence independent. ' * 34,

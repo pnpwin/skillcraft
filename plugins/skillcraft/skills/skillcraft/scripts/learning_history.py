@@ -1,5 +1,6 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
 import json
+import os
 from pathlib import Path
 import re
 
@@ -68,8 +69,14 @@ def _scope(project):
     config = config_for(root, trusted_internal=True)
     if (not config or config['root'] != root or 'sessions' not in config['sources']
             or not (config.get('automation') or {}).get('reflect')
-            or config['automation_needs_approval']
-            or automation_approval(config) != config.get('automation_inputs')):
+            or config['automation_needs_approval']):
+        raise ValueError('History import needs current session and Reflect approval for the exact Learning scope')
+    settings = config['automation']['harnesses'].get('codex', {})
+    if 'binary' in settings:
+        binary = settings['binary']
+        if not isinstance(binary, str) or not Path(binary).expanduser().is_absolute():
+            raise ValueError('Codex history requires an absolute configured executable path')
+    if automation_approval(config) != config.get('automation_inputs'):
         raise ValueError('History import needs current session and Reflect approval for the exact Learning scope')
     return config
 
@@ -122,12 +129,15 @@ def _store_observations(db, observations):
 
 def import_history(project, session_ids, *, turn_ids=(), preview=False, run=False):
     from scripts.codex_history import read_codex_history
-    from scripts.learning_worker import project_lock, work_imported_history
+    from scripts.learning_worker import approved_runner, project_lock, work_imported_history
 
     config = _scope(project)
-    sessions = read_codex_history(config['root'], list(dict.fromkeys(session_ids)),
-                                 config['automation']['harnesses'].get('codex', {}), turn_ids=turn_ids,
-                                 scope_check=lambda cwd: _check_session_scope(config, cwd))
+    settings = config['automation']['harnesses'].get('codex', {})
+    with approved_runner(config, 'codex', settings):
+        history_settings = {**settings, 'binary': os.environ['SKILLCRAFT_CODEX']} if 'binary' in settings else settings
+        sessions = read_codex_history(config['root'], list(dict.fromkeys(session_ids)),
+                                     history_settings, turn_ids=turn_ids,
+                                     scope_check=lambda cwd: _check_session_scope(config, cwd))
     observations, inspected = history_observations(sessions, turn_ids)
     report = {'sessions': len(sessions), 'completed_turns_considered': inspected,
               'explicit_rules': sum(not item['details']['historical_context'] for item in observations),

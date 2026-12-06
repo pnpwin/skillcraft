@@ -95,12 +95,15 @@ def _normal_thread(thread, requested_id, project):
 
 
 def _open_server(project, settings):
-    executable = settings.get("binary", "codex")
-    if not isinstance(executable, str) or not executable.strip():
-        raise ValueError("Codex history setting binary must name the Codex CLI")
-    binary = shutil.which(executable) if not Path(executable).is_absolute() else executable
-    if not binary or not Path(binary).is_file():
+    binary = settings.get("binary")
+    if "binary" in settings:
+        if not isinstance(binary, str) or not Path(binary).expanduser().is_absolute():
+            raise ValueError("Codex history requires an absolute configured executable path")
+    else:
+        binary = shutil.which("codex")
+    if not binary or not Path(binary).expanduser().is_file():
         raise RuntimeError("Codex CLI was not found; configure binary or install Codex CLI")
+    binary = Path(binary).expanduser().resolve(strict=True)
     env = os.environ.copy()
     if settings.get("codex_home") is not None:
         codex_home = Path(settings["codex_home"]).expanduser()

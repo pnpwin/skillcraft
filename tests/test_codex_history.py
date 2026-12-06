@@ -1,5 +1,6 @@
 """Read-only boundary tests for the native Codex history adapter."""
 from pathlib import Path
+import os
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -55,6 +56,21 @@ class CodexHistoryTest(unittest.TestCase):
             value = codex_history.read_codex_history(
                 self.project, ["thread-1"], {}, **kwargs)
         return value, rpc.methods
+
+    def test_explicit_binary_must_be_absolute_before_launch(self):
+        with patch.object(codex_history.subprocess, 'Popen') as launch:
+            with self.assertRaisesRegex(ValueError, 'absolute configured executable path'):
+                codex_history._open_server(self.project, {'binary': 'bin/codex'})
+        launch.assert_not_called()
+
+    def test_path_discovery_resolves_executable_before_setting_child_cwd(self):
+        relative = os.path.relpath(sys.executable)
+        with (patch.object(codex_history.shutil, 'which', return_value=relative),
+              patch.object(codex_history.subprocess, 'Popen') as launch,
+              patch.object(codex_history, '_Rpc')):
+            codex_history._open_server(self.project, {})
+        self.assertEqual(launch.call_args.args[0][0], str(Path(sys.executable).resolve()))
+        self.assertEqual(launch.call_args.kwargs['cwd'], self.project)
 
     def test_reads_only_completed_original_native_turns(self):
         result, methods = self.read_with(turns=[
