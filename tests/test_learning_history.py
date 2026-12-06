@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
-from scripts.learning_history import _check_session_scope, history_observations, import_history, _store_observations
+from scripts.learning_history import _check_session_scope, _scope, history_observations, import_history, _store_observations
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_reflection import _evidence, _without_holdout, basic_evidence
 
@@ -32,7 +32,7 @@ class LearningHistoryTests(unittest.TestCase):
     def test_import_reads_history_with_the_approved_runner_snapshot(self):
         root = Path('/home/owner/project')
         settings = {'binary': '/opt/bin/codex'}
-        config = {'root': root, 'automation': {'harnesses': {'codex': settings}}}
+        config = {'root': root, 'state': root / 'state', 'automation': {'harnesses': {'codex': settings}}}
 
         @contextmanager
         def approved(instance, harness, supplied):
@@ -45,6 +45,46 @@ class LearningHistoryTests(unittest.TestCase):
               patch('scripts.codex_history.read_codex_history', return_value=[]) as read):
             import_history(root, ['thread-1'], preview=True)
         self.assertEqual(read.call_args.args[2]['binary'], '/tmp/approved/codex')
+
+    def test_import_needs_codex_enrollment(self):
+        config = {'root': ROOT, 'sources': ['sessions'], 'automation_needs_approval': False,
+                  'automation': {'reflect': True, 'harnesses': {'hermes': {'model': 'example'}}}}
+        with patch('scripts.learning_history.config_for', return_value=config):
+            with self.assertRaisesRegex(ValueError, 'enrolled Codex harness'):
+                _scope(ROOT)
+
+    def test_holdout_containment_uses_original_unredacted_fields(self):
+        prompt = 'Inspect the sample from https://example.invalid/fixture and report independent results.'
+        holdout = ({'id': 'case-1', 'prompt': prompt},)
+        turns = [('quoted', 'Compare these two reports.', f'The original request was: {prompt}')]
+        rows, inspected = history_observations([session(*turns)], ['quoted'], holdout=holdout)
+        self.assertEqual((rows, inspected), ([], 1))
+
+    def test_rejects_unproven_or_excluded_historical_skill_use(self):
+        data = [session(('prior', 'Check this report.', 'Reviewed.'),
+                        ('next', 'Update the report for the latest figures.', 'Updated.'))]
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            insert = "INSERT INTO messages(harness,session,turn,role,bindings) VALUES('codex','session-1',?,'assistant',?)"
+            db.execute(insert, ('prior', json.dumps({'allowed': 'old-hash'})))
+            excluded = {'opted-out'}
+            self.assertEqual(history_observations(data, ['next'], excluded=excluded, db=db)[0], [])
+            db.execute(insert, ('next', json.dumps({'opted-out': 'old-hash'})))
+            self.assertEqual(history_observations(data, ['next'], excluded=excluded, db=db)[0], [])
+            db.execute("UPDATE messages SET bindings=? WHERE turn='next'", (json.dumps({'other': 'old-hash'}),))
+            rows, _ = history_observations(data, ['next'], excluded=excluded, db=db)
+            self.assertEqual(rows[0]['details']['history_bindings'], ['allowed', 'other'])
+
+    def test_historical_excerpt_removes_credential_formats_from_both_speakers(self):
+        sensitive = ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----',
+                     'Authorization: Basic B64_FIXTURE', 'Set-Cookie: SID=COOKIE_FIXTURE',
+                     'eyJHEADER.password.signature')
+        text = '\n'.join(sensitive)
+        rows, _ = history_observations([session(('selected', text, text))], ['selected'])
+        serialized = json.dumps(rows)
+        for value in ('PRIVATE_FIXTURE', 'B64_FIXTURE', 'COOKIE_FIXTURE', 'eyJHEADER'):
+            self.assertNotIn(value, serialized)
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (

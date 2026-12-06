@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -63,14 +64,117 @@ class CodexHistoryTest(unittest.TestCase):
                 codex_history._open_server(self.project, {'binary': 'bin/codex'})
         launch.assert_not_called()
 
-    def test_path_discovery_resolves_executable_before_setting_child_cwd(self):
-        relative = os.path.relpath(sys.executable)
-        with (patch.object(codex_history.shutil, 'which', return_value=relative),
-              patch.object(codex_history.subprocess, 'Popen') as launch,
-              patch.object(codex_history, '_Rpc')):
-            codex_history._open_server(self.project, {})
-        self.assertEqual(launch.call_args.args[0][0], str(Path(sys.executable).resolve()))
-        self.assertEqual(launch.call_args.kwargs['cwd'], self.project)
+    def test_path_discovery_uses_absolute_binary_and_filters_project_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            project = root / 'project'
+            home.mkdir()
+            project.mkdir()
+            project_bin = project / "bin"
+            project_bin.mkdir()
+            supplied_path = os.pathsep.join((str(project_bin), ".", "/usr/bin"))
+            (home / ".codex").mkdir()
+            with (patch.object(codex_history.Path, 'home', return_value=home),
+                  patch.dict(os.environ, {"PATH": supplied_path, "CODEX_HOME": str(project_bin),
+                                          "CODEX_API_KEY": "secret", "OPENAI_API_KEY": "secret"}, clear=True),
+                  patch.object(codex_history.shutil, 'which', return_value=sys.executable) as which,
+                  patch.object(codex_history.subprocess, 'Popen') as launch,
+                  patch.object(codex_history, '_Rpc')):
+                codex_history._open_server(project, {})
+            self.assertEqual(launch.call_args.args[0][0], str(Path(sys.executable).resolve()))
+            self.assertEqual(launch.call_args.kwargs['cwd'], project)
+            child_env = launch.call_args.kwargs['env']
+            self.assertEqual(child_env['HOME'], str(home.resolve()))
+            self.assertEqual(child_env['CODEX_HOME'], str((home / '.codex').resolve()))
+            self.assertEqual(child_env['PATH'], str(Path('/usr/bin').resolve()))
+            self.assertNotIn('CODEX_API_KEY', child_env)
+            self.assertNotIn('OPENAI_API_KEY', child_env)
+            self.assertEqual(which.call_args.kwargs['path'], child_env['PATH'])
+
+    def test_rejects_noncanonical_or_symlinked_custom_profile_before_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            home.mkdir()
+            profile = root / 'profile'
+            profile.mkdir()
+            alias = root / 'alias'
+            alias.symlink_to(profile, target_is_directory=True)
+            with patch.object(codex_history.Path, 'home', return_value=home):
+                for configured in ('relative-profile', str(alias)):
+                    with self.subTest(configured=configured), patch.object(codex_history.subprocess, 'Popen') as launch:
+                        with self.assertRaisesRegex(ValueError, 'canonical.*profile directory'):
+                            codex_history._open_server(self.project, {
+                                'codex_home': configured, 'binary': sys.executable,
+                            })
+                        launch.assert_not_called()
+
+    def test_accepts_canonical_managed_profile_and_explicit_staged_binary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            home.mkdir()
+            profile = (root / 'managed-profile').resolve()
+            profile.mkdir()
+            staged_binary = root / 'staged-codex'
+            staged_binary.write_text('staged')
+            with (patch.object(codex_history.Path, 'home', return_value=home),
+                  patch.dict(os.environ, {'PATH': '/usr/bin'}, clear=True),
+                  patch.object(codex_history.subprocess, 'Popen') as launch,
+                  patch.object(codex_history, '_Rpc')):
+                codex_history._open_server(self.project, {
+                    'codex_home': str(profile), 'binary': str(staged_binary),
+                })
+            self.assertEqual(launch.call_args.args[0][0], str(staged_binary.resolve()))
+            self.assertEqual(launch.call_args.kwargs['env']['CODEX_HOME'], str(profile))
+
+    def test_rejects_profile_inside_non_home_project_before_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            home = root / 'home'
+            project = root / 'project'
+            profile = project / '.codex'
+            home.mkdir()
+            project.mkdir()
+            profile.mkdir()
+            with (patch.object(codex_history.Path, 'home', return_value=home),
+                  patch.object(codex_history.subprocess, 'Popen') as launch):
+                with self.assertRaisesRegex(ValueError, 'outside the selected project'):
+                    codex_history._open_server(project, {
+                        'codex_home': str(profile), 'binary': sys.executable,
+                    })
+            launch.assert_not_called()
+
+    def test_rejects_relative_implicit_binary_selection_before_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / '.codex').mkdir()
+            with (patch.object(codex_history.Path, 'home', return_value=home),
+                  patch.object(codex_history.shutil, 'which', return_value='bin/codex'),
+                  patch.object(codex_history.subprocess, 'Popen') as launch):
+                with self.assertRaisesRegex(RuntimeError, 'non-absolute executable path'):
+                    codex_history._open_server(self.project, {})
+            launch.assert_not_called()
+
+    def test_rejects_project_local_implicit_binary_selection_before_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / '.codex').mkdir()
+            project_bin = self.project / 'codex-history-test-bin'
+            project_bin.mkdir()
+            binary = project_bin / 'codex'
+            binary.write_text('not executed')
+            try:
+                with (patch.object(codex_history.Path, 'home', return_value=home),
+                      patch.object(codex_history.shutil, 'which', return_value=str(binary)),
+                      patch.object(codex_history.subprocess, 'Popen') as launch):
+                    with self.assertRaisesRegex(RuntimeError, 'inside the project'):
+                        codex_history._open_server(self.project, {})
+                launch.assert_not_called()
+            finally:
+                binary.unlink()
+                project_bin.rmdir()
 
     def test_reads_only_completed_original_native_turns(self):
         result, methods = self.read_with(turns=[

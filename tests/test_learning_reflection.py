@@ -104,7 +104,8 @@ class LearningReflectionTests(unittest.TestCase):
             schema = kwargs["output_schema"]
             self.assertCountEqual(schema["required"], schema["properties"])
             if kwargs.get("text_only"):
-                self.assertTrue({'script_changes', 'reference_changes'} & set(schema["properties"]))
+                self.assertTrue({'script_changes', 'reference_changes'} & set(schema["properties"])
+                                or "Historical context can suggest a draft" in prompt)
             calls.append((prompt, output, model, kwargs))
             output.mkdir(parents=True, exist_ok=True)
             (output / "response.txt").write_text(json.dumps(proposal), encoding="utf-8")
@@ -116,6 +117,16 @@ class LearningReflectionTests(unittest.TestCase):
               patch("scripts.runtime.run_model", side_effect=self.fake_model(proposal, calls)),
               patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
             return learning_reflection.reflect(self.config, self.db, row["topic"], [row], batch_id, slot)
+
+    def historical_turn(self, *, index=0, excerpt="Remember this rule: Always preserve the owner label."):
+        row = self.add_turn(index=index, kind="historical_context", excerpt=excerpt)
+        details = json.loads(row["details"])
+        details.update({"historical_context": True, "history_import": True,
+                        "history_feedback_turn": f"feedback-{index}"})
+        self.db.execute("UPDATE observations SET details=? WHERE id=?",
+                        (json.dumps(details), row["id"]))
+        self.db.commit()
+        return self.db.execute("SELECT * FROM observations WHERE id=?", (row["id"],)).fetchone()
 
     def test_only_concrete_confirmed_signals_are_eligible_after_turn(self):
         cases = [
@@ -258,6 +269,67 @@ class LearningReflectionTests(unittest.TestCase):
         result = self.reflect_with_model(allowed, self.proposal(allowed), calls, batch_id=18)
         self.assertEqual("awaiting_checks", result["status"])
         self.assertNotIn(proposal["rule"], calls[0][0])
+
+    def test_uncited_historical_context_taints_lesson_and_survives_restart_before_ab(self):
+        historical = self.historical_turn(
+            index=1, excerpt="Remember this rule: Always preserve the [redacted] value from now on.",
+        )
+        self.assertTrue(learning_reflection.historical_rule(historical["excerpt"]))
+        live = self.add_turn(index=2)
+        proposal = self.proposal(live)
+        proposal["rule"] = "A model-only lesson based on mixed historical context."
+        self.config["automation"].update({"auto_apply": True, "ab_before_apply": True})
+        calls = []
+
+        with (patch("scripts.runtime.require_model_consent"),
+              patch("scripts.runtime.run_model", side_effect=self.fake_model(proposal, calls)),
+              patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
+            result = learning_reflection.reflect(self.config, self.db, live["topic"],
+                                                 [historical, live], 17, "item-1")
+
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertEqual([live["id"]], result["source_ids"], "the model cites only the live turn")
+        self.assertTrue(result["historical_context_review_only"])
+        self.assertEqual([historical["id"]], result["review_only_historical_source_ids"])
+        self.assertTrue(calls[0][3]["text_only"])
+        candidate, _ = load_candidate(candidate_id=result["candidate_id"], state_dir=self.state)
+        self.assertTrue(candidate["lesson"]["historical_context_review_only"])
+
+        # A later worker process must still refuse both A/B and automatic publish.
+        self.db.commit()
+        self.db.close()
+        self.db = sqlite3.connect(self.journal)
+        self.db.row_factory = sqlite3.Row
+        self.addCleanup(self.db.close)
+        with patch("scripts.learning_batch.create_candidate",
+                   side_effect=AssertionError("historical context must block starting A/B")):
+            evaluated = learning_reflection.evaluate(
+                self.config, self.db, result["lesson_id"], {}, [historical, live], 18,
+            )
+        self.assertEqual("awaiting_review", evaluated["status"])
+        self.assertIn("Historical context influenced", evaluated["reason"])
+        self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
+
+    def test_context_derived_prior_lesson_is_not_optimizer_input_for_later_live_draft(self):
+        historical = self.historical_turn(index=1)
+        live = self.add_turn(index=2)
+        prior = self.proposal(live)
+        prior["decision"] = "skip"
+        prior["rule"] = "Do not repeat the historical session-specific preference."
+        calls = []
+        with (patch("scripts.runtime.require_model_consent"),
+              patch("scripts.runtime.run_model", side_effect=self.fake_model(prior, calls)),
+              patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
+            first = learning_reflection.reflect(self.config, self.db, live["topic"],
+                                                [historical, live], 17, "item-1")
+        self.assertTrue(first["historical_context_review_only"])
+
+        later = self.add_turn(index=3)
+        calls = []
+        result = self.reflect_with_model(later, self.proposal(later), calls, batch_id=18)
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertNotIn(prior["rule"], calls[0][0])
+        self.assertFalse(result["historical_context_review_only"])
 
     def test_one_correction_without_case_stages_text_draft_and_duplicate_reuses_it(self):
         row = self.add_turn()

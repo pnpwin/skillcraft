@@ -124,6 +124,41 @@ def historical_rule(text):
     return not current_only and standalone_rule(text)
 
 
+def _review_only_historical_ids(rows):
+    """Treat the persisted historical-context type as authoritative provenance."""
+    review_only = []
+    for row in rows:
+        try:
+            details = json.loads(row['details'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (row['kind'] == 'historical_context'
+                or (isinstance(details, dict) and details.get('historical_context') is True)):
+            review_only.append(row['id'])
+    return sorted(set(review_only))
+
+
+def _lesson_review_only_historical_ids(db, lesson_row):
+    """Recover historical lineage from persisted optimizer inputs, including old lessons."""
+    try:
+        lesson = json.loads(lesson_row['lesson'])
+        source_ids = json.loads(lesson_row['source_rows'])
+    except (KeyError, TypeError, ValueError):
+        return []
+    persisted = lesson.get('review_only_historical_source_ids', []) if isinstance(lesson, dict) else []
+    source_ids = sorted({value for value in source_ids if type(value) is int})
+    if source_ids:
+        placeholders = ','.join('?' for _ in source_ids)
+        rows = db.execute(f'SELECT id,kind,excerpt,details FROM observations WHERE id IN ({placeholders})',
+                          source_ids).fetchall()
+        derived = _review_only_historical_ids(rows)
+    else:
+        derived = []
+    if isinstance(persisted, list):
+        derived.extend(value for value in persisted if type(value) is int)
+    return sorted(set(derived))
+
+
 def early_evidence(row):
     """Admit concrete, confirmed evidence to the one-lesson after-turn path."""
     from scripts.learning import SUCCESS
@@ -244,8 +279,16 @@ def _holdout_cases(config, db):
         if sha256(raw).hexdigest() != expected:
             raise ValueError('Approved reflection holdout changed; re-enable Learning')
         cases.extend(rows)
-    cases.extend(json.loads(row['payload']) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases'))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protected_session_cases'").fetchone():
+        cases.extend(json.loads(row['payload']) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases'))
     return cases
+
+
+def holdout_identity(cases):
+    """Record which protected inputs were checked without retaining their text."""
+    values = {json.dumps([case['id'], case.get('group'), case['prompt'], case.get('trigger_negatives')],
+                         ensure_ascii=False) for case in cases}
+    return sha256(json.dumps(sorted(values), ensure_ascii=False).encode()).hexdigest()
 
 
 def _without_holdout(db, observations, holdout):
@@ -263,6 +306,7 @@ def _without_holdout(db, observations, holdout):
     keys = {key for prompt in prompts if (key := prompt_key(prompt))}
     withheld = {value for kind, value in families([{'prompt': sanitize(prompt)} for prompt in prompts]) if value}
     witnesses = groups | {f'group:{group}' for group in groups} | {f'prompt:{key}' for key in keys}
+    identity = holdout_identity(holdout)
     eligible = []
     for row in observations:
         if row['case_id'] in ids or row['independent'] in witnesses:
@@ -270,6 +314,8 @@ def _without_holdout(db, observations, holdout):
         details = json.loads(row['details'])
         if details.get('history_import') is True:
             source_keys = details.get('history_prompt_keys')
+            if details.get('history_holdout') != identity:
+                continue
             if not isinstance(source_keys, list) or any(key is not None and not isinstance(key, str)
                                                        for key in source_keys):
                 continue
@@ -339,6 +385,11 @@ def plan(db, config, existing):
         if not draft:
             continue
         outcome = json.loads(lesson['lesson'])
+        candidate_lesson = draft.get('lesson') if isinstance(draft.get('lesson'), dict) else {}
+        if (outcome.get('historical_context_review_only') is True
+                or candidate_lesson.get('historical_context_review_only') is True
+                or _lesson_review_only_historical_ids(db, lesson)):
+            continue
         if cheap_autogate and outcome.get('verification_status') == 'needs_review':
             continue
         statuses = {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}
@@ -861,6 +912,12 @@ def _without_excluded(db, rows, excluded):
     for row in rows:
         if row['skill'] in excluded:
             continue
+        details = json.loads(row['details'])
+        if details.get('history_import') is True:
+            bindings = details.get('history_bindings')
+            if (not isinstance(bindings, list) or not bindings
+                    or any(not isinstance(name, str) or name in excluded for name in bindings)):
+                continue
         turn = db.execute("SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                           (row['harness'], row['session'], row['turn'])).fetchone()
         if not turn or not excluded.intersection(json.loads(turn['bindings'])):
@@ -967,10 +1024,15 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     catalog, targets, truncated = _catalog(config, bound, evidence)
     # Previously distilled rules are relevant context for detecting contradictions.
     prior = []
-    for row in db.execute('SELECT lesson,source_rows FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4',
+    for row in db.execute('SELECT * FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4',
                           (topic,)):
         entry = json.loads(row['lesson'])
         if entry.get('rule'):
+            review_only_ids = _lesson_review_only_historical_ids(db, row)
+            if review_only_ids:
+                # Context-derived summaries must not become optimizer input for
+                # a later, unrelated proposal in this topic.
+                continue
             if holdout or excluded:
                 provenance = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',
                                         (row['source_rows'],)).fetchall()
@@ -1182,6 +1244,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         _persist(db, identity, topic, rows, result)
         return result
 
+    review_only_historical_ids = _review_only_historical_ids(rows)
+
     script_changes = proposal.get('script_changes', [])
     script_templates = proposal.get('script_templates', [])
     reference_changes = proposal.get('reference_changes', [])
@@ -1231,6 +1295,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                           for row in rows if row['id'] in cited],
               'reason': sanitize(proposal['reason'])[:350], 'applies_when': sanitize(proposal['applies_when'])[:350],
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
+    lesson['review_only_historical_source_ids'] = review_only_historical_ids
+    lesson['historical_context_review_only'] = bool(review_only_historical_ids)
     origins = [json.loads(row['details']).get('home_route') for row in rows if row['id'] in cited]
     source_details = {row['id']: json.loads(row['details']) for row in rows if row['id'] in cited}
     for source in lesson['sources']:
@@ -1455,6 +1521,16 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     result = {'candidate_id': candidate_id, 'lesson_id': lesson_id}
     try:
         candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
+        candidate_lesson = candidate.get('lesson') if isinstance(candidate.get('lesson'), dict) else {}
+        review_only_history = (
+            lesson.get('historical_context_review_only') is True
+            or candidate_lesson.get('historical_context_review_only') is True
+            or bool(_lesson_review_only_historical_ids(db, row))
+        )
+        if review_only_history:
+            result.update(status='awaiting_review',
+                          reason='Historical context influenced the proposal without explicit owner teaching')
+            return result
         skill = config.get('skills', {}).get(candidate['name'])
         from_home_route = bool(lesson.get('home_origins'))
         if from_home_route and candidate['status'] in {'applied_checked', 'applied_verified'}:
@@ -1513,10 +1589,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if any((item := _evidence(source)) and item['kind'] == 'historical_context'
-               for source in rows if source['id'] in lesson['source_ids']):
-            result.update(status='needs_review', reason='Historical context lacks explicit owner teaching')
-        elif from_home_route and config['automation'].get('ab_before_apply') is not False:
+        if from_home_route and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review',
                           reason='The home policy requires A/B for this cross-scope lesson')
         elif reference_candidate and config['automation'].get('ab_before_apply') is not False:

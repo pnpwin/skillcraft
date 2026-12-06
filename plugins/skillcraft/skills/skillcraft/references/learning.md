@@ -360,6 +360,8 @@ Use the owner-enrolled project's exact path and native session IDs. Pick local
 working sessions that contain decisions or corrections worth revisiting. For a
 dialogue without explicit durable teaching, select the completed turn that
 provides the relevant context. Repeat `--session` or `--turn` to select more.
+The enrolled policy must include a Codex harness. History uses its configured
+canonical local profile path, or `~/.codex` when the policy leaves it unset.
 
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
@@ -371,6 +373,9 @@ provides the relevant context. Repeat `--session` or `--turn` to select more.
 The preview reports counts after reading the local Codex history. The import
 stores bounded, redacted dialogue excerpts with their native turn IDs. It uses
 the exact project enrollment and keeps previously recorded feedback deduplicated.
+It checks complete source text for approved holdouts before retaining excerpts.
+When the policy excludes skills, each source turn needs recorded skill bindings
+that rule out those exclusions.
 Without turn selection, it imports only explicit durable owner teaching. A
 selected contextual turn can produce a private draft for review. A historical
 assistant reply supplies context and cannot prove that a tool or script worked.

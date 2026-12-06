@@ -3,12 +3,14 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+from contextlib import closing
 
-from scripts.learning import config_for, connection, prompt_key, sanitize
+from scripts.learning import CASE_TAG, config_for, connection, prompt_key, sanitize
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
-from scripts.learning_observations import topic_for, write_observation
-from scripts.learning_reflection import historical_rule
+from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
+from scripts.learning_reflection import _holdout_cases, historical_rule, holdout_identity
 
 
 _PRIVATE_VALUE = re.compile(
@@ -18,18 +20,61 @@ _PRIVATE_VALUE = re.compile(
     re.I,
 )
 _EXCERPT_LIMIT = 700
+_ARCHIVE_SECRET = re.compile(
+    r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
+    r'|\b(?:proxy-authorization|authorization|set-cookie|cookie)["\']?\s*:[^\r\n]*'
+    r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
+)
 
 
 def _excerpt(raw):
-    return sanitize(_PRIVATE_VALUE.sub('[redacted]', raw))[:_EXCERPT_LIMIT]
+    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', raw)
+    return sanitize(_PRIVATE_VALUE.sub('[redacted]', scrubbed))[:_EXCERPT_LIMIT]
 
 
-def history_observations(sessions, turn_ids=()):
+def _holdout_text(raw):
+    return re.sub(r'\W+', ' ', TOPIC_TAG.sub('', raw).casefold()).strip()
+
+
+def _holdout_terms(cases):
+    ids = {case['id'] for case in cases}
+    prompts = {prompt for case in cases for prompt in [case['prompt'], *(case.get('trigger_negatives') or ())]
+               if isinstance(prompt, str) and prompt.strip()}
+    return ids, {_holdout_text(prompt) for prompt in prompts} - {''}
+
+
+def _matches_holdout(fields, ids, prompts):
+    if any(ids.intersection(CASE_TAG.findall(field)) for field in fields):
+        return True
+    for field in fields:
+        text = f' {_holdout_text(field)} '
+        if any(f' {prompt} ' in text for prompt in prompts):
+            return True
+    return False
+
+
+def _history_bindings(db, session, turns):
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
+        return None
+    names = set()
+    for turn in set(turns):
+        row = db.execute("SELECT bindings FROM messages WHERE harness='codex' AND session=? AND turn=? "
+                         "AND role='assistant'", (session, turn)).fetchone()
+        binding = json.loads(row['bindings']) if row else None
+        if not isinstance(binding, dict) or not binding:
+            return None
+        names.update(binding)
+    return sorted(names)
+
+
+def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None):
     """Keep exact durable owner rules and selected context with native provenance."""
     selected = set(turn_ids)
     found = set()
     observations = []
     inspected = 0
+    heldout_ids, heldout_prompts = _holdout_terms(holdout)
+    kept_holdout = holdout_identity(holdout)
     for session in sessions:
         previous = None
         for turn in session['turns']:
@@ -44,18 +89,25 @@ def history_observations(sessions, turn_ids=()):
                     # The prior request gives a correction its context. Retain the
                     # final reply only as dialogue, never as proof of execution.
                     prior = previous or turn
+                    source = (prior['user'], raw, prior['assistant'])
+                    bindings = _history_bindings(db, session['session'], (prior['id'], turn_id)) if excluded else None
+                    if ((excluded and (not bindings or set(excluded).intersection(bindings)))
+                            or (holdout and _matches_holdout(source, heldout_ids, heldout_prompts))):
+                        previous = turn
+                        continue
                     prompt = _excerpt(prior['user']) or excerpt
                     key = prompt_key(prompt)
                     # Preserve the existing holdout identities before the history
                     # redactor and excerpt limit change the journal text.
-                    source_keys = [prompt_key(value) for value in (prior['user'], raw, prior['assistant'])]
+                    source_keys = [prompt_key(value) for value in source]
                     topic = topic_for(prompt, excerpt) or f'conversation-{key[:16]}'
                     observations.append({
                         'session': session['session'], 'turn': prior['id'], 'feedback_turn': turn_id,
                         'topic': topic, 'excerpt': excerpt,
-                        'details': {'prompt': prompt, 'answer': _excerpt(prior['assistant']),
+                        'details': {'prompt': prompt, 'answer': '' if rule else _excerpt(prior['assistant']),
                                     'review_turn': turn_id, 'history_import': True,
                                     'history_prompt_keys': source_keys,
+                                    'history_holdout': kept_holdout, 'history_bindings': bindings,
                                     'historical_context': not rule},
                     })
             previous = turn
@@ -71,7 +123,9 @@ def _scope(project):
             or not (config.get('automation') or {}).get('reflect')
             or config['automation_needs_approval']):
         raise ValueError('History import needs current session and Reflect approval for the exact Learning scope')
-    settings = config['automation']['harnesses'].get('codex', {})
+    settings = config['automation']['harnesses'].get('codex')
+    if settings is None:
+        raise ValueError('History import needs an enrolled Codex harness in this Learning scope')
     if 'binary' in settings:
         binary = settings['binary']
         if not isinstance(binary, str) or not Path(binary).expanduser().is_absolute():
@@ -85,6 +139,17 @@ def _check_session_scope(config, cwd):
     native = config_for(cwd, trusted_internal=True)
     if not native or any(native[key] != config[key] for key in ('root', 'scope', 'fingerprint')):
         raise ValueError('Codex session belongs to a different or disabled Learning scope')
+
+
+def _observations_for(config, db, sessions, turn_ids, preview):
+    observations, inspected = history_observations(
+        sessions, turn_ids, holdout=_holdout_cases(config, db), excluded=config.get('excluded_skills', ()), db=db,
+    )
+    report = {'sessions': len(sessions), 'completed_turns_considered': inspected,
+              'explicit_rules': sum(not item['details']['historical_context'] for item in observations),
+              'contextual_turns': sum(item['details']['historical_context'] for item in observations),
+              'preview': preview}
+    return observations, report
 
 
 def _store_observations(db, observations):
@@ -138,17 +203,20 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
         sessions = read_codex_history(config['root'], list(dict.fromkeys(session_ids)),
                                      history_settings, turn_ids=turn_ids,
                                      scope_check=lambda cwd: _check_session_scope(config, cwd))
-    observations, inspected = history_observations(sessions, turn_ids)
-    report = {'sessions': len(sessions), 'completed_turns_considered': inspected,
-              'explicit_rules': sum(not item['details']['historical_context'] for item in observations),
-              'contextual_turns': sum(item['details']['historical_context'] for item in observations),
-              'preview': preview}
-    if preview or not observations:
-        return report
+    if preview:
+        path = config['state'] / 'journal.sqlite'
+        source = path.as_uri() + '?mode=ro' if path.is_file() else ':memory:'
+        with closing(sqlite3.connect(source, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            _, report = _observations_for(config, db, sessions, turn_ids, True)
+            return report
     with project_lock(config), connection(config) as db:
         current = _scope(project)
         if current['fingerprint'] != config['fingerprint'] or current['automation_inputs'] != config['automation_inputs']:
             raise ValueError('Learning approval changed while reading historical sessions')
+        observations, report = _observations_for(current, db, sessions, turn_ids, False)
+        if not observations:
+            return report
         inserted, queue_ids = _store_observations(db, observations)
         db.commit()
         report.update(imported=inserted, queued=queue_ids)

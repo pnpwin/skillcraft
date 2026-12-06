@@ -22,6 +22,7 @@ _MAX_TEXT_CHARS_PER_SESSION = 24_000_000
 _MAX_MESSAGE_CHARS = 2_000_000
 _NORMAL_SOURCES = {"appServer", "cli", "vscode"}
 _AUTOMATED_ORIGIN = re.compile(r"(?:automation|scheduled|codex[_ -]?exec|subagent|sub-agent)", re.I)
+_CHILD_ENV_KEYS = ("TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM")
 
 
 def _bounded_int(settings, key, default, maximum):
@@ -94,22 +95,64 @@ def _normal_thread(thread, requested_id, project):
         raise ValueError(f"Codex thread {requested_id!r} is active; retry after it becomes idle")
 
 
+def _safe_search_path(project):
+    """Keep absolute, existing PATH entries that cannot select project files."""
+    project = project.resolve(strict=True)
+    entries = []
+    seen = set()
+    for value in os.environ.get("PATH", "").split(os.pathsep):
+        if not value:
+            continue
+        entry = Path(value).expanduser()
+        if not entry.is_absolute():
+            continue
+        try:
+            resolved = entry.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_dir() or resolved.is_relative_to(project) or resolved in seen:
+            continue
+        seen.add(resolved)
+        entries.append(str(resolved))
+    return os.pathsep.join(entries)
+
+
+def _codex_profile(settings, project):
+    home = Path.home().resolve(strict=True)
+    project = project.resolve(strict=True)
+    configured = settings.get("codex_home")
+    profile = Path(configured).expanduser() if configured is not None else home / ".codex"
+    if not profile.is_absolute():
+        raise ValueError("Codex history setting codex_home must be a canonical absolute profile directory")
+    try:
+        canonical = profile.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Codex history setting codex_home must be an existing canonical profile directory") from exc
+    if profile != canonical or not canonical.is_dir():
+        raise ValueError("Codex history setting codex_home must be an existing canonical profile directory")
+    if project != home and canonical.is_relative_to(project):
+        raise ValueError("Codex history profile must be outside the selected project")
+    return home, canonical
+
+
 def _open_server(project, settings):
+    home, codex_home = _codex_profile(settings, project)
+    safe_path = _safe_search_path(project)
     binary = settings.get("binary")
     if "binary" in settings:
         if not isinstance(binary, str) or not Path(binary).expanduser().is_absolute():
             raise ValueError("Codex history requires an absolute configured executable path")
     else:
-        binary = shutil.which("codex")
+        binary = shutil.which("codex", path=safe_path)
+        if binary and not Path(binary).expanduser().is_absolute():
+            raise RuntimeError("Codex CLI discovery returned a non-absolute executable path")
     if not binary or not Path(binary).expanduser().is_file():
         raise RuntimeError("Codex CLI was not found; configure binary or install Codex CLI")
     binary = Path(binary).expanduser().resolve(strict=True)
-    env = os.environ.copy()
-    if settings.get("codex_home") is not None:
-        codex_home = Path(settings["codex_home"]).expanduser()
-        if not codex_home.is_absolute() or not codex_home.is_dir():
-            raise ValueError("Codex history setting codex_home must be an existing absolute directory")
-        env["CODEX_HOME"] = str(codex_home.resolve())
+    if "binary" not in settings and binary.is_relative_to(project):
+        raise RuntimeError("Codex CLI discovery selected an executable inside the project")
+    env = {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
+    env.update({"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": safe_path})
     process = subprocess.Popen(
         [str(binary), "app-server", "--listen", "stdio://"], cwd=project,
         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
