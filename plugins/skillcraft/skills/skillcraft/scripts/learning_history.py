@@ -25,7 +25,7 @@ _QUOTED_CREDENTIAL = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'[^']*(?:'|\Z))"""
 _CREDENTIAL_VALUE = r'(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^\s,;\]}'"\\])+"""
 _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _CREDENTIAL_FIELD = (
-    r'_?(?:[\w-]{1,120}[_-])?(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
+    r'[\w-]{0,120}(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
     r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
     r'|pgpassword|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
@@ -40,10 +40,11 @@ _ARCHIVE_SECRET = re.compile(
     + _CREDENTIAL_VALUE +
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
-_RAW_PROVIDER_TOKEN = re.compile(
+_RAW_CREDENTIAL = re.compile(
     r'(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
     r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_)[A-Za-z0-9_-]{8,}(?![\w-])'
-    r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])',
+    r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
+    r'|(?<![\w-])(?i:age-(?:secret-key|plugin-[a-z0-9-]+)-1)[A-Za-z0-9]{20,}(?![\w-])',
 )
 _ODBC_CREDENTIAL = re.compile(
     r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)'
@@ -122,7 +123,7 @@ def _excerpt(raw):
     scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
-    scrubbed = _RAW_PROVIDER_TOKEN.sub('[redacted]', scrubbed)
+    scrubbed = _RAW_CREDENTIAL.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)

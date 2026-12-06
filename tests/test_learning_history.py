@@ -101,6 +101,7 @@ class LearningHistoryTests(unittest.TestCase):
         encoded_pem = base64.b64encode(pem).decode()
         wrapped_pems = [tuple(encoded_pem[i:i + width] for i in range(0, len(encoded_pem), width))
                         for width in (64, 76)]
+        age_body = ('QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L' * 2)[:58]
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
@@ -122,6 +123,9 @@ class LearningHistoryTests(unittest.TestCase):
             ('\"client_secret\": \"CLIENT \\\"QUOTED\\\" FIXTURE\"', ('QUOTED',)),
             ('{\"client_secret\":\n \"JSON_CLIENT_SECRET_FIXTURE\"}', ('JSON_CLIENT_SECRET_FIXTURE',)),
             ('{\"AWS_SECRET_ACCESS_KEY\":\n \"JSON_ACCESS_KEY_FIXTURE\"}', ('JSON_ACCESS_KEY_FIXTURE',)),
+            ('{\"dbPassword\": \"CAMEL_PASSWORD_FIXTURE\", \"awsSecretAccessKey\": \"CAMEL_ACCESS_KEY_FIXTURE\"}',
+             ('CAMEL_PASSWORD_FIXTURE', 'CAMEL_ACCESS_KEY_FIXTURE')),
+            ('settings:\n  primaryDbPassword: |\n    PREFIXED_YAML_PASSWORD_FIXTURE', ('PREFIXED_YAML_PASSWORD_FIXTURE',)),
             ('{\"Cookie\":\n \"sid=JSON_COOKIE_FIXTURE\"}', ('JSON_COOKIE_FIXTURE',)),
             ('{\"Authorization\":\n \"Basic JSON_AUTH_FIXTURE\"}', ('JSON_AUTH_FIXTURE',)),
             ('Proxy-Authorization: Basic\r\n FOLDED_AUTH_FIXTURE', ('FOLDED_AUTH_FIXTURE',)),
@@ -191,6 +195,8 @@ class LearningHistoryTests(unittest.TestCase):
              ('SLACK_FIXTURE', 'NPM_TOKEN_FIXTURE', 'GITLAB_FIXTURE', 'PYPI_FIXTURE')),
             ('Token ya29.GOOGLE_OAUTH_FIXTURE and hf_HUGGINGFACE_FIXTURE',
              ('GOOGLE_OAUTH_FIXTURE', 'HUGGINGFACE_FIXTURE')),
+            ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
+            ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
         )
         for raw, markers in fixtures:
             with self.subTest(markers=markers):
