@@ -119,12 +119,14 @@ CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+'''
 SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
 SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?P<operator><<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
+_REDIS_COMMAND = r'''(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>;\r\n)|&]|\Z))'''
+REDIS_COMMAND = re.compile(_REDIS_COMMAND)
 CREDENTIAL_COMMAND = re.compile(
     r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
     r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
     r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
+    r'''|''' + _REDIS_COMMAND
+    + r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
 )
 AWS_CONFIGURATION_HINT = re.compile(
     r'''\b(?:configure|aws_(?:access_key_id|secret_access_key|session_token))\b["']?''', re.I,
@@ -133,10 +135,19 @@ MYSQL_LONG_PASSWORD = re.compile(r'--password[123]?=')
 MYSQL_PASSWORD_HINT = re.compile(r'''(?<!\S)["']?(?P<flag>-[A-Za-z]*?p|--password[123]?=)(?=[^\s;|&])''')
 REDIS_DOUBLE_QUOTED = re.compile(r'"((?:\\[\s\S]|[^"\\])*)"')
 REDIS_KEYWORD_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|(.))')
+REDIS_INPUT_LINE = re.compile(r'^[^\n]*?(?=\r?\n|\Z)', re.M)
+REDIS_REPEAT = re.compile(r'[ \t\r\n\f\v]*[+-]?[0-9]+\Z')
+REDIS_INPUT_ARGUMENT = re.compile(
+    r'''[ \t\r\f\v]*(?P<word>(?:"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'(?:\\'|[^'])*(?:'|\Z)|[^\s"'])+)''',
+)
+SHELL_HEADER_OPERATOR = re.compile(r'[ \t]*[;|&<>()]+')
+SHELL_LIST_OPERATOR = re.compile(r'[ \t]*(?:\|&|\|\||[;&|])')
 SHELL_PIPE_CONTINUATION = re.compile(r'(?<!\|)\|&?[ \t]*(?:#[^\r\n]*)?\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*\Z')
 SHELL_VARIABLE = re.compile(r'\$(?:[a-zA-Z_]|[\d@*#?$!-]|\{)')
 SHELL_EXPANSION = re.compile(r'[$<>]\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})|\x60')
 SHELL_CONTINUATION = re.compile(r'\\\r?\n')
+HEREDOC_CONTINUATION = re.compile(r'(?<!\\)(?:\\\\)*(?P<continuation>\\\r?\n)')
+HEREDOC_LITERAL_ESCAPE = re.compile(r'(?P<escape>\\)[\\$`]')
 CREDENTIAL_HEREDOC = re.compile(
     rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*<<(?P<stripped>-)?[ \t]*'
     r'(?P<quote>["\']?)(?P<delimiter>[A-Za-z_][\w.-]*)(?P=quote)[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n])'

@@ -1,5 +1,6 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
 import base64
+from bisect import bisect_right
 from html import unescape
 import json
 import os
@@ -39,6 +40,7 @@ _MYSQL_VALUE_OPTIONS = {
 }
 _REDIS_PASSWORD_OPTIONS = {'-a', '--pass', '--cluster-from-pass'}
 _REDIS_ASKPASS_OPTIONS = {'--askpass', '--cluster-from-askpass'}
+_REDIS_QUOTED_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'a': '\a'}
 _REDIS_VALUE_OPTIONS = set((
     '-h -p -t -s -u -r -i -n -X -d -D --user --name --show-pushes --eval --rdb --functions-rdb '
     '--pipe-timeout --memkeys-samples --keystats-samples --cursor --top --pattern --count --quoted-pattern '
@@ -330,45 +332,58 @@ def _redis_command_arguments(text, offset, redirects):
         arguments.append((_shell_word_text(argument['word']), start, offset))
 
 
-def _redis_stdin_edits(text, command_start, redirects, *, continuations_folded):
-    # A pipeline or heredoc can store the password outside the Redis arguments.
+def _shell_prefix_redirects(text, offset, end):
+    segment_start = offset
+    redirects = []
+    while offset < end:
+        if redirect := patterns.SHELL_REDIRECT.match(text, offset, end):
+            redirects.append(redirect)
+            offset = redirect.end()
+        elif operator := patterns.SHELL_LIST_OPERATOR.match(text, offset, end):
+            offset = operator.end()
+            if operator[0].strip() not in {'|', '|&'}:
+                segment_start = offset
+        elif argument := patterns.SHELL_ARGUMENT.match(text, offset, end):
+            if argument['word'].startswith('#'):
+                newline = text.find('\n', argument.start('word'), end)
+                offset = newline + 1 if newline != -1 else end
+            else:
+                offset = argument.end()
+        else:
+            offset += 1
+    return segment_start, redirects
+
+
+def _redis_input_prefix(text, command_start):
     line_start = max(text.rfind('\n', 0, command_start), text.rfind('\r', 0, command_start)) + 1
     while continuation := patterns.SHELL_PIPE_CONTINUATION.search(text[:line_start]):
         pipe = continuation.start()
         line_start = max(text.rfind('\n', 0, pipe), text.rfind('\r', 0, pipe)) + 1
+    return _shell_prefix_redirects(text, line_start, command_start)
+
+
+def _redis_stdin_edits(text, command_start, redirects):
+    # A pipeline or here-string can store the password outside the Redis arguments.
+    line_start, prefix = _redis_input_prefix(text, command_start)
     if '|' in text[line_start:command_start]:
         yield line_start, command_start, '[redacted] | '
     prefix_redirects = []
-    for redirect in patterns.SHELL_REDIRECT.finditer(text, line_start, command_start):
+    for redirect in prefix:
+        if redirect.start() < line_start:
+            continue
         operator = redirect['operator']
         following = text[redirect.end():command_start].lstrip(' \t')
         if operator in {'<', '<<<'} and patterns.SHELL_EXPANSION.match(following):
             yield redirect.end(), command_start, ' [redacted] '
-        elif operator in {'<<<', '<<', '<<-'}:
+        elif operator == '<<<':
             target = patterns.SHELL_ARGUMENT.match(text, redirect.end(), command_start)
             if target is not None:
                 prefix_redirects.append((operator, target))
-    heredocs = []
     for operator, target in prefix_redirects + redirects:
         if operator == '<<<':
             start, end = target.span('word')
             limit = command_start if start < command_start else len(text)
             yield start, min(limit, _shell_secret_end(text, start, end)), '[redacted]'
-        elif operator in {'<<', '<<-'}:
-            heredocs.append((operator, target))
-    if heredocs:
-        header_end = text.find('\n', heredocs[-1][1].end())
-        if header_end != -1:
-            body_start = end = header_end + 1
-            if continuations_folded:
-                # Folding can manufacture a delimiter inside a quoted body.
-                yield body_start, len(text), '[redacted]'
-                return
-            for operator, target in heredocs:
-                delimiter = _shell_word_text(target['word'])
-                closing = patterns.heredoc_end_pattern(delimiter, strip_tabs=operator == '<<-').search(text, end)
-                end = closing.end() if closing else len(text)
-            yield body_start, end, '[redacted]'
 
 
 def _redis_keyword(word, quoted_input):
@@ -376,7 +391,8 @@ def _redis_keyword(word, quoted_input):
     if quoted_input:
         def decode_quoted(quote):
             decoded = patterns.REDIS_KEYWORD_ESCAPE.sub(
-                lambda match: chr(int(match[1], 16)) if match[1] else match[2], quote[1],
+                lambda match: chr(int(match[1], 16)) if match[1] else _REDIS_QUOTED_ESCAPES.get(match[2], match[2]),
+                quote[1],
             )
             return shlex.quote(decoded)
 
@@ -397,7 +413,7 @@ def _redis_hello_passwords(arguments, quoted_input):
             return
 
 
-def _redis_cli_edits(text, command, *, continuations_folded):
+def _redis_cli_edits(text, command, *, collect_heredocs=None):
     redirects = []
     arguments, opaque = _redis_command_arguments(text, command.end(), redirects)
     if opaque is not None:
@@ -407,6 +423,7 @@ def _redis_cli_edits(text, command, *, continuations_folded):
     reads_stdin = False
     reads_password = False
     quoted_input = False
+    name = None
     for index, (word, start, end) in enumerate(arguments):
         if value_for in _REDIS_PASSWORD_OPTIONS:
             yield start, end, '[redacted]'
@@ -443,11 +460,139 @@ def _redis_cli_edits(text, command, *, continuations_folded):
                     yield begin, stop, '[redacted]'
             reads_password = reads_password or (reads_stdin and name in {'auth', 'hello'})
             break
-    if reads_password:
-        yield from _redis_stdin_edits(text, command.start(), redirects, continuations_folded=continuations_folded)
+    if collect_heredocs is not None:
+        if reads_password or (name is None and not cluster and not reads_stdin):
+            collect_heredocs(command.start(), redirects, reads_password)
+    elif reads_password:
+        yield from _redis_stdin_edits(text, command.start(), redirects)
 
 
-def _redact_shell_credentials(text, *, continuations_folded=False):
+def _apply_redactions(text, edits):
+    parts = []
+    end = 0
+    for start, stop, replacement in sorted(edits):
+        if start >= end:
+            parts.extend((text[end:start], replacement))
+        end = max(end, stop)
+    return ''.join(parts) + text[end:]
+
+
+def _redis_interactive_edits(text):
+    for line in patterns.REDIS_INPUT_LINE.finditer(text):
+        command = patterns.REDIS_INPUT_ARGUMENT.match(text, line.start(), line.end())
+        if command is not None:
+            word = _redis_keyword(command['word'], quoted_input=True).partition('\x00')[0]
+            if patterns.REDIS_REPEAT.fullmatch(word):
+                command = patterns.REDIS_INPUT_ARGUMENT.match(text, command.end(), line.end())
+        if command is None:
+            continue
+        name = _redis_keyword(command['word'], quoted_input=True)
+        if name == 'hello':
+            operands = []
+            offset = command.end()
+            while argument := patterns.REDIS_INPUT_ARGUMENT.match(text, offset, line.end()):
+                operands.append((argument['word'], *argument.span('word')))
+                offset = argument.end()
+            for _, begin, stop in _redis_hello_passwords(operands, quoted_input=True):
+                yield begin, stop, '[redacted]'
+        elif name == 'auth' and text[command.end():line.end()].strip():
+            yield command.end(), line.end(), ' [redacted]'
+
+
+def _fold_with_offsets(text, pattern, group=0):
+    parts = []
+    folded_starts = []
+    removed = [0]
+    end = 0
+    for continuation in pattern.finditer(text):
+        begin, stop = continuation.span(group)
+        parts.append(text[end:begin])
+        folded_starts.append(begin - removed[-1])
+        removed.append(removed[-1] + stop - begin)
+        end = stop
+
+    def to_raw(offset):
+        return offset + removed[bisect_right(folded_starts, offset)]
+
+    return ''.join(parts) + text[end:], to_raw
+
+
+def _redact_redis_heredocs(raw):
+    if '<' not in raw:
+        return raw
+    # Collect header offsets on folded shell syntax. Quoted bodies retain physical lines.
+    folded, to_raw = _fold_with_offsets(raw, patterns.SHELL_CONTINUATION)
+    if '<<' not in folded or not patterns.REDIS_COMMAND.search(folded):
+        return raw
+
+    def body_start(offset):
+        # A backslash in a shell comment does not continue the header.
+        while True:
+            argument = patterns.SHELL_ARGUMENT.match(folded, offset)
+            if argument is not None:
+                if argument['word'].startswith('#'):
+                    return raw.find('\n', to_raw(argument.start('word'))) + 1
+                offset = argument.end()
+            elif operator := patterns.SHELL_HEADER_OPERATOR.match(folded, offset):
+                offset = operator.end()
+            else:
+                newline = folded.find('\n', offset)
+                return to_raw(newline) + 1 if newline != -1 else 0
+
+    def redact_bodies(command_start, redirects, reads_password):
+        segment_start, prefix = _redis_input_prefix(folded, command_start)
+        heredocs = []
+        for redirect in prefix:
+            if redirect['operator'] in {'<<', '<<-'}:
+                target = patterns.SHELL_ARGUMENT.match(folded, redirect.end(), command_start)
+                if target is not None:
+                    heredocs.append((redirect['operator'], target, redirect.start() >= segment_start))
+        heredocs.extend((operator, target, True) for operator, target in redirects if operator in {'<<', '<<-'})
+        if not heredocs:
+            return
+        start = body_start(heredocs[-1][1].end())
+        if not start:
+            return
+        for operator, target, applies in heredocs:
+            word = target['word']
+            pattern = patterns.heredoc_end_pattern(_shell_word_text(word), strip_tabs=operator == '<<-')
+            body = raw[start:]
+            quoted = any(char in word for char in "'\"\\")
+            if quoted:
+                def body_offset(offset):
+                    return offset
+            else:
+                body, body_offset = _fold_with_offsets(body, patterns.HEREDOC_CONTINUATION, 'continuation')
+            closing = pattern.search(body)
+            end = closing.start() if closing else len(body)
+            raw_end = start + body_offset(end)
+            if applies and reads_password and start < raw_end:
+                yield start, raw_end, '[redacted]\r\n' if raw[:raw_end].endswith('\r\n') else '[redacted]\n'
+            elif applies and not reads_password:
+                content = body[:end]
+                if not quoted:
+                    content, input_offset = _fold_with_offsets(content, patterns.HEREDOC_LITERAL_ESCAPE, 'escape')
+                for begin, stop, replacement in _redis_interactive_edits(content):
+                    if not quoted:
+                        begin, stop = body_offset(input_offset(begin)), body_offset(input_offset(stop))
+                    yield start + begin, start + stop, replacement
+            if not closing:
+                break
+            start += body_offset(closing.end()) + 1
+
+    edits = []
+
+    def collect(command_start, redirects, reads_password):
+        edits.extend(redact_bodies(command_start, redirects, reads_password))
+
+    # This pass handles only bodies. Regular CLI arguments are handled after folding.
+    for command in patterns.REDIS_COMMAND.finditer(folded):
+        for _ in _redis_cli_edits(folded, command, collect_heredocs=collect):
+            pass
+    return _apply_redactions(raw, edits)
+
+
+def _redact_shell_credentials(text):
     edits = []
     for source in patterns.CREDENTIAL_COMMAND.finditer(text):
         if source['sshpass']:
@@ -458,18 +603,12 @@ def _redact_shell_credentials(text, *, continuations_folded=False):
             executable = source['mysql'].rstrip("\"'").removesuffix('.exe')
             edits.extend(_mysql_password_edits(text, source.end(), executable))
         elif source['redis']:
-            edits.extend(_redis_cli_edits(text, source, continuations_folded=continuations_folded))
+            edits.extend(_redis_cli_edits(text, source))
         else:
             value = patterns.SHELL_ARGUMENT.match(text, source.start() if source['env_quote'] else source.end())
             if value is not None:
                 edits.append((source.start(), _shell_secret_end(text, *value.span('word')), '[redacted]'))
-    parts = []
-    end = 0
-    for start, stop, replacement in sorted(edits):
-        if start >= end:
-            parts.extend((text[end:start], replacement))
-        end = max(end, stop)
-    return ''.join(parts) + text[end:]
+    return _apply_redactions(text, edits)
 
 
 def _excerpt(raw):
@@ -477,11 +616,12 @@ def _excerpt(raw):
     protected = patterns.CREDENTIAL_HEREDOC.sub('[redacted]', raw)
     protected = patterns.ARMORED_CREDENTIAL.sub('[redacted]', protected)
     protected = patterns.TRIPLE_QUOTED_CREDENTIAL.sub(_redact_multiline_quote, protected)
+    protected = _redact_redis_heredocs(protected)
     folded = patterns.SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = patterns.SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
     scrubbed = _redact_escaped_json_credentials(scrubbed)
-    scrubbed = _redact_shell_credentials(scrubbed, continuations_folded=folded != protected)
+    scrubbed = _redact_shell_credentials(scrubbed)
     scrubbed = patterns.QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = patterns.XML_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = patterns.YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))

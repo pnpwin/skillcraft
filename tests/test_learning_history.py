@@ -650,6 +650,97 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertIn(plain, evidence['request'])
             self.assertIn('AUTH default [redacted] # check the connection', evidence['answer'])
 
+    def test_redis_interactive_auth_in_stdin_heredocs_is_hidden_before_persistence(self):
+        user = ('Keep user before REDIS_KEEP_USER_BEFORE.\n'
+                "redis-cli <<'REDIS_AUTH_EOF'\n"
+                'AUTH default REDIS_INTERACTIVE_USER_FIXTURE\n'
+                'PING REDIS_KEEP_USER_BODY\n'
+                'REDIS_AUTH_EOF\n'
+                'KEEP_USER_AFTER=REDIS_KEEP_USER_AFTER')
+        assistant = ('Keep assistant before REDIS_KEEP_ASSISTANT_BEFORE.\r\n'
+                     "redis-cli <<- 'REDIS_HELLO_EOF'\r\n"
+                     '\tHELLO 3 AUTH default REDIS_INTERACTIVE_ASSISTANT_FIXTURE\r\n'
+                     '\tPING REDIS_KEEP_ASSISTANT_BODY\r\n'
+                     '\tREDIS_HELLO_EOF\r\n'
+                     'KEEP_ASSISTANT_AFTER=REDIS_KEEP_ASSISTANT_AFTER')
+        rows, _ = history_observations([session(('task', user, assistant))], ['task'])
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            _store_observations(db, rows)
+            saved = db.execute('SELECT * FROM observations').fetchone()
+            evidence = _evidence(saved)
+            combined = json.dumps([dict(saved), evidence])
+            for marker in ('REDIS_INTERACTIVE_USER_FIXTURE', 'REDIS_INTERACTIVE_ASSISTANT_FIXTURE'):
+                self.assertNotIn(marker, combined)
+            for marker in ('REDIS_KEEP_USER_BEFORE', 'REDIS_KEEP_USER_BODY', 'REDIS_KEEP_USER_AFTER',
+                           'REDIS_KEEP_ASSISTANT_BEFORE', 'REDIS_KEEP_ASSISTANT_BODY',
+                           'REDIS_KEEP_ASSISTANT_AFTER'):
+                self.assertIn(marker, combined)
+
+    def test_redis_x_auth_quoted_heredoc_uses_physical_delimiter_and_preserves_adjacent_field(self):
+        text = ("Keep before REDIS_KEEP_BEFORE.\r\n"
+                "redis-cli -x AUTH <<- 'REDIS_EOF'\r\n"
+                '\tREDIS_\\\r\n'
+                'EOF\r\n'
+                '\tREDIS_X_AUTH_HEREDOC_FIXTURE\r\n'
+                '\tREDIS_EOF\r\n'
+                'KEEP_FIELD=REDIS_ADJACENT_FIELD_FIXTURE')
+        answer = 'Keep assistant field REDIS_KEEP_ASSISTANT_FIELD.'
+        rows, _ = history_observations([session(('task', text, answer))], ['task'])
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            _store_observations(db, rows)
+            saved = db.execute('SELECT * FROM observations').fetchone()
+            evidence = _evidence(saved)
+            combined = json.dumps([dict(saved), evidence])
+            self.assertNotIn('REDIS_X_AUTH_HEREDOC_FIXTURE', combined)
+            details = json.loads(saved['details'])
+            for field in (details['prompt'], saved['excerpt'], evidence['request'], evidence['feedback']):
+                self.assertIn('REDIS_KEEP_BEFORE', field)
+                self.assertIn('KEEP_FIELD=REDIS_ADJACENT_FIELD_FIXTURE', field)
+            for field in (details['answer'], evidence['answer']):
+                self.assertIn('REDIS_KEEP_ASSISTANT_FIELD', field)
+
+    def test_redis_stdin_heredoc_shell_boundaries(self):
+        fixtures = (
+            "<<'EOF' redis-cli\nAUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "<<'EOF' redis-cli&\nAUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<'EOF' # note \\\nAUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<EOF; # note \\\nAUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli -x AUTH <\\\n<'EOF'\nREDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<EOF\nPING literal\\\\\nAUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<'EOF'\nHELLO 3 AUTH 'user\\'name' REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<'EOF'\n\fAUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<'EOF'\n1 AUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            "redis-cli <<'EOF'\n1 HELLO \v3 AUTH default REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+            'redis-cli <<\'EOF\'\n" 1" AUTH REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible',
+            'redis-cli <<\'EOF\'\n"\\t1" HELLO 3 AUTH default REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible',
+            'redis-cli <<EOF\n"\\\\x41UTH" REDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible',
+            "redis-cli -x AUTH <<EOF\nREDIS_PASSWORD_FIXTURE\\\\\nEOF\nKEEP_AFTER=visible",
+            "printf '<<FAKE'; redis-cli -x AUTH <<EOF\nREDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible",
+        )
+        for fixture in fixtures:
+            for newline in ('\n', '\r\n'):
+                with self.subTest(fixture=fixture, newline=newline):
+                    text = fixture.replace('\n', newline)
+                    rows, _ = history_observations([session(('task', text, text))], ['task'])
+                    serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+                    self.assertNotIn('REDIS_PASSWORD_FIXTURE', serialized)
+                    self.assertIn('KEEP_AFTER=visible', serialized)
+
+        text = ('cat <<NOT_REDIS; redis-cli -x AUTH <<EOF\n'
+                'KEEP_OTHER_BODY=visible\nNOT_REDIS\nREDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible')
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertNotIn('REDIS_PASSWORD_FIXTURE', evidence[field])
+            self.assertIn('KEEP_OTHER_BODY=visible', evidence[field])
+            self.assertIn('KEEP_AFTER=visible', evidence[field])
+
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
             'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',
