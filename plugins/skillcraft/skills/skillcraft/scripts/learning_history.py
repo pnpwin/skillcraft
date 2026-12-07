@@ -43,8 +43,10 @@ _ARCHIVE_SECRET = re.compile(
     r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
 )
 _RAW_CREDENTIAL = re.compile(
-    r'(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
-    r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_)[A-Za-z0-9_-]{8,}(?![\w-])'
+    r'(?<![\w-])(?:[A-Za-z0-9_-]{1,32}_)?eyJ(?:[A-Za-z0-9_+/-]{20,}(?:\.[A-Za-z0-9_-]*){0,4}'
+    r'|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,4})={0,2}(?![\w-])'
+    r'|(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
+    r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_|ops_)[A-Za-z0-9_-]{8,}(?![\w-])'
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
 )
@@ -124,8 +126,8 @@ def _excerpt(raw):
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
-    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     scrubbed = _RAW_CREDENTIAL.sub('[redacted]', scrubbed)
+    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)

@@ -102,6 +102,7 @@ class LearningHistoryTests(unittest.TestCase):
         wrapped_pems = [tuple(encoded_pem[i:i + width] for i in range(0, len(encoded_pem), width))
                         for width in (64, 76)]
         age_body = ('QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L' * 2)[:58]
+        service_token = 'ops_eyJ' + 'Q2ZXY5Kw' * 75 + 'SERVICE_ACCOUNT_END'
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nPGP_PRIVATE_FIXTURE\n-----END PRIVATE KEY-----\n'
@@ -201,6 +202,9 @@ class LearningHistoryTests(unittest.TestCase):
              ('SLACK_FIXTURE', 'NPM_TOKEN_FIXTURE', 'GITLAB_FIXTURE', 'PYPI_FIXTURE')),
             ('Token ya29.GOOGLE_OAUTH_FIXTURE and hf_HUGGINGFACE_FIXTURE',
              ('GOOGLE_OAUTH_FIXTURE', 'HUGGINGFACE_FIXTURE')),
+            ('1Password service account ' + service_token, ('Q2ZXY5Kw', 'SERVICE_ACCOUNT_END')),
+            ('Bearer value ops_eyJHEADER..FIXTURE_IV.FIXTURE_CIPHERTEXT.FIXTURE_TAG',
+             ('FIXTURE_IV', 'FIXTURE_CIPHERTEXT', 'FIXTURE_TAG')),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),
