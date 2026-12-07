@@ -104,8 +104,11 @@ class LearningHistoryTests(unittest.TestCase):
         age_body = ('QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L' * 2)[:58]
         service_token = 'ops_eyJ' + 'Q2ZXY5Kw' * 75 + 'SERVICE_ACCOUNT_END'
         jose_header = base64.urlsafe_b64encode(b'{\n  "alg": "HS256", "typ": "JWT"\n}').decode().rstrip('=')
+        discord_header = base64.urlsafe_b64encode(b'123456789012345678').decode().rstrip('=')
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
+            ('PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nASSIGNED_PEM_FIXTURE\n-----END PRIVATE KEY-----',
+             ('ASSIGNED_PEM_FIXTURE',)),
             ('-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nPGP_PRIVATE_FIXTURE\n-----END PRIVATE KEY-----\n'
              'PGP_AFTER_WRONG_FOOTER_FIXTURE\n-----END PGP PRIVATE KEY BLOCK-----',
              ('PGP_PRIVATE_FIXTURE', 'PGP_AFTER_WRONG_FOOTER_FIXTURE')),
@@ -190,6 +193,13 @@ class LearningHistoryTests(unittest.TestCase):
              ('YAML_BLANK_START_FIXTURE', 'YAML_BLANK_MIDDLE_FIXTURE')),
             ('password: first YAML_PLAIN_SUFFIX_FIXTURE\n  YAML_PLAIN_CONTINUATION_FIXTURE',
              ('YAML_PLAIN_SUFFIX_FIXTURE', 'YAML_PLAIN_CONTINUATION_FIXTURE')),
+            ('[database]\ndb_password = first INI_PLAIN_SUFFIX_FIXTURE\n    INI_CONTINUATION_FIXTURE'
+             '\n; comment\n\tINI_AFTER_COMMENT_FIXTURE\ndriver = local',
+             ('INI_PLAIN_SUFFIX_FIXTURE', 'INI_CONTINUATION_FIXTURE', 'INI_AFTER_COMMENT_FIXTURE')),
+            ('db_password = """\nTOML_LITERAL_FIXTURE\n"""\ndriver = local', ('TOML_LITERAL_FIXTURE',)),
+            ("db_password = '''\nTOML_SINGLE_QUOTE_FIXTURE\n'''\ndriver = local", ('TOML_SINGLE_QUOTE_FIXTURE',)),
+            ('db_password = """\n""\\\n"\nTOML_FALSE_CLOSER_FIXTURE\n"""', ('TOML_FALSE_CLOSER_FIXTURE',)),
+            ('PASSWORD="first\nSHELL_MULTILINE_QUOTE_FIXTURE\n"', ('SHELL_MULTILINE_QUOTE_FIXTURE',)),
             ('settings: {password: first YAML_FLOW_SUFFIX_FIXTURE, type: private}', ('YAML_FLOW_SUFFIX_FIXTURE',)),
             ('password = <<EOT\nHCL_HEREDOC_FIXTURE\nEOT\nname = fixture', ('HCL_HEREDOC_FIXTURE',)),
             ('  api_token = <<-END_VALUE\r\n    HCL_INDENTED_FIXTURE\r\n  END_VALUE', ('HCL_INDENTED_FIXTURE',)),
@@ -247,6 +257,8 @@ class LearningHistoryTests(unittest.TestCase):
              ('PREFIXED_CLAIMS_FIXTURE', 'PREFIXED_SIGNATURE_FIXTURE')),
             ('Token ops_' + jose_header + '..JOSE_IV_FIXTURE.JOSE_CIPHERTEXT_FIXTURE.JOSE_TAG_FIXTURE',
              ('JOSE_IV_FIXTURE', 'JOSE_CIPHERTEXT_FIXTURE', 'JOSE_TAG_FIXTURE')),
+            ('Token ' + discord_header + '.Ab12CD.DISCORD_SIGNATURE_FIXTURE_ABCDEF.',
+             (discord_header, 'DISCORD_SIGNATURE_FIXTURE')),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),
@@ -259,7 +271,7 @@ class LearningHistoryTests(unittest.TestCase):
                 for marker in markers:
                     self.assertNotIn(marker, serialized)
 
-    def test_historical_excerpt_preserves_yaml_siblings_outside_credential_blocks(self):
+    def test_historical_excerpt_preserves_config_siblings_outside_credential_blocks(self):
         text = ('- password: |-\n    FIRST_PRIVATE_FIXTURE\n  task: KEEP_TASK_FIXTURE\n'
                 '  apiKey: >- # second block\n    SECOND_PRIVATE_FIXTURE\n  owner: KEEP_OWNER_FIXTURE')
         rows, _ = history_observations([session(('selected', text, text))], ['selected'])
@@ -268,6 +280,12 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertNotIn(marker, serialized)
         for marker in ('KEEP_TASK_FIXTURE', 'KEEP_OWNER_FIXTURE'):
             self.assertIn(marker, serialized)
+        text = '[service]\npassword = FIRST_PRIVATE_FIXTURE\n\tSECOND_PRIVATE_FIXTURE\nowner = KEEP_OWNER_FIXTURE'
+        rows, _ = history_observations([session(('selected', text, text))], ['selected'])
+        serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+        self.assertNotIn('FIRST_PRIVATE_FIXTURE', serialized)
+        self.assertNotIn('SECOND_PRIVATE_FIXTURE', serialized)
+        self.assertIn('KEEP_OWNER_FIXTURE', serialized)
 
     def test_historical_excerpt_preserves_sig_outside_signed_parameter_cluster(self):
         prompt = 'Compare the flags ?sig=keep-this-label&sv=application-version.'

@@ -34,13 +34,16 @@ _CREDENTIAL_FIELD = (
     r'|(?:pre[_-]?shared|client|server|encryption|signing|ssh)[_-]?key'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
-_ARCHIVE_SECRET = re.compile(
+_ARMORED_CREDENTIAL = re.compile(
     r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?'
     r'|OpenVPN (?:Static key V[0-9]+|tls-crypt-v2 (?:client|server) key))-----'
     r'[\s\S]*?(?:(?<![^\r\n])[ \t]*-----END (?-i:(?P=armor))-----[ \t]*(?=[\r\n]|\Z)|\Z)'
     r'|\bPuTTY-User-Key-File-[1-9][0-9]*:[^\r\n]*[\s\S]*?(?:(?<![^\r\n])Private-(?:MAC|Hash):[^\r\n]*|\Z)'
-    r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*'
-    + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
+    r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*',
+    re.I,
+)
+_ARCHIVE_SECRET = re.compile(
+    r'["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
     + r'|\b' + _HEADER_CREDENTIALS + r'\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
     + r'|\b' + _CREDENTIAL_FIELD + r'["\']?\s*[:=]\s*' + _CREDENTIAL_VALUE
     + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
@@ -57,7 +60,7 @@ _RAW_CREDENTIAL = re.compile(
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
 )
-_JOSE_COMPACT = re.compile(
+_COMPACT_CREDENTIAL = re.compile(
     r'(?<![\w-])(?P<header>[A-Za-z0-9_-]{8,16384})\.(?:[A-Za-z0-9_-]*\.){1,3}[A-Za-z0-9_-]*',
 )
 _ODBC_CREDENTIAL = re.compile(
@@ -85,15 +88,23 @@ _CREDENTIAL_HEREDOC = re.compile(
 _SHELL_CREDENTIAL_SUBSTITUTION = re.compile(
     rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*["\']?(?:[$<>]\(|\x60)[\s\S]*\Z', re.I,
 )
-_YAML_CREDENTIAL_FIELD = re.compile(
+_QUOTED_CONFIG_HEADER = rf'(?P<header>\b{_CREDENTIAL_FIELD}["\']?[ \t]*=[ \t]*)'
+_TRIPLE_QUOTED_CREDENTIAL = re.compile(
+    _QUOTED_CONFIG_HEADER + r'(?P<fence>"""|\'\'\')'
+    r'(?:\\(?:[\s\S]|\Z)|(?!(?P=fence))[^\\])*?(?:(?P=fence)|\Z)', re.I,
+)
+_QUOTED_CONFIG_CREDENTIAL = re.compile(
+    _QUOTED_CONFIG_HEADER + r'(?=["\'])' + _CREDENTIAL_VALUE, re.I,
+)
+_CONFIG_CREDENTIAL_FIELD = re.compile(
     rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
-    r'[ \t]*:[ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
+    r'[ \t]*[:=][ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
 )
 _YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
     rf'(?<=[{{,])[ \t]*["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?[ \t]*:'
     r'[ \t]*(?=[^ \t\r\n"\'{\[])[^,}]+(?=[,}])', re.I,
 )
-_YAML_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
+_CONFIG_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
 _XML_CREDENTIAL = re.compile(
     rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}'
     r'|auth-user-pass|http-proxy-user-pass|pkcs12|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
@@ -107,20 +118,22 @@ _NETRC_PASSWORD = re.compile(r'(?<![\w-])' + _NETRC_KEY + r'[ \t\r\n]+' + _NETRC
 _NETRC_PASSWORD_LINE = re.compile(r'(?<![^\r\n])[ \t]*' + _NETRC_KEY + r'[ \t]+' + _NETRC_VALUE, re.I)
 
 
-def _redact_yaml_fields(text):
+def _redact_config_fields(text):
     """Consume a credential scalar without dropping its sibling fields."""
     parts = []
     end = 0
-    for header in _YAML_CREDENTIAL_FIELD.finditer(text):
+    for header in _CONFIG_CREDENTIAL_FIELD.finditer(text):
         if header.start() < end:
             continue
         indent = header.start('key') - header.start()
         value = header['value'].strip()
         value_end = header.end()
-        for line in _YAML_LINE.finditer(text, value_end):
+        for line in _CONFIG_LINE.finditer(text, value_end):
             content = line[0]
             if content.strip():
-                if len(content) - len(content.lstrip(' ')) <= indent:
+                if len(content) - len(content.lstrip(' \t')) <= indent:
+                    if content.lstrip().startswith(('#', ';')):
+                        continue
                     break
                 value_end = line.end()
         # A quoted JSON value may start on the next line without extra indentation.
@@ -131,15 +144,27 @@ def _redact_yaml_fields(text):
     return ''.join(parts) + text[end:]
 
 
-def _redact_jose(match):
-    """Check the protected header without inspecting claims or running a verifier."""
+def _redact_multiline_quote(match):
+    if '\n' in match[0] or '\r' in match[0]:
+        return match['header'] + '[redacted]'
+    return match[0]
+
+
+def _redact_compact_credential(match):
+    """Recognize JOSE headers and Discord snowflake identifiers without checking signatures."""
     header = match['header']
+    segments = match[0].split('.')
+    discord_shape = 5 <= len(segments[1]) <= 12 and 25 <= len(segments[2]) <= 128
     starts = [0]
     starts.extend(index + 1 for index, character in enumerate(header[:33]) if character == '_')
     for start in starts:
         candidate = header[start:]
         try:
-            value = json.loads(base64.urlsafe_b64decode(candidate + '=' * (-len(candidate) % 4)))
+            decoded = base64.urlsafe_b64decode(candidate + '=' * (-len(candidate) % 4))
+            if discord_shape and 17 <= len(decoded) <= 20 and decoded.isdigit():
+                suffix = '.' + '.'.join(segments[3:]) if len(segments) > 3 else ''
+                return '[redacted]' + suffix
+            value = json.loads(decoded)
         except (ValueError, RecursionError):
             continue
         if isinstance(value, dict) and any(isinstance(value.get(key), str) for key in ('alg', 'enc')):
@@ -167,19 +192,22 @@ def _redact_signed_query(match):
 
 
 def _excerpt(raw):
-    # Find heredoc boundaries on physical lines. A fold can create a false delimiter.
+    # Find block boundaries on physical lines. A fold can create a false delimiter.
     protected = _CREDENTIAL_HEREDOC.sub('[redacted]', raw)
+    protected = _ARMORED_CREDENTIAL.sub('[redacted]', protected)
+    protected = _TRIPLE_QUOTED_CREDENTIAL.sub(_redact_multiline_quote, protected)
     folded = _SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
-    scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_yaml_fields(scrubbed))
+    scrubbed = _QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
+    scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))
     netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
     scrubbed = _QUERY_CLUSTER.sub(_redact_signed_query, scrubbed)
-    scrubbed = _JOSE_COMPACT.sub(_redact_jose, scrubbed)
+    scrubbed = _COMPACT_CREDENTIAL.sub(_redact_compact_credential, scrubbed)
     scrubbed = _RAW_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):
