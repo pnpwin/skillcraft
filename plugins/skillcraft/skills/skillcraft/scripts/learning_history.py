@@ -68,7 +68,7 @@ _PGPASS_HOST = r"""(?:\\[^\r\n]|[^:\s`'"\\]){1,512}"""
 _PGPASS_FIELD = r'(?:\\[^\r\n]|[^:\\\r\n])*'
 _PGPASS_RECORD = re.compile(r'(?<![\w/])' + _PGPASS_HOST + r':(?:[0-9]{1,5}|\*):'
                             + _PGPASS_FIELD + ':' + _PGPASS_FIELD + r':[^\r\n]+')
-_QUERY_PAIR = r'''[a-z][a-z0-9_-]*=[^&\s<>"'`;,)]*'''
+_QUERY_PAIR = r'''[a-z][a-z0-9_-]*=[^&#\s<>"'`;,)\]}]*'''
 _QUERY_CLUSTER = re.compile(rf'(?<![\w-])\??(?:{_QUERY_PAIR}&(?:amp;|#(?:0*38|x0*26);)?)+{_QUERY_PAIR}', re.I)
 _SAS_VERSION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
 _CURL_COMMAND = re.compile(r'\bcurl\b')
@@ -145,18 +145,21 @@ def _redact_jose(match):
 
 
 def _redact_signed_query(match):
-    query = unescape(match[0]).removeprefix('?')
+    raw = match[0]
+    cluster = raw.rstrip('.!?*')
+    redacted = '[redacted]' + raw[len(cluster):]
+    query = unescape(cluster).removeprefix('?')
     try:
         fields = [(name.casefold(), value) for name, value in parse_qsl(query, max_num_fields=128) if value]
     except ValueError:
-        return '[redacted]'
+        return redacted
     names = {name for name, _ in fields}
     if 'sig' in names and any(name == 'sv' and _SAS_VERSION.fullmatch(value) for name, value in fields):
-        return '[redacted]'
+        return redacted
     if any({prefix + '-algorithm', prefix + '-signature'} <= names for prefix in ('x-amz', 'x-goog')):
-        return '[redacted]'
+        return redacted
     if 'signature' in names and names.intersection({'key-pair-id', 'ossaccesskeyid'}):
-        return '[redacted]'
+        return redacted
     return match[0]
 
 
