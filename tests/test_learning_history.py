@@ -114,6 +114,7 @@ class LearningHistoryTests(unittest.TestCase):
         escaped_json = json.dumps(escaped_secret)[1:-1]
         unicode_key = escaped_secret.replace('client_secret', r'client\u005fsecret')
         escaped_json_key = json.dumps(unicode_key)[1:-1]
+        aws_secret = 'AWS_FIXTURE_' + 'AbC9+/' * 4 + 'End0'
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nASSIGNED_PEM_FIXTURE\n-----END PRIVATE KEY-----',
@@ -291,6 +292,35 @@ class LearningHistoryTests(unittest.TestCase):
             (unicode_key, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
             (escaped_json_key, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
             (json.dumps(escaped_json)[1:-1], ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
+            ('aws configure set aws_secret_access_key ' + aws_secret, (aws_secret,)),
+            ("aws --profile 'example' configure set 'default.aws_secret_access_key' " + aws_secret,
+             (aws_secret,)),
+            ("aws.exe configure set 'profile.example profile.aws_secret_access_key' " + aws_secret,
+             (aws_secret,)),
+            ('aws configure set --profile example aws_session_token "AWS_SESSION_FIXTURE" --region us-west-2',
+             ('AWS_SESSION_FIXTURE',)),
+            ("aws configure set aws_secret_access_key prefix$(printf '%s' 'AWS_SUBSTITUTION_FIXTURE')",
+             ('AWS_SUBSTITUTION_FIXTURE',)),
+            ('aws --profile $(printf example) configure set aws_session_token AWS_DYNAMIC_PROFILE_FIXTURE',
+             ('AWS_DYNAMIC_PROFILE_FIXTURE',)),
+            ('aws configure set --profile $(printf example) aws_session_token AWS_MIDDLE_PROFILE_FIXTURE',
+             ('AWS_MIDDLE_PROFILE_FIXTURE',)),
+            ('aws --profile=$(printf example) configure set aws_secret_access_key AWS_ATTACHED_PROFILE_FIXTURE',
+             ('AWS_ATTACHED_PROFILE_FIXTURE',)),
+            ('aws configure set aws_session_token --profile $(printf example) AWS_LATE_PROFILE_FIXTURE',
+             ('AWS_LATE_PROFILE_FIXTURE',)),
+            ('key=aws_secret_access_key; aws configure set "$key" AWS_VARIABLE_KEY_FIXTURE',
+             ('AWS_VARIABLE_KEY_FIXTURE',)),
+            ('key=aws_session_token; aws configure set "profile.example.${key}" AWS_SCOPED_VARIABLE_FIXTURE',
+             ('AWS_SCOPED_VARIABLE_FIXTURE',)),
+            ('key=aws_session_token; aws --profile $(printf example) configure set "$key" AWS_COMBINED_FIXTURE',
+             ('AWS_COMBINED_FIXTURE',)),
+            ('key=aws_session_token; aws configure set --profile $(printf example) '
+             '"profile.example.${key}" AWS_COMBINED_SCOPED_FIXTURE',
+             ('AWS_COMBINED_SCOPED_FIXTURE',)),
+            ('aws --profile $(printf example) sts get-caller-identity; '
+             'sshpass -p NEIGHBOR_SSH_FIXTURE ssh example; aws configure set aws_session_token NEIGHBOR_AWS_FIXTURE',
+             ('NEIGHBOR_SSH_FIXTURE', 'NEIGHBOR_AWS_FIXTURE')),
             ("sshpass -p 'SSHPASS_SPACED_FIXTURE with whitespace' ssh server.invalid",
              ('SSHPASS_SPACED_FIXTURE', 'with whitespace')),
             ('sshpass -p ,SSHPASS_LEADING_COMMA ssh server.invalid', ('SSHPASS_LEADING_COMMA',)),
@@ -507,6 +537,16 @@ class LearningHistoryTests(unittest.TestCase):
                         self.assertNotIn('SECRET_JSON_VALUE', row[field])
                         self.assertNotIn('TAIL', row[field])
                     value = json.dumps(value)[1:-1]
+
+    def test_aws_configure_preserves_nonsensitive_values_and_profile(self):
+        text = ('aws configure set region us-west-2; '
+                'aws configure set aws_secret_access_key AWS_SECRET_FIXTURE --profile example')
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertIn('aws configure set region us-west-2', evidence[field])
+            self.assertIn('aws_secret_access_key [redacted] --profile example', evidence[field])
+            self.assertNotIn('AWS_SECRET_FIXTURE', evidence[field])
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((

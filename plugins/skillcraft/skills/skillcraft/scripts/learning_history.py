@@ -98,7 +98,18 @@ _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+'''
 _SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
-_SSHPASS_SOURCE = re.compile(r'''(?P<command>\bsshpass["']?(?=[ \t]))|(?<![\w-])SSHPASS[ \t]*=''')
+_CREDENTIAL_COMMAND = re.compile(
+    r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))|(?<![\w-])SSHPASS[ \t]*=''',
+)
+_AWS_VALUE_OPTIONS = {
+    '--endpoint-url', '--output', '--query', '--profile', '--region', '--color', '--ca-bundle',
+    '--cli-read-timeout', '--cli-connect-timeout', '--cli-binary-format', '--cli-error-format',
+    '--sso-session', '--services',
+}
+_AWS_CONFIGURATION_HINT = re.compile(
+    r'''\b(?:configure|aws_(?:access_key_id|secret_access_key|session_token))\b["']?''', re.I,
+)
+_SHELL_VARIABLE = re.compile(r'\$(?:[a-zA-Z_]|[\d@*#?$!-]|\{)')
 _SHELL_EXPANSION = re.compile(r'[$<>]\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})|\x60')
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
 _CREDENTIAL_HEREDOC = re.compile(
@@ -248,15 +259,18 @@ def _shell_secret_end(text, start, end):
     return end
 
 
+def _shell_word_text(raw):
+    try:
+        return next(iter(shlex.split(raw)), '')
+    except ValueError:
+        return raw.lstrip("\"'")
+
+
 def _sshpass_option_edits(text, offset):
     """Yield edits for sshpass options before its child command."""
     while argument := _SHELL_ARGUMENT.match(text, offset):
         begin, offset = argument.span('word')
-        word = argument['word']
-        try:
-            option = shlex.split(word)[0]
-        except ValueError:
-            option = word.lstrip("\"'")
+        option = _shell_word_text(argument['word'])
         if not option.startswith('-') or option == '--':
             return
         flags = option[1:].lstrip('v')
@@ -285,22 +299,74 @@ def _sshpass_option_edits(text, offset):
             yield begin, offset, f'-{verbosity}{flag} {replacement}'
 
 
-def _redact_sshpass(text):
-    end = 0
-    parts = []
-    for source in _SSHPASS_SOURCE.finditer(text):
-        if source.start() < end:
+def _aws_opaque_argument_edits(text, offset, *, configuring):
+    # Once argument boundaries become uncertain, either a literal credential
+    # name or a configuration command can indicate a later sensitive value.
+    if not configuring:
+        hint = _AWS_CONFIGURATION_HINT.search(text, offset)
+        if hint is None:
+            return
+        offset = hint.end()
+    yield offset, len(text), ' [redacted]'
+
+
+def _aws_configure_edits(text, offset):
+    """Redact the value of a sensitive aws configure set key."""
+    subcommand = ('configure', 'set')
+    position = 0
+    options = True
+    while argument := _SHELL_ARGUMENT.match(text, offset):
+        begin, offset = argument.span('word')
+        word = _shell_word_text(argument['word'])
+        is_option = options and word.startswith('--')
+        if _shell_secret_end(text, begin, offset) != offset:
+            yield from _aws_opaque_argument_edits(text, begin, configuring=position > 0)
+            return
+        if is_option:
+            if word == '--':
+                options = False
+            elif word in _AWS_VALUE_OPTIONS:
+                value = _SHELL_ARGUMENT.match(text, offset)
+                if value is None or _shell_secret_end(text, *value.span('word')) != value.end():
+                    yield from _aws_opaque_argument_edits(text, offset, configuring=position > 0)
+                    return
+                offset = value.end()
             continue
-        if source['command']:
-            edits = _sshpass_option_edits(text, source.end())
+        if position < len(subcommand):
+            if word != subcommand[position]:
+                return
+        elif position == len(subcommand):
+            if not (_CREDENTIAL_NAME.fullmatch(word.rsplit('.', 1)[-1]) or _SHELL_VARIABLE.search(word)):
+                return
+        else:
+            yield begin, offset, '[redacted]'
+            return
+        position += 1
+    remaining = text[offset:].lstrip(' \t')
+    if offset < len(text) and (position > len(subcommand)
+                               or (position == len(subcommand) and _SHELL_EXPANSION.match(remaining))):
+        yield offset, len(text), ' [redacted]'
+    elif _SHELL_EXPANSION.match(remaining):
+        yield from _aws_opaque_argument_edits(text, offset, configuring=position > 0)
+
+
+def _redact_shell_credentials(text):
+    edits = []
+    for source in _CREDENTIAL_COMMAND.finditer(text):
+        if source['sshpass']:
+            edits.extend(_sshpass_option_edits(text, source.end()))
+        elif source['aws']:
+            edits.extend(_aws_configure_edits(text, source.end()))
         else:
             value = _SHELL_ARGUMENT.match(text, source.end())
-            if value is None:
-                continue
-            edits = ((source.start(), _shell_secret_end(text, *value.span('word')), '[redacted]'),)
-        for start, stop, replacement in edits:
+            if value is not None:
+                edits.append((source.start(), _shell_secret_end(text, *value.span('word')), '[redacted]'))
+    parts = []
+    end = 0
+    for start, stop, replacement in sorted(edits):
+        if start >= end:
             parts.extend((text[end:start], replacement))
-            end = stop
+        end = max(end, stop)
     return ''.join(parts) + text[end:]
 
 
@@ -313,7 +379,7 @@ def _excerpt(raw):
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
     scrubbed = _redact_escaped_json_credentials(scrubbed)
-    scrubbed = _redact_sshpass(scrubbed)
+    scrubbed = _redact_shell_credentials(scrubbed)
     scrubbed = _QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))
