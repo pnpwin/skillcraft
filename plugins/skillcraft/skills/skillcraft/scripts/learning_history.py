@@ -191,28 +191,43 @@ def _json_quote_view(text):
     return ''.join(parts) + text[end:], original_offset
 
 
+def _yaml_scalar_ranges(text):
+    """Find explicit YAML scalars whose braces are part of the value."""
+    end = 0
+    for header in patterns.YAML_SCALAR_HEADER.finditer(text):
+        if header.start() < end:
+            continue
+        start = header.start('value')
+        value_end = _config_value_end(text, header)
+        if header['value'].startswith("'"):
+            quoted = patterns.YAML_SINGLE_QUOTED_VALUE.match(text, start, value_end)
+            if not quoted:
+                continue
+            end = quoted.end()
+        elif patterns.YAML_BLOCK_VALUE.fullmatch(header['value']):
+            end = value_end
+        else:
+            continue
+        yield start, end
+
+
 def _json_object_boundaries(text):
     """Track outer object ranges, including an object truncated at the end."""
     starts = []
     ends = []
-    opening_indents = []
     depth = 0
     in_string = False
-    yaml_values = patterns.YAML_SINGLE_QUOTED_VALUE.finditer(text)
+    yaml_values = _yaml_scalar_ranges(text)
     yaml_value = next(yaml_values, None)
     for token in patterns.JSON_STRUCTURE.finditer(text):
         value = token[0]
         if depth == 0:
             if value == '{' and patterns.JSON_OBJECT_HEAD.match(text, token.start()):
-                while yaml_value and yaml_value.end() <= token.start():
+                while yaml_value and yaml_value[1] <= token.start():
                     yaml_value = next(yaml_values, None)
-                if yaml_value and yaml_value.start() < token.start():
+                if yaml_value and yaml_value[0] < token.start():
                     continue
-                position = token.start()
-                line_start = max(text.rfind('\n', 0, position), text.rfind('\r', 0, position)) + 1
-                starts.append(position)
-                prefix = text[line_start:position]
-                opening_indents.append(len(prefix) - len(prefix.lstrip(' \t')))
+                starts.append(token.start())
                 depth = 1
                 in_string = False
         elif value.endswith('"'):
@@ -225,7 +240,7 @@ def _json_object_boundaries(text):
                 depth -= 1
                 if depth == 0:
                     ends.append(token.end())
-    return starts, ends, opening_indents
+    return starts, ends
 
 
 def _redact_json_credentials(raw):
@@ -264,18 +279,11 @@ def _redact_json_credentials(raw):
                 if config and config.start('key') == field.start():
                     if object_boundaries is None:
                         object_boundaries = _json_object_boundaries(text)
-                    starts, ends, opening_indents = object_boundaries
-                    object_index = bisect_right(starts, field.start())
-                    inside_object = object_index > bisect_right(ends, field.start())
-                    # A dedent can end the YAML scalar that contained the brace.
-                    if not inside_object or field.start() - line_start < opening_indents[object_index - 1]:
-                        if quoted_value:
-                            if (close and close.end() <= _config_value_end(text, config)
-                                    and patterns.YAML_QUOTED_VALUE_END.match(text, close.end())):
-                                continue
-                        elif not inside_object or (
-                            patterns.YAML_BLOCK_VALUE.fullmatch(config['value'])
-                            and _config_value_end(text, config) > config.end()
+                    starts, ends = object_boundaries
+                    if bisect_right(starts, field.start()) == bisect_right(ends, field.start()):
+                        if not quoted_value or (
+                            close and close.end() <= _config_value_end(text, config)
+                            and patterns.YAML_QUOTED_VALUE_END.match(text, close.end())
                         ):
                             continue
             value_end = len(text)

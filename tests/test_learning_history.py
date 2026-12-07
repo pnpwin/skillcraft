@@ -712,6 +712,8 @@ class LearningHistoryTests(unittest.TestCase):
             '{\r\n  "passwords": "head"bad\r\nMALFORMED_SCALAR_FIXTURE\r\n}',
             '{\n  "passwords": "head"\nMALFORMED_SCALAR_FIXTURE\n}',
             'Payload: {\n  "passwords": "head"\nMALFORMED_SCALAR_FIXTURE\n}',
+            'Sample output:\n  {\n"passwords": "head"\nMALFORMED_SCALAR_FIXTURE\n}',
+            'Payload:\r\n    {\r\n  "passwords": "head"#debug\r\nMALFORMED_SCALAR_FIXTURE\r\n}',
             '[ {\r\n  "passwords": "head"\r\nMALFORMED_SCALAR_FIXTURE\r\n}]',
             '{\n  "passwords": "head" # debug\nMALFORMED_SCALAR_FIXTURE\n}',
             '{\r\n  "passwords": |\r\n    head\r\nMALFORMED_SCALAR_FIXTURE\r\n}',

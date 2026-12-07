@@ -101,8 +101,12 @@ YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
 )
 CONFIG_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
 YAML_QUOTED_VALUE_END = re.compile(r'(?:[ \t]+#[^\r\n]*|[ \t]*)(?=[\r\n]|\Z)')
-YAML_SINGLE_QUOTED_VALUE = re.compile(r"(?<=[ \t:])'(?:''|[^'\r\n])*'" + YAML_QUOTED_VALUE_END.pattern)
+YAML_SINGLE_QUOTED_VALUE = re.compile(r"'(?:''|[^'])*'" + YAML_QUOTED_VALUE_END.pattern)
 YAML_BLOCK_VALUE = re.compile(r'[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?[ \t]*\Z')
+YAML_SCALAR_HEADER = re.compile(
+    r'''(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>[\w.\[\] -]+|"[^"\r\n]+"|'[^'\r\n]+')'''
+    r"""[ \t]*:[ \t]*(?P<value>['|>][^\r\n]*)(?:\r\n|[\r\n]|\Z)""",
+)
 XML_CREDENTIAL = re.compile(
     rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}'
     r'|auth-user-pass|http-proxy-user-pass|pkcs12|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
