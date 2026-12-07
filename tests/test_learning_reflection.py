@@ -914,6 +914,61 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual([], publication, f'pending correction {reversing["id"]} must prevent initial publication')
         self.assertEqual('awaiting_review', evaluated['status'])
 
+    def test_archived_rule_is_rechecked_before_automatic_publication_and_retry(self):
+        from scripts.learning_history import _store_observations, history_observations
+
+        self.config.update(fingerprint='policy-1', automation_inputs={})
+        self.config['automation'].update(ab_before_apply=False, auto_apply=True)
+        text = 'Remember: Always preserve the owner label in meeting action lists.'
+        source = {'session': 'session-1', 'turns': [{'id': 'teaching', 'user': text, 'assistant': 'Understood.'}]}
+        imported, _ = history_observations([source], ['teaching'])
+        self.assertEqual(1, _store_observations(self.db, imported)[0])
+        self.db.commit()
+        row = self.db.execute('SELECT * FROM observations').fetchone()
+        result = self.reflect_with_model(row, self.proposal(row), [])
+        self.assertEqual('awaiting_checks', result['status'])
+        candidate, _ = load_candidate(state_dir=self.state, candidate_id=result['candidate_id'])
+        target = Path(candidate['target_path'])
+
+        def catalog(path, *, harness):
+            return {'path': str(path), 'hash': tree_hash(path), 'harness': harness, 'enabled': True}
+
+        owner_input = {'turn': 'teaching', 'text': text}
+        revoked = {'turn': 'new-turn', 'text': 'I withdraw the rule from my previous message.'}
+        restored = {'turn': 'restored', 'text': text}
+        with (patch('scripts.learning.config_for', return_value=self.config),
+              patch('scripts.learning_history._scope', return_value=self.config),
+              patch('scripts.learning_automation.automation_approval', return_value={}),
+              patch('scripts.learning_batch.approved_catalog_probe', return_value=catalog),
+              patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_batch.create_candidate', side_effect=AssertionError('A/B is disabled')),
+              patch('scripts.learning_history._read_history') as read):
+            read.return_value = [{**source, 'owner_inputs': [owner_input, revoked]}]
+            failed = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 19)
+            self.assertEqual('awaiting_review', failed['status'], failed)
+            self.assertIn('later owner turn', failed['reason'])
+            self.assertFalse(target.exists())
+            read.assert_called_once_with(self.config, ['session-1'], ['teaching'], include_owner_input=True)
+
+            read.return_value = [{**source, 'owner_inputs': [owner_input, {'turn': 'opaque', 'text': None}]}]
+            unconfirmed = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 20)
+            self.assertEqual('awaiting_review', unconfirmed['status'], unconfirmed)
+            self.assertFalse(target.exists())
+
+            changed_source = {**owner_input, 'text': 'Remember: Always preserve the reviewer label in lists.'}
+            read.return_value = [{**source, 'owner_inputs': [changed_source, restored]}]
+            changed = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 21)
+            self.assertEqual('awaiting_review', changed['status'], changed)
+            self.assertIn('original archived owner instruction', changed['reason'])
+            self.assertFalse(target.exists())
+
+            read.return_value = [{**source, 'owner_inputs': [owner_input, revoked, restored]}]
+            published = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 22)
+            self.assertEqual('applied_checked', published['status'], published)
+            self.assertEqual('skipped', published['ab'])
+            self.assertEqual(candidate['candidate_hash'], tree_hash(target))
+            self.assertEqual(4, read.call_count)
+
     def test_scheduled_batch_recovers_applying_candidate_with_related_correction(self):
         import shutil
         from scripts.learning_batch import run_batch

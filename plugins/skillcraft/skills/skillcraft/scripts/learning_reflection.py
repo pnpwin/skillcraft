@@ -13,7 +13,7 @@ MAX_CATALOG = 80
 
 
 class ReviewConflict(ValueError):
-    """A related correction must be reviewed before this candidate can publish."""
+    """Owner evidence requires review before this candidate can publish."""
 
 
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
@@ -30,6 +30,23 @@ _TEACH_PREFIX = re.compile(r'^(?:remember(?:\s+this\s+rule)?|запомни(?:т
 _FUTURE_RULE = re.compile(
     r'\b(?:always|never|from now on|going forward|every time|next time|whenever|for future)\b|'
     r'\b(?:всегда|никогда|в дальнейшем|в будущем|в следующий раз|каждый раз|на будущее|впредь)\b', re.I)
+_INTERACTION = r'(?:reply|chat|turn|session|conversation|thread|message|request|task|run)'
+_INTERACTION_RU = (r'(?:ответ\w*|чат\w*|ход\w*|сообщени\w*|сесси\w*|сеанс\w*|диалог\w*|'
+                   r'бесед\w*|разговор\w*|запрос\w*|задач\w*|прогон\w*)')
+_TEMPORARY_TEACHING = re.compile(
+    rf'\b(?:(?:this|(?:the )?current)\s+(?:one\s+)?{_INTERACTION}'
+    rf'|(?:rest|remainder|duration|end)\s+of\s+(?:the|our|my|this)\s+{_INTERACTION}'
+    rf'|(?:only|just)\s+(?:in|for|during)\s+(?:the|our|my)\s+{_INTERACTION}'
+    rf'|(?:эт\w+|данн\w+|текущ\w+)\s+{_INTERACTION_RU}'
+    rf'|(?:до\s+конца|на\s+время|в\s+течение|только\s+в)\s+(?:наш\w+\s+)?{_INTERACTION_RU}'
+    r'|for now|today|tonight|tomorrow|temporar(?:y|ily)|на сегодня|сегодня|завтра|временн\w*|пока мы)\b', re.I)
+_WITHHELD_TEACHING = re.compile(
+    r"\b(?:forget|revoke|withdraw|discard|(?:never|do not|don['’]t)\s+"
+    r'(?:remember|save|retain|keep|store|persist|record|learn|publish|apply)'
+    r'|without\s+(?:remembering|saving|retaining|keeping|storing|recording|publishing|applying)'
+    r'|(?:this|that|my previous|the above)\s+(?:rule|instruction|directive|preference)'
+    r'|(?:эт\w+|данн\w+)\s+(?:правил\w*|указани\w*|инструкци\w*)'
+    r'|забуд\w*|отзов\w*|не\s+(?:запоминай\w*|сохраняй\w*|храни\w*|переноси\w*|применяй\w*|публикуй\w*))\b', re.I)
 _ACK_WORDS = frozenset('ok okay yes it this that result output right correct correctly works worked now all '
                        'fine great good confirmed verified thanks thank you the is as expected redacted '
                        'да ок хорошо верно правильно подтверждаю сработало работает теперь '
@@ -83,7 +100,7 @@ def _evidence(row):
     answer = detail.get('answer', '')
     if not isinstance(answer, str):
         answer = ''
-    if detail.get('historical_context') is True:
+    if _historical_context(row, detail):
         authority = 'historical_context'
     elif isinstance(proof, dict) and proof.get('provenance') == 'native':
         authority = 'verified_result'
@@ -119,21 +136,31 @@ def standalone_rule(text):
 
 def historical_rule(text):
     """Treat only explicit durable teaching as evidence of owner authorization."""
-    current_only = re.search(r'\b(?:this (?:reply|chat|turn)|текущ\w+ (?:ответ|чат|ход)|'
-                             r'в этом (?:ответе|чате|сообщении))\b', text, re.I)
-    return not current_only and standalone_rule(text)
+    prefix = _TEACH_PREFIX.match(text)
+    if not prefix or not standalone_rule(text):
+        return False
+    rule = text[prefix.end():]
+    return (len(rule.splitlines()) == 1 and not re.search(r'[;]|[.!?]\s+\S', rule)
+            and not _TEMPORARY_TEACHING.search(rule) and not _WITHHELD_TEACHING.search(rule))
+
+
+def _historical_context(row, detail):
+    return (row['kind'] == 'historical_context' or detail.get('historical_context') is True
+            or (detail.get('history_import') is True and not historical_rule(row['excerpt'])))
 
 
 def _review_only_historical_ids(rows):
-    """Treat the persisted historical-context type as authoritative provenance."""
+    """Keep archived context and recheck older imported corrections under current rules."""
     review_only = []
     for row in rows:
+        if row['kind'] == 'historical_context':
+            review_only.append(row['id'])
+            continue
         try:
             details = json.loads(row['details'])
         except (KeyError, TypeError, ValueError):
             continue
-        if (row['kind'] == 'historical_context'
-                or (isinstance(details, dict) and details.get('historical_context') is True)):
+        if isinstance(details, dict) and _historical_context(row, details):
             review_only.append(row['id'])
     return sorted(set(review_only))
 
@@ -170,7 +197,8 @@ def early_evidence(row):
         return None
     detail = json.loads(row['details'])
     if item['kind'] == 'historical_context':
-        return item if detail.get('history_import') is True and detail.get('history_feedback_turn') else None
+        return item if (detail.get('history_import') is True
+                        and (detail.get('history_feedback_turn') or detail.get('review_turn'))) else None
     if item['kind'] == 'verified_result':
         proof = detail['proof']
         return item if (item['answer'] and item.get('verified_expectations') and proof.get('case_id')
@@ -976,6 +1004,7 @@ def _linked_patch(config, rows, evidence, bound, identity):
 def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             early_attempt_batch_id=None, now=None):
     from scripts.learning import sanitize, staged_candidates
+    from scripts.learning_history import _archived_owner_sources
     from scripts.learning_home import validate_routes
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import require_model_consent, run_model
@@ -1029,10 +1058,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                           (topic,)):
         entry = json.loads(row['lesson'])
         if entry.get('rule'):
-            review_only_ids = _lesson_review_only_historical_ids(db, row)
-            if review_only_ids:
-                # Context-derived summaries must not become optimizer input for
-                # a later, unrelated proposal in this topic.
+            try:
+                archive_sources = _archived_owner_sources(db, row)
+            except ReviewConflict:
+                continue
+            if archive_sources or _lesson_review_only_historical_ids(db, row):
+                # The earlier archive authorization does not carry over to a
+                # separate proposal that cannot verify its original owner turn.
                 continue
             if holdout or excluded:
                 provenance = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',

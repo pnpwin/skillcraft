@@ -390,6 +390,13 @@ teaching follows the current publication policy, including `ab_before_apply`
 and the checks for scripts. Import with no mode flag saves eligible observations
 for ordinary Learning. Historical inputs come from local Codex sessions.
 
+Immediately before an automatic write, SkillCraft rereads the archived source
+turn and later owner inputs from the approved local Codex profile. The latest
+owner input must be the same durable instruction, either the original or an
+exact restatement. A later different or unreadable owner input leaves the
+candidate private for review. The same check applies when retrying an unwritten
+candidate. Later inputs stay local to the check.
+
 ## Collection and promotion
 
 After enrollment in event-driven Reflect, the shared journal tracks three

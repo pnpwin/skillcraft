@@ -369,6 +369,27 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(inspected, 2)
         self.assertEqual(rows, [])
 
+    def test_temporary_or_withheld_teaching_stays_review_only(self):
+        for text in (
+            'Remember this rule: Always use Spanish in summaries for this session only.',
+            'Remember this rule: Always write in Spanish for the remainder of our conversation.',
+            "Remember this rule: Always use Spanish for the remainder of today's session.",
+            'Remember this rule: Always use Spanish. Forget this rule when we finish.',
+            'Remember this rule: Always include timestamps without saving this rule.',
+            'Remember this rule: For future sessions, never store this instruction.',
+            'Запомни: Всегда пиши сводки по-русски только на время нашей беседы.',
+        ):
+            with self.subTest(text=text):
+                data = [session(('turn-1', text, 'Understood.'))]
+                self.assertEqual(history_observations(data)[0], [])
+                rows, _ = history_observations(data, ['turn-1'])
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0]['details']['historical_context'])
+                self.assertEqual(_evidence(evidence_row(rows[0]))['kind'], 'historical_context')
+                # Previously stored corrections also lose automatic authority.
+                rows[0]['details']['historical_context'] = False
+                self.assertEqual(_evidence(evidence_row(rows[0]))['kind'], 'historical_context')
+
     def test_explicit_selection_is_context_not_proof_for_automatic_publication(self):
         text = 'Always preserve the owner label in this meeting action list.'
         data = [session(('task', text, 'Completed.'), ('other', 'Another task.', 'Done.'))]

@@ -36,13 +36,17 @@ def _turn(turn_id="turn-1", *, status="completed", user="original prompt", answe
 
 class _Rpc:
     def __init__(self, thread, turns):
-        self.thread = {**thread, "turns": turns}
+        if "id" in thread:
+            self.threads = {thread["id"]: {**thread, "turns": turns},
+                            "thread-1": {**thread, "turns": turns}}
+        else:
+            self.threads = thread
         self.methods = []
 
     def request(self, method, params=None, *, timeout=None):
         self.methods.append((method, params['includeTurns']))
         if method == "thread/read":
-            return {"thread": self.thread}
+            return {"thread": self.threads[params["threadId"]]}
         raise AssertionError(f"Unexpected historical-session method: {method}")
 
 
@@ -240,6 +244,88 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual([turn["id"] for turn in result[0]["turns"]],
                          ["turn-context", "turn-selected"])
         self.assertEqual(methods, [("thread/read", True)])
+
+    def test_owner_inputs_include_raw_text_even_when_normalization_skips_turn(self):
+        skipped = {"id": "turn-skipped", "status": "completed", "items": [
+            {"id": "turn-skipped-u", "type": "userMessage",
+             "content": [{"type": "text", "text": "  keep raw owner text  "}]},
+            {"id": "turn-skipped-a", "type": "agentMessage", "phase": "analysis", "text": "hidden"},
+        ]}
+        no_owner = {"id": "turn-no-owner", "status": "completed", "items": [
+            {"id": "turn-no-owner-a", "type": "agentMessage", "phase": "final_answer", "text": "answer"},
+        ]}
+        opaque_empty = {"id": "turn-empty", "status": "completed", "items": []}
+        result, _ = self.read_with(turns=[skipped, no_owner, opaque_empty], include_owner_input=True)
+        self.assertEqual(result[0]["turns"], [])
+        self.assertEqual(result[0]["owner_inputs"], [
+            {"turn": "turn-skipped", "text": "  keep raw owner text  "},
+            {"turn": "turn-empty", "text": None},
+        ])
+
+    def test_targeted_owner_input_tail_includes_later_turns_outside_selection(self):
+        later = _turn("turn-later")
+        incomplete = _turn("turn-incomplete", status="inProgress")
+        incomplete["items"].insert(1, {
+            "id": "turn-incomplete-u2", "type": "userMessage",
+            "content": [{"type": "text", "text": "uncommitted steering"}],
+        })
+        result, _ = self.read_with(turns=[
+            _turn("turn-before"), _turn("turn-selected"), later, incomplete],
+            turn_ids=["turn-selected"], include_owner_input=True)
+        self.assertEqual([turn["id"] for turn in result[0]["turns"]],
+                         ["turn-before", "turn-selected"])
+        self.assertEqual(result[0]["owner_inputs"], [
+            {"turn": "turn-selected", "text": "original prompt"},
+            {"turn": "turn-later", "text": "original prompt"},
+            {"turn": "turn-incomplete", "text": None},
+        ])
+
+    def test_owner_input_nontext_parts_produce_unverifiable_sentinel(self):
+        turn = _turn("turn-mixed")
+        turn["items"][0]["content"].append({"type": "image", "data": "opaque"})
+        result, _ = self.read_with(turns=[turn], include_owner_input=True)
+        self.assertEqual(result[0]["turns"], [
+            {"id": "turn-mixed", "user": "original prompt", "assistant": "original final"},
+        ])
+        self.assertEqual(result[0]["owner_inputs"], [{"turn": "turn-mixed", "text": None}])
+
+    def test_owner_inputs_preserve_multiple_messages_in_native_item_order(self):
+        turn = _turn("turn-steered")
+        turn["items"].insert(1, {
+            "id": "turn-steered-u2", "type": "userMessage",
+            "content": [{"type": "text", "text": "later steering"}],
+        })
+        result, _ = self.read_with(turns=[turn], include_owner_input=True)
+        self.assertEqual(result[0]["owner_inputs"], [
+            {"turn": "turn-steered", "text": "original prompt"},
+            {"turn": "turn-steered", "text": "later steering"},
+        ])
+
+    def test_owner_input_tail_rejects_opaque_item_lists_and_invalid_ids(self):
+        for opaque in (
+            {"id": "turn-opaque", "status": "completed"},
+            {"id": "turn-opaque", "status": "completed", "items": None},
+            {"id": "", "status": "completed", "items": []},
+            {"id": "turn-opaque", "status": "completed", "items": [None]},
+            {"id": "turn-opaque", "status": "completed", "items": [{}]},
+        ):
+            with self.subTest(opaque=opaque):
+                with self.assertRaisesRegex(ValueError, "Codex"):
+                    self.read_with(turns=[_turn("turn-start"), opaque],
+                                   turn_ids=["turn-start"], include_owner_input=True)
+
+    def test_owner_input_targets_may_belong_to_only_one_of_multiple_threads(self):
+        first = {**self.thread, "turns": [_turn("turn-selected")]}
+        second = {**_thread(self.project), "id": "thread-2", "turns": [_turn("turn-other")]}
+        rpc = _Rpc({"thread-1": first, "thread-2": second}, None)
+        with patch.object(codex_history, "_open_server", return_value=(_Process(), rpc)):
+            result = codex_history.read_codex_history(
+                self.project, ["thread-1", "thread-2"], {}, turn_ids=["turn-selected"],
+                include_owner_input=True)
+        self.assertEqual(result[0]["owner_inputs"], [
+            {"turn": "turn-selected", "text": "original prompt"},
+        ])
+        self.assertEqual(result[1]["owner_inputs"], [])
 
     def test_denied_learning_scope_never_reads_transcript(self):
         rpc = _Rpc(self.thread, [_turn()])

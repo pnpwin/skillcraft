@@ -53,7 +53,7 @@ def _readable_cwd(value, project):
         return False
 
 
-def _text_from_user(item):
+def _text_from_user(item, *, text_only=False):
     content = item.get("content")
     if not isinstance(content, list):
         return None
@@ -63,6 +63,8 @@ def _text_from_user(item):
             return None
         if block.get("type") == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
+        elif text_only:
+            return None
     text = "".join(parts)
     return text if text.strip() and len(text) <= _MAX_MESSAGE_CHARS else None
 
@@ -270,13 +272,64 @@ def _selected_turns(thread, targets, max_turns, thread_id):
     return selected
 
 
+def _owner_inputs(thread, targets, max_turns, thread_id):
+    turns = thread.get("turns")
+    if not isinstance(turns, list):
+        raise RuntimeError("Codex app-server did not return native thread turns")
+    if len(turns) > _MAX_TURNS:
+        raise ValueError(f"Codex thread {thread_id!r} exceeds the 2,000-turn native read limit")
+    indexes = {}
+    for index, turn in enumerate(turns):
+        if not isinstance(turn, dict) or not _thread_id(turn.get("id")):
+            raise ValueError("Codex thread contains an invalid native turn ID")
+        if turn["id"] in indexes:
+            raise ValueError("Codex thread contains duplicate native turn IDs")
+        indexes[turn["id"]] = index
+    matched_targets = targets.intersection(indexes)
+    if targets and not matched_targets:
+        return [], set()
+    start = min((indexes[target] for target in matched_targets), default=0)
+
+    tail = turns[start:]
+    if len(tail) > max_turns:
+        raise ValueError(
+            f"Codex thread {thread_id!r} owner-input tail exceeds max_turns={max_turns}; "
+            "raise the bounded limit explicitly to read it"
+        )
+    result = []
+    chars_read = 0
+    for turn in tail:
+        items = turn.get("items")
+        if not isinstance(items, list) or len(items) > _MAX_ITEMS_PER_TURN:
+            raise ValueError("Codex owner-input tail contains an incomplete native item list")
+        if any(not isinstance(item, dict) or not isinstance(item.get("type"), str) for item in items):
+            raise ValueError("Codex owner-input tail contains a malformed native item")
+        users = [item for item in items if item["type"] == "userMessage"]
+        if not items or turn.get("status") != "completed":
+            result.append({"turn": turn["id"], "text": None})
+        else:
+            for user in users:
+                text = _text_from_user(user, text_only=True)
+                if text is not None:
+                    chars_read += len(text)
+                    if chars_read > _MAX_TEXT_CHARS_PER_SESSION:
+                        raise ValueError(
+                            f"Codex thread {thread_id!r} exceeds the bounded text-read limit; "
+                            "select fewer turns or split the request"
+                        )
+                result.append({"turn": turn["id"], "text": text})
+    return result, matched_targets
+
+
 def read_codex_history(project: Path, session_ids: list[str], settings: dict, *, turn_ids=(),
-                       scope_check=None) -> list[dict]:
+                       scope_check=None, include_owner_input=False) -> list[dict]:
     """Return completed normal Codex turns for exact native thread IDs.
 
     ``settings`` accepts optional ``codex_home``, ``binary``, ``max_sessions``
     and ``max_turns``. ``turn_ids`` narrows item hydration to exact requested
-    turn IDs plus prior completed context. Reads stay local to App Server.
+    turn IDs plus prior completed context. ``include_owner_input`` adds raw
+    owner input from the earliest selected turn through the thread tail.
+    Reads stay local to App Server.
     """
     if not isinstance(settings, dict):
         raise ValueError("Codex history settings must be an object")
@@ -296,10 +349,13 @@ def read_codex_history(project: Path, session_ids: list[str], settings: dict, *,
         raise ValueError("Codex thread IDs must be unique non-empty native IDs")
     if not isinstance(turn_ids, (list, tuple, set)) or any(not _thread_id(value) for value in turn_ids):
         raise ValueError("Selected Codex turn IDs must be native turn IDs")
+    if type(include_owner_input) is not bool:
+        raise ValueError("include_owner_input must be a boolean")
     targets = set(turn_ids)
 
     process, rpc = _open_server(project, settings)
     results = []
+    matched_owner_targets = set()
     try:
         chars_read = 0
         for native_id in session_ids:
@@ -310,8 +366,20 @@ def read_codex_history(project: Path, session_ids: list[str], settings: dict, *,
                 _normal_thread(thread, native_id, project)
                 if scope_check:
                     scope_check(Path(thread['cwd']).resolve(strict=True))
+            if include_owner_input:
+                owner_inputs, matched = _owner_inputs(thread, targets, max_turns, native_id)
+                matched_owner_targets.update(matched)
+            else:
+                owner_inputs = None
             turns = _selected_turns(thread, targets, max_turns, native_id)
             output_turns = []
+            chars_read = sum(len(item["text"]) for item in owner_inputs or ()
+                             if item["text"] is not None)
+            if chars_read > _MAX_TEXT_CHARS_PER_SESSION:
+                raise ValueError(
+                    f"Codex thread {native_id!r} exceeds the bounded text-read limit; "
+                    "select fewer turns or split the request"
+                )
             for turn in turns:
                 if turn.get("status") != "completed":
                     continue
@@ -332,7 +400,12 @@ def read_codex_history(project: Path, session_ids: list[str], settings: dict, *,
                         "select fewer turns or split the request"
                     )
                 output_turns.append({"id": turn["id"], "user": user_text, "assistant": assistant_text})
-            results.append({"session": native_id, "turns": output_turns})
+            result = {"session": native_id, "turns": output_turns}
+            if include_owner_input:
+                result["owner_inputs"] = owner_inputs
+            results.append(result)
+        if include_owner_input and targets - matched_owner_targets:
+            raise ValueError("Codex thread did not contain every selected native turn ID")
     finally:
         try:
             process.terminate()

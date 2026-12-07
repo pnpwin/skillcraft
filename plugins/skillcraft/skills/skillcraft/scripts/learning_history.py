@@ -13,7 +13,7 @@ from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_ke
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
-from scripts.learning_reflection import _holdout_cases, historical_rule, holdout_identities
+from scripts.learning_reflection import ReviewConflict, _holdout_cases, historical_rule, holdout_identities
 
 
 _PRIVATE_VALUE = re.compile(
@@ -426,17 +426,89 @@ def _store_observations(db, observations):
     return inserted, sorted(queued_ids)
 
 
-def import_history(project, session_ids, *, turn_ids=(), preview=False, run=False):
+def _read_history(config, session_ids, turn_ids, *, include_owner_input=False):
     from scripts.codex_history import read_codex_history
-    from scripts.learning_worker import approved_runner, project_lock, work_imported_history
+    from scripts.learning_worker import approved_runner
 
-    config = _scope(project)
     settings = config['automation']['harnesses'].get('codex', {})
     with approved_runner(config, 'codex', settings):
         history_settings = {**settings, 'binary': os.environ['SKILLCRAFT_CODEX']} if 'binary' in settings else settings
-        sessions = read_codex_history(config['root'], list(dict.fromkeys(session_ids)),
-                                     history_settings, turn_ids=turn_ids,
-                                     scope_check=lambda cwd: _check_session_scope(config, cwd))
+        return read_codex_history(config['root'], list(dict.fromkeys(session_ids)), history_settings,
+                                  turn_ids=turn_ids, scope_check=lambda cwd: _check_session_scope(config, cwd),
+                                  include_owner_input=include_owner_input)
+
+
+def _archived_owner_sources(db, lesson):
+    ids = json.loads(lesson['source_rows'])
+    if not isinstance(ids, list) or not ids or any(type(value) is not int for value in ids):
+        raise ReviewConflict('The original Reflect observations are unavailable')
+    rows = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',
+                      (lesson['source_rows'],)).fetchall()
+    if len(rows) != len(set(ids)):
+        raise ReviewConflict('The original Reflect observations are unavailable')
+    return [(row, details) for row in rows if (details := json.loads(row['details'])).get('history_import') is True
+            or row['kind'] == 'historical_context']
+
+
+def _check_owner_inputs(inputs, turn_id, rule):
+    source = [item for item in inputs if item['turn'] == turn_id]
+    if len(source) != 1 or (source[0]['text'] or '').strip() != rule:
+        raise ReviewConflict('The original archived owner instruction changed or is ambiguous')
+    # A short acknowledgement can confirm an intervening withdrawal. Require
+    # the last owner input to be the original instruction or its exact restatement.
+    if (inputs[-1]['text'] or '').strip() != rule:
+        raise ReviewConflict('A later owner turn withdrew or left the archived rule unconfirmed')
+
+
+def require_current_archive_consent(project_root, state_dir, record):
+    """Re-read every archived owner source locally at the final write boundary."""
+    lesson_id = (record.get('lesson') or {}).get('lesson_id')
+    if not lesson_id:
+        return
+    try:
+        journal = Path(state_dir) / 'journal.sqlite'
+        with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            saved = db.execute('SELECT source_rows FROM learning_lessons WHERE id=? AND candidate_id=?',
+                               (lesson_id, record['id'])).fetchone()
+            if saved is None:
+                raise ReviewConflict('The reflected candidate is missing its original lesson')
+            archived = _archived_owner_sources(db, saved)
+        if not archived:
+            return
+        for row, details in archived:
+            if (row['kind'] != 'correction' or row['harness'] != 'codex'
+                    or details.get('historical_context') is not False or details.get('review_turn') != row['turn']
+                    or not historical_rule(row['excerpt'])):
+                raise ReviewConflict('The archived lesson lacks an explicit durable owner instruction')
+
+        config = _scope(project_root)
+        operation = 'improve' if record['kind'] == 'revision' else 'create'
+        checked_policy = (record.get('basic_checks') or {}).get('policy_hash')
+        if (Path(state_dir) != config['state'] or not config['automation'].get('auto_apply')
+                or not config['automation'].get(operation)
+                or (checked_policy is not None and checked_policy != config['fingerprint'])):
+            raise ReviewConflict('Automatic publication is no longer approved for this archived lesson')
+        sessions = _read_history(config, [row['session'] for row, _ in archived],
+                                 [row['turn'] for row, _ in archived], include_owner_input=True)
+        owner_inputs = {session['session']: session['owner_inputs'] for session in sessions}
+        for row, _ in archived:
+            _check_owner_inputs(owner_inputs[row['session']], row['turn'], row['excerpt'])
+        latest = _scope(project_root)
+        if (latest['fingerprint'] != config['fingerprint']
+                or latest['automation_inputs'] != config['automation_inputs']):
+            raise ReviewConflict('Learning approval changed while checking archived owner consent')
+    except ReviewConflict:
+        raise
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RuntimeError) as error:
+        raise ReviewConflict('Unable to verify current owner consent in the native archived session') from error
+
+
+def import_history(project, session_ids, *, turn_ids=(), preview=False, run=False):
+    from scripts.learning_worker import project_lock, work_imported_history
+
+    config = _scope(project)
+    sessions = _read_history(config, session_ids, turn_ids)
     if preview:
         path = config['state'] / 'journal.sqlite'
         source = path.as_uri() + '?mode=ro' if path.is_file() else ':memory:'
