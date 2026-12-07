@@ -163,8 +163,9 @@ class LearningHistoryTests(unittest.TestCase):
             ('«?sig=AZURE_GUILLEMET_FIXTURE%3D&sv=2024-11-04»', ('AZURE_GUILLEMET_FIXTURE',)),
             ('“?sig=AZURE_QUOTE_FIXTURE%3D&sv=2024-11-04”', ('AZURE_QUOTE_FIXTURE',)),
             ('?sig=AZURE_ELLIPSIS_FIXTURE%3D&sv=2024-11-04…', ('AZURE_ELLIPSIS_FIXTURE',)),
-            ("?sv=2024-11-04&rscd=attachment;filename='sample.txt'&sig=AZURE_DISPOSITION_FIXTURE%3D",
+            ("?sv=2024-11-04&rscd=attachment;filename='sample(1).txt'&sig=AZURE_DISPOSITION_FIXTURE%3D",
              ('AZURE_DISPOSITION_FIXTURE',)),
+            ('Use (?sig=AZURE_AFTER_PAREN_FIXTURE%3D&sv=2024-11-04).Next', ('AZURE_AFTER_PAREN_FIXTURE',)),
             ('?X-Amz-Signature=AWS_QUERY_SIGNATURE_FIXTURE&X-Amz-Algorithm=AWS4-HMAC-SHA256',
              ('AWS_QUERY_SIGNATURE_FIXTURE',)),
             ('X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=GOOGLE_QUERY_SIGNATURE_FIXTURE',
@@ -272,6 +273,9 @@ class LearningHistoryTests(unittest.TestCase):
         prompt = 'Compare the flags ?sig=keep-this-label&sv=application-version.'
         rows, _ = history_observations([session(('selected', prompt, 'Confirmed.'))], ['selected'])
         self.assertIn('sig=keep-this-label', _evidence(evidence_row(rows[0]))['request'])
+        prompt = 'Use (?sig=SECRET_FIXTURE%3D&sv=2024-11-04).'
+        rows, _ = history_observations([session(('selected', prompt, 'Confirmed.'))], ['selected'])
+        self.assertIn('([redacted]).', _evidence(evidence_row(rows[0]))['request'])
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (

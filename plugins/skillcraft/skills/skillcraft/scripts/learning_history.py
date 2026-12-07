@@ -69,11 +69,11 @@ _PGPASS_FIELD = r'(?:\\[^\r\n]|[^:\\\r\n])*'
 _PGPASS_RECORD = re.compile(r'(?<![\w/])' + _PGPASS_HOST + r':(?:[0-9]{1,5}|\*):'
                             + _PGPASS_FIELD + ':' + _PGPASS_FIELD + r':[^\r\n]+')
 # Signed queries use ASCII URL characters. Leave surrounding Unicode prose outside the match.
-_QUERY_PAIR = r"[a-z][a-z0-9_-]*=[a-z0-9._~%:/@=+!$?*(',;-]*"
+_QUERY_PAIR = r"[a-z][a-z0-9_-]*=[a-z0-9._~%:/@=+!$?*()',;-]*"
 _QUERY_CLUSTER = re.compile(
     rf'(?<![\w-])\??(?:{_QUERY_PAIR}&(?:amp;|#(?:0*38|x0*26);)?)+{_QUERY_PAIR}', re.I | re.ASCII,
 )
-_SAS_VERSION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
+_SAS_VERSION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?=$|[^a-zA-Z0-9_-])')
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
@@ -149,7 +149,7 @@ def _redact_jose(match):
 
 def _redact_signed_query(match):
     raw = match[0]
-    cluster = raw.rstrip(".!?*,;'")
+    cluster = raw.rstrip(".!?*,;')")
     redacted = '[redacted]' + raw[len(cluster):]
     query = unescape(cluster).removeprefix('?')
     try:
@@ -157,7 +157,7 @@ def _redact_signed_query(match):
     except ValueError:
         return redacted
     names = {name for name, _ in fields}
-    if 'sig' in names and any(name == 'sv' and _SAS_VERSION.fullmatch(value) for name, value in fields):
+    if 'sig' in names and any(name == 'sv' and _SAS_VERSION.match(value) for name, value in fields):
         return redacted
     if any({prefix + '-algorithm', prefix + '-signature'} <= names for prefix in ('x-amz', 'x-goog')):
         return redacted
