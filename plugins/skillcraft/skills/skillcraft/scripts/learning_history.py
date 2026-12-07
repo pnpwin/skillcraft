@@ -195,6 +195,7 @@ def _json_object_boundaries(text):
     """Track outer object ranges, including an object truncated at the end."""
     starts = []
     ends = []
+    opening_indents = []
     depth = 0
     in_string = False
     yaml_values = patterns.YAML_SINGLE_QUOTED_VALUE.finditer(text)
@@ -207,7 +208,11 @@ def _json_object_boundaries(text):
                     yaml_value = next(yaml_values, None)
                 if yaml_value and yaml_value.start() < token.start():
                     continue
-                starts.append(token.start())
+                position = token.start()
+                line_start = max(text.rfind('\n', 0, position), text.rfind('\r', 0, position)) + 1
+                starts.append(position)
+                prefix = text[line_start:position]
+                opening_indents.append(len(prefix) - len(prefix.lstrip(' \t')))
                 depth = 1
                 in_string = False
         elif value.endswith('"'):
@@ -220,7 +225,7 @@ def _json_object_boundaries(text):
                 depth -= 1
                 if depth == 0:
                     ends.append(token.end())
-    return starts, ends
+    return starts, ends, opening_indents
 
 
 def _redact_json_credentials(raw):
@@ -257,18 +262,21 @@ def _redact_json_credentials(raw):
                 line_start = max(text.rfind('\n', 0, field.start()), text.rfind('\r', 0, field.start())) + 1
                 config = patterns.CONFIG_CREDENTIAL_FIELD.match(text, line_start)
                 if config and config.start('key') == field.start():
-                    if quoted_value:
-                        if (close and close.end() <= _config_value_end(text, config)
-                                and patterns.YAML_QUOTED_VALUE_END.match(text, close.end())):
-                            continue
-                    elif (patterns.YAML_BLOCK_VALUE.fullmatch(config['value'])
-                          and _config_value_end(text, config) > config.end()):
-                        continue
-                    else:
-                        if object_boundaries is None:
-                            object_boundaries = _json_object_boundaries(text)
-                        starts, ends = object_boundaries
-                        if bisect_right(starts, field.start()) == bisect_right(ends, field.start()):
+                    if object_boundaries is None:
+                        object_boundaries = _json_object_boundaries(text)
+                    starts, ends, opening_indents = object_boundaries
+                    object_index = bisect_right(starts, field.start())
+                    inside_object = object_index > bisect_right(ends, field.start())
+                    # A dedent can end the YAML scalar that contained the brace.
+                    if not inside_object or field.start() - line_start < opening_indents[object_index - 1]:
+                        if quoted_value:
+                            if (close and close.end() <= _config_value_end(text, config)
+                                    and patterns.YAML_QUOTED_VALUE_END.match(text, close.end())):
+                                continue
+                        elif not inside_object or (
+                            patterns.YAML_BLOCK_VALUE.fullmatch(config['value'])
+                            and _config_value_end(text, config) > config.end()
+                        ):
                             continue
             value_end = len(text)
         edits.append((original_offset(field.start()), original_offset(value_end), '[redacted]'))

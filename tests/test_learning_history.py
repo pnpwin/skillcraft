@@ -710,6 +710,11 @@ class LearningHistoryTests(unittest.TestCase):
             '{\n  "visible": "KEEP_BEFORE",\n  "passwords": "head\nMALFORMED_SCALAR_FIXTURE\n}',
             'Literal " in a note.\n{\n  "passwords": "head\nMALFORMED_SCALAR_FIXTURE\n}',
             '{\r\n  "passwords": "head"bad\r\nMALFORMED_SCALAR_FIXTURE\r\n}',
+            '{\n  "passwords": "head"\nMALFORMED_SCALAR_FIXTURE\n}',
+            'Payload: {\n  "passwords": "head"\nMALFORMED_SCALAR_FIXTURE\n}',
+            '[ {\r\n  "passwords": "head"\r\nMALFORMED_SCALAR_FIXTURE\r\n}]',
+            '{\n  "passwords": "head" # debug\nMALFORMED_SCALAR_FIXTURE\n}',
+            '{\r\n  "passwords": |\r\n    head\r\nMALFORMED_SCALAR_FIXTURE\r\n}',
         ):
             with self.subTest(text=text):
                 rows, _ = history_observations([session(('task', text, text))], ['task'])
@@ -718,8 +723,8 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_quoted_yaml_credential_preserves_sibling_fields(self):
         single_line = "visible: 'KEEP_BEFORE with the JSON example { \"name\":'"
-        multiline = "visible: 'KEEP_BEFORE\n  another JSON example { \"name\":'"
-        block = 'visible: |\n  KEEP_BEFORE\n  example { "name":'
+        multiline = "visible: 'KEEP_BEFORE\n  { \"name\":'"
+        block = 'visible: |\n  KEEP_BEFORE\n  { "name":'
         for preceding, key, value in (
             (single_line, '"password"', '"YAML_PASSWORD_FIXTURE"'),
             (single_line, '"password"', '"YAML_PASSWORD_FIXTURE" # config comment'),
