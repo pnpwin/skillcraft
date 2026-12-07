@@ -741,6 +741,74 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertIn('KEEP_OTHER_BODY=visible', evidence[field])
             self.assertIn('KEEP_AFTER=visible', evidence[field])
 
+    def test_docker_login_passwords_are_hidden_before_persistence_and_reflect(self):
+        fixtures = (
+            'docker login -u owner -p DOCKER_AUTH_FIXTURE registry.example',
+            'docker login -uowner -pDOCKER_AUTH_FIXTURE registry.example',
+            'docker login -u owner -p=DOCKER_AUTH_FIXTURE registry.example',
+            'docker&>result.log login -p DOCKER_AUTH_FIXTURE registry.example',
+            "docker --context local login '-p' 'DOCKER_AUTH_FIXTURE with spaces' registry.example",
+            'docker login --password=DOCKER_AUTH_FIXTURE registry.example',
+            'docker login -p prefix$(printf %s DOCKER_AUTH_FIXTURE)',
+            'docker --context $(printf local) login -p DOCKER_AUTH_FIXTURE',
+            'docker "--context=$(printf local)" login -p DOCKER_AUTH_FIXTURE',
+            'docker ${ACTION:-login} -p DOCKER_AUTH_FIXTURE',
+            'printf %s DOCKER_AUTH_FIXTURE | docker "${ACTION:-login}" --password-stdin registry.example',
+            'docker $(printf %s login) -p DOCKER_AUTH_FIXTURE',
+            'docker login --password-stdin=true <<< DOCKER_AUTH_FIXTURE registry.example',
+            'docker login -p - <<< DOCKER_AUTH_FIXTURE registry.example',
+            '<<<DOCKER_AUTH_FIXTURE docker login --password-stdin registry.example',
+            'printf %s DOCKER_AUTH_FIXTURE | docker login --password-stdin registry.example',
+            'printf %s DOCKER_AUTH_FIXTURE | docker login -u $(printf owner) --password-stdin registry.example',
+            "printf %s DOCKER_AUTH_FIXTURE | docker login -u $(printf owner) --password-stdin='true' registry.example",
+            'printf %s DOCKER_AUTH_FIXTURE | docker login -u $(printf owner) -p- registry.example',
+            'printf %s DOCKER_AUTH_FIXTURE | docker --context $(printf local) login --password - registry.example',
+            'docker --context $(\n  printf local\n) login -p DOCKER_AUTH_FIXTURE registry.example',
+            'printf %s DOCKER_AUTH_FIXTURE | docker --context $(\n  printf local\n) login --password-stdin',
+            "docker login --password-stdin <<'END' registry.example\nDOCKER_AUTH_FIXTURE\nEND\nKEEP_AFTER=visible",
+        )
+        for text in fixtures:
+            with self.subTest(text=text), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                serialized = json.dumps([dict(saved), _evidence(saved)])
+                self.assertNotIn('DOCKER_AUTH_FIXTURE', serialized)
+        text = ('docker run -p 8080:80 fixture; docker -D login registry.example -pDOCKER_AUTH_FIXTURE; '
+                'KEEP_AFTER=visible')
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertIn('docker run -p 8080:80 fixture', evidence[field])
+            self.assertIn('registry.example', evidence[field])
+            self.assertIn('KEEP_AFTER=visible', evidence[field])
+            self.assertNotIn('DOCKER_AUTH_FIXTURE', evidence[field])
+
+        text = 'docker --context $(docker context show) run -p 8080:80 fixture\nKEEP=neighbor\nCheck the login sample.'
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertIn('run -p 8080:80 fixture\nKEEP=neighbor', evidence[field])
+        text = "docker --context $(docker context show) run -p 8080:80 fixture; printf '%s' login; KEEP=neighbor"
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertIn('run -p 8080:80 fixture', evidence[field])
+            self.assertIn('KEEP=neighbor', evidence[field])
+
+        text = ('docker --context $(printf %s login) run --name login -p 8080:80 fixture; '
+                'printf %s DOCKER_AUTH_FIXTURE | docker login -u $(printf owner) --password-stdin; '
+                'docker run -p 8081:81 fixture\nKEEP=neighbor')
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertIn('run --name login -p 8080:80 fixture', evidence[field])
+            self.assertIn('docker run -p 8081:81 fixture\nKEEP=neighbor', evidence[field])
+            self.assertNotIn('DOCKER_AUTH_FIXTURE', evidence[field])
+
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
             'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',

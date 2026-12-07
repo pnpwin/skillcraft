@@ -41,6 +41,10 @@ _MYSQL_VALUE_OPTIONS = {
 _REDIS_PASSWORD_OPTIONS = {'-a', '--pass', '--cluster-from-pass'}
 _REDIS_ASKPASS_OPTIONS = {'--askpass', '--cluster-from-askpass'}
 _REDIS_QUOTED_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'a': '\a'}
+_DOCKER_VALUE_OPTIONS = {
+    '-c', '-H', '-l', '-u', '--config', '--context', '--host', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
+    '--username',
+}
 _REDIS_VALUE_OPTIONS = set((
     '-h -p -t -s -u -r -i -n -X -d -D --user --name --show-pushes --eval --rdb --functions-rdb '
     '--pipe-timeout --memkeys-samples --keystats-samples --cursor --top --pattern --count --quoted-pattern '
@@ -317,7 +321,7 @@ def _mysql_password_edits(text, offset, executable):
         yield from _mysql_opaque_argument_edits(text, offset, value_flags)
 
 
-def _redis_command_arguments(text, offset, redirects):
+def _shell_command_arguments(text, offset, redirects):
     arguments = []
     while True:
         offset, resolved = _skip_shell_redirects(text, offset, redirects=redirects)
@@ -354,7 +358,7 @@ def _shell_prefix_redirects(text, offset, end):
     return segment_start, redirects
 
 
-def _redis_input_prefix(text, command_start):
+def _shell_input_prefix(text, command_start):
     line_start = max(text.rfind('\n', 0, command_start), text.rfind('\r', 0, command_start)) + 1
     while continuation := patterns.SHELL_PIPE_CONTINUATION.search(text[:line_start]):
         pipe = continuation.start()
@@ -362,9 +366,9 @@ def _redis_input_prefix(text, command_start):
     return _shell_prefix_redirects(text, line_start, command_start)
 
 
-def _redis_stdin_edits(text, command_start, redirects):
+def _shell_stdin_edits(text, command_start, redirects):
     # A pipeline or here-string can store the password outside the Redis arguments.
-    line_start, prefix = _redis_input_prefix(text, command_start)
+    line_start, prefix = _shell_input_prefix(text, command_start)
     if '|' in text[line_start:command_start]:
         yield line_start, command_start, '[redacted] | '
     prefix_redirects = []
@@ -415,7 +419,7 @@ def _redis_hello_passwords(arguments, quoted_input):
 
 def _redis_cli_edits(text, command, *, collect_heredocs=None):
     redirects = []
-    arguments, opaque = _redis_command_arguments(text, command.end(), redirects)
+    arguments, opaque = _shell_command_arguments(text, command.end(), redirects)
     if opaque is not None:
         yield opaque, len(text), ' [redacted]'
     value_for = ''
@@ -464,7 +468,95 @@ def _redis_cli_edits(text, command, *, collect_heredocs=None):
         if reads_password or (name is None and not cluster and not reads_stdin):
             collect_heredocs(command.start(), redirects, reads_password)
     elif reads_password:
-        yield from _redis_stdin_edits(text, command.start(), redirects)
+        yield from _shell_stdin_edits(text, command.start(), redirects)
+
+
+def _shell_command_without_expansions(text, offset):
+    # Keep offsets stable so callers can redact and resolve redirects on the original text.
+    closers = []
+    edits = []
+    end = len(text)
+    for token in patterns.SHELL_COMMAND_TOKEN.finditer(text, offset):
+        value = token[0]
+        if value in {'(', '${'}:
+            if not closers:
+                begin = token.start()
+                if value == '(' and begin > offset and text[begin - 1] in '$<>':
+                    begin -= 1
+            closers.append(')' if value == '(' else '}')
+        elif closers:
+            if value == closers[-1]:
+                closers.pop()
+                if not closers:
+                    edits.append((begin, token.end(), 'x' * (token.end() - begin)))
+        elif value in {'\n', '\r', '|', '&', ';', ')'}:
+            end = token.start()
+            break
+        elif value.startswith('`'):
+            edits.append((*token.span(), 'x' * len(value)))
+        elif value.startswith('"') and (expansion := patterns.SHELL_EXPANSION.search(value)):
+            start = token.start() + expansion.start()
+            stop = token.end() - int(value.endswith('"'))
+            edits.append((start, stop, 'x' * (stop - start)))
+    if closers:
+        edits.append((begin, end, 'x' * (end - begin)))
+    return _apply_redactions(text[:end], edits)
+
+
+def _docker_login_edits(text, command, *, collect_heredocs=None):
+    redirects = []
+    arguments, opaque = _shell_command_arguments(text, command.end(), redirects)
+    if opaque is not None:
+        view = _shell_command_without_expansions(text, command.end())
+        redirects.clear()
+        arguments, _ = _shell_command_arguments(view, command.end(), redirects)
+    value_for = ''
+    login = False
+    reads_password = False
+    for word, start, end in arguments:
+        if value_for:
+            if value_for == 'password':
+                if word == '-':
+                    reads_password = True
+                else:
+                    yield start, end, '[redacted]'
+            value_for = ''
+            continue
+        if word == '--':
+            break
+        flag, separator, value = word.partition('=')
+        if word.startswith('-') and not word.startswith('--'):
+            short = word[1:].lstrip('Dh')
+            if short and short[0] in 'cHlup':
+                flag = '-' + short[0]
+                value = short[1:].removeprefix('=')
+                separator = '=' if len(short) > 1 else ''
+        if login and flag in {'-p', '--password'}:
+            if not separator:
+                value_for = 'password'
+            elif value == '-':
+                reads_password = True
+            else:
+                yield start, end, flag + '=[redacted]'
+        elif login and flag == '--password-stdin':
+            reads_password = reads_password or not separator or value.casefold() in {'1', 't', 'true'}
+        elif flag in _DOCKER_VALUE_OPTIONS and not separator:
+            value_for = 'option'
+        elif not login and not word.startswith('-'):
+            computed_login = (opaque is not None and text[start:end] != view[start:end]
+                              and patterns.DOCKER_COMPUTED_LOGIN.search(text, start, end))
+            if word != 'login' and not computed_login:
+                return
+            login = True
+    if opaque is not None and login:
+        yield opaque, len(view), ' [redacted]'
+        # A shell expansion can supply the stdin flag or the password operand.
+        reads_password = True
+    if reads_password:
+        if collect_heredocs is not None:
+            collect_heredocs(command.start(), redirects, True)
+        else:
+            yield from _shell_stdin_edits(text, command.start(), redirects)
 
 
 def _apply_redactions(text, edits):
@@ -517,12 +609,12 @@ def _fold_with_offsets(text, pattern, group=0):
     return ''.join(parts) + text[end:], to_raw
 
 
-def _redact_redis_heredocs(raw):
+def _redact_shell_heredocs(raw):
     if '<' not in raw:
         return raw
     # Collect header offsets on folded shell syntax. Quoted bodies retain physical lines.
     folded, to_raw = _fold_with_offsets(raw, patterns.SHELL_CONTINUATION)
-    if '<<' not in folded or not patterns.REDIS_COMMAND.search(folded):
+    if '<<' not in folded or not patterns.STDIN_CREDENTIAL_COMMAND.search(folded):
         return raw
 
     def body_start(offset):
@@ -540,7 +632,7 @@ def _redact_redis_heredocs(raw):
                 return to_raw(newline) + 1 if newline != -1 else 0
 
     def redact_bodies(command_start, redirects, reads_password):
-        segment_start, prefix = _redis_input_prefix(folded, command_start)
+        segment_start, prefix = _shell_input_prefix(folded, command_start)
         heredocs = []
         for redirect in prefix:
             if redirect['operator'] in {'<<', '<<-'}:
@@ -586,8 +678,9 @@ def _redact_redis_heredocs(raw):
         edits.extend(redact_bodies(command_start, redirects, reads_password))
 
     # This pass handles only bodies. Regular CLI arguments are handled after folding.
-    for command in patterns.REDIS_COMMAND.finditer(folded):
-        for _ in _redis_cli_edits(folded, command, collect_heredocs=collect):
+    for command in patterns.STDIN_CREDENTIAL_COMMAND.finditer(folded):
+        edit = _redis_cli_edits if command['redis'] else _docker_login_edits
+        for _ in edit(folded, command, collect_heredocs=collect):
             pass
     return _apply_redactions(raw, edits)
 
@@ -604,6 +697,8 @@ def _redact_shell_credentials(text):
             edits.extend(_mysql_password_edits(text, source.end(), executable))
         elif source['redis']:
             edits.extend(_redis_cli_edits(text, source))
+        elif source['docker']:
+            edits.extend(_docker_login_edits(text, source))
         else:
             value = patterns.SHELL_ARGUMENT.match(text, source.start() if source['env_quote'] else source.end())
             if value is not None:
@@ -616,7 +711,7 @@ def _excerpt(raw):
     protected = patterns.CREDENTIAL_HEREDOC.sub('[redacted]', raw)
     protected = patterns.ARMORED_CREDENTIAL.sub('[redacted]', protected)
     protected = patterns.TRIPLE_QUOTED_CREDENTIAL.sub(_redact_multiline_quote, protected)
-    protected = _redact_redis_heredocs(protected)
+    protected = _redact_shell_heredocs(protected)
     folded = patterns.SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = patterns.SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)

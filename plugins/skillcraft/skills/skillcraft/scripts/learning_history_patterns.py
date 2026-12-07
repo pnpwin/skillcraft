@@ -120,12 +120,13 @@ _SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+
 SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
 SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?P<operator><<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
 _REDIS_COMMAND = r'''(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>;\r\n)|&]|\Z))'''
-REDIS_COMMAND = re.compile(_REDIS_COMMAND)
+_DOCKER_COMMAND = r'''(?P<docker>\bdocker(?:\.exe)?["']?(?=[ \t<>]|&>))'''
+STDIN_CREDENTIAL_COMMAND = re.compile(_REDIS_COMMAND + '|' + _DOCKER_COMMAND)
 CREDENTIAL_COMMAND = re.compile(
     r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
     r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
     r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|''' + _REDIS_COMMAND
+    r'''|''' + _REDIS_COMMAND + '|' + _DOCKER_COMMAND
     + r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
 )
 AWS_CONFIGURATION_HINT = re.compile(
@@ -133,6 +134,11 @@ AWS_CONFIGURATION_HINT = re.compile(
 )
 MYSQL_LONG_PASSWORD = re.compile(r'--password[123]?=')
 MYSQL_PASSWORD_HINT = re.compile(r'''(?<!\S)["']?(?P<flag>-[A-Za-z]*?p|--password[123]?=)(?=[^\s;|&])''')
+DOCKER_COMPUTED_LOGIN = re.compile(r'\blogin\b')
+SHELL_COMMAND_TOKEN = re.compile(
+    _QUOTED_CREDENTIAL + r'''|`(?:\\[\s\S]|[^`\\])*(?:`|\Z)|\\[\s\S]'''
+    r'''|(?<!\S)#[^\r\n]*|&>>?|[<>]&|>\||\$\{|[(){}|&;\r\n]''',
+)
 REDIS_DOUBLE_QUOTED = re.compile(r'"((?:\\[\s\S]|[^"\\])*)"')
 REDIS_KEYWORD_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|(.))')
 REDIS_INPUT_LINE = re.compile(r'^[^\n]*?(?=\r?\n|\Z)', re.M)
