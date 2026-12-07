@@ -4,12 +4,12 @@ from html import unescape
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import sqlite3
 from contextlib import closing
 from urllib.parse import parse_qsl
 
+from scripts import learning_history_patterns as patterns
 from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key, sanitize
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
@@ -18,104 +18,12 @@ from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
                                          _lesson_review_only_historical_ids, historical_rule, holdout_identities)
 
 
-_PRIVATE_VALUE = re.compile(
-    r'https?://[^\s<>"`]+|(?<![\w/])(?:~|/Users|/home|/private|/tmp|/var|/Volumes)/[^\s<>"`]+'
-    r'|\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b'
-    r'|\b[A-Z][A-Z0-9]{1,15}-\d{2,}\b',
-    re.I,
-)
 _EXCERPT_LIMIT = 700
-# A shell argument can concatenate quoted, escaped and unquoted segments.
-_QUOTED_CREDENTIAL = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'[^']*(?:'|\Z))"""
-_CREDENTIAL_VALUE = r'(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^\s,;\]}'"\\])+"""
-_HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
-_CREDENTIAL_FIELD = (
-    r'[\w.\[\]-]{0,120}(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
-    r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
-    r'|pgpassword|sshpass|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
-    r'|(?:pre[_-]?shared|client|server|encryption|signing|ssh)[_-]?key'
-    r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
-)
-_ESCAPED_JSON_SPACE = r'(?:\s|\\+[nrt])*'
-_JSON_FIELD = re.compile(
-    rf'(?<!\\)(?P<escapes>\\*)"(?P<key>(?:[\w.\[\]-]|\\+u[0-9a-f]{{4}}){{1,160}})'
-    rf'(?P=escapes)"{_ESCAPED_JSON_SPACE}:{_ESCAPED_JSON_SPACE}', re.I,
-)
-_JSON_CODEPOINT = re.compile(r'\\+u([0-9a-fA-F]{4})')
-_CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})', re.I)
-_JSON_QUOTE = re.compile(r'(?<!\\)\\*"')
-_ESCAPED_JSON_VALUE_END = re.compile(_ESCAPED_JSON_SPACE + r'(?=[,}\]]|\Z)')
-_JSON_PRIMITIVE = re.compile(r'(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
-_ARMORED_CREDENTIAL = re.compile(
-    r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?'
-    r'|OpenVPN (?:Static key V[0-9]+|tls-crypt-v2 (?:client|server) key))-----'
-    r'[\s\S]*?(?:(?<![^\r\n])[ \t]*-----END (?-i:(?P=armor))-----[ \t]*(?=[\r\n]|\Z)|\Z)'
-    r'|\bPuTTY-User-Key-File-[1-9][0-9]*:[^\r\n]*[\s\S]*?(?:(?<![^\r\n])Private-(?:MAC|Hash):[^\r\n]*|\Z)'
-    r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*',
-    re.I,
-)
-_ARCHIVE_SECRET = re.compile(
-    r'["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
-    + r'|\b' + _HEADER_CREDENTIALS + r'\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
-    + r'|\b' + _CREDENTIAL_FIELD + r'["\']?\s*[:=]\s*' + _CREDENTIAL_VALUE
-    + r'|(?<![\w-])--(?:api-key|bearer-token|client-secret|cookie|oauth2-bearer|password|proxy-user|token|user)(?:[ \t]+|=)'
-    + _CREDENTIAL_VALUE +
-    r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', re.I,
-)
-_RAW_CREDENTIAL = re.compile(
-    r'(?<![\w-])(?:[A-Za-z0-9_-]{1,32}_)?eyJ(?:[A-Za-z0-9_+/-]{20,}(?:\.[A-Za-z0-9_-]*){0,4}'
-    r'|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,4})={0,2}(?![\w-])'
-    r'|(?<![\w-])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{24,}(?![\w-])'
-    r'|(?<![\w-])(?:bot)?[0-9]{5,16}:[A-Za-z0-9_-]{35,}(?![\w-])'
-    r'|(?<![\w-])v[1-4]\.(?:local|public)\.[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)?(?![\w-])'
-    r'|(?<![\w-])k[1-4]\.(?:local|secret)\.[A-Za-z0-9_-]{20,}(?![\w-])'
-    r'|(?<![\w-])(?:[A-Za-z0-9_-]{8,32}\.)?atlasv1\.[A-Za-z0-9_-]{20,}(?![\w-])'
-    r'|(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
-    r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_|ops_|dckr_pat_|lin_api_|ntn_'
-    r'|tskey-(?:api|auth|client|scim|webhook)-|NRAK-)[A-Za-z0-9_-]{8,}(?![\w-])'
-    r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
-    r'|(?<![\w-])dapi[0-9a-fA-F]{32}(?![\w-])'
-    r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
-)
-_COMPACT_CREDENTIAL = re.compile(
-    r'(?<![\w-])(?P<header>[A-Za-z0-9_-]{8,16384})\.(?:[A-Za-z0-9_-]*\.){1,3}[A-Za-z0-9_-]*',
-)
-_ODBC_CREDENTIAL = re.compile(
-    r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)'
-    r'|(?=[^ \t"\'{\r\n])(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^;\r\n'"\\])+)""", re.I,
-)
-_PGPASS_HOST = r"""(?:\\[^\r\n]|[^:\s`'"\\]){1,512}"""
-_PGPASS_FIELD = r'(?:\\[^\r\n]|[^:\\\r\n])*'
-_PGPASS_RECORD = re.compile(r'(?<![\w/])' + _PGPASS_HOST + r':(?:[0-9]{1,5}|\*):'
-                            + _PGPASS_FIELD + ':' + _PGPASS_FIELD + r':[^\r\n]+')
-# Signed queries use ASCII URL characters. Leave surrounding Unicode prose outside the match.
-_QUERY_PAIR = r"[a-z][a-z0-9_-]*=[a-z0-9._~%:/@=+!$?*()',;-]*"
-_QUERY_CLUSTER = re.compile(
-    rf'(?<![\w-])\??(?:{_QUERY_PAIR}&(?:amp;|#(?:0*38|x0*26);)?)+{_QUERY_PAIR}', re.I | re.ASCII,
-)
-_SAS_VERSION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?=$|[^a-zA-Z0-9_-])')
-_CURL_COMMAND = re.compile(r'\bcurl\b')
-_CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
-_SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+'''
-_SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
-_SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?P<operator><<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
-_CREDENTIAL_COMMAND = re.compile(
-    r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
-    r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
-    r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
-)
 _AWS_VALUE_OPTIONS = {
     '--endpoint-url', '--output', '--query', '--profile', '--region', '--color', '--ca-bundle',
     '--cli-read-timeout', '--cli-connect-timeout', '--cli-binary-format', '--cli-error-format',
     '--sso-session', '--services',
 }
-_AWS_CONFIGURATION_HINT = re.compile(
-    r'''\b(?:configure|aws_(?:access_key_id|secret_access_key|session_token))\b["']?''', re.I,
-)
-_MYSQL_LONG_PASSWORD = re.compile(r'--password[123]?=')
-_MYSQL_PASSWORD_HINT = re.compile(r'''(?<!\S)["']?(?P<flag>-[A-Za-z]*?p|--password[123]?=)(?=[^\s;|&])''')
 _MYSQL_COMMON_VALUE_FLAGS = 'PShu'
 # Some clients reuse the same flag for a different purpose, such as dump -e.
 _MYSQL_EXTRA_VALUE_FLAGS = {
@@ -131,9 +39,6 @@ _MYSQL_VALUE_OPTIONS = {
 }
 _REDIS_PASSWORD_OPTIONS = {'-a', '--pass', '--cluster-from-pass'}
 _REDIS_ASKPASS_OPTIONS = {'--askpass', '--cluster-from-askpass'}
-_REDIS_DOUBLE_QUOTED = re.compile(r'"((?:\\[\s\S]|[^"\\])*)"')
-_REDIS_KEYWORD_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|(.))')
-_SHELL_PIPE_CONTINUATION = re.compile(r'(?<!\|)\|&?[ \t]*(?:#[^\r\n]*)?\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*\Z')
 _REDIS_VALUE_OPTIONS = set((
     '-h -p -t -s -u -r -i -n -X -d -D --user --name --show-pushes --eval --rdb --functions-rdb '
     '--pipe-timeout --memkeys-samples --keystats-samples --cursor --top --pattern --count --quoted-pattern '
@@ -141,58 +46,19 @@ _REDIS_VALUE_OPTIONS = set((
     '--tls-ciphers --tls-ciphersuites --cluster-from-user --cluster-replicas --cluster-timeout '
     '--cluster-pipeline --cluster-threshold --vset-recall --vset-recall-count --vset-recall-ef --vset-recall-ele'
 ).split())
-_SHELL_VARIABLE = re.compile(r'\$(?:[a-zA-Z_]|[\d@*#?$!-]|\{)')
-_SHELL_EXPANSION = re.compile(r'[$<>]\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})|\x60')
-_SHELL_CONTINUATION = re.compile(r'\\\r?\n')
-_CREDENTIAL_HEREDOC = re.compile(
-    rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*<<(?P<stripped>-)?[ \t]*'
-    r'(?P<quote>["\']?)(?P<delimiter>[A-Za-z_][\w.-]*)(?P=quote)[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n])'
-    r'[\s\S]*?(?:(?<![^\r\n])(?(stripped)[ \t]*)(?-i:(?P=delimiter))(?=[\r\n]|\Z)|\Z)', re.I,
-)
-_SHELL_CREDENTIAL_SUBSTITUTION = re.compile(
-    rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*["\']?(?:[$<>]\(|\x60)[\s\S]*\Z', re.I,
-)
-_QUOTED_CONFIG_HEADER = rf'(?P<header>\b{_CREDENTIAL_FIELD}["\']?[ \t]*=[ \t]*)'
-_TRIPLE_QUOTED_CREDENTIAL = re.compile(
-    _QUOTED_CONFIG_HEADER + r'(?P<fence>"""|\'\'\')'
-    r'(?:\\(?:[\s\S]|\Z)|(?!(?P=fence))[^\\])*?(?:(?P=fence)|\Z)', re.I,
-)
-_QUOTED_CONFIG_CREDENTIAL = re.compile(
-    _QUOTED_CONFIG_HEADER + r'(?=["\'])' + _CREDENTIAL_VALUE, re.I,
-)
-_CONFIG_CREDENTIAL_FIELD = re.compile(
-    rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
-    r'[ \t]*[:=][ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
-)
-_YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
-    rf'(?<=[{{,])[ \t]*["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?[ \t]*:'
-    r'[ \t]*(?=[^ \t\r\n"\'{\[])[^,}]+(?=[,}])', re.I,
-)
-_CONFIG_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
-_XML_CREDENTIAL = re.compile(
-    rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}'
-    r'|auth-user-pass|http-proxy-user-pass|pkcs12|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
-    r'''(?:[^>"']|"[^"]*"|'[^']*')*(?<!/)>[\s\S]*?(?:</(?P=tag)\s*>|$)''', re.I,
-)
-_NETRC_HINT = re.compile(r'(?<!\w)\.netrc\b|\bmachine[ \t]+\S+|\bdefault\s+(?:login|account|password)\b', re.I)
-# The unquoted netrc token ends at whitespace, including when it contains punctuation.
-_NETRC_VALUE = r'(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?:\\(?:[\s\S]|$)|[^ \t\r\n\\])+)'
-_NETRC_KEY = r'password(?!\s*[:=][ \t\r\n])'
-_NETRC_PASSWORD = re.compile(r'(?<![\w-])' + _NETRC_KEY + r'[ \t\r\n]+' + _NETRC_VALUE, re.I)
-_NETRC_PASSWORD_LINE = re.compile(r'(?<![^\r\n])[ \t]*' + _NETRC_KEY + r'[ \t]+' + _NETRC_VALUE, re.I)
 
 
 def _redact_config_fields(text):
     """Consume a credential scalar without dropping its sibling fields."""
     parts = []
     end = 0
-    for header in _CONFIG_CREDENTIAL_FIELD.finditer(text):
+    for header in patterns.CONFIG_CREDENTIAL_FIELD.finditer(text):
         if header.start() < end:
             continue
         indent = header.start('key') - header.start()
         value = header['value'].strip()
         value_end = header.end()
-        for line in _CONFIG_LINE.finditer(text, value_end):
+        for line in patterns.CONFIG_LINE.finditer(text, value_end):
             content = line[0]
             if content.strip():
                 if len(content) - len(content.lstrip(' \t')) <= indent:
@@ -246,7 +112,7 @@ def _redact_signed_query(match):
     except ValueError:
         return redacted
     names = {name for name, _ in fields}
-    if 'sig' in names and any(name == 'sv' and _SAS_VERSION.match(value) for name, value in fields):
+    if 'sig' in names and any(name == 'sv' and patterns.SAS_VERSION.match(value) for name, value in fields):
         return redacted
     if any({prefix + '-algorithm', prefix + '-signature'} <= names for prefix in ('x-amz', 'x-goog')):
         return redacted
@@ -258,11 +124,11 @@ def _redact_signed_query(match):
 def _redact_escaped_json_credentials(text):
     parts = []
     end = 0
-    for field in _JSON_FIELD.finditer(text):
+    for field in patterns.JSON_FIELD.finditer(text):
         if field.start() < end or (not field['escapes'] and '\\' not in field['key']):
             continue
-        key = _JSON_CODEPOINT.sub(lambda escape: chr(int(escape[1], 16)), field['key'])
-        if not _CREDENTIAL_NAME.fullmatch(key):
+        key = patterns.JSON_CODEPOINT.sub(lambda escape: chr(int(escape[1], 16)), field['key'])
+        if not patterns.CREDENTIAL_NAME.fullmatch(key):
             continue
         start = field.end()
         delimiter = field['escapes'] + '"'
@@ -270,13 +136,13 @@ def _redact_escaped_json_credentials(text):
             # At this encoding depth each original slash expands to one
             # delimiter width. An odd multiple closes the value.
             width = len(delimiter)
-            close = next((quote for quote in _JSON_QUOTE.finditer(text, start + width)
+            close = next((quote for quote in patterns.JSON_QUOTE.finditer(text, start + width)
                           if len(quote[0]) % (2 * width) == width
-                          and _ESCAPED_JSON_VALUE_END.match(text, quote.end())), None)
+                          and patterns.ESCAPED_JSON_VALUE_END.match(text, quote.end())), None)
             value_end = close.end() if close else len(text)
         else:
-            primitive = _JSON_PRIMITIVE.match(text, start)
-            value_end = (primitive.end() if primitive and _ESCAPED_JSON_VALUE_END.match(text, primitive.end())
+            primitive = patterns.JSON_PRIMITIVE.match(text, start)
+            value_end = (primitive.end() if primitive and patterns.ESCAPED_JSON_VALUE_END.match(text, primitive.end())
                          else len(text))
         parts.extend((text[end:field.start()], '[redacted]'))
         end = value_end
@@ -285,8 +151,8 @@ def _redact_escaped_json_credentials(text):
 
 def _shell_secret_end(text, start, end):
     # Expansions can contain quoted secrets and extend past the matched word.
-    if (_SHELL_EXPANSION.search(text, start, end) or _SHELL_EXPANSION.match(text, end)
-            or _SHELL_EXPANSION.match(text, end - 1)):
+    if (patterns.SHELL_EXPANSION.search(text, start, end) or patterns.SHELL_EXPANSION.match(text, end)
+            or patterns.SHELL_EXPANSION.match(text, end - 1)):
         return len(text)
     return end
 
@@ -299,8 +165,8 @@ def _shell_word_text(raw):
 
 
 def _skip_shell_redirects(text, offset, *, redirects=None):
-    while redirect := _SHELL_REDIRECT.match(text, offset):
-        target = _SHELL_ARGUMENT.match(text, redirect.end())
+    while redirect := patterns.SHELL_REDIRECT.match(text, offset):
+        target = patterns.SHELL_ARGUMENT.match(text, redirect.end())
         if target is None or _shell_secret_end(text, *target.span('word')) != target.end():
             return offset, False
         if redirects is not None:
@@ -311,7 +177,7 @@ def _skip_shell_redirects(text, offset, *, redirects=None):
 
 def _sshpass_option_edits(text, offset):
     """Yield edits for sshpass options before its child command."""
-    while argument := _SHELL_ARGUMENT.match(text, offset):
+    while argument := patterns.SHELL_ARGUMENT.match(text, offset):
         begin, offset = argument.span('word')
         option = _shell_word_text(argument['word'])
         if not option.startswith('-') or option == '--':
@@ -324,7 +190,7 @@ def _sshpass_option_edits(text, offset):
             return
         value_start = begin
         if len(flags) == 1:
-            value = _SHELL_ARGUMENT.match(text, offset)
+            value = patterns.SHELL_ARGUMENT.match(text, offset)
             if value is None:
                 # The tokenizer cannot resolve a missing or opaque argument.
                 yield begin, len(text), f'-{flag} [redacted]'
@@ -346,7 +212,7 @@ def _aws_opaque_argument_edits(text, offset, *, configuring):
     # Once argument boundaries become uncertain, either a literal credential
     # name or a configuration command can indicate a later sensitive value.
     if not configuring:
-        hint = _AWS_CONFIGURATION_HINT.search(text, offset)
+        hint = patterns.AWS_CONFIGURATION_HINT.search(text, offset)
         if hint is None:
             return
         offset = hint.end()
@@ -358,7 +224,7 @@ def _aws_configure_edits(text, offset):
     subcommand = ('configure', 'set')
     position = 0
     options = True
-    while argument := _SHELL_ARGUMENT.match(text, offset):
+    while argument := patterns.SHELL_ARGUMENT.match(text, offset):
         begin, offset = argument.span('word')
         word = _shell_word_text(argument['word'])
         is_option = options and word.startswith('--')
@@ -369,7 +235,7 @@ def _aws_configure_edits(text, offset):
             if word == '--':
                 options = False
             elif word in _AWS_VALUE_OPTIONS:
-                value = _SHELL_ARGUMENT.match(text, offset)
+                value = patterns.SHELL_ARGUMENT.match(text, offset)
                 if value is None or _shell_secret_end(text, *value.span('word')) != value.end():
                     yield from _aws_opaque_argument_edits(text, offset, configuring=position > 0)
                     return
@@ -379,7 +245,7 @@ def _aws_configure_edits(text, offset):
             if word != subcommand[position]:
                 return
         elif position == len(subcommand):
-            if not (_CREDENTIAL_NAME.fullmatch(word.rsplit('.', 1)[-1]) or _SHELL_VARIABLE.search(word)):
+            if not (patterns.CREDENTIAL_NAME.fullmatch(word.rsplit('.', 1)[-1]) or patterns.SHELL_VARIABLE.search(word)):
                 return
         else:
             yield begin, offset, '[redacted]'
@@ -387,14 +253,14 @@ def _aws_configure_edits(text, offset):
         position += 1
     remaining = text[offset:].lstrip(' \t')
     if offset < len(text) and (position > len(subcommand)
-                               or (position == len(subcommand) and _SHELL_EXPANSION.match(remaining))):
+                               or (position == len(subcommand) and patterns.SHELL_EXPANSION.match(remaining))):
         yield offset, len(text), ' [redacted]'
-    elif _SHELL_EXPANSION.match(remaining):
+    elif patterns.SHELL_EXPANSION.match(remaining):
         yield from _aws_opaque_argument_edits(text, offset, configuring=position > 0)
 
 
 def _mysql_opaque_argument_edits(text, offset, value_flags):
-    for option in _MYSQL_PASSWORD_HINT.finditer(text, offset):
+    for option in patterns.MYSQL_PASSWORD_HINT.finditer(text, offset):
         flag = option['flag']
         if flag.startswith('--') or not set(flag[1:-1]).intersection(value_flags):
             yield option.start(), len(text), flag + '[redacted]'
@@ -404,7 +270,7 @@ def _mysql_opaque_argument_edits(text, offset, value_flags):
 def _mysql_option(word, value_flags):
     """Find the first short option in the bundle that takes an argument."""
     if word.startswith('--'):
-        password = _MYSQL_LONG_PASSWORD.match(word)
+        password = patterns.MYSQL_LONG_PASSWORD.match(word)
         return (password[0] if password else ''), word in _MYSQL_VALUE_OPTIONS
     if word.startswith('-'):
         for index, flag in enumerate(word[1:], 2):
@@ -422,7 +288,7 @@ def _mysql_password_edits(text, offset, executable):
     value_flags = _MYSQL_COMMON_VALUE_FLAGS + _MYSQL_EXTRA_VALUE_FLAGS.get(executable, '')
     while True:
         offset, resolved = _skip_shell_redirects(text, offset)
-        argument = _SHELL_ARGUMENT.match(text, offset)
+        argument = patterns.SHELL_ARGUMENT.match(text, offset)
         if argument is None or not resolved:
             break
         begin, offset = argument.span('word')
@@ -438,14 +304,14 @@ def _mysql_password_edits(text, offset, executable):
             yield from _mysql_opaque_argument_edits(text, begin, value_flags)
             return
         elif needs_value:
-            value = _SHELL_ARGUMENT.match(text, offset)
+            value = patterns.SHELL_ARGUMENT.match(text, offset)
             if value is None or _shell_secret_end(text, *value.span('word')) != value.end():
                 yield from _mysql_opaque_argument_edits(text, offset, value_flags)
                 return
             # Keep checking option-shaped arguments when clients disagree on flag arity.
             if not _shell_word_text(value['word']).startswith('-'):
                 offset = value.end()
-    if not resolved or _SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
+    if not resolved or patterns.SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
         yield from _mysql_opaque_argument_edits(text, offset, value_flags)
 
 
@@ -453,8 +319,8 @@ def _redis_command_arguments(text, offset, redirects):
     arguments = []
     while True:
         offset, resolved = _skip_shell_redirects(text, offset, redirects=redirects)
-        argument = _SHELL_ARGUMENT.match(text, offset)
-        if not resolved or _SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
+        argument = patterns.SHELL_ARGUMENT.match(text, offset)
+        if not resolved or patterns.SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
             return arguments, offset
         if argument is None or argument['word'].startswith('#'):
             return arguments, None
@@ -467,19 +333,19 @@ def _redis_command_arguments(text, offset, redirects):
 def _redis_stdin_edits(text, command_start, redirects, *, continuations_folded):
     # A pipeline or heredoc can store the password outside the Redis arguments.
     line_start = max(text.rfind('\n', 0, command_start), text.rfind('\r', 0, command_start)) + 1
-    while continuation := _SHELL_PIPE_CONTINUATION.search(text[:line_start]):
+    while continuation := patterns.SHELL_PIPE_CONTINUATION.search(text[:line_start]):
         pipe = continuation.start()
         line_start = max(text.rfind('\n', 0, pipe), text.rfind('\r', 0, pipe)) + 1
     if '|' in text[line_start:command_start]:
         yield line_start, command_start, '[redacted] | '
     prefix_redirects = []
-    for redirect in _SHELL_REDIRECT.finditer(text, line_start, command_start):
+    for redirect in patterns.SHELL_REDIRECT.finditer(text, line_start, command_start):
         operator = redirect['operator']
         following = text[redirect.end():command_start].lstrip(' \t')
-        if operator in {'<', '<<<'} and _SHELL_EXPANSION.match(following):
+        if operator in {'<', '<<<'} and patterns.SHELL_EXPANSION.match(following):
             yield redirect.end(), command_start, ' [redacted] '
         elif operator in {'<<<', '<<', '<<-'}:
-            target = _SHELL_ARGUMENT.match(text, redirect.end(), command_start)
+            target = patterns.SHELL_ARGUMENT.match(text, redirect.end(), command_start)
             if target is not None:
                 prefix_redirects.append((operator, target))
     heredocs = []
@@ -499,9 +365,8 @@ def _redis_stdin_edits(text, command_start, redirects, *, continuations_folded):
                 yield body_start, len(text), '[redacted]'
                 return
             for operator, target in heredocs:
-                delimiter = re.escape(_shell_word_text(target['word']))
-                tabs = r'\t*' if operator == '<<-' else ''
-                closing = re.compile(rf'^{tabs}{delimiter}\r?$', re.M).search(text, end)
+                delimiter = _shell_word_text(target['word'])
+                closing = patterns.heredoc_end_pattern(delimiter, strip_tabs=operator == '<<-').search(text, end)
                 end = closing.end() if closing else len(text)
             yield body_start, end, '[redacted]'
 
@@ -510,12 +375,12 @@ def _redis_keyword(word, quoted_input):
     # Redis can interpret another layer of quotes after the shell splits argv.
     if quoted_input:
         def decode_quoted(quote):
-            decoded = _REDIS_KEYWORD_ESCAPE.sub(
+            decoded = patterns.REDIS_KEYWORD_ESCAPE.sub(
                 lambda match: chr(int(match[1], 16)) if match[1] else match[2], quote[1],
             )
             return shlex.quote(decoded)
 
-        word = _shell_word_text(_REDIS_DOUBLE_QUOTED.sub(decode_quoted, word))
+        word = _shell_word_text(patterns.REDIS_DOUBLE_QUOTED.sub(decode_quoted, word))
     return word.casefold()
 
 
@@ -584,7 +449,7 @@ def _redis_cli_edits(text, command, *, continuations_folded):
 
 def _redact_shell_credentials(text, *, continuations_folded=False):
     edits = []
-    for source in _CREDENTIAL_COMMAND.finditer(text):
+    for source in patterns.CREDENTIAL_COMMAND.finditer(text):
         if source['sshpass']:
             edits.extend(_sshpass_option_edits(text, source.end()))
         elif source['aws']:
@@ -595,7 +460,7 @@ def _redact_shell_credentials(text, *, continuations_folded=False):
         elif source['redis']:
             edits.extend(_redis_cli_edits(text, source, continuations_folded=continuations_folded))
         else:
-            value = _SHELL_ARGUMENT.match(text, source.start() if source['env_quote'] else source.end())
+            value = patterns.SHELL_ARGUMENT.match(text, source.start() if source['env_quote'] else source.end())
             if value is not None:
                 edits.append((source.start(), _shell_secret_end(text, *value.span('word')), '[redacted]'))
     parts = []
@@ -609,36 +474,36 @@ def _redact_shell_credentials(text, *, continuations_folded=False):
 
 def _excerpt(raw):
     # Find block boundaries on physical lines. A fold can create a false delimiter.
-    protected = _CREDENTIAL_HEREDOC.sub('[redacted]', raw)
-    protected = _ARMORED_CREDENTIAL.sub('[redacted]', protected)
-    protected = _TRIPLE_QUOTED_CREDENTIAL.sub(_redact_multiline_quote, protected)
-    folded = _SHELL_CONTINUATION.sub('', protected)
+    protected = patterns.CREDENTIAL_HEREDOC.sub('[redacted]', raw)
+    protected = patterns.ARMORED_CREDENTIAL.sub('[redacted]', protected)
+    protected = patterns.TRIPLE_QUOTED_CREDENTIAL.sub(_redact_multiline_quote, protected)
+    folded = patterns.SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
-    scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
+    scrubbed = patterns.SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
     scrubbed = _redact_escaped_json_credentials(scrubbed)
     scrubbed = _redact_shell_credentials(scrubbed, continuations_folded=folded != protected)
-    scrubbed = _QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
-    scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
-    scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))
-    netrc_password = _NETRC_PASSWORD if _NETRC_HINT.search(scrubbed) else _NETRC_PASSWORD_LINE
+    scrubbed = patterns.QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
+    scrubbed = patterns.XML_CREDENTIAL.sub('[redacted]', scrubbed)
+    scrubbed = patterns.YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))
+    netrc_password = patterns.NETRC_PASSWORD if patterns.NETRC_HINT.search(scrubbed) else patterns.NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
-    scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
-    scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
-    scrubbed = _QUERY_CLUSTER.sub(_redact_signed_query, scrubbed)
-    scrubbed = _COMPACT_CREDENTIAL.sub(_redact_compact_credential, scrubbed)
-    scrubbed = _RAW_CREDENTIAL.sub('[redacted]', scrubbed)
-    scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
-    if _CURL_COMMAND.search(folded):
+    scrubbed = patterns.ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
+    scrubbed = patterns.PGPASS_RECORD.sub('[redacted]', scrubbed)
+    scrubbed = patterns.QUERY_CLUSTER.sub(_redact_signed_query, scrubbed)
+    scrubbed = patterns.COMPACT_CREDENTIAL.sub(_redact_compact_credential, scrubbed)
+    scrubbed = patterns.RAW_CREDENTIAL.sub('[redacted]', scrubbed)
+    scrubbed = patterns.ARCHIVE_SECRET.sub('[redacted]', scrubbed)
+    if patterns.CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
-        scrubbed = _CURL_SECRET.sub('[redacted]', scrubbed)
-    scrubbed = _PRIVATE_VALUE.sub('[redacted]', scrubbed)
+        scrubbed = patterns.CURL_SECRET.sub('[redacted]', scrubbed)
+    scrubbed = patterns.PRIVATE_VALUE.sub('[redacted]', scrubbed)
     if protected == raw and scrubbed == folded and not SECRET.search(scrubbed):
         scrubbed = raw
     return sanitize(scrubbed)[:_EXCERPT_LIMIT]
 
 
 def _holdout_text(raw):
-    return re.sub(r'\W+', ' ', TOPIC_TAG.sub('', raw).casefold()).strip()
+    return patterns.HOLDOUT_NONWORD.sub(' ', TOPIC_TAG.sub('', raw).casefold()).strip()
 
 
 def _holdout_terms(cases):
