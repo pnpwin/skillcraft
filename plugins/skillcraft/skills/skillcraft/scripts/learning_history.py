@@ -86,7 +86,7 @@ _YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
 _YAML_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
 _XML_CREDENTIAL = re.compile(
     rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}'
-    r'|auth-user-pass|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
+    r'|auth-user-pass|http-proxy-user-pass|pkcs12|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
     r'''(?:[^>"']|"[^"]*"|'[^']*')*(?<!/)>[\s\S]*?(?:</(?P=tag)\s*>|$)''', re.I,
 )
 _NETRC_HINT = re.compile(r'(?<!\w)\.netrc\b|\bmachine[ \t]+\S+|\bdefault\s+(?:login|account|password)\b', re.I)

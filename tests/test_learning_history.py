@@ -117,6 +117,9 @@ class LearningHistoryTests(unittest.TestCase):
             ('-----BEGIN OpenVPN tls-crypt-v2 client key-----\nVPN_CLIENT_FIXTURE\n'
              '-----END OpenVPN tls-crypt-v2 client key-----', ('VPN_CLIENT_FIXTURE',)),
             ('<auth-user-pass>\nowner\nVPN_INLINE_FIXTURE\n</auth-user-pass>', ('VPN_INLINE_FIXTURE',)),
+            ('<http-proxy-user-pass>\nowner\nVPN_PROXY_PASSWORD_FIXTURE\n</http-proxy-user-pass>',
+             ('VPN_PROXY_PASSWORD_FIXTURE',)),
+            ('<pkcs12>\nVPN_PKCS12_FIXTURE\n</pkcs12>', ('VPN_PKCS12_FIXTURE',)),
             ('PresharedKey = WIREGUARD_PRESHARED_FIXTURE', ('WIREGUARD_PRESHARED_FIXTURE',)),
             ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
             ('Set-Cookie: SID=COOKIE_FIXTURE', ('COOKIE_FIXTURE',)),
