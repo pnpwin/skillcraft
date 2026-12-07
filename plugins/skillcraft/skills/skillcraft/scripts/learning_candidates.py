@@ -1034,8 +1034,21 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             if static_script_review:
                 record["code_verification"] = "static_review"
 
+        lesson = record.get("lesson")
+        check_archive_consent = not manual and isinstance(lesson, dict) and bool(lesson.get("lesson_id"))
+
+        def require_current_archive_consent():
+            if not check_archive_consent:
+                return
+            from scripts.learning_history import require_current_archive_consent as check
+
+            check(project_root, state_dir, record)
+
+        if needs_review or check_archive_consent:
             def before_write(live, staged):
-                revision_review(live, staged, record, record["revision_review"])
+                if needs_review:
+                    revision_review(live, staged, record, record["revision_review"])
+                require_current_archive_consent()
 
         if static_script_review and record.get("code_verification") != "static_review":
             raise ValueError("static_review_required: interrupted script publication has no review")
@@ -1088,6 +1101,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         record["promotion"] = pending
                         record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
                         record_revision = record["record_revision"]
+                    require_current_archive_consent()
                     _rename_noreplace(staged, target)
                 promotion = {**pending, "pending": False, "after_modes": learning_promotion.tree_modes(target)}
             else:
@@ -1114,6 +1128,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
                 record_revision = record["record_revision"]
                 try:
+                    require_current_archive_consent()
                     _rename_noreplace(staged, target)
                 except Exception:
                     if staged.exists() or not target.exists():

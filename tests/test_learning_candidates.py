@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+from types import ModuleType
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -216,6 +217,51 @@ class LearningCandidates(unittest.TestCase):
             reconciled = learning_candidates.apply_candidate(**apply)
             self.assertEqual(reconciled["status"], "applied_manual_unverified")
             self.assertFalse(reconciled["promotion"]["pending"])
+
+    def test_reflect_archive_consent_is_checked_before_new_tree_renames(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                record = self.stage(root)
+                record["lesson"] = {"lesson_id": "lesson-fixture"}
+                record = learning_candidates._save_candidate(
+                    root / "state", record["id"], record, record["record_revision"])
+                target = Path(record["target_path"])
+                if retry:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    staged = target.parent / f".{target.name}.candidate-fixture"
+                    import shutil
+
+                    shutil.copytree(Path(record["candidate_path"]), staged)
+                    learning_candidates._apply_mode_map(staged, record["candidate_modes_map"])
+                    record["promotion"] = {
+                        "source": str(target.absolute()), "after_hash": record["candidate_hash"],
+                        "created": True, "pending": True, "stage_path": str(staged),
+                        "pending_catalog": {"harness": "codex", "status": "pending"},
+                    }
+                    record["status"] = "applying"
+                    record = learning_candidates._save_candidate(
+                        root / "state", record["id"], record, record["record_revision"])
+
+                history = ModuleType("scripts.learning_history")
+
+                def require_current_archive_consent(project_root, state_dir, candidate_record):
+                    self.assertFalse(target.exists(), "archive consent must run before publication")
+                    self.assertEqual("lesson-fixture", candidate_record["lesson"]["lesson_id"])
+                    raise ValueError("archive_consent_stale")
+
+                history.require_current_archive_consent = require_current_archive_consent
+                apply = dict(
+                    candidate_id=record["id"], state_dir=root / "state", project_root=root / "project",
+                    harness="codex", catalog_probe=lambda *_args, **_kwargs: {},
+                    basic_review=lambda *_args: {},
+                )
+                with patch.dict("sys.modules", {"scripts.learning_history": history}):
+                    with self.assertRaisesRegex(ValueError, "archive_consent_stale"):
+                        learning_candidates.apply_candidate(**apply)
+                self.assertFalse(target.exists())
+                self.assertEqual(learning_candidates._hash(Path(record["candidate_path"])),
+                                 record["candidate_hash"])
 
     def test_atomic_publish_collision_keeps_unrelated_shadow_intact(self):
         with tempfile.TemporaryDirectory() as tmp:

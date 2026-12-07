@@ -78,9 +78,10 @@ def _safe_start_error(message: str) -> str:
 
 
 class _Rpc:
-    def __init__(self, process, output: Path):
+    def __init__(self, process, output: Path, *, response_limit=None):
         self.process = process
         self.output = output
+        self.response_limit = response_limit
         self.inbox: queue.Queue = queue.Queue()
         self.pending: dict[str, queue.Queue] = {}
         self.lock = threading.Lock()
@@ -99,7 +100,13 @@ class _Rpc:
             self.stderr_chunks.append(line[:2000])
 
     def _read(self):
-        for line in iter(self.process.stdout.readline, ""):
+        limit = self.response_limit
+        for line in iter(lambda: self.process.stdout.readline(limit + 1 if limit else -1), ""):
+            if limit and len(line.encode("utf-8")) > limit:
+                with self.lock:
+                    for target in self.pending.values():
+                        target.put({"response_too_large": True})
+                return
             try:
                 obj = json.loads(line)
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -138,6 +145,8 @@ class _Rpc:
                 if "notification" in obj:
                     self._handle_server_request(obj["notification"])
                     continue
+                if obj.get("response_too_large"):
+                    raise ValueError("Codex app-server response exceeded the bounded read limit")
                 if obj.get("error"):
                     code = obj["error"].get("code")
                     suffix = f" (code {code})" if isinstance(code, int) else ""

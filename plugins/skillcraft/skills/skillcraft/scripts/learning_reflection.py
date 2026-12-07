@@ -13,7 +13,7 @@ MAX_CATALOG = 80
 
 
 class ReviewConflict(ValueError):
-    """A related correction must be reviewed before this candidate can publish."""
+    """Owner evidence requires review before this candidate can publish."""
 
 
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
@@ -30,6 +30,31 @@ _TEACH_PREFIX = re.compile(r'^(?:remember(?:\s+this\s+rule)?|запомни(?:т
 _FUTURE_RULE = re.compile(
     r'\b(?:always|never|from now on|going forward|every time|next time|whenever|for future)\b|'
     r'\b(?:всегда|никогда|в дальнейшем|в будущем|в следующий раз|каждый раз|на будущее|впредь)\b', re.I)
+_ARCHIVE_SCOPE = re.compile(
+    r'(?:(?:for|in) (?:all )?future (?:sessions|conversations|chats)'
+    r'|для будущих (?:сессий|диалогов|чатов)'
+    r'|во всех будущих (?:сессиях|диалогах|чатах))[,:][ \t]+', re.I)
+_INTERACTION = r'(?:reply|chat|turn|session|conversation|thread|message|request|task|run)'
+_INTERACTION_RU = (r'(?:ответ\w*|чат\w*|ход\w*|сообщени\w*|сесси\w*|сеанс\w*|диалог\w*|'
+                   r'бесед\w*|разговор\w*|запрос\w*|задач\w*|прогон\w*)')
+_TEMPORARY_TEACHING = re.compile(
+    rf'\b(?:(?:this|(?:the )?current)\s+(?:(?:one|particular|specific)\s+)?{_INTERACTION}'
+    rf'|(?:for|just)\s+(?:one|a single)\s+{_INTERACTION}'
+    rf'|(?:rest|remainder|duration|end)\s+of\s+(?:the|our|my|this)\s+{_INTERACTION}'
+    rf'|(?:only|just)\s+(?:in|for|during)\s+(?:the|our|my)\s+{_INTERACTION}'
+    r'|(?:for|over|during)\s+(?:(?:the|our|my)\s+)?(?:next|coming|first|last)\s+\w+'
+    r'|for\s+(?:(?:just|only)\s+)?[\w-]+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)'
+    rf'|(?:эт\w+|данн\w+|текущ\w+)\s+{_INTERACTION_RU}'
+    rf'|(?:до\s+конца|на\s+время|в\s+течение|только\s+в)\s+(?:наш\w+\s+)?{_INTERACTION_RU}'
+    r'|for now|today|tonight|tomorrow|until|temporar(?:y|ily)|сегодня|завтра|временн\w*|пока'
+    r'|ровно (?:один|одну)|на ближайш\w+|на (?:\w+\s+)?(?:секунд\w*|минут\w*|час\w*|сутк\w*|недел\w*|месяц\w*|год\w*))\b', re.I)
+_WITHHELD_TEACHING = re.compile(
+    r"\b(?:forget|revoke|withdraw|discard|(?:never|do not|don['’]t)\s+"
+    r'(?:remember|save|retain|keep|store|persist|record|learn|publish|apply)'
+    r'|without\s+(?:remembering|saving|retaining|keeping|storing|recording|publishing|applying)'
+    r'|(?:this|that|my previous|the above)\s+(?:rule|instruction|directive|preference)'
+    r'|(?:эт\w+|данн\w+)\s+(?:правил\w*|указани\w*|инструкци\w*)'
+    r'|забуд\w*|отзов\w*|не\s+(?:запоминай\w*|сохраняй\w*|храни\w*|переноси\w*|применяй\w*|публикуй\w*))\b', re.I)
 _ACK_WORDS = frozenset('ok okay yes it this that result output right correct correctly works worked now all '
                        'fine great good confirmed verified thanks thank you the is as expected redacted '
                        'да ок хорошо верно правильно подтверждаю сработало работает теперь '
@@ -83,7 +108,9 @@ def _evidence(row):
     answer = detail.get('answer', '')
     if not isinstance(answer, str):
         answer = ''
-    if isinstance(proof, dict) and proof.get('provenance') == 'native':
+    if _historical_context(row, detail):
+        authority = 'historical_context'
+    elif isinstance(proof, dict) and proof.get('provenance') == 'native':
         authority = 'verified_result'
     elif detail.get('review_turn') and row['excerpt'].strip():
         if row['kind'] == 'success' and not answer.strip():
@@ -115,16 +142,77 @@ def standalone_rule(text):
                 and '?' not in rule.splitlines()[0])
 
 
+def historical_rule(text):
+    """Treat only explicit durable teaching as evidence of owner authorization."""
+    prefix = _TEACH_PREFIX.match(text)
+    if not prefix:
+        return False
+    rule = text[prefix.end():]
+    scope = _ARCHIVE_SCOPE.match(rule)
+    if not scope:
+        return False
+    instruction = rule[scope.end():]
+    return bool(len(rule.split()) >= 5 and _DURABLE_RULE.search(instruction)
+                and len(instruction.splitlines()) == 1 and not _HEDGE.search(instruction) and '?' not in instruction
+                and not re.search(r'[;]|[.!?]\s+\S', instruction)
+                and not _TEMPORARY_TEACHING.search(instruction) and not _WITHHELD_TEACHING.search(instruction))
+
+
+def _historical_context(row, detail):
+    return (row['kind'] == 'historical_context' or detail.get('historical_context') is True
+            or (detail.get('history_import') is True and not historical_rule(row['excerpt'])))
+
+
+def _review_only_historical_ids(rows):
+    """Keep archived context and recheck older imported corrections under current rules."""
+    review_only = []
+    for row in rows:
+        if row['kind'] == 'historical_context':
+            review_only.append(row['id'])
+            continue
+        try:
+            details = json.loads(row['details'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isinstance(details, dict) and _historical_context(row, details):
+            review_only.append(row['id'])
+    return sorted(set(review_only))
+
+
+def _lesson_review_only_historical_ids(db, lesson_row):
+    """Recover historical lineage from persisted optimizer inputs, including old lessons."""
+    try:
+        lesson = json.loads(lesson_row['lesson'])
+        source_ids = json.loads(lesson_row['source_rows'])
+    except (KeyError, TypeError, ValueError):
+        return []
+    persisted = lesson.get('review_only_historical_source_ids', []) if isinstance(lesson, dict) else []
+    source_ids = sorted({value for value in source_ids if type(value) is int})
+    if source_ids:
+        placeholders = ','.join('?' for _ in source_ids)
+        rows = db.execute(f'SELECT id,kind,excerpt,details FROM observations WHERE id IN ({placeholders})',
+                          source_ids).fetchall()
+        derived = _review_only_historical_ids(rows)
+    else:
+        derived = []
+    if isinstance(persisted, list):
+        derived.extend(value for value in persisted if type(value) is int)
+    return sorted(set(derived))
+
+
 def early_evidence(row):
     """Admit concrete, confirmed evidence to the one-lesson after-turn path."""
     from scripts.learning import SUCCESS
 
-    if row['kind'] not in {'success', 'correction'} or not row['topic']:
+    if row['kind'] not in {'success', 'correction', 'historical_context'} or not row['topic']:
         return None
     item = _evidence(row)
     if item is None or item['ambiguous_use']:
         return None
     detail = json.loads(row['details'])
+    if item['kind'] == 'historical_context':
+        return item if (detail.get('history_import') is True
+                        and (detail.get('history_feedback_turn') or detail.get('review_turn'))) else None
     if item['kind'] == 'verified_result':
         proof = detail['proof']
         return item if (item['answer'] and item.get('verified_expectations') and proof.get('case_id')
@@ -233,8 +321,15 @@ def _holdout_cases(config, db):
         if sha256(raw).hexdigest() != expected:
             raise ValueError('Approved reflection holdout changed; re-enable Learning')
         cases.extend(rows)
-    cases.extend(json.loads(row['payload']) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases'))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protected_session_cases'").fetchone():
+        cases.extend(json.loads(row['payload']) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases'))
     return cases
+
+
+def holdout_identities(cases):
+    """Hash the actual protected inputs, independently of evaluation grouping."""
+    return {sha256(json.dumps([case['id'], case['prompt'], sorted(set(case.get('trigger_negatives') or ()))],
+                              ensure_ascii=False).encode()).hexdigest() for case in cases}
 
 
 def _without_holdout(db, observations, holdout):
@@ -252,11 +347,23 @@ def _without_holdout(db, observations, holdout):
     keys = {key for prompt in prompts if (key := prompt_key(prompt))}
     withheld = {value for kind, value in families([{'prompt': sanitize(prompt)} for prompt in prompts]) if value}
     witnesses = groups | {f'group:{group}' for group in groups} | {f'prompt:{key}' for key in keys}
+    identities = holdout_identities(holdout)
     eligible = []
     for row in observations:
         if row['case_id'] in ids or row['independent'] in witnesses:
             continue
         details = json.loads(row['details'])
+        if details.get('history_import') is True:
+            source_keys = details.get('history_prompt_keys')
+            checked = details.get('history_holdout')
+            if (not isinstance(checked, list) or not all(isinstance(value, str) for value in checked)
+                    or not identities.issubset(checked)):
+                continue
+            if not isinstance(source_keys, list) or any(key is not None and not isinstance(key, str)
+                                                       for key in source_keys):
+                continue
+            if not any(source_keys) or keys.intersection(source_keys):
+                continue
         case = details.get('case')
         if isinstance(case, dict) and (case.get('id') in ids or str(case.get('group')) in groups):
             continue
@@ -281,7 +388,8 @@ def plan(db, config, existing):
     cheap_autogate = automation.get('ab_before_apply') is False and automation.get('auto_apply') is True
     occupied = {name for item in existing for name in (item['name'], item['topic'])}
     rows = db.execute(
-        "SELECT * FROM observations WHERE kind IN ('success','correction') AND topic <> '' ORDER BY id"
+        "SELECT * FROM observations WHERE kind IN ('success','correction','historical_context') "
+        "AND topic <> '' ORDER BY id"
     ).fetchall()
     lessons = db.execute('SELECT * FROM learning_lessons ORDER BY rowid').fetchall()
     from scripts.learning import staged_candidates
@@ -320,6 +428,11 @@ def plan(db, config, existing):
         if not draft:
             continue
         outcome = json.loads(lesson['lesson'])
+        candidate_lesson = draft.get('lesson') if isinstance(draft.get('lesson'), dict) else {}
+        if (outcome.get('historical_context_review_only') is True
+                or candidate_lesson.get('historical_context_review_only') is True
+                or _lesson_review_only_historical_ids(db, lesson)):
+            continue
         if cheap_autogate and outcome.get('verification_status') == 'needs_review':
             continue
         statuses = {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}
@@ -842,6 +955,12 @@ def _without_excluded(db, rows, excluded):
     for row in rows:
         if row['skill'] in excluded:
             continue
+        details = json.loads(row['details'])
+        if details.get('history_import') is True:
+            bindings = details.get('history_bindings')
+            if (not isinstance(bindings, list) or not bindings
+                    or any(not isinstance(name, str) or name in excluded for name in bindings)):
+                continue
         turn = db.execute("SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                           (row['harness'], row['session'], row['turn'])).fetchone()
         if not turn or not excluded.intersection(json.loads(turn['bindings'])):
@@ -899,6 +1018,7 @@ def _linked_patch(config, rows, evidence, bound, identity):
 def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             early_attempt_batch_id=None, now=None):
     from scripts.learning import sanitize, staged_candidates
+    from scripts.learning_history import _archived_owner_sources, _legacy_candidate_may_include_archived_prior
     from scripts.learning_home import validate_routes
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import require_model_consent, run_model
@@ -918,6 +1038,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     evidence = [item for row in rows if (item := _evidence(row))]
     if not evidence:
         return {'status': 'no_evidence'}
+    historical_context = any(item['kind'] == 'historical_context' for item in evidence)
     identity = sha256(json.dumps(sorted(_key(row) for row in rows)).encode()).hexdigest()
     # After-turn work can reach reflection before the first scheduled plan.
     db.execute(SCHEMA)
@@ -947,10 +1068,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     catalog, targets, truncated = _catalog(config, bound, evidence)
     # Previously distilled rules are relevant context for detecting contradictions.
     prior = []
-    for row in db.execute('SELECT lesson,source_rows FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4',
+    for row in db.execute('SELECT rowid, * FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4',
                           (topic,)):
         entry = json.loads(row['lesson'])
         if entry.get('rule'):
+            try:
+                # The earlier archive authorization does not carry over to a
+                # separate proposal that cannot verify its original owner turn.
+                if (_archived_owner_sources(db, row) or _lesson_review_only_historical_ids(db, row)
+                        or _legacy_candidate_may_include_archived_prior(db, row)):
+                    continue
+            except ReviewConflict:
+                continue
             if holdout or excluded:
                 provenance = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',
                                         (row['source_rows'],)).fetchall()
@@ -989,6 +1118,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         + json.dumps({'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior},
                      ensure_ascii=False)
     )
+    if historical_context:
+        prompt += ('\nHistorical context can suggest a draft for review. A session-specific instruction, '
+                   'an assistant claim, or a successful-looking output alone does not establish a '
+                   'reusable rule. Skip when the user messages do not support a lesson beyond one task.')
     script_files = _editable_script_context(config, skill_name, targets.get(skill_name)) if skill_name else None
     reference_files = _editable_reference_context(config, skill_name, targets.get(skill_name)) if skill_name else None
     new_scripts = (not skill_name and config['automation']['create']
@@ -1115,7 +1248,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                             'reason': 'This affirmed lesson already used its after-turn model attempt'}
             run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
                            'output_schema': output_schema}
-            if script_files or new_scripts or reference_files:
+            if script_files or new_scripts or reference_files or historical_context:
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
         if early_witness and run.get('status') == 'preflight_error':
@@ -1157,6 +1290,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                   'lesson_id': identity}
         _persist(db, identity, topic, rows, result)
         return result
+
+    review_only_historical_ids = _review_only_historical_ids(rows)
 
     script_changes = proposal.get('script_changes', [])
     script_templates = proposal.get('script_templates', [])
@@ -1207,7 +1342,15 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                           for row in rows if row['id'] in cited],
               'reason': sanitize(proposal['reason'])[:350], 'applies_when': sanitize(proposal['applies_when'])[:350],
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
+    lesson['review_only_historical_source_ids'] = review_only_historical_ids
+    lesson['historical_context_review_only'] = bool(review_only_historical_ids)
+    lesson['archived_prior_lineage_checked'] = True
     origins = [json.loads(row['details']).get('home_route') for row in rows if row['id'] in cited]
+    source_details = {row['id']: json.loads(row['details']) for row in rows if row['id'] in cited}
+    for source in lesson['sources']:
+        detail = source_details[source['id']]
+        if detail.get('history_import') is True:
+            source['feedback_turn'] = detail.get('history_feedback_turn') or detail['review_turn']
     home_origins = [{'project': item['target']['project_root'], 'witness': item['id']}
                     for item in origins if item]
     if home_origins:
@@ -1412,11 +1555,12 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
+    from scripts.learning_history import require_known_prior_lineage
     from scripts.learning_home import validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
     from scripts.utils import tree_hash
 
-    row = db.execute('SELECT * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
+    row = db.execute('SELECT rowid, * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
     if row is None or not row['candidate_id']:
         return {'status': 'blocked', 'reason': 'The staged lesson does not exist'}
     lesson = json.loads(row['lesson'])
@@ -1426,13 +1570,30 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     result = {'candidate_id': candidate_id, 'lesson_id': lesson_id}
     try:
         candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
+        candidate_lesson = candidate.get('lesson') if isinstance(candidate.get('lesson'), dict) else {}
+        review_only_history = (
+            lesson.get('historical_context_review_only') is True
+            or candidate_lesson.get('historical_context_review_only') is True
+            or bool(_lesson_review_only_historical_ids(db, row))
+        )
+        if review_only_history:
+            result.update(status='awaiting_review',
+                          reason='Historical context influenced the proposal without explicit owner teaching')
+            return result
+        already_written = _candidate_already_written(config, candidate)
+        if not already_written:
+            try:
+                require_known_prior_lineage(db, row)
+            except ReviewConflict as error:
+                result.update(status='awaiting_review', reason=str(error))
+                return result
         skill = config.get('skills', {}).get(candidate['name'])
         from_home_route = bool(lesson.get('home_origins'))
         if from_home_route and candidate['status'] in {'applied_checked', 'applied_verified'}:
             return {**result, 'status': candidate['status'], 'candidate': candidate}
         if from_home_route and not rows:
             raise ValueError('The home lesson is missing its original evidence')
-        pending_write = candidate['status'] == 'applying' and _candidate_already_written(config, candidate)
+        pending_write = candidate['status'] == 'applying' and already_written
         try:
             validate_routes(config, rows, check_version=not pending_write)
         except (OSError, ValueError):

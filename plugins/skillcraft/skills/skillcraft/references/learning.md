@@ -354,6 +354,61 @@ follow that reply in the native transcript and belong to a completed turn.
 The command reports skipped and duplicate records, including chats without a
 verifiable version binding.
 
+## Historical Codex dialogues
+
+> [!WARNING]
+> Archived dialogue can contain passwords, API keys, and other sensitive data.
+> SkillCraft masks recognized secrets. Undetected values can remain in the local
+> journal and reach the configured LLM provider during Reflect. This applies to
+> `--run` and to imported work processed later, even with `ab_before_apply: false`.
+> Use `--preview` for a local count without saving observations or calling the model.
+
+Use the owner-enrolled project's exact path and native session IDs. Pick local
+working sessions that contain decisions or corrections worth revisiting. For a
+dialogue without explicit durable teaching, select the completed turn that
+provides the relevant context. Repeat `--session` or `--turn` to select more.
+The enrolled policy must include a Codex harness. History uses its configured
+canonical local profile path, or `~/.codex` when the policy leaves it unset.
+For a CLI outside the standard installation locations, enroll its absolute
+`binary` path in the Codex harness settings.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
+  "$PWD" --session SESSION_ID --turn TURN_ID --preview
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
+  "$PWD" --session SESSION_ID --turn TURN_ID --run
+```
+
+Run `import-history` without `--preview` to save the selected observations. The
+CLI prints the warning to stderr before saving them and returns JSON on stdout.
+The preview reports counts after reading the local Codex history. The import
+stores bounded, redacted dialogue excerpts with their native turn IDs. It uses
+the exact project enrollment and keeps previously recorded feedback deduplicated.
+It checks complete source text for approved holdouts before retaining excerpts.
+When the policy excludes skills, each source turn needs recorded skill bindings
+that rule out those exclusions.
+Without turn selection, it imports only explicit durable owner teaching using
+the teaching turn alone. State the future-session scope explicitly, for example
+“Remember: For future sessions, always preserve the owner in action lists.”
+The Russian form is “Запомни: Для будущих сессий, всегда сохраняй владельца в
+списке задач.” A selected contextual turn can produce a private draft
+for review. Reflect holds that draft before automatic verification and publication.
+A historical assistant reply supplies context and cannot prove that a tool or
+script worked.
+
+`--run` processes only the selected imported work through the existing Reflect
+queue and model budget. A due scheduled batch keeps priority. Qualified explicit
+teaching follows the current publication policy, including `ab_before_apply`
+and the checks for scripts. Import with no mode flag saves eligible observations
+for ordinary Learning. Historical inputs come from local Codex sessions.
+
+Immediately before an automatic write, SkillCraft rereads the archived source
+turn and later owner inputs from the approved local Codex profile. The latest
+owner input must be the same durable instruction, either the original or an
+exact restatement. A later different or unreadable owner input leaves the
+candidate private for review. The same check applies when retrying an unwritten
+candidate. Later inputs stay local to the check.
+
 ## Collection and promotion
 
 After enrollment in event-driven Reflect, the shared journal tracks three

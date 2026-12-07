@@ -91,6 +91,8 @@ flowchart TD
     F -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
     F -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
     F -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
+    F -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
+    HISTORY --> JOURNAL
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     J -->|No| K["Keep evidence in the Hermes profile journal"]
     J -->|Yes, with shared enrollment| L["Import feedback only when scope, source, skill version, and completed turn match"]
@@ -112,6 +114,8 @@ flowchart TD
     JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
     JOURNAL --> AUTO{"Scheduled automation configured?"}
     WORK["Explicit work command"] --> AUTO
+    HISTORY_RUN["import-history --run"] --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
+    HISTORY_QUEUE --> PREFLIGHT
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
