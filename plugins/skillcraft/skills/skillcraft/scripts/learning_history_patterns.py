@@ -90,28 +90,32 @@ TRIPLE_QUOTED_CREDENTIAL = re.compile(
 QUOTED_CONFIG_CREDENTIAL = re.compile(
     _QUOTED_CONFIG_HEADER + r'(?=["\'])' + _CREDENTIAL_VALUE, re.I,
 )
-CONFIG_CREDENTIAL_FIELD = re.compile(
-    rf'''(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>(?P<quoted>["'])(?P<label>[^\r\n"']{{1,160}})(?P=quoted)'''
-    rf'''|["']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["']?)'''
-    r'[ \t]*[:=][ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
-)
-YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
-    rf'(?<=[{{,])[ \t]*["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?[ \t]*:'
-    r'[ \t]*(?=[^ \t\r\n"\'{\[])[^,}]+(?=[,}])', re.I,
+_YAML_FIELD_KEY = r'''\w(?:[\w.\[\]-]|[^\S\r\n]){0,159}|'(?:''|[^'\r\n]){1,160}'|"(?:\\[^\r\n]|[^"\\\r\n]){1,160}"'''
+_YAML_NODE_PROPERTY = r'!<[^>\r\n]+>|![^\s,\[\]{}]*|&[^\s,\[\]{}]+'
+_YAML_BLANK_OR_COMMENT = r'[ \t]*(?:#[^\r\n]*)?(?:\r\n|[\r\n])'
+CONFIG_PREFIX = re.compile(r'[ \t]*(?:-[ \t]+)?')
+CONFIG_FIELD = re.compile(
+    rf'''(?<![^\r\n]){CONFIG_PREFIX.pattern}(?P<explicit>\?(?=[ \t\r\n])(?:{_YAML_BLANK_OR_COMMENT})*[ \t]*)?'''
+    rf'''(?:(?:{_YAML_NODE_PROPERTY})[ \t]+)*'''
+    rf'''(?P<key>{_YAML_FIELD_KEY}|["']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["']?)'''
+    rf'(?(explicit)(?:{_YAML_BLANK_OR_COMMENT})+(?P<explicit_indent>[ \t]*):|[ \t]*[:=])'
+    r'[ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
 )
 _YAML_FLOW_TRIVIA = r'(?:[ \t\r\n]|#[^\r\n]*(?:\r\n|[\r\n]|\Z))*'
-_YAML_FLOW_PROPERTIES = rf'(?:(?:!<[^>\r\n]+>|![^\s,\[\]{{}}]*|&[^\s,\[\]{{}}]+)(?=[ \t\r\n]){_YAML_FLOW_TRIVIA})*'
-YAML_FLOW_COLLECTION_FIELD = re.compile(
-    rf'''(?:(?<=[{{,\[]){_YAML_FLOW_TRIVIA}|(?<![^\r\n])[ \t]*(?:-[ \t]+)?)(?:\?(?=[ \t\r\n]){_YAML_FLOW_TRIVIA})?'''
-    rf'{_YAML_FLOW_PROPERTIES}'
-    r'''(?P<key>[a-zA-Z0-9_][\w.\[\] -]{0,159}|'(?:''|[^'\r\n]){1,160}'|"(?:\\[^\r\n]|[^"\\\r\n]){1,160}")'''
-    rf'''{_YAML_FLOW_TRIVIA}:{_YAML_FLOW_TRIVIA}{_YAML_FLOW_PROPERTIES}(?P<opener>[\[{{])''',
+_YAML_FLOW_PROPERTIES = rf'(?:(?:{_YAML_NODE_PROPERTY})(?=[ \t\r\n]){_YAML_FLOW_TRIVIA})*'
+YAML_FLOW_FIELD = re.compile(
+    rf'''(?:(?P<flow>(?<=[{{,\[]){_YAML_FLOW_TRIVIA})|(?<![^\r\n])[ \t]*(?:-[ \t]+)?)'''
+    rf'''(?:\?(?=[ \t\r\n]){_YAML_FLOW_TRIVIA})?{_YAML_FLOW_PROPERTIES}(?P<key>{_YAML_FIELD_KEY})'''
+    rf'''{_YAML_FLOW_TRIVIA}:{_YAML_FLOW_TRIVIA}{_YAML_FLOW_PROPERTIES}'''
+    rf'''(?:(?P<collection>[\[{{])|(?(flow)(?=[^,\]}}\s]|$)|(?!)))''',
 )
 YAML_FLOW_COLLECTION_END = re.compile(r'[ \t]*(?=[,}\]\r\n]|[ \t]+#|\Z)')
+YAML_FLOW_SCALAR_END = re.compile(rf'{_YAML_FLOW_TRIVIA}(?=[,}}\]]|\Z)')
 YAML_FLOW_VALUE_RANGE = re.compile(
     rf'''(?P<comment>(?<!\S)#[^\r\n]*)|(?:\A|(?<=[{{\[,:])){_YAML_FLOW_TRIVIA}{_YAML_FLOW_PROPERTIES}'''
     r'''(?P<quoted>"(?:\\[\s\S]|[^"\\])*"|'(?:''|[^'])*')''',
 )
+YAML_FLOW_STRUCTURE = re.compile(YAML_FLOW_VALUE_RANGE.pattern + r'|(?P<bracket>[\[\]{}])')
 YAML_FENCE = re.compile(
     r'^[ \t]*(?P<fence>\x60{3,}|~{3,})[ \t]*ya?ml(?:[ \t]+[^\r\n]*)?\r?\n'
     r'(?P<body>[\s\S]*?)(?:^[ \t]*(?P=fence)[\x60~]*[ \t]*(?:\r?\n|\Z)|\Z)', re.I | re.M,

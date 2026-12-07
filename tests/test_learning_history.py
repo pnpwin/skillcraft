@@ -758,6 +758,48 @@ class LearningHistoryTests(unittest.TestCase):
                     self.assertIn('KEEP_BEFORE', evidence[field])
                     self.assertIn('KEEP_AFTER', evidence[field])
 
+    def test_unquoted_yaml_credential_keys_use_normalized_names(self):
+        examples = (
+            'passwords: YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            'Secret Access Key: YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            'passwords: |\n  YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            '? passwords\n: first YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            '? passwords\n: |\n  YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            '? passwords\n# comment\n: YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            '? passwords\n\n: |\n  YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            '? # declared key\n  passwords\n: YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            '!!str passwords: |\n  YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            'Secret\u00a0Access\u00a0Key: YAML_SCALAR_FIXTURE\nvisible: KEEP_AFTER',
+            'settings: {passwords: YAML_SCALAR_FIXTURE, visible: KEEP_AFTER}',
+            'settings: {Secret Access Key: "first, YAML_SCALAR_FIXTURE]", visible: KEEP_AFTER}',
+            'settings: {\n  passwords: YAML_SCALAR_FIXTURE,\n  visible: KEEP_AFTER\n}',
+            'settings: {\n  passwords: # comment\n  YAML_SCALAR_FIXTURE, visible: KEEP_AFTER\n}',
+            'settings: {\n  passwords: YAML_SCALAR_FIXTURE, visible: KEEP_AFTER\n}',
+            "settings: {'passwords': YAML_SCALAR_FIXTURE, visible: KEEP_AFTER}",
+            "settings: {'password': first YAML_SCALAR_FIXTURE, visible: KEEP_AFTER}",
+            'settings: {\n  !!str passwords: YAML_SCALAR_FIXTURE, visible: KEEP_AFTER\n}',
+            'settings: {"passwords": YAML_SCALAR_FIXTURE, visible: KEEP_AFTER}',
+            'payload: |\n  settings: {passwords: "head"bad\n  YAML_SCALAR_FIXTURE}\nvisible: KEEP_AFTER',
+            'payload: |\n  settings: {ordinary: KEEP_BEFORE, passwords: "head"bad\n'
+            '  YAML_SCALAR_FIXTURE}\nvisible: KEEP_AFTER',
+        )
+        for line_break in ('\n', '\r\n'):
+            for example in examples:
+                with self.subTest(example=example, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
+                    db.row_factory = sqlite3.Row
+                    db.executescript(JOURNAL_SCHEMA)
+                    db.executescript(OBSERVATION_SCHEMA)
+                    text = example.replace('\n', line_break)
+                    rows, _ = history_observations([session(('task', text, text))], ['task'])
+                    _store_observations(db, rows)
+                    saved = db.execute('SELECT * FROM observations').fetchone()
+                    evidence = _evidence(saved)
+                    details = json.loads(saved['details'])
+                    for field in (saved['excerpt'], details['prompt'], details['answer'],
+                                  evidence['request'], evidence['answer'], evidence['feedback']):
+                        self.assertNotIn('YAML_SCALAR_FIXTURE', field)
+                        self.assertIn('visible: KEEP_AFTER', field)
+
     def test_encoded_yaml_aliases_keep_unrelated_values_readable(self):
         examples = (
             "'{defaults: &origin YAML_FLOW_FIXTURE, credentials: *origin, safe: KEEP_INNER}'",

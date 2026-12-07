@@ -77,7 +77,9 @@ def _is_serialized_credential_name(label):
 
 def _config_value_end(text, header):
     """Consume a credential scalar without dropping its sibling fields."""
-    indent = header.start('key') - header.start()
+    indent = patterns.CONFIG_PREFIX.match(header[0]).end()
+    if 'explicit_indent' in header.re.groupindex and header['explicit_indent'] is not None:
+        indent = len(header['explicit_indent'])
     value_end = header.end()
     for line in patterns.CONFIG_LINE.finditer(text, value_end):
         content = line[0]
@@ -93,10 +95,10 @@ def _config_value_end(text, header):
 def _redact_config_fields(text):
     parts = []
     end = 0
-    for header in patterns.CONFIG_CREDENTIAL_FIELD.finditer(text):
+    for header in patterns.CONFIG_FIELD.finditer(text):
         if header.start() < end:
             continue
-        if header['label'] is not None and not _is_serialized_credential_name(header['label']):
+        if not _is_serialized_credential_name(_yaml_scalar_value(header['key'])):
             continue
         value = header['value'].strip()
         value_end = _config_value_end(text, header)
@@ -252,6 +254,38 @@ def _yaml_flow_collection_end(text, start, limit):
     return limit
 
 
+def _yaml_flow_scalar_end(text, start, limit):
+    # The synthetic '[' gives the scanner the same delimiter rules as the
+    # surrounding flow collection. Stop after the first value token.
+    try:
+        for token in yaml.scan('[' + text[start:limit], Loader=yaml.SafeLoader):
+            if isinstance(token, yaml.tokens.ScalarToken):
+                end = start + token.end_mark.index - 1
+                if patterns.YAML_FLOW_SCALAR_END.match(text, end, limit):
+                    return end
+                break
+            if not isinstance(token, (yaml.tokens.StreamStartToken, yaml.tokens.FlowSequenceStartToken)):
+                break
+    except yaml.YAMLError:
+        pass
+    return None
+
+
+def _yaml_has_open_flow(text, start, position):
+    closes = {'{': '}', '[': ']'}
+    stack = []
+    for token in patterns.YAML_FLOW_STRUCTURE.finditer(text, start, position):
+        bracket = token['bracket']
+        if bracket in closes:
+            stack.append(closes[bracket])
+        elif bracket:
+            if stack and stack[-1] == bracket:
+                stack.pop()
+            else:
+                stack.clear()
+    return bool(stack)
+
+
 def _yaml_scalar_value(label):
     if not label.startswith(("'", '"')):
         return label
@@ -261,7 +295,7 @@ def _yaml_scalar_value(label):
                 return token.value
     except yaml.YAMLError:
         pass
-    return label[1:-1]
+    return label.strip("'\"")
 
 
 def _yaml_anchor_documents(text):
@@ -392,18 +426,29 @@ def _redact_yaml_flow_credentials(text):
     )
     inline = next(inline_ranges, None)
     end = 0
-    for field in patterns.YAML_FLOW_COLLECTION_FIELD.finditer(text):
+    for field in patterns.YAML_FLOW_FIELD.finditer(text):
         begin = field.start('key')
         if begin < end or not _is_serialized_credential_name(_yaml_scalar_value(field['key'])):
             continue
         while scope and scope[1] <= begin:
             scope = next(scope_ranges, None)
-        limit = scope[1] if scope and scope[0] <= begin else len(text)
+        scope_start, limit = scope if scope and scope[0] <= begin else (0, len(text))
         while inline and inline[1] <= begin:
             inline = next(inline_ranges, None)
         if inline and inline[0] <= begin:
+            scope_start = max(scope_start, inline[0])
             limit = min(limit, inline[1])
-        end = _yaml_flow_collection_end(text, field.start('opener'), limit)
+        if field['collection'] is None:
+            stop = _yaml_flow_scalar_end(text, field.end(), limit)
+            if stop is None:
+                # Ambiguous scalars can be line-oriented configuration or
+                # malformed JSON, which have different recovery boundaries.
+                if field['key'].startswith(("'", '"')) or not _yaml_has_open_flow(text, scope_start, begin):
+                    continue
+                stop = limit
+            end = stop
+        else:
+            end = _yaml_flow_collection_end(text, field.start('collection'), limit)
         if end == limit:
             while end > begin and text[end - 1] in '\r\n':
                 end -= 1
@@ -498,7 +543,7 @@ def _redact_json_credentials(raw):
                 starts, ends = object_boundaries
                 if bisect_right(starts, position) == bisect_right(ends, position):
                     line_start = max(text.rfind('\n', 0, position), text.rfind('\r', 0, position)) + 1
-                    config = patterns.CONFIG_CREDENTIAL_FIELD.match(text, line_start)
+                    config = patterns.CONFIG_FIELD.match(text, line_start)
                     if config and config.start('key') == position:
                         if not quoted_value or (
                             close and close.end() <= _config_value_end(text, config)
@@ -1159,7 +1204,7 @@ def _excerpt(raw):
     scrubbed = _redact_shell_credentials(scrubbed)
     scrubbed = patterns.QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = patterns.XML_CREDENTIAL.sub('[redacted]', scrubbed)
-    scrubbed = patterns.YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))
+    scrubbed = _redact_config_fields(scrubbed)
     netrc_password = patterns.NETRC_PASSWORD if patterns.NETRC_HINT.search(scrubbed) else patterns.NETRC_PASSWORD_LINE
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = patterns.ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
