@@ -271,6 +271,11 @@ class LearningHistoryTests(unittest.TestCase):
              ('TERRAFORM_BEARER_FIXTURE',)),
             ('Terraform token exampleTk12345.atlasv1.TERRAFORM_FULL_FIXTURE_ABCDEFGHIJKLMNOPQRSTUVWXYZ',
              ('exampleTk12345', 'TERRAFORM_FULL_FIXTURE')),
+            *(
+                (f'Tailscale tskey-{kind}-exampleID-TEST_FIXTURE_NOT_A_TOKEN',
+                 (f'tskey-{kind}-exampleID', 'TEST_FIXTURE_NOT_A_TOKEN'))
+                for kind in ('api', 'auth', 'client', 'scim', 'webhook')
+            ),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),

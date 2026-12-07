@@ -59,7 +59,8 @@ _RAW_CREDENTIAL = re.compile(
     r'|(?<![\w-])k[1-4]\.(?:local|secret)\.[A-Za-z0-9_-]{20,}(?![\w-])'
     r'|(?<![\w-])(?:[A-Za-z0-9_-]{8,32}\.)?atlasv1\.[A-Za-z0-9_-]{20,}(?![\w-])'
     r'|(?<![\w-])(?:(?:sk|rk)_(?:live|test)_|whsec_|xox[a-z]-|xapp-|gl(?:pat|rt|dt|cbt|ft|imt)-'
-    r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_|ops_|dckr_pat_|lin_api_|ntn_)[A-Za-z0-9_-]{8,}(?![\w-])'
+    r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_|ops_|dckr_pat_|lin_api_|ntn_'
+    r'|tskey-(?:api|auth|client|scim|webhook)-)[A-Za-z0-9_-]{8,}(?![\w-])'
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
 )
