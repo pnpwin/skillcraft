@@ -435,6 +435,26 @@ class LearningHistoryTests(unittest.TestCase):
                 for marker in markers:
                     self.assertNotIn(marker, serialized)
 
+    def test_sonarqube_tokens_are_hidden_before_persistence_and_reflect(self):
+        body = bytes(range(20, 40)).hex()
+        secrets = tuple(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_'))
+        control = f'Document identifiers squ_{body[:-1]} and artifact-sqp_{body}.'
+        text = f'Compare ({secrets[0]}), [{secrets[1]}] and {secrets[2]}.\n{control}'
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            rows, _ = history_observations([session(('selected', text, text))], ['selected'])
+            _store_observations(db, rows)
+            saved = db.execute('SELECT * FROM observations').fetchone()
+            evidence = _evidence(saved)
+            details = json.loads(saved['details'])
+            for field in (saved['excerpt'], details['prompt'], details['answer'],
+                          evidence['request'], evidence['answer'], evidence['feedback']):
+                for secret in secrets:
+                    self.assertNotIn(secret, field.replace(control, ''))
+                self.assertIn(control, field)
+
     def test_historical_excerpt_preserves_config_siblings_outside_credential_blocks(self):
         text = ('- password: |-\n    FIRST_PRIVATE_FIXTURE\n  task: KEEP_TASK_FIXTURE\n'
                 '  apiKey: >- # second block\n    SECOND_PRIVATE_FIXTURE\n  owner: KEEP_OWNER_FIXTURE')
