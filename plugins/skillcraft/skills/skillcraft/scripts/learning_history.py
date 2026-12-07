@@ -120,13 +120,17 @@ def _redact_yaml_fields(text):
 
 def _redact_jose(match):
     """Check the protected header without inspecting claims or running a verifier."""
-    header = match['header'].removeprefix('ops_')
-    try:
-        value = json.loads(base64.urlsafe_b64decode(header + '=' * (-len(header) % 4)))
-    except (ValueError, RecursionError):
-        return match[0]
-    if isinstance(value, dict) and any(isinstance(value.get(key), str) for key in ('alg', 'enc')):
-        return '[redacted]'
+    header = match['header']
+    starts = [0]
+    starts.extend(index + 1 for index, character in enumerate(header[:33]) if character == '_')
+    for start in starts:
+        candidate = header[start:]
+        try:
+            value = json.loads(base64.urlsafe_b64decode(candidate + '=' * (-len(candidate) % 4)))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict) and any(isinstance(value.get(key), str) for key in ('alg', 'enc')):
+            return '[redacted]'
     return match[0]
 
 

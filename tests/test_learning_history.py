@@ -208,6 +208,8 @@ class LearningHistoryTests(unittest.TestCase):
              ('FIXTURE_IV', 'FIXTURE_CIPHERTEXT', 'FIXTURE_TAG')),
             ('Token ' + jose_header + '.JOSE_CLAIMS_FIXTURE.JOSE_SIGNATURE_FIXTURE',
              ('JOSE_CLAIMS_FIXTURE', 'JOSE_SIGNATURE_FIXTURE')),
+            ('Token custom_stack_' + jose_header + '.PREFIXED_CLAIMS_FIXTURE.PREFIXED_SIGNATURE_FIXTURE',
+             ('PREFIXED_CLAIMS_FIXTURE', 'PREFIXED_SIGNATURE_FIXTURE')),
             ('Token ops_' + jose_header + '..JOSE_IV_FIXTURE.JOSE_CIPHERTEXT_FIXTURE.JOSE_TAG_FIXTURE',
              ('JOSE_IV_FIXTURE', 'JOSE_CIPHERTEXT_FIXTURE', 'JOSE_TAG_FIXTURE')),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
