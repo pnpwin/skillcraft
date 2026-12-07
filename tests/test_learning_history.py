@@ -723,6 +723,41 @@ class LearningHistoryTests(unittest.TestCase):
                 self.assertNotIn(
                     'MALFORMED_SCALAR_FIXTURE', json.dumps([rows, _evidence(evidence_row(rows[0]))]))
 
+    def test_malformed_json_inside_a_yaml_scalar_keeps_the_next_field(self):
+        source = (
+            'payload: |\n'
+            '  {"visible": "KEEP_BEFORE",\n'
+            '    "passwords": "head"\n'
+            '  MALFORMED_SCALAR_FIXTURE\n'
+            '  }\n'
+            'region: "KEEP_AFTER"'
+        )
+        inline = source.replace('  {"visible": "KEEP_BEFORE",\n    "passwords"',
+                                '  {"visible": "KEEP_BEFORE", "passwords"')
+        array = inline.replace('"head"', '["head",')
+        mapping = inline.replace('"head"', '{"current": "head",')
+        following_delimiter = tuple(
+            text.replace('  }\nregion: "KEEP_AFTER"', f'region: KEEP_AFTER{delimiter}')
+            for text, delimiter in ((inline.replace('"head"', '"head'), '"'), (array, ']'), (mapping, '}'))
+        )
+        texts = (source, inline, array, mapping, *following_delimiter)
+        for text in (*texts, *(text.replace('\n', '\r\n') for text in texts)):
+            with self.subTest(text=text), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                evidence = _evidence(saved)
+                details = json.loads(saved['details'])
+                for field in (saved['excerpt'], details['prompt'], details['answer'],
+                              evidence['request'], evidence['answer'], evidence['feedback']):
+                    self.assertNotIn('MALFORMED_SCALAR_FIXTURE', field)
+                    self.assertIn('KEEP_BEFORE', field)
+                    self.assertIn('\nregion: ', field)
+                    self.assertIn('KEEP_AFTER', field)
+
     def test_quoted_yaml_credential_preserves_sibling_fields(self):
         single_line = "visible: 'KEEP_BEFORE with the JSON example { \"name\":'"
         multiline = "visible: 'KEEP_BEFORE\n  { \"name\":'"

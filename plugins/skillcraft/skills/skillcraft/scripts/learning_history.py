@@ -147,11 +147,11 @@ def _redact_signed_query(match):
     return match[0]
 
 
-def _structured_json_end(text, start, quote_width):
+def _structured_json_end(text, start, quote_width, limit):
     closes = {'{': '}', '[': ']'}
     stack = []
     in_string = False
-    for token in patterns.JSON_STRUCTURE.finditer(text, start):
+    for token in patterns.JSON_STRUCTURE.finditer(text, start, limit):
         value = token[0]
         if value.endswith('"'):
             if len(value) % (2 * quote_width) == quote_width:
@@ -162,10 +162,10 @@ def _structured_json_end(text, start, quote_width):
             elif not stack or value != stack.pop():
                 break
             elif not stack:
-                if patterns.ESCAPED_JSON_VALUE_END.match(text, token.end()):
+                if patterns.ESCAPED_JSON_VALUE_END.match(text, token.end(), limit):
                     return token.end()
                 break
-    return len(text)
+    return None
 
 
 def _json_quote_view(text):
@@ -192,7 +192,7 @@ def _json_quote_view(text):
 
 
 def _yaml_scalar_ranges(text):
-    """Find explicit YAML scalars whose braces are part of the value."""
+    """Find explicit YAML scalars that can contain embedded JSON."""
     end = 0
     for header in patterns.YAML_SCALAR_HEADER.finditer(text):
         if header.start() < end:
@@ -211,23 +211,27 @@ def _yaml_scalar_ranges(text):
         yield start, end
 
 
-def _json_object_boundaries(text):
+def _json_object_boundaries(text, yaml_ranges):
     """Track outer object ranges, including an object truncated at the end."""
     starts = []
     ends = []
     depth = 0
     in_string = False
-    yaml_values = _yaml_scalar_ranges(text)
+    scalar_end = None
+    yaml_values = iter(yaml_ranges)
     yaml_value = next(yaml_values, None)
     for token in patterns.JSON_STRUCTURE.finditer(text):
         value = token[0]
+        position = token.start()
+        if depth and scalar_end is not None and position >= scalar_end:
+            ends.append(scalar_end)
+            depth = 0
         if depth == 0:
-            if value == '{' and patterns.JSON_OBJECT_HEAD.match(text, token.start()):
-                while yaml_value and yaml_value[1] <= token.start():
+            if value == '{' and patterns.JSON_OBJECT_HEAD.match(text, position):
+                while yaml_value and yaml_value[1] <= position:
                     yaml_value = next(yaml_values, None)
-                if yaml_value and yaml_value[0] < token.start():
-                    continue
-                starts.append(token.start())
+                scalar_end = yaml_value[1] if yaml_value and yaml_value[0] < position else None
+                starts.append(position)
                 depth = 1
                 in_string = False
         elif value.endswith('"'):
@@ -240,11 +244,16 @@ def _json_object_boundaries(text):
                 depth -= 1
                 if depth == 0:
                     ends.append(token.end())
+    if depth and scalar_end is not None:
+        ends.append(scalar_end)
     return starts, ends
 
 
 def _redact_json_credentials(raw):
     text, original_offset = _json_quote_view(raw)
+    yaml_ranges = list(_yaml_scalar_ranges(text))
+    yaml_values = iter(yaml_ranges)
+    yaml_value = next(yaml_values, None)
     edits = []
     end = 0
     object_boundaries = None
@@ -253,41 +262,50 @@ def _redact_json_credentials(raw):
             continue
         if not _is_serialized_credential_name(field['key']):
             continue
+        position = field.start()
+        while yaml_value and yaml_value[1] <= position:
+            yaml_value = next(yaml_values, None)
+        inside_yaml_value = yaml_value is not None and yaml_value[0] <= position
+        limit = yaml_value[1] if inside_yaml_value else len(text)
         start = field.end()
         delimiter = field['escapes'] + '"'
+        structured = text[start:start + 1] in {'[', '{'}
         quoted_value = text.startswith(delimiter, start)
         close = None
-        if text[start:start + 1] in {'[', '{'}:
-            value_end = _structured_json_end(text, start, len(delimiter))
+        if structured:
+            value_end = _structured_json_end(text, start, len(delimiter), limit)
         elif quoted_value:
             # At this encoding depth each original slash expands to one
             # delimiter width. An odd multiple closes the value.
             width = len(delimiter)
-            close = next((quote for quote in patterns.JSON_QUOTE.finditer(text, start + width)
+            close = next((quote for quote in patterns.JSON_QUOTE.finditer(text, start + width, limit)
                           if len(quote[0]) % (2 * width) == width), None)
-            value_end = close.end() if close and patterns.ESCAPED_JSON_VALUE_END.match(text, close.end()) else None
+            value_end = (close.end() if close and patterns.ESCAPED_JSON_VALUE_END.match(text, close.end(), limit)
+                         else None)
         else:
-            primitive = patterns.JSON_PRIMITIVE.match(text, start)
-            value_end = (primitive.end() if primitive and patterns.ESCAPED_JSON_VALUE_END.match(text, primitive.end())
+            primitive = patterns.JSON_PRIMITIVE.match(text, start, limit)
+            value_end = (primitive.end() if primitive and patterns.ESCAPED_JSON_VALUE_END.match(text, primitive.end(), limit)
                          else None)
         if value_end is None:
-            # A line-oriented quoted configuration field is ambiguous without
-            # a valid JSON value boundary. Let the configuration parser handle it.
-            if not field['escapes']:
-                line_start = max(text.rfind('\n', 0, field.start()), text.rfind('\r', 0, field.start())) + 1
-                config = patterns.CONFIG_CREDENTIAL_FIELD.match(text, line_start)
-                if config and config.start('key') == field.start():
-                    if object_boundaries is None:
-                        object_boundaries = _json_object_boundaries(text)
-                    starts, ends = object_boundaries
-                    if bisect_right(starts, field.start()) == bisect_right(ends, field.start()):
+            value_end = limit
+            if inside_yaml_value:
+                while value_end > start and text[value_end - 1] in '\r\n':
+                    value_end -= 1
+            elif not structured and not field['escapes']:
+                # Let the configuration parser handle a line-oriented field.
+                if object_boundaries is None:
+                    object_boundaries = _json_object_boundaries(text, yaml_ranges)
+                starts, ends = object_boundaries
+                if bisect_right(starts, position) == bisect_right(ends, position):
+                    line_start = max(text.rfind('\n', 0, position), text.rfind('\r', 0, position)) + 1
+                    config = patterns.CONFIG_CREDENTIAL_FIELD.match(text, line_start)
+                    if config and config.start('key') == position:
                         if not quoted_value or (
                             close and close.end() <= _config_value_end(text, config)
                             and patterns.YAML_QUOTED_VALUE_END.match(text, close.end())
                         ):
                             continue
-            value_end = len(text)
-        edits.append((original_offset(field.start()), original_offset(value_end), '[redacted]'))
+        edits.append((original_offset(position), original_offset(value_end), '[redacted]'))
         end = value_end
     return _apply_redactions(raw, edits)
 
