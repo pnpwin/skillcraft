@@ -437,9 +437,9 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_sonarqube_tokens_are_hidden_before_persistence_and_reflect(self):
         body = bytes(range(20, 40)).hex()
-        secrets = tuple(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_'))
+        secrets = tuple(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_', 'sqb_'))
         control = f'Document identifiers squ_{body[:-1]} and artifact-sqp_{body}.'
-        text = f'Compare ({secrets[0]}), [{secrets[1]}] and {secrets[2]}.\n{control}'
+        text = f'Compare ({secrets[0]}), [{secrets[1]}], {secrets[2]}, and {secrets[3]}.\n{control}'
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
             db.executescript(JOURNAL_SCHEMA)

@@ -52,7 +52,7 @@ RAW_CREDENTIAL = re.compile(
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
     r'|(?<![\w-])dapi[0-9a-fA-F]{32}(?![\w-])'
     r'|(?<![\w-])pul-[0-9a-fA-F]{40}(?![\w-])'
-    r'|(?<![\w-])sq[upa]_[0-9a-f]{40}(?![\w-])'
+    r'|(?<![\w-])sq[abpu]_[0-9a-f]{40}(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
 )
 COMPACT_CREDENTIAL = re.compile(
