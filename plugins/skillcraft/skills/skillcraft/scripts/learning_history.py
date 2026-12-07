@@ -28,7 +28,7 @@ _QUOTED_CREDENTIAL = r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'[^']*(?:'|\Z))"""
 _CREDENTIAL_VALUE = r'(?:' + _QUOTED_CREDENTIAL + r"""|\\[\s\S]|[^\s,;\]}'"\\])+"""
 _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _CREDENTIAL_FIELD = (
-    r'[\w-]{0,120}(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
+    r'[\w.\[\]-]{0,120}(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
     r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
     r'|pgpassword|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
     r'|(?:pre[_-]?shared|client|server|encryption|signing|ssh)[_-]?key'
