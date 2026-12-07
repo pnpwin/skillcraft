@@ -109,6 +109,11 @@ class LearningHistoryTests(unittest.TestCase):
         discord_header = base64.urlsafe_b64encode(b'123456789012345678').decode().rstrip('=')
         databricks_pat = 'dapi' + bytes(range(16)).hex().upper()
         new_relic_key = 'NRAK-' + bytes(range(32, 48)).hex().upper()
+        escaped_secret = json.dumps({'client_secret': 'ESCAPED_JSON_FIXTURE"ESCAPED_JSON_SUFFIX',
+                                    'visible': 'Keep this metadata.'}, indent=2)
+        escaped_json = json.dumps(escaped_secret)[1:-1]
+        unicode_key = escaped_secret.replace('client_secret', r'client\u005fsecret')
+        escaped_json_key = json.dumps(unicode_key)[1:-1]
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nASSIGNED_PEM_FIXTURE\n-----END PRIVATE KEY-----',
@@ -282,6 +287,10 @@ class LearningHistoryTests(unittest.TestCase):
             ),
             ('Databricks ' + databricks_pat, (databricks_pat,)),
             ('New Relic ' + new_relic_key, (new_relic_key,)),
+            (escaped_json, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
+            (unicode_key, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
+            (escaped_json_key, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
+            (json.dumps(escaped_json)[1:-1], ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
             ("sshpass -p 'SSHPASS_SPACED_FIXTURE with whitespace' ssh server.invalid",
              ('SSHPASS_SPACED_FIXTURE', 'with whitespace')),
             ('sshpass -p ,SSHPASS_LEADING_COMMA ssh server.invalid', ('SSHPASS_LEADING_COMMA',)),
@@ -484,6 +493,20 @@ class LearningHistoryTests(unittest.TestCase):
                 self.assertIn('[redacted]', excerpt)
                 self.assertNotIn('SSH_PASS_FIXTURE', excerpt)
                 self.assertNotIn('SSH_PASS_TAIL', excerpt)
+
+    def test_escaped_json_redaction_preserves_sibling_fields(self):
+        for secret in ('SECRET_JSON_VALUE', 'SECRET_JSON_VALUE\\', 'SECRET_JSON_VALUE"TAIL\\'):
+            value = json.dumps({'client_secret': secret, 'visible': 'keep-me'}).replace(
+                'client_secret', r'client_secre\u0074')
+            for layers in range(4):
+                with self.subTest(secret=secret, layers=layers):
+                    rows, _ = history_observations([session(('task', value, value))], ['task'])
+                    row = _evidence(evidence_row(rows[0]))
+                    for field in ('request', 'answer', 'feedback'):
+                        self.assertIn('keep-me', row[field])
+                        self.assertNotIn('SECRET_JSON_VALUE', row[field])
+                        self.assertNotIn('TAIL', row[field])
+                    value = json.dumps(value)[1:-1]
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((

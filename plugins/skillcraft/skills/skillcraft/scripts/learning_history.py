@@ -36,6 +36,16 @@ _CREDENTIAL_FIELD = (
     r'|(?:pre[_-]?shared|client|server|encryption|signing|ssh)[_-]?key'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
+_ESCAPED_JSON_SPACE = r'(?:\s|\\+[nrt])*'
+_JSON_FIELD = re.compile(
+    rf'(?<!\\)(?P<escapes>\\*)"(?P<key>(?:[\w.\[\]-]|\\+u[0-9a-f]{{4}}){{1,160}})'
+    rf'(?P=escapes)"{_ESCAPED_JSON_SPACE}:{_ESCAPED_JSON_SPACE}', re.I,
+)
+_JSON_CODEPOINT = re.compile(r'\\+u([0-9a-fA-F]{4})')
+_CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})', re.I)
+_JSON_QUOTE = re.compile(r'(?<!\\)\\*"')
+_ESCAPED_JSON_VALUE_END = re.compile(_ESCAPED_JSON_SPACE + r'(?=[,}\]]|\Z)')
+_JSON_PRIMITIVE = re.compile(r'(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 _ARMORED_CREDENTIAL = re.compile(
     r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?'
     r'|OpenVPN (?:Static key V[0-9]+|tls-crypt-v2 (?:client|server) key))-----'
@@ -202,6 +212,34 @@ def _redact_signed_query(match):
     return match[0]
 
 
+def _redact_escaped_json_credentials(text):
+    parts = []
+    end = 0
+    for field in _JSON_FIELD.finditer(text):
+        if field.start() < end or (not field['escapes'] and '\\' not in field['key']):
+            continue
+        key = _JSON_CODEPOINT.sub(lambda escape: chr(int(escape[1], 16)), field['key'])
+        if not _CREDENTIAL_NAME.fullmatch(key):
+            continue
+        start = field.end()
+        delimiter = field['escapes'] + '"'
+        if text.startswith(delimiter, start):
+            # At this encoding depth each original slash expands to one
+            # delimiter width. An odd multiple closes the value.
+            width = len(delimiter)
+            close = next((quote for quote in _JSON_QUOTE.finditer(text, start + width)
+                          if len(quote[0]) % (2 * width) == width
+                          and _ESCAPED_JSON_VALUE_END.match(text, quote.end())), None)
+            value_end = close.end() if close else len(text)
+        else:
+            primitive = _JSON_PRIMITIVE.match(text, start)
+            value_end = (primitive.end() if primitive and _ESCAPED_JSON_VALUE_END.match(text, primitive.end())
+                         else len(text))
+        parts.extend((text[end:field.start()], '[redacted]'))
+        end = value_end
+    return ''.join(parts) + text[end:]
+
+
 def _shell_secret_end(text, start, end):
     # Expansions can contain quoted secrets and extend past the matched word.
     if (_SHELL_EXPANSION.search(text, start, end) or _SHELL_EXPANSION.match(text, end)
@@ -274,6 +312,7 @@ def _excerpt(raw):
     folded = _SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
+    scrubbed = _redact_escaped_json_credentials(scrubbed)
     scrubbed = _redact_sshpass(scrubbed)
     scrubbed = _QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
