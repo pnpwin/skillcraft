@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 from contextlib import closing
 from urllib.parse import parse_qsl
@@ -31,7 +32,7 @@ _HEADER_CREDENTIALS = r'(?:proxy-authorization|authorization|set-cookie|cookie)'
 _CREDENTIAL_FIELD = (
     r'[\w.\[\]-]{0,120}(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
     r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
-    r'|pgpassword|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
+    r'|pgpassword|sshpass|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
     r'|(?:pre[_-]?shared|client|server|encryption|signing|ssh)[_-]?key'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
@@ -85,6 +86,10 @@ _QUERY_CLUSTER = re.compile(
 _SAS_VERSION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?=$|[^a-zA-Z0-9_-])')
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
+_SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+'''
+_SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
+_SSHPASS_SOURCE = re.compile(r'''(?P<command>\bsshpass["']?(?=[ \t]))|(?<![\w-])SSHPASS[ \t]*=''')
+_SHELL_EXPANSION = re.compile(r'[$<>]\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})|\x60')
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
 _CREDENTIAL_HEREDOC = re.compile(
     rf'\b{_CREDENTIAL_FIELD}["\']?[ \t]*[:=][ \t]*<<(?P<stripped>-)?[ \t]*'
@@ -197,6 +202,70 @@ def _redact_signed_query(match):
     return match[0]
 
 
+def _shell_secret_end(text, start, end):
+    # Expansions can contain quoted secrets and extend past the matched word.
+    if (_SHELL_EXPANSION.search(text, start, end) or _SHELL_EXPANSION.match(text, end)
+            or _SHELL_EXPANSION.match(text, end - 1)):
+        return len(text)
+    return end
+
+
+def _sshpass_option_edits(text, offset):
+    """Yield edits for sshpass options before its child command."""
+    while argument := _SHELL_ARGUMENT.match(text, offset):
+        begin, offset = argument.span('word')
+        word = argument['word']
+        try:
+            option = shlex.split(word)[0]
+        except ValueError:
+            option = word.lstrip("\"'")
+        if not option.startswith('-') or option == '--':
+            return
+        flags = option[1:].lstrip('v')
+        if not flags or flags[0] in 'heV':
+            continue
+        flag = flags[0]
+        if flag not in 'Pdfp':
+            return
+        value_start = begin
+        if len(flags) == 1:
+            value = _SHELL_ARGUMENT.match(text, offset)
+            if value is None:
+                # The tokenizer cannot resolve a missing or opaque argument.
+                yield begin, len(text), f'-{flag} [redacted]'
+                return
+            value_start, offset = value.span('word')
+        secret_end = _shell_secret_end(text, value_start, offset)
+        if secret_end != offset:
+            yield begin, secret_end, f'-{flag} [redacted]'
+            return
+        if flag in 'pP':
+            # Keep the child command and its flags. Mask custom prompts too
+            # so a prompt such as Password: cannot consume the rest of the line.
+            replacement = '[redacted]' if flag == 'p' else '[prompt]'
+            verbosity = option[1:len(option) - len(flags)]
+            yield begin, offset, f'-{verbosity}{flag} {replacement}'
+
+
+def _redact_sshpass(text):
+    end = 0
+    parts = []
+    for source in _SSHPASS_SOURCE.finditer(text):
+        if source.start() < end:
+            continue
+        if source['command']:
+            edits = _sshpass_option_edits(text, source.end())
+        else:
+            value = _SHELL_ARGUMENT.match(text, source.end())
+            if value is None:
+                continue
+            edits = ((source.start(), _shell_secret_end(text, *value.span('word')), '[redacted]'),)
+        for start, stop, replacement in edits:
+            parts.extend((text[end:start], replacement))
+            end = stop
+    return ''.join(parts) + text[end:]
+
+
 def _excerpt(raw):
     # Find block boundaries on physical lines. A fold can create a false delimiter.
     protected = _CREDENTIAL_HEREDOC.sub('[redacted]', raw)
@@ -205,6 +274,7 @@ def _excerpt(raw):
     folded = _SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
+    scrubbed = _redact_sshpass(scrubbed)
     scrubbed = _QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))

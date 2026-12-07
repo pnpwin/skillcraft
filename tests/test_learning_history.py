@@ -282,6 +282,30 @@ class LearningHistoryTests(unittest.TestCase):
             ),
             ('Databricks ' + databricks_pat, (databricks_pat,)),
             ('New Relic ' + new_relic_key, (new_relic_key,)),
+            ("sshpass -p 'SSHPASS_SPACED_FIXTURE with whitespace' ssh server.invalid",
+             ('SSHPASS_SPACED_FIXTURE', 'with whitespace')),
+            ('sshpass -p ,SSHPASS_LEADING_COMMA ssh server.invalid', ('SSHPASS_LEADING_COMMA',)),
+            ('sshpass -p SSHPASS_COMMA,SSHPASS_SUFFIX ssh server.invalid', ('SSHPASS_COMMA', 'SSHPASS_SUFFIX')),
+            ("sshpass -p$(printf '%s' 'SSHPASS_SUBSTITUTE') ssh server.invalid", ('SSHPASS_SUBSTITUTE',)),
+            ("sshpass -p prefix$(printf '%s' 'SSHPASS_SUBSTITUTE_TAIL') ssh server.invalid",
+             ('SSHPASS_SUBSTITUTE_TAIL',)),
+            ("sshpass -pprefix$(printf '%s' 'SSHPASS_ATTACHED_SUBSTITUTE_TAIL') ssh server.invalid",
+             ('SSHPASS_ATTACHED_SUBSTITUTE_TAIL',)),
+            ('sshpass -vpSSHPASS_ATTACHED_FIXTURE ssh server.invalid', ('SSHPASS_ATTACHED_FIXTURE',)),
+            ('sshpass "-pSSHPASS_QUOTED_OPTION_FIXTURE" ssh server.invalid', ('SSHPASS_QUOTED_OPTION_FIXTURE',)),
+            ("sshpass '-p' 'SSHPASS_QUOTED_FLAG_FIXTURE' ssh server.invalid", ('SSHPASS_QUOTED_FLAG_FIXTURE',)),
+            ("sshpass -v -P 'Password: ' -p'SSHPASS_CUSTOM_PROMPT_FIXTURE' ssh server.invalid",
+             ('SSHPASS_CUSTOM_PROMPT_FIXTURE',)),
+            ("sshpass '-v' '-P' 'Passcode' -p SSHPASS_QUOTED_PREFIX_FIXTURE ssh server.invalid",
+             ('SSHPASS_QUOTED_PREFIX_FIXTURE',)),
+            ("sshpass '-PPasscode' -p SSHPASS_QUOTED_INLINE_PREFIX ssh server.invalid",
+             ('SSHPASS_QUOTED_INLINE_PREFIX',)),
+            ('sshpass "-pSSHPASS_JOINED_OPTION"SSHPASS_JOINED_TAIL ssh server.invalid',
+             ('SSHPASS_JOINED_OPTION', 'SSHPASS_JOINED_TAIL')),
+            ("SSHPASS='SSHPASS_ENV_FIXTURE value' sshpass -e ssh server.invalid", ('SSHPASS_ENV_FIXTURE',)),
+            ('env SSHPASS=,SSHPASS_ENV_EXTENDED sshpass -e ssh server.invalid', ('SSHPASS_ENV_EXTENDED',)),
+            ("env SSHPASS=prefix$(printf '%s' 'SSHPASS_ENV_SUBSTITUTE_TAIL') sshpass -e ssh server.invalid",
+             ('SSHPASS_ENV_SUBSTITUTE_TAIL',)),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),
@@ -444,6 +468,22 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0]['details']['historical_context'])
         self.assertNotIn(secret, json.dumps(rows))
+
+    def test_sshpass_password_redaction_preserves_the_ssh_port(self):
+        for prefix in (
+            'sshpass -p ,SSH_PASS_FIXTURE,SSH_PASS_TAIL',
+            "sshpass '-v' '-P' 'Password: ' -p SSH_PASS_FIXTURE",
+            "SSHPASS='SSH_PASS_FIXTURE and SSH_PASS_TAIL' sshpass -e",
+            'sshpass -p "${SSH_PASS_FIXTURE}"',
+        ):
+            with self.subTest(prefix=prefix):
+                value = f'{prefix} ssh -p 2222 localhost.'
+                rows, _ = history_observations([session(('task', value, 'Understood.'))], ['task'])
+                excerpt = rows[0]['excerpt']
+                self.assertIn('ssh -p 2222 localhost', excerpt)
+                self.assertIn('[redacted]', excerpt)
+                self.assertNotIn('SSH_PASS_FIXTURE', excerpt)
+                self.assertNotIn('SSH_PASS_TAIL', excerpt)
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
