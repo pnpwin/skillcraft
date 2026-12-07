@@ -1,4 +1,5 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,9 @@ _RAW_CREDENTIAL = re.compile(
     r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_|ops_)[A-Za-z0-9_-]{8,}(?![\w-])'
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
+)
+_JOSE_COMPACT = re.compile(
+    r'(?<![\w-])(?P<header>[A-Za-z0-9_-]{8,16384})\.(?:[A-Za-z0-9_-]*\.){1,3}[A-Za-z0-9_-]*',
 )
 _ODBC_CREDENTIAL = re.compile(
     r'\b(?:pwd|password)[ \t]*=[ \t]*(?:\{(?:\}\}|[^}])*(?:\}|\Z)'
@@ -114,6 +118,18 @@ def _redact_yaml_fields(text):
     return ''.join(parts) + text[end:]
 
 
+def _redact_jose(match):
+    """Check the protected header without inspecting claims or running a verifier."""
+    header = match['header'].removeprefix('ops_')
+    try:
+        value = json.loads(base64.urlsafe_b64decode(header + '=' * (-len(header) % 4)))
+    except (ValueError, RecursionError):
+        return match[0]
+    if isinstance(value, dict) and any(isinstance(value.get(key), str) for key in ('alg', 'enc')):
+        return '[redacted]'
+    return match[0]
+
+
 def _excerpt(raw):
     # Find heredoc boundaries on physical lines. A fold can create a false delimiter.
     protected = _CREDENTIAL_HEREDOC.sub('[redacted]', raw)
@@ -126,6 +142,7 @@ def _excerpt(raw):
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
+    scrubbed = _JOSE_COMPACT.sub(_redact_jose, scrubbed)
     scrubbed = _RAW_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)
     if _CURL_COMMAND.search(folded):

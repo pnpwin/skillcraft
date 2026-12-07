@@ -103,6 +103,7 @@ class LearningHistoryTests(unittest.TestCase):
                         for width in (64, 76)]
         age_body = ('QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L' * 2)[:58]
         service_token = 'ops_eyJ' + 'Q2ZXY5Kw' * 75 + 'SERVICE_ACCOUNT_END'
+        jose_header = base64.urlsafe_b64encode(b'{\n  "alg": "HS256", "typ": "JWT"\n}').decode().rstrip('=')
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nPGP_PRIVATE_FIXTURE\n-----END PRIVATE KEY-----\n'
@@ -205,6 +206,10 @@ class LearningHistoryTests(unittest.TestCase):
             ('1Password service account ' + service_token, ('Q2ZXY5Kw', 'SERVICE_ACCOUNT_END')),
             ('Bearer value ops_eyJHEADER..FIXTURE_IV.FIXTURE_CIPHERTEXT.FIXTURE_TAG',
              ('FIXTURE_IV', 'FIXTURE_CIPHERTEXT', 'FIXTURE_TAG')),
+            ('Token ' + jose_header + '.JOSE_CLAIMS_FIXTURE.JOSE_SIGNATURE_FIXTURE',
+             ('JOSE_CLAIMS_FIXTURE', 'JOSE_SIGNATURE_FIXTURE')),
+            ('Token ops_' + jose_header + '..JOSE_IV_FIXTURE.JOSE_CIPHERTEXT_FIXTURE.JOSE_TAG_FIXTURE',
+             ('JOSE_IV_FIXTURE', 'JOSE_CIPHERTEXT_FIXTURE', 'JOSE_TAG_FIXTURE')),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),
