@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_after_turn import enqueue_observations
-from scripts.learning_history import (_check_session_scope, _scope, history_observations, import_history,
+from scripts.learning_history import (_check_session_scope, _excerpt, _observations_for, _scope,
+                                      history_observations, import_history,
                                       _store_observations, require_current_archive_consent)
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_observations import save_feedback
@@ -63,7 +64,7 @@ class LearningHistoryTests(unittest.TestCase):
     def test_holdout_containment_uses_original_unredacted_fields(self):
         prompt = 'Inspect the sample from https://example.invalid/fixture and report independent results.'
         holdout = ({'id': 'case-1', 'prompt': prompt},)
-        turns = [('quoted', 'Compare these two reports.', f'The original request was: {prompt}')]
+        turns = [('quoted', 'Correction: Use both reports in the comparison.', f'The original request was: {prompt}')]
         rows, inspected = history_observations([session(*turns)], ['quoted'], holdout=holdout)
         self.assertEqual((rows, inspected), ([], 1))
 
@@ -86,7 +87,7 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_rejects_unproven_or_excluded_historical_skill_use(self):
         data = [session(('prior', 'Check this report.', 'Reviewed.'),
-                        ('next', 'Update the report for the latest figures.', 'Updated.'))]
+                        ('next', 'Correction: Use the latest figures in the report.', 'Updated.'))]
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
             db.executescript(JOURNAL_SCHEMA)
@@ -100,7 +101,7 @@ class LearningHistoryTests(unittest.TestCase):
             rows, _ = history_observations(data, ['next'], excluded=excluded, db=db)
             self.assertEqual(rows[0]['details']['history_bindings'], ['allowed', 'other'])
 
-    def test_historical_excerpt_removes_credential_formats_from_both_speakers(self):
+    def test_historical_excerpt_removes_credential_formats(self):
         pem = b'-----BEGIN PRIVATE KEY-----\n' + b'private-material-fixture-' * 6 + b'\n-----END PRIVATE KEY-----'
         encoded_pem = base64.b64encode(pem).decode()
         wrapped_pems = [tuple(encoded_pem[i:i + width] for i in range(0, len(encoded_pem), width))
@@ -430,8 +431,7 @@ class LearningHistoryTests(unittest.TestCase):
         for raw, markers in fixtures:
             with self.subTest(markers=markers):
                 text = 'Review the configuration.\n' + raw
-                rows, _ = history_observations([session(('selected', text, text))], ['selected'])
-                serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+                serialized = _excerpt(text)
                 for marker in markers:
                     self.assertNotIn(marker, serialized)
 
@@ -448,54 +448,52 @@ class LearningHistoryTests(unittest.TestCase):
         secrets = (*(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_', 'sqb_')),
                    grafana_token, supabase_key, postman_api_key, postman_access_key,
                    postman_api_key.swapcase(), postman_access_key.swapcase())
-        control = (f'Document identifiers squ_{body[:-1]}, artifact-sqp_{body}, glsa_{grafana_body[:-1]}_a5b34f01,\n'
-                   f'the publishable key sb_publishable_{supabase_body}_xY7_Zw-2,\n'
+        control = (f'Document identifiers squ_{body[:-1]}, artifact-sqp_{body}, glsa_{grafana_body[:-1]}_a5b34f01, '
+                   f'the publishable key sb_publishable_{supabase_body}_xY7_Zw-2, '
                    f'and Postman labels PMAK-workspace, PMAK-{postman_id}-{postman_secret[:-1]}, '
                    f'artifact-{postman_api_key}, and {postman_access_key}-fixture.')
-        text = 'Compare ' + ', '.join(f'({secret})' for secret in secrets) + f'.\n{control}'
-        with closing(sqlite3.connect(':memory:')) as db:
-            db.row_factory = sqlite3.Row
-            db.executescript(JOURNAL_SCHEMA)
-            db.executescript(OBSERVATION_SCHEMA)
-            rows, _ = history_observations([session(('selected', text, text))], ['selected'])
-            _store_observations(db, rows)
-            saved = db.execute('SELECT * FROM observations').fetchone()
-            evidence = _evidence(saved)
-            details = json.loads(saved['details'])
-            for field in (saved['excerpt'], details['prompt'], details['answer'],
-                          evidence['request'], evidence['answer'], evidence['feedback']):
-                for secret in secrets:
-                    self.assertNotIn(secret, field.replace(control, ''))
-                self.assertIn(control, field)
+        self.assertEqual(_excerpt(control), control)
+        for index, secret in enumerate(secrets):
+            with self.subTest(key=index), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                text = f'Correction: Keep the adjacent label when comparing ({secret}).'
+                rows, _ = history_observations([session(('selected', text, 'Unused assistant answer.'))], ['selected'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                evidence = _evidence(saved)
+                details = json.loads(saved['details'])
+                self.assertEqual((details['answer'], evidence['request'], evidence['answer']), ('', '', ''))
+                for field in (saved['excerpt'], details['prompt'], evidence['feedback']):
+                    self.assertNotIn(secret, field)
+                    self.assertIn('Keep the adjacent label when comparing ([redacted]).', field)
 
     def test_historical_excerpt_preserves_config_siblings_outside_credential_blocks(self):
         text = ('- password: |-\n    FIRST_PRIVATE_FIXTURE\n  task: KEEP_TASK_FIXTURE\n'
                 '  apiKey: >- # second block\n    SECOND_PRIVATE_FIXTURE\n  owner: KEEP_OWNER_FIXTURE')
-        rows, _ = history_observations([session(('selected', text, text))], ['selected'])
-        serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+        serialized = _excerpt(text)
         for marker in ('FIRST_PRIVATE_FIXTURE', 'SECOND_PRIVATE_FIXTURE'):
             self.assertNotIn(marker, serialized)
         for marker in ('KEEP_TASK_FIXTURE', 'KEEP_OWNER_FIXTURE'):
             self.assertIn(marker, serialized)
         text = '[service]\npassword = FIRST_PRIVATE_FIXTURE\n\tSECOND_PRIVATE_FIXTURE\nowner = KEEP_OWNER_FIXTURE'
-        rows, _ = history_observations([session(('selected', text, text))], ['selected'])
-        serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+        serialized = _excerpt(text)
         self.assertNotIn('FIRST_PRIVATE_FIXTURE', serialized)
         self.assertNotIn('SECOND_PRIVATE_FIXTURE', serialized)
         self.assertIn('KEEP_OWNER_FIXTURE', serialized)
 
     def test_historical_excerpt_preserves_sig_outside_signed_parameter_cluster(self):
         prompt = 'Compare the flags ?sig=keep-this-label&sv=application-version.'
-        rows, _ = history_observations([session(('selected', prompt, 'Confirmed.'))], ['selected'])
-        self.assertIn('sig=keep-this-label', _evidence(evidence_row(rows[0]))['request'])
+        self.assertIn('sig=keep-this-label', _excerpt(prompt))
         prompt = 'Use (?sig=SECRET_FIXTURE%3D&sv=2024-11-04).'
-        rows, _ = history_observations([session(('selected', prompt, 'Confirmed.'))], ['selected'])
-        self.assertIn('([redacted]).', _evidence(evidence_row(rows[0]))['request'])
+        self.assertIn('([redacted]).', _excerpt(prompt))
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (
-            'Check every archived worksheet and explain the result. ' + 'Keep all evidence independent. ' * 34,
-            'Check the file under /home/example/workbook.xlsx and explain the result.',
+            'Correction: Use every archived worksheet and explain the result.\n\n'
+            + 'Keep all evidence independent. ' * 34,
+            'Correction: Use the file under /home/example/workbook.xlsx and explain the result.',
         ):
             with self.subTest(prompt=prompt[:50]), closing(sqlite3.connect(':memory:')) as db:
                 db.row_factory = sqlite3.Row
@@ -596,7 +594,7 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_selected_turn_without_prompt_identity_does_not_abort_import(self):
         data = [session(('reaction', '👍', 'Understood.'),
-                        ('task', 'Make an action list for this meeting.', 'Done.'))]
+                        ('task', 'Always preserve owner names in the action list.', 'Done.'))]
         rows, inspected = history_observations(data, ['reaction', 'task'])
         self.assertEqual(inspected, 2)
         self.assertEqual([row['turn'] for row in rows], ['task'])
@@ -610,14 +608,41 @@ class LearningHistoryTests(unittest.TestCase):
                 rows, _ = history_observations([session(('sensitive', text, 'Done.'))])
                 self.assertEqual(rows, [])
 
-    def test_selected_context_redacts_secrets_in_all_exported_fields(self):
-        secret = 'sk-secret123456789'
-        data = [session(('sensitive', f'Investigate api_key={secret} in this report.',
-                         f'The api_key={secret} was exposed.'))]
-        rows, _ = history_observations(data, turn_ids=['sensitive'])
-        self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0]['details']['historical_context'])
-        self.assertNotIn(secret, json.dumps(rows))
+    def test_selected_config_assignment_is_withheld_before_redaction(self):
+        data = [session(('sensitive', 'Correction: Use unknown_setting=ordinaryword in this report.', 'Done.'))]
+        rows, inspected = history_observations(data, turn_ids=['sensitive'])
+        self.assertEqual((rows, inspected), ([], 1))
+
+    def test_preview_counts_ambiguous_fragments_without_recording_their_text(self):
+        rule = 'Remember: For future sessions, always preserve the source row order in exports.'
+        data = [session(('rule', rule, 'Understood.'),
+                        ('mixed', 'Correction: Keep the original reading order.\nfield: ordinaryword', 'Done.'),
+                        ('dump', '```ini\nkey=ordinaryword\n```', 'Done.'),
+                        ('command', 'Correction: unknown-tool --extra ordinaryword file.txt', 'Done.'),
+                        ('command without flags', 'git config user.name ordinaryword', 'Done.'),
+                        ('labeled command', 'Correction: git config user.name ordinaryword', 'Done.'),
+                        ('confirmation label', 'Подтверждаю: git config user.name ordinaryword.', 'Done.'),
+                        ('csv', 'Alice Example, Bob Example, ordinaryword.', 'Done.'),
+                        ('labeled csv', 'Correction: Alice Example, Bob Example, ordinaryword.', 'Done.'),
+                        ('csv first field resembles a rule', 'Always, Alice Example, Payroll Account, ordinaryword', 'Done.'),
+                        ('csv first field resembles a directive', 'Use exported rows, Payroll Account, ordinaryword.', 'Done.'),
+                        ('trailing command comment', 'USE payroll_archive -- ordinaryword.', 'Done.'),
+                        ('trailing shell comment', 'Keep source row order. #ordinaryword.', 'Done.'),
+                        ('yaml key resembles a scope', 'For future reimbursement: ordinaryword', 'Done.'),
+                        ('yaml key resembles a directive', 'Correction: Use exported rows: ordinaryword', 'Done.'),
+                        ('rule fragment without punctuation', rule.rstrip('.') + '\n\n```\nordinaryword\n```', 'Done.'),
+                        ('rule fragment with comma-separated fields',
+                         'Remember: For future sessions, always use the rows, account, ordinaryword.\n\n```text\nignored',
+                         'Done.'),
+                        ('redacted rule without punctuation',
+                         'Remember: For future sessions, always preserve the file under /home/example/workbook.xlsx',
+                         'Done.'))]
+        with closing(sqlite3.connect(':memory:')) as db:
+            rows, report = _observations_for({}, db, data, [turn['id'] for turn in data[0]['turns']], True)
+        self.assertEqual([row['excerpt'] for row in rows], [rule])
+        self.assertEqual(report['completed_turns_considered'], 18)
+        self.assertEqual(report['skipped_fragment_reasons'], {'no_safe_owner_fragment': 17})
+        self.assertNotIn('ordinaryword', json.dumps(report))
 
     def test_sshpass_password_redaction_preserves_the_ssh_port(self):
         for prefix in (
@@ -628,8 +653,7 @@ class LearningHistoryTests(unittest.TestCase):
         ):
             with self.subTest(prefix=prefix):
                 value = f'{prefix} ssh -p 2222 localhost.'
-                rows, _ = history_observations([session(('task', value, 'Understood.'))], ['task'])
-                excerpt = rows[0]['excerpt']
+                excerpt = _excerpt(value)
                 self.assertIn('ssh -p 2222 localhost', excerpt)
                 self.assertIn('[redacted]', excerpt)
                 self.assertNotIn('SSH_PASS_FIXTURE', excerpt)
@@ -641,47 +665,34 @@ class LearningHistoryTests(unittest.TestCase):
                 'client_secret', r'client_secre\u0074')
             for layers in range(4):
                 with self.subTest(secret=secret, layers=layers):
-                    rows, _ = history_observations([session(('task', value, value))], ['task'])
-                    row = _evidence(evidence_row(rows[0]))
-                    for field in ('request', 'answer', 'feedback'):
-                        self.assertIn('keep-me', row[field])
-                        self.assertNotIn('SECRET_JSON_VALUE', row[field])
-                        self.assertNotIn('TAIL', row[field])
+                    field = _excerpt(value)
+                    self.assertIn('keep-me', field)
+                    self.assertNotIn('SECRET_JSON_VALUE', field)
+                    self.assertNotIn('TAIL', field)
                     value = json.dumps(value)[1:-1]
 
-    def test_structured_json_credentials_are_hidden_before_persistence_and_reflect(self):
+    def test_structured_json_credentials_are_redacted(self):
         value = {'visible': 'KEEP_BEFORE', 'credentials': [
             'owner', 'ARRAY_PASSWORD_FIXTURE', {'nested': ['OBJECT_PASSWORD_FIXTURE', 'escaped " ] }']},
         ], 'passwords': {'current': 'MAP_PASSWORD_FIXTURE'}, 'next': 'KEEP_AFTER'}
         text = json.dumps(value).replace('"passwords"', '"passwor\\u0064s"')
         for layer in range(4):
-            with self.subTest(layer=layer), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                evidence = _evidence(saved)
-                details = json.loads(saved['details'])
-                for field in (saved['excerpt'], details['prompt'], details['answer'],
-                              evidence['request'], evidence['answer'], evidence['feedback']):
-                    for marker in ('ARRAY_PASSWORD_FIXTURE', 'OBJECT_PASSWORD_FIXTURE', 'MAP_PASSWORD_FIXTURE'):
-                        self.assertNotIn(marker, field)
-                    self.assertIn('KEEP_BEFORE', field)
-                    self.assertIn('KEEP_AFTER', field)
+            with self.subTest(layer=layer):
+                field = _excerpt(text)
+                for marker in ('ARRAY_PASSWORD_FIXTURE', 'OBJECT_PASSWORD_FIXTURE', 'MAP_PASSWORD_FIXTURE'):
+                    self.assertNotIn(marker, field)
+                self.assertIn('KEEP_BEFORE', field)
+                self.assertIn('KEEP_AFTER', field)
                 text = json.dumps(text)[1:-1]
 
         text = '{"credentials":["head"]xMALFORMED_ARRAY_FIXTURE,"ok":"neighbor"}'
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        self.assertNotIn('MALFORMED_ARRAY_FIXTURE', json.dumps([rows, _evidence(evidence_row(rows[0]))]))
+        self.assertNotIn('MALFORMED_ARRAY_FIXTURE', _excerpt(text))
         for text in (
             '{"API Keys":["STRUCTURED_ALIAS_FIXTURE"],"visible":"KEEP_AFTER"}',
             r'{"message":"{\u0022passwords\u0022:[\u0022STRUCTURED_ALIAS_FIXTURE\u0022],'
             r'\u0022visible\u0022:\u0022KEEP_AFTER\u0022}"}',
         ):
-            rows, _ = history_observations([session(('task', text, text))], ['task'])
-            serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+            serialized = _excerpt(text)
             self.assertNotIn('STRUCTURED_ALIAS_FIXTURE', serialized)
             self.assertIn('KEEP_AFTER', serialized)
 
@@ -689,22 +700,13 @@ class LearningHistoryTests(unittest.TestCase):
         text = json.dumps({'message': nested}).replace('\\"', r'\u0022')
         self.assertEqual(json.loads(text), {'message': nested})
         for layer in range(4):
-            with self.subTest(unicode_quote_layer=layer), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                evidence = _evidence(saved)
-                details = json.loads(saved['details'])
-                for field in (saved['excerpt'], details['prompt'], details['answer'],
-                              evidence['request'], evidence['answer'], evidence['feedback']):
-                    self.assertNotIn('UNICODE_QUOTE_FIXTURE', field)
-                    self.assertIn('KEEP_AFTER', field)
+            with self.subTest(unicode_quote_layer=layer):
+                field = _excerpt(text)
+                self.assertNotIn('UNICODE_QUOTE_FIXTURE', field)
+                self.assertIn('KEEP_AFTER', field)
                 text = json.dumps(text)
 
-    def test_yaml_flow_credentials_are_hidden_before_persistence_and_reflect(self):
+    def test_yaml_flow_credentials_are_redacted(self):
         examples = (
             'settings: {credentials: [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
             "settings: {'API Keys': {role: owner, nested: ['quoted ]', YAML_FLOW_FIXTURE]}, visible: KEEP_AFTER}",
@@ -755,25 +757,15 @@ class LearningHistoryTests(unittest.TestCase):
         )
         for line_break in ('\n', '\r\n'):
             for example in examples:
-                with self.subTest(example=example, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
-                    db.row_factory = sqlite3.Row
-                    db.executescript(JOURNAL_SCHEMA)
-                    db.executescript(OBSERVATION_SCHEMA)
+                with self.subTest(example=example, line_break=line_break):
                     text = example.replace('\n', line_break)
-                    rows, _ = history_observations([session(('task', text, text))], ['task'])
-                    _store_observations(db, rows)
-                    saved = db.execute('SELECT * FROM observations').fetchone()
-                    evidence = _evidence(saved)
-                    details = json.loads(saved['details'])
-                    for field in (saved['excerpt'], details['prompt'], details['answer'],
-                                  evidence['request'], evidence['answer'], evidence['feedback']):
-                        self.assertNotIn('YAML_FLOW_FIXTURE', field)
-                        self.assertIn('visible: KEEP_AFTER', field)
+                    field = _excerpt(text)
+                    self.assertNotIn('YAML_FLOW_FIXTURE', field)
+                    self.assertIn('visible: KEEP_AFTER', field)
 
         ordinary = 'keyname: &label roles\nsettings: {*label : [observer, maintainer], visible: KEEP_AFTER}'
         for text in (ordinary, f'Context\n~~~yaml\n{ordinary}\n~~~'):
-            rows, _ = history_observations([session(('task', text, text))], ['task'])
-            self.assertIn('[observer, maintainer]', _evidence(evidence_row(rows[0]))['request'])
+            self.assertIn('[observer, maintainer]', _excerpt(text))
 
     def test_yaml_flow_redaction_does_not_consume_adjacent_json_fields(self):
         examples = (
@@ -784,12 +776,10 @@ class LearningHistoryTests(unittest.TestCase):
         )
         for text in (*examples, *(example.replace('\n', '\r\n') for example in examples)):
             with self.subTest(text=text):
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                evidence = _evidence(evidence_row(rows[0]))
-                for field in ('request', 'answer', 'feedback'):
-                    self.assertNotIn('YAML_FLOW_FIXTURE', evidence[field])
-                    self.assertIn('KEEP_BEFORE', evidence[field])
-                    self.assertIn('KEEP_AFTER', evidence[field])
+                field = _excerpt(text)
+                self.assertNotIn('YAML_FLOW_FIXTURE', field)
+                self.assertIn('KEEP_BEFORE', field)
+                self.assertIn('KEEP_AFTER', field)
 
     def test_unquoted_yaml_credential_keys_use_normalized_names(self):
         examples = (
@@ -821,22 +811,13 @@ class LearningHistoryTests(unittest.TestCase):
         )
         for line_break in ('\n', '\r\n'):
             for example in examples:
-                with self.subTest(example=example, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
-                    db.row_factory = sqlite3.Row
-                    db.executescript(JOURNAL_SCHEMA)
-                    db.executescript(OBSERVATION_SCHEMA)
+                with self.subTest(example=example, line_break=line_break):
                     text = example.replace('\n', line_break)
-                    rows, _ = history_observations([session(('task', text, text))], ['task'])
-                    _store_observations(db, rows)
-                    saved = db.execute('SELECT * FROM observations').fetchone()
-                    evidence = _evidence(saved)
-                    details = json.loads(saved['details'])
-                    for field in (saved['excerpt'], details['prompt'], details['answer'],
-                                  evidence['request'], evidence['answer'], evidence['feedback']):
-                        self.assertNotIn('YAML_SCALAR_FIXTURE', field)
-                        self.assertIn('visible: KEEP_AFTER', field)
+                    field = _excerpt(text)
+                    self.assertNotIn('YAML_SCALAR_FIXTURE', field)
+                    self.assertIn('visible: KEEP_AFTER', field)
 
-    def test_toml_credentials_are_hidden_before_persistence_and_reflect(self):
+    def test_toml_credentials_are_redacted(self):
         examples = (
             'settings = { credentials = ["owner", "TOML_SECRET_FIXTURE"], visible = "KEEP_AFTER" }',
             'settings = { "API Keys" = { current = "TOML_SECRET_FIXTURE" }, visible = "KEEP_AFTER" }',
@@ -855,22 +836,13 @@ class LearningHistoryTests(unittest.TestCase):
         )
         for line_break in ('\n', '\r\n'):
             for example in examples:
-                with self.subTest(example=example, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
-                    db.row_factory = sqlite3.Row
-                    db.executescript(JOURNAL_SCHEMA)
-                    db.executescript(OBSERVATION_SCHEMA)
+                with self.subTest(example=example, line_break=line_break):
                     text = example.replace('\n', line_break)
-                    rows, _ = history_observations([session(('task', text, text))], ['task'])
-                    _store_observations(db, rows)
-                    saved = db.execute('SELECT * FROM observations').fetchone()
-                    evidence = _evidence(saved)
-                    details = json.loads(saved['details'])
-                    for field in (saved['excerpt'], details['prompt'], details['answer'],
-                                  evidence['request'], evidence['answer'], evidence['feedback']):
-                        self.assertNotIn('TOML_SECRET_FIXTURE', field)
-                        self.assertNotIn('1122334455', field)
-                        self.assertNotIn('09:08', field)
-                        self.assertIn('visible = "KEEP_AFTER"', field)
+                    field = _excerpt(text)
+                    self.assertNotIn('TOML_SECRET_FIXTURE', field)
+                    self.assertNotIn('1122334455', field)
+                    self.assertNotIn('09:08', field)
+                    self.assertIn('visible = "KEEP_AFTER"', field)
 
     def test_encoded_yaml_aliases_keep_unrelated_values_readable(self):
         examples = (
@@ -889,23 +861,14 @@ class LearningHistoryTests(unittest.TestCase):
         )
         for line_break in ('\n', '\r\n'):
             for value in examples:
-                with self.subTest(value=value, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
-                    db.row_factory = sqlite3.Row
-                    db.executescript(JOURNAL_SCHEMA)
-                    db.executescript(OBSERVATION_SCHEMA)
+                with self.subTest(value=value, line_break=line_break):
                     text = f'payload: {value}{line_break}visible: KEEP_AFTER'
                     expected = yaml.safe_load(yaml.safe_load(text)['payload'])['safe']
-                    rows, _ = history_observations([session(('task', text, text))], ['task'])
-                    _store_observations(db, rows)
-                    saved = db.execute('SELECT * FROM observations').fetchone()
-                    evidence = _evidence(saved)
-                    details = json.loads(saved['details'])
-                    for field in (saved['excerpt'], details['prompt'], details['answer'],
-                                  evidence['request'], evidence['answer'], evidence['feedback']):
-                        self.assertNotIn('YAML_FLOW_FIXTURE', field)
-                        outer = yaml.safe_load(field)
-                        self.assertEqual('KEEP_AFTER', outer['visible'])
-                        self.assertEqual(expected, yaml.safe_load(outer['payload'])['safe'])
+                    field = _excerpt(text)
+                    self.assertNotIn('YAML_FLOW_FIXTURE', field)
+                    outer = yaml.safe_load(field)
+                    self.assertEqual('KEEP_AFTER', outer['visible'])
+                    self.assertEqual(expected, yaml.safe_load(outer['payload'])['safe'])
 
     def test_json_credential_aliases_also_hide_scalar_values(self):
         text = json.dumps({
@@ -916,29 +879,18 @@ class LearningHistoryTests(unittest.TestCase):
             'next': 'KEEP_AFTER',
         }).replace('Secret Access Key', r'Secret\u0020Access\u0020Key')
         for layer in range(4):
-            with self.subTest(layer=layer), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                evidence = _evidence(saved)
-                details = json.loads(saved['details'])
-                for field in (saved['excerpt'], details['prompt'], details['answer'],
-                              evidence['request'], evidence['answer'], evidence['feedback']):
-                    for marker in ('SCALAR_ALIAS_FIXTURE', 'PLURAL_PASSWORD_FIXTURE', '5192398439024'):
-                        self.assertNotIn(marker, field)
-                    self.assertIn('KEEP_BEFORE', field)
-                    self.assertIn('KEEP_AFTER', field)
+            with self.subTest(layer=layer):
+                field = _excerpt(text)
+                for marker in ('SCALAR_ALIAS_FIXTURE', 'PLURAL_PASSWORD_FIXTURE', '5192398439024'):
+                    self.assertNotIn(marker, field)
+                self.assertIn('KEEP_BEFORE', field)
+                self.assertIn('KEEP_AFTER', field)
                 text = json.dumps(text)[1:-1]
 
         fragment = '"API Keys": "SCALAR_ALIAS_FIXTURE", "next": "KEEP_AFTER"'
-        rows, _ = history_observations([session(('task', fragment, fragment))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertNotIn('SCALAR_ALIAS_FIXTURE', evidence[field])
-            self.assertIn('KEEP_AFTER', evidence[field])
+        field = _excerpt(fragment)
+        self.assertNotIn('SCALAR_ALIAS_FIXTURE', field)
+        self.assertIn('KEEP_AFTER', field)
 
     def test_malformed_json_scalars_are_not_treated_as_yaml(self):
         for text in (
@@ -957,9 +909,7 @@ class LearningHistoryTests(unittest.TestCase):
             '{\r\n  "passwords": |\r\n    head\r\nMALFORMED_SCALAR_FIXTURE\r\n}',
         ):
             with self.subTest(text=text):
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                self.assertNotIn(
-                    'MALFORMED_SCALAR_FIXTURE', json.dumps([rows, _evidence(evidence_row(rows[0]))]))
+                self.assertNotIn('MALFORMED_SCALAR_FIXTURE', _excerpt(text))
 
     def test_malformed_json_inside_a_yaml_scalar_keeps_the_next_field(self):
         source = (
@@ -980,21 +930,12 @@ class LearningHistoryTests(unittest.TestCase):
         )
         texts = (source, inline, array, mapping, *following_delimiter)
         for text in (*texts, *(text.replace('\n', '\r\n') for text in texts)):
-            with self.subTest(text=text), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                evidence = _evidence(saved)
-                details = json.loads(saved['details'])
-                for field in (saved['excerpt'], details['prompt'], details['answer'],
-                              evidence['request'], evidence['answer'], evidence['feedback']):
-                    self.assertNotIn('MALFORMED_SCALAR_FIXTURE', field)
-                    self.assertIn('KEEP_BEFORE', field)
-                    self.assertIn('\nregion: ', field)
-                    self.assertIn('KEEP_AFTER', field)
+            with self.subTest(text=text):
+                field = _excerpt(text)
+                self.assertNotIn('MALFORMED_SCALAR_FIXTURE', field)
+                self.assertIn('KEEP_BEFORE', field)
+                self.assertIn('\nregion: ', field)
+                self.assertIn('KEEP_AFTER', field)
 
     def test_quoted_yaml_credential_preserves_sibling_fields(self):
         single_line = "visible: 'KEEP_BEFORE with the JSON example { \"name\":'"
@@ -1011,43 +952,30 @@ class LearningHistoryTests(unittest.TestCase):
             (multiline, '"API Keys"', '|-\n  YAML_PASSWORD_FIXTURE'),
             (block, '"API Keys"', '|2- # credential\n  YAML_PASSWORD_FIXTURE'),
         ):
-            with self.subTest(preceding=preceding, key=key, value=value), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
+            with self.subTest(preceding=preceding, key=key, value=value):
                 text = f'{preceding}\nnotes: Details,\n{key}: {value}\nregion: "KEEP_AFTER"'
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                evidence = _evidence(saved)
-                details = json.loads(saved['details'])
-                for field in (saved['excerpt'], details['prompt'], details['answer'],
-                              evidence['request'], evidence['answer'], evidence['feedback']):
-                    self.assertNotIn('YAML_PASSWORD_FIXTURE', field)
-                    self.assertIn('KEEP_BEFORE', field)
-                    self.assertIn('KEEP_AFTER', field)
+                field = _excerpt(text)
+                self.assertNotIn('YAML_PASSWORD_FIXTURE', field)
+                self.assertIn('KEEP_BEFORE', field)
+                self.assertIn('KEEP_AFTER', field)
 
     def test_aws_configure_preserves_nonsensitive_values_and_profile(self):
         text = ('aws configure set region us-west-2; '
                 'aws configure set aws_secret_access_key AWS_SECRET_FIXTURE --profile example')
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('aws configure set region us-west-2', evidence[field])
-            self.assertIn('aws_secret_access_key [redacted] --profile example', evidence[field])
-            self.assertNotIn('AWS_SECRET_FIXTURE', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('aws configure set region us-west-2', field)
+        self.assertIn('aws_secret_access_key [redacted] --profile example', field)
+        self.assertNotIn('AWS_SECRET_FIXTURE', field)
 
     def test_mysql_password_redaction_preserves_port_database_and_prompt(self):
         text = 'mysql -upeter -P 3306 -pMYSQL_FIXTURE primary_db; mysql -p secondary_db; mysqldump -rprod.sql'
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('mysql -upeter -P 3306 -p[redacted] primary_db', evidence[field])
-            self.assertIn('mysql -p secondary_db', evidence[field])
-            self.assertIn('mysqldump -rprod.sql', evidence[field])
-            self.assertNotIn('MYSQL_FIXTURE', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('mysql -upeter -P 3306 -p[redacted] primary_db', field)
+        self.assertIn('mysql -p secondary_db', field)
+        self.assertIn('mysqldump -rprod.sql', field)
+        self.assertNotIn('MYSQL_FIXTURE', field)
 
-    def test_sqlcmd_passwords_are_hidden_before_persistence_and_reflect(self):
+    def test_sqlcmd_passwords_are_redacted(self):
         controls = "sqlcmd -p1 -Q '-P is query text'; other-sqlcmd -P KEEP_OTHER; KEEP_AFTER=visible"
         fixtures = (
             'sqlcmd -S localhost -U owner -P SQLCMD_SECRET_FIXTURE -d sample',
@@ -1084,47 +1012,30 @@ class LearningHistoryTests(unittest.TestCase):
             '''sqlcmd -Q "SELECT 'SET SQLCMDPASSWORD=SQLCMD_SECRET_FIXTURE'" -d sample; echo KEEP_ON_LINE''',
         )
         for sample in fixtures:
-            with self.subTest(sample=sample), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
+            with self.subTest(sample=sample):
                 text = sample + '\n' + controls
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                evidence = _evidence(saved)
-                details = json.loads(saved['details'])
-                for field in (saved['excerpt'], details['prompt'], details['answer'],
-                              evidence['request'], evidence['answer'], evidence['feedback']):
-                    self.assertNotIn('SQLCMD_SECRET_FIXTURE', field)
-                    self.assertNotIn('SQLCMD_SECRET_', field)
-                    self.assertNotIn('FIXTURE -d', field)
-                    self.assertNotIn('SQLCMD_NEW_FIXTURE', field)
-                    self.assertIn(controls, field)
-                    if '-d sample' in sample:
-                        self.assertIn('-d sample', field)
-                    if 'KEEP_ON_LINE' in sample:
-                        self.assertIn('echo KEEP_ON_LINE', field)
+                field = _excerpt(text)
+                self.assertNotIn('SQLCMD_SECRET_FIXTURE', field)
+                self.assertNotIn('SQLCMD_SECRET_', field)
+                self.assertNotIn('FIXTURE -d', field)
+                self.assertNotIn('SQLCMD_NEW_FIXTURE', field)
+                self.assertIn(controls, field)
+                if '-d sample' in sample:
+                    self.assertIn('-d sample', field)
+                if 'KEEP_ON_LINE' in sample:
+                    self.assertIn('echo KEEP_ON_LINE', field)
 
-    def test_redis_passwords_are_hidden_before_persistence_and_reflect(self):
+    def test_redis_passwords_preserve_neighboring_arguments(self):
         plain = 'redis-cli --raw -p 6379 GET redis-cli:AUTH; printf info | redis-cli -x SET sample:key'
         user = f'redis-cli -a REDIS_USER_FIXTURE PING; {plain}'
         assistant = 'redis-cli -p 6380 AUTH default REDIS_ASSISTANT_FIXTURE # check the connection'
-        rows, _ = history_observations([session(('task', user, assistant))], ['task'])
-        with closing(sqlite3.connect(':memory:')) as db:
-            db.row_factory = sqlite3.Row
-            db.executescript(JOURNAL_SCHEMA)
-            db.executescript(OBSERVATION_SCHEMA)
-            _store_observations(db, rows)
-            saved = db.execute('SELECT * FROM observations').fetchone()
-            evidence = _evidence(saved)
-            combined = json.dumps([dict(saved), evidence])
-            for marker in ('REDIS_USER_FIXTURE', 'REDIS_ASSISTANT_FIXTURE'):
-                self.assertNotIn(marker, combined)
-            self.assertIn(plain, evidence['request'])
-            self.assertIn('AUTH default [redacted] # check the connection', evidence['answer'])
+        request, response = _excerpt(user), _excerpt(assistant)
+        self.assertNotIn('REDIS_USER_FIXTURE', request)
+        self.assertNotIn('REDIS_ASSISTANT_FIXTURE', response)
+        self.assertIn(plain, request)
+        self.assertIn('AUTH default [redacted] # check the connection', response)
 
-    def test_redis_interactive_auth_in_stdin_heredocs_is_hidden_before_persistence(self):
+    def test_redis_interactive_auth_in_stdin_heredocs_preserves_adjacent_text(self):
         user = ('Keep user before REDIS_KEEP_USER_BEFORE.\n'
                 "redis-cli <<'REDIS_AUTH_EOF'\n"
                 'AUTH default REDIS_INTERACTIVE_USER_FIXTURE\n'
@@ -1137,21 +1048,12 @@ class LearningHistoryTests(unittest.TestCase):
                      '\tPING REDIS_KEEP_ASSISTANT_BODY\r\n'
                      '\tREDIS_HELLO_EOF\r\n'
                      'KEEP_ASSISTANT_AFTER=REDIS_KEEP_ASSISTANT_AFTER')
-        rows, _ = history_observations([session(('task', user, assistant))], ['task'])
-        with closing(sqlite3.connect(':memory:')) as db:
-            db.row_factory = sqlite3.Row
-            db.executescript(JOURNAL_SCHEMA)
-            db.executescript(OBSERVATION_SCHEMA)
-            _store_observations(db, rows)
-            saved = db.execute('SELECT * FROM observations').fetchone()
-            evidence = _evidence(saved)
-            combined = json.dumps([dict(saved), evidence])
-            for marker in ('REDIS_INTERACTIVE_USER_FIXTURE', 'REDIS_INTERACTIVE_ASSISTANT_FIXTURE'):
-                self.assertNotIn(marker, combined)
-            for marker in ('REDIS_KEEP_USER_BEFORE', 'REDIS_KEEP_USER_BODY', 'REDIS_KEEP_USER_AFTER',
-                           'REDIS_KEEP_ASSISTANT_BEFORE', 'REDIS_KEEP_ASSISTANT_BODY',
-                           'REDIS_KEEP_ASSISTANT_AFTER'):
-                self.assertIn(marker, combined)
+        combined = '\n'.join((_excerpt(user), _excerpt(assistant)))
+        for marker in ('REDIS_INTERACTIVE_USER_FIXTURE', 'REDIS_INTERACTIVE_ASSISTANT_FIXTURE'):
+            self.assertNotIn(marker, combined)
+        for marker in ('REDIS_KEEP_USER_BEFORE', 'REDIS_KEEP_USER_BODY', 'REDIS_KEEP_USER_AFTER',
+                       'REDIS_KEEP_ASSISTANT_BEFORE', 'REDIS_KEEP_ASSISTANT_BODY', 'REDIS_KEEP_ASSISTANT_AFTER'):
+            self.assertIn(marker, combined)
 
     def test_redis_x_auth_quoted_heredoc_uses_physical_delimiter_and_preserves_adjacent_field(self):
         text = ("Keep before REDIS_KEEP_BEFORE.\r\n"
@@ -1161,23 +1063,10 @@ class LearningHistoryTests(unittest.TestCase):
                 '\tREDIS_X_AUTH_HEREDOC_FIXTURE\r\n'
                 '\tREDIS_EOF\r\n'
                 'KEEP_FIELD=REDIS_ADJACENT_FIELD_FIXTURE')
-        answer = 'Keep assistant field REDIS_KEEP_ASSISTANT_FIELD.'
-        rows, _ = history_observations([session(('task', text, answer))], ['task'])
-        with closing(sqlite3.connect(':memory:')) as db:
-            db.row_factory = sqlite3.Row
-            db.executescript(JOURNAL_SCHEMA)
-            db.executescript(OBSERVATION_SCHEMA)
-            _store_observations(db, rows)
-            saved = db.execute('SELECT * FROM observations').fetchone()
-            evidence = _evidence(saved)
-            combined = json.dumps([dict(saved), evidence])
-            self.assertNotIn('REDIS_X_AUTH_HEREDOC_FIXTURE', combined)
-            details = json.loads(saved['details'])
-            for field in (details['prompt'], saved['excerpt'], evidence['request'], evidence['feedback']):
-                self.assertIn('REDIS_KEEP_BEFORE', field)
-                self.assertIn('KEEP_FIELD=REDIS_ADJACENT_FIELD_FIXTURE', field)
-            for field in (details['answer'], evidence['answer']):
-                self.assertIn('REDIS_KEEP_ASSISTANT_FIELD', field)
+        excerpt = _excerpt(text)
+        self.assertNotIn('REDIS_X_AUTH_HEREDOC_FIXTURE', excerpt)
+        self.assertIn('REDIS_KEEP_BEFORE', excerpt)
+        self.assertIn('KEEP_FIELD=REDIS_ADJACENT_FIELD_FIXTURE', excerpt)
 
     def test_redis_stdin_heredoc_shell_boundaries(self):
         fixtures = (
@@ -1201,21 +1090,18 @@ class LearningHistoryTests(unittest.TestCase):
             for newline in ('\n', '\r\n'):
                 with self.subTest(fixture=fixture, newline=newline):
                     text = fixture.replace('\n', newline)
-                    rows, _ = history_observations([session(('task', text, text))], ['task'])
-                    serialized = json.dumps([rows, _evidence(evidence_row(rows[0]))])
+                    serialized = _excerpt(text)
                     self.assertNotIn('REDIS_PASSWORD_FIXTURE', serialized)
                     self.assertIn('KEEP_AFTER=visible', serialized)
 
         text = ('cat <<NOT_REDIS; redis-cli -x AUTH <<EOF\n'
                 'KEEP_OTHER_BODY=visible\nNOT_REDIS\nREDIS_PASSWORD_FIXTURE\nEOF\nKEEP_AFTER=visible')
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertNotIn('REDIS_PASSWORD_FIXTURE', evidence[field])
-            self.assertIn('KEEP_OTHER_BODY=visible', evidence[field])
-            self.assertIn('KEEP_AFTER=visible', evidence[field])
+        field = _excerpt(text)
+        self.assertNotIn('REDIS_PASSWORD_FIXTURE', field)
+        self.assertIn('KEEP_OTHER_BODY=visible', field)
+        self.assertIn('KEEP_AFTER=visible', field)
 
-    def test_registry_login_passwords_are_hidden_before_persistence_and_reflect(self):
+    def test_registry_login_passwords_are_redacted(self):
         fixtures = (
             'docker login -u owner -p DOCKER_AUTH_FIXTURE registry.example',
             'docker login -uowner -pDOCKER_AUTH_FIXTURE registry.example',
@@ -1249,53 +1135,37 @@ class LearningHistoryTests(unittest.TestCase):
             "podman login --password-stdin <<'END' registry.example\nDOCKER_AUTH_FIXTURE\nEND\nKEEP_AFTER=visible",
         )
         for text in fixtures:
-            with self.subTest(text=text), closing(sqlite3.connect(':memory:')) as db:
-                db.row_factory = sqlite3.Row
-                db.executescript(JOURNAL_SCHEMA)
-                db.executescript(OBSERVATION_SCHEMA)
-                rows, _ = history_observations([session(('task', text, text))], ['task'])
-                _store_observations(db, rows)
-                saved = db.execute('SELECT * FROM observations').fetchone()
-                serialized = json.dumps([dict(saved), _evidence(saved)])
+            with self.subTest(text=text):
+                serialized = _excerpt(text)
                 self.assertNotIn('DOCKER_AUTH_FIXTURE', serialized)
         text = ('docker run -p 8080:80 fixture; docker -D login registry.example -pDOCKER_AUTH_FIXTURE; '
                 'KEEP_AFTER=visible')
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('docker run -p 8080:80 fixture', evidence[field])
-            self.assertIn('registry.example', evidence[field])
-            self.assertIn('KEEP_AFTER=visible', evidence[field])
-            self.assertNotIn('DOCKER_AUTH_FIXTURE', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('docker run -p 8080:80 fixture', field)
+        self.assertIn('registry.example', field)
+        self.assertIn('KEEP_AFTER=visible', field)
+        self.assertNotIn('DOCKER_AUTH_FIXTURE', field)
 
         text = 'docker --context $(docker context show) run -p 8080:80 fixture\nKEEP=neighbor\nCheck the login sample.'
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('run -p 8080:80 fixture\nKEEP=neighbor', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('run -p 8080:80 fixture\nKEEP=neighbor', field)
         text = "docker --context $(docker context show) run -p 8080:80 fixture; printf '%s' login; KEEP=neighbor"
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('run -p 8080:80 fixture', evidence[field])
-            self.assertIn('KEEP=neighbor', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('run -p 8080:80 fixture', field)
+        self.assertIn('KEEP=neighbor', field)
 
         text = ('docker --context $(printf %s login) run --name login -p 8080:80 fixture; '
                 'printf %s DOCKER_AUTH_FIXTURE | docker login -u $(printf owner) --password-stdin; '
                 'docker run -p 8081:81 fixture\nKEEP=neighbor')
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('run --name login -p 8080:80 fixture', evidence[field])
-            self.assertIn('docker run -p 8081:81 fixture\nKEEP=neighbor', evidence[field])
-            self.assertNotIn('DOCKER_AUTH_FIXTURE', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('run --name login -p 8080:80 fixture', field)
+        self.assertIn('docker run -p 8081:81 fixture\nKEEP=neighbor', field)
+        self.assertNotIn('DOCKER_AUTH_FIXTURE', field)
         text = ('podman --connection $(printf remote) run -p 8080:80 fixture; '
                 'printf visible | podman login --get-login registry.example')
-        rows, _ = history_observations([session(('task', text, text))], ['task'])
-        evidence = _evidence(evidence_row(rows[0]))
-        for field in ('request', 'answer', 'feedback'):
-            self.assertIn('run -p 8080:80 fixture', evidence[field])
-            self.assertIn('printf visible | podman login --get-login', evidence[field])
+        field = _excerpt(text)
+        self.assertIn('run -p 8080:80 fixture', field)
+        self.assertIn('printf visible | podman login --get-login', field)
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
@@ -1318,8 +1188,8 @@ class LearningHistoryTests(unittest.TestCase):
     def test_selected_feedback_is_not_reimported_when_live_capture_already_saved_it(self):
         prompt = 'Make an action list for this meeting.'
         answer = 'The action list includes the owner and deadline of each decision.'
-        for kind, feedback in (('success', 'Confirmed: the action list preserves owner labels.'),
-                               ('failure', 'Confirmed: the list is incorrect and omits the owner labels.')):
+        for kind, feedback in (('success', 'Confirmed: Keep the owner labels in the action list.'),
+                               ('failure', 'Fix the action list to preserve the missing owner labels.')):
             with self.subTest(kind=kind), closing(sqlite3.connect(':memory:')) as db:
                 db.row_factory = sqlite3.Row
                 db.executescript(JOURNAL_SCHEMA)
@@ -1455,7 +1325,7 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
 
     def test_context_is_invisible_to_older_feedback_processing(self):
-        rows, _ = history_observations([session(('task', 'Make an action list for this meeting.', 'Done.'))],
+        rows, _ = history_observations([session(('task', 'Always preserve owner names in the action list.', 'Done.'))],
                                        turn_ids=['task'])
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)

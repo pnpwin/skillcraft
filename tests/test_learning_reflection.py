@@ -16,6 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 from scripts import learning_reflection
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_candidates import load_candidate
+from scripts.learning_history import HISTORY_FRAGMENT_VERSION, _store_observations, history_observations
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.utils import tree_hash
 
@@ -118,15 +119,54 @@ class LearningReflectionTests(unittest.TestCase):
               patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
             return learning_reflection.reflect(self.config, self.db, row["topic"], [row], batch_id, slot)
 
-    def historical_turn(self, *, index=0, excerpt="Remember this rule: Always preserve the owner label."):
+    def historical_turn(self, *, index=0, excerpt="Remember this rule: Always preserve the owner label.", legacy=False):
         row = self.add_turn(index=index, kind="historical_context", excerpt=excerpt)
         details = json.loads(row["details"])
         details.update({"historical_context": True, "history_import": True,
                         "history_feedback_turn": f"feedback-{index}"})
+        if not legacy:
+            details.update({"history_fragment_version": HISTORY_FRAGMENT_VERSION, "prompt": excerpt, "answer": ""})
         self.db.execute("UPDATE observations SET details=? WHERE id=?",
                         (json.dumps(details), row["id"]))
         self.db.commit()
         return self.db.execute("SELECT * FROM observations WHERE id=?", (row["id"],)).fetchone()
+
+    def test_reflect_receives_only_selected_owner_text_from_a_new_import(self):
+        self.config['automation']['ab_before_apply'] = False
+        fragment = 'Remember: For future sessions, always preserve source row order in exports.'
+        source = {'session': 'native', 'turns': [
+            {'id': 'prior', 'user': 'Previous question with PREVIOUS_USER_FIXTURE.',
+             'assistant': 'An environment dump with PREVIOUS_ASSISTANT_FIXTURE.'},
+            {'id': 'selected', 'user': f'{fragment}\r\n\r\n```sh\r\ncredential=FENCED_FIXTURE\r\n```',
+             'assistant': 'The current answer includes SELECTED_ASSISTANT_FIXTURE.'},
+        ]}
+        material, inspected = history_observations([source], ['selected'])
+        self.assertEqual(inspected, 1)
+        self.assertEqual(len(material), 1)
+        self.assertTrue(material[0]['details']['historical_context'])
+        inserted, queue = _store_observations(self.db, material)
+        self.assertEqual(inserted, 1)
+        self.assertEqual(len(queue), 1)
+        row = self.db.execute('SELECT * FROM observations').fetchone()
+        self.assertEqual((row['turn'], json.loads(row['details'])['history_feedback_turn']), ('prior', 'selected'))
+        calls = []
+        self.reflect_with_model(row, self.proposal(row, decision='skip'), calls)
+        self.assertEqual(len(calls), 1)
+        prompt = calls[0][0]
+        self.assertEqual(prompt.count(fragment), 1)
+        for marker in ('PREVIOUS_USER_FIXTURE', 'PREVIOUS_ASSISTANT_FIXTURE', 'FENCED_FIXTURE',
+                       'SELECTED_ASSISTANT_FIXTURE'):
+            self.assertNotIn(marker, json.dumps(dict(row)))
+            self.assertNotIn(marker, prompt)
+        self.assertEqual(_store_observations(self.db, material), (0, queue))
+
+    def test_legacy_archived_context_cannot_reach_reflect_or_open_new_work(self):
+        row = self.historical_turn(legacy=True, excerpt='Prior full material: LEGACY_PAYLOAD_FIXTURE')
+        self.assertIsNone(learning_reflection.early_evidence(row))
+        self.assertEqual(learning_reflection.plan(self.db, self.config, existing=[]), [])
+        calls = []
+        self.assertEqual(self.reflect_with_model(row, self.proposal(row), calls)['status'], 'no_evidence')
+        self.assertEqual(calls, [])
 
     def test_only_concrete_confirmed_signals_are_eligible_after_turn(self):
         cases = [
@@ -332,8 +372,6 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertFalse(result["historical_context_review_only"])
 
     def test_prior_summary_with_transitive_archived_lineage_is_not_optimizer_input(self):
-        from scripts.learning_history import _store_observations, history_observations
-
         live = self.add_turn(index=1)
         topic = live['topic']
         healthy = {'rule': 'Previously approved owner formatting note.', 'applies_when': 'During action lists.'}

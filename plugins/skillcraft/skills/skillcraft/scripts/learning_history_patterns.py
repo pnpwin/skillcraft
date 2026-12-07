@@ -1,6 +1,12 @@
 """Regular expressions for archived dialogue filtering and redaction."""
 import re
 
+# Archive learning accepts prose and leaves structured material in the native session.
+ARCHIVE_DATA_LINE = re.compile(
+    r':[ \t]|^\S+ +-[\w-]+|[{};|]|<<|(?<!\S)(?:#|--(?=\s|$))|(?<!\w)[\w.-]+\s*=(?!=)\s*\S',
+)
+ARCHIVE_PROSE_LABEL = re.compile(r'^(?:confirmed|correction|подтверждаю|уточнение):', re.I)
+
 
 # Credential fields, private values, and token formats.
 PRIVATE_VALUE = re.compile(

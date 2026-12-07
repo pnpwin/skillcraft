@@ -1,6 +1,7 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
 import base64
 from bisect import bisect_right
+from collections import Counter
 from heapq import merge
 from html import unescape
 import json
@@ -14,15 +15,16 @@ from urllib.parse import parse_qsl
 import yaml
 
 from scripts import learning_history_patterns as patterns
-from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key, sanitize
+from scripts.learning import CASE_TAG, CORRECTION, SECRET, config_for, connection, prompt_key, sanitize
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
-from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
-from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
+from scripts.learning_observations import TEACH, TOPIC_TAG, topic_for, write_observation
+from scripts.learning_reflection import (ReviewConflict, _ARCHIVE_SCOPE, _DURABLE_RULE, _TEACH_PREFIX, _holdout_cases,
                                          _lesson_review_only_historical_ids, historical_rule, holdout_identities)
 
 
 _EXCERPT_LIMIT = 700
+HISTORY_FRAGMENT_VERSION = 1
 _AWS_VALUE_OPTIONS = {
     '--endpoint-url', '--output', '--query', '--profile', '--region', '--color', '--ca-bundle',
     '--cli-read-timeout', '--cli-connect-timeout', '--cli-binary-format', '--cli-error-format',
@@ -1313,6 +1315,34 @@ def _excerpt(raw):
     return sanitize(scrubbed)[:_EXCERPT_LIMIT]
 
 
+def archive_lesson_fragment(raw):
+    """Keep a bounded owner statement before an explicitly separated payload."""
+    first, _, tail = raw.lstrip('\r\n').partition('\n')
+    line = first.rstrip()
+    first_tail = tail.partition('\n')[0].strip()
+    if first_tail and not first_tail.startswith(('```', '~~~')):
+        return ''
+    fragment = line.lstrip(' ')
+    if (not fragment or len(line) - len(fragment) >= 4 or len(fragment) > _EXCERPT_LIMIT
+            or not fragment[0].isalpha() or len(fragment.split()) < 4 or fragment.endswith((':', '\\'))
+            or not fragment.isprintable()):
+        return ''
+    label = _TEACH_PREFIX.match(fragment) or patterns.ARCHIVE_PROSE_LABEL.match(fragment) or TEACH.match(fragment)
+    payload = fragment[label.end():].lstrip() if label else fragment
+    scope = _ARCHIVE_SCOPE.match(payload)
+    statement = payload[scope.end():] if scope else payload
+    if not statement or patterns.ARCHIVE_DATA_LINE.search(statement):
+        return ''
+    excerpt = _excerpt(fragment)
+    # A feedback label alone is insufficient to identify an owner statement.
+    if excerpt != raw.strip() or not historical_rule(excerpt):
+        directive = _DURABLE_RULE.match(statement) or CORRECTION.match(statement)
+        if (not directive or not statement[directive.end():].startswith(' ')
+                or ',' in statement or not excerpt.endswith(('.', '!', '?'))):
+            return ''
+    return excerpt
+
+
 def _holdout_text(raw):
     return patterns.HOLDOUT_NONWORD.sub(' ', TOPIC_TAG.sub('', raw).casefold()).strip()
 
@@ -1348,8 +1378,8 @@ def _history_bindings(db, session, turns):
     return sorted(names)
 
 
-def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None):
-    """Keep exact durable owner rules and selected context with native provenance."""
+def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None, skipped=None):
+    """Keep a single owner fragment with native provenance and local holdout checks."""
     selected = set(turn_ids)
     found = set()
     observations = []
@@ -1361,20 +1391,25 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
         for turn in session['turns']:
             turn_id = turn['id']
             raw = turn['user'].strip()
-            excerpt = _excerpt(raw)
             if not selected or turn_id in selected:
                 found.add(turn_id)
                 inspected += 1
+                if not selected and not historical_rule(raw):
+                    previous = turn
+                    continue
+                excerpt = archive_lesson_fragment(turn['user'])
                 rule = bool(excerpt and excerpt == raw and historical_rule(excerpt))
+                if not excerpt and skipped is not None:
+                    skipped['no_safe_owner_fragment'] += 1
+                elif not rule and not selected and skipped is not None:
+                    skipped['owner_rule_requires_redaction'] += 1
                 if excerpt and (rule or selected):
                     # A standalone rule needs only its teaching turn. For selected
-                    # context, keep the preceding exchange as dialogue, not proof.
+                    # context the preceding turn stays local for provenance and holdouts.
                     anchor = turn if rule else (previous or turn)
-                    prompt = excerpt if anchor is turn else _excerpt(anchor['user'])
-                    key = prompt_key(prompt)
-                    if not key and anchor is not turn:
-                        anchor, prompt = turn, excerpt
-                        key = prompt_key(prompt)
+                    if anchor is not turn and not prompt_key(anchor['user']):
+                        anchor = turn
+                    key = prompt_key(excerpt)
                     if not key:
                         previous = turn
                         continue
@@ -1391,12 +1426,13 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                     # Preserve the existing holdout identities before the history
                     # redactor and excerpt limit change the journal text.
                     source_keys = [prompt_key(value) for value in source]
-                    topic = topic_for(prompt, excerpt) or f'conversation-{key[:16]}'
+                    topic = topic_for(excerpt) or f'conversation-{key[:16]}'
                     observations.append({
                         'session': session['session'], 'turn': anchor['id'], 'feedback_turn': turn_id,
                         'topic': topic, 'excerpt': excerpt,
-                        'details': {'prompt': prompt, 'answer': _excerpt(answer),
+                        'details': {'prompt': excerpt, 'answer': '',
                                     'review_turn': turn_id, 'history_import': True,
+                                    'history_fragment_version': HISTORY_FRAGMENT_VERSION,
                                     'history_prompt_keys': source_keys,
                                     'history_holdout': kept_holdout, 'history_bindings': bindings,
                                     'historical_context': not rule},
@@ -1433,13 +1469,15 @@ def _check_session_scope(config, cwd):
 
 
 def _observations_for(config, db, sessions, turn_ids, preview):
+    skipped = Counter()
     observations, inspected = history_observations(
-        sessions, turn_ids, holdout=_holdout_cases(config, db), excluded=config.get('excluded_skills', ()), db=db,
+        sessions, turn_ids, holdout=_holdout_cases(config, db), excluded=config.get('excluded_skills', ()),
+        db=db, skipped=skipped,
     )
     report = {'sessions': len(sessions), 'completed_turns_considered': inspected,
               'explicit_rules': sum(not item['details']['historical_context'] for item in observations),
               'contextual_turns': sum(item['details']['historical_context'] for item in observations),
-              'preview': preview}
+              'skipped_fragment_reasons': dict(skipped), 'preview': preview}
     return observations, report
 
 
@@ -1662,8 +1700,6 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
         if current['fingerprint'] != config['fingerprint'] or current['automation_inputs'] != config['automation_inputs']:
             raise ValueError('Learning approval changed while reading historical sessions')
         observations, report = _observations_for(current, db, sessions, turn_ids, False)
-        if not observations:
-            return report
         inserted, queue_ids = _store_observations(db, observations)
         db.commit()
         report.update(imported=inserted, queued=queue_ids)

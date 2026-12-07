@@ -372,9 +372,17 @@ For a CLI outside the standard installation locations, enroll its absolute
   "$PWD" --session SESSION_ID --turn TURN_ID --run
 ```
 
-The preview reports counts after reading the local Codex history. The import
-stores bounded, redacted dialogue excerpts with their native turn IDs. It uses
-the exact project enrollment and keeps previously recorded feedback deduplicated.
+The preview reports counts and reasons for skipped fragments after reading the
+local Codex history. The import stores one bounded, redacted owner statement per
+eligible turn with its native turn IDs. Select a turn whose first line gives a
+self-contained teaching instruction or correction. A confirmation can qualify
+when it states the behavior to keep. Contextual statements must end with
+sentence punctuation and omit comma-separated values. Separate supporting
+material with a blank line or Markdown fence. Pasted
+payloads, preceding dialogue and assistant answers stay in the native session.
+If the import cannot separate a short owner statement from the material, it
+reports `no_safe_owner_fragment` without quoting any of the text. It uses the
+exact project enrollment and keeps previously recorded feedback deduplicated.
 It checks complete source text for approved holdouts before retaining excerpts.
 When the policy excludes skills, each source turn needs recorded skill bindings
 that rule out those exclusions.
@@ -384,8 +392,9 @@ the teaching turn alone. State the future-session scope explicitly, for example
 The Russian form is “Запомни: Для будущих сессий, всегда сохраняй владельца в
 списке задач.” A selected contextual turn can produce a private draft
 for review. Reflect holds that draft before automatic verification and publication.
-A historical assistant reply supplies context and cannot prove that a tool or
-script worked.
+Earlier contextual observations without this restriction remain in the local
+journal. Reflect skips them. An explicit historical rule that would change
+during redaction cannot qualify for automatic publication.
 
 `--run` processes only the selected imported work through the existing Reflect
 queue and model budget. A due scheduled batch keeps priority. Qualified explicit

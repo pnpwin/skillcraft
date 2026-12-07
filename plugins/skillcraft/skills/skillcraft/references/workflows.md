@@ -114,7 +114,8 @@ flowchart TD
     JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
     JOURNAL --> AUTO{"Scheduled automation configured?"}
     WORK["Explicit work command"] --> AUTO
-    HISTORY_RUN["import-history --run"] --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
+    HISTORY_RUN["import-history --run"] --> HISTORY_FRAGMENT["Keep only a redacted owner fragment from each eligible turn"]
+    HISTORY_FRAGMENT --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
     HISTORY_QUEUE --> PREFLIGHT
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
