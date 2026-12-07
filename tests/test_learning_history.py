@@ -441,9 +441,17 @@ class LearningHistoryTests(unittest.TestCase):
         grafana_token = f'glsa_{grafana_body}_a5b34f01'
         supabase_body = 'Aa09-_' * 3 + 'Bb8_'
         supabase_key = f'sb_secret_{supabase_body}_xY7_Zw-2'
-        secrets = (*(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_', 'sqb_')), grafana_token, supabase_key)
+        postman_id = bytes(range(12)).hex()
+        postman_secret = bytes(range(12, 29)).hex()
+        postman_api_key = f'PMAK-{postman_id}-{postman_secret}'
+        postman_access_key = 'PMAT-' + 'abcdefg012345' * 2
+        secrets = (*(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_', 'sqb_')),
+                   grafana_token, supabase_key, postman_api_key, postman_access_key,
+                   postman_api_key.swapcase(), postman_access_key.swapcase())
         control = (f'Document identifiers squ_{body[:-1]}, artifact-sqp_{body}, glsa_{grafana_body[:-1]}_a5b34f01,\n'
-                   f'and the publishable key sb_publishable_{supabase_body}_xY7_Zw-2.')
+                   f'the publishable key sb_publishable_{supabase_body}_xY7_Zw-2,\n'
+                   f'and Postman labels PMAK-workspace, PMAK-{postman_id}-{postman_secret[:-1]}, '
+                   f'artifact-{postman_api_key}, and {postman_access_key}-fixture.')
         text = 'Compare ' + ', '.join(f'({secret})' for secret in secrets) + f'.\n{control}'
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
