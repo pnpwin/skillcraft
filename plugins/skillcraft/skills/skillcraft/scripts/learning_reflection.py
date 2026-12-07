@@ -108,19 +108,7 @@ def _evidence(row):
     answer = detail.get('answer', '')
     if not isinstance(answer, str):
         answer = ''
-    historical_context = _historical_context(row, detail)
-    archived = detail.get('history_import') is True or historical_context
-    if archived:
-        from scripts.learning_history import HISTORY_FRAGMENT_VERSION, archive_lesson_fragment
-
-        excerpt = row['excerpt']
-        if detail.get('history_fragment_version') != HISTORY_FRAGMENT_VERSION:
-            # Older context can contain a pasted payload or an incomplete excerpt.
-            # Exact durable rules can still be checked without sending old dialogue.
-            if historical_context or archive_lesson_fragment(excerpt) != excerpt:
-                return None
-        answer = ''
-    if historical_context:
+    if _historical_context(row, detail):
         authority = 'historical_context'
     elif isinstance(proof, dict) and proof.get('provenance') == 'native':
         authority = 'verified_result'
@@ -130,7 +118,7 @@ def _evidence(row):
         authority = 'user_rule' if row['kind'] == 'correction' else 'user_confirmation'
     else:
         return None
-    evidence = {'id': row['id'], 'kind': authority, 'request': '' if archived else sanitize(detail['prompt'])[:700],
+    evidence = {'id': row['id'], 'kind': authority, 'request': sanitize(detail['prompt'])[:700],
                 'answer': sanitize(answer)[:700], 'feedback': sanitize(row['excerpt'])[:700],
                 'skill': row['skill'], 'version': row['version'],
                 'ambiguous_use': detail.get('ambiguous_use') is True}

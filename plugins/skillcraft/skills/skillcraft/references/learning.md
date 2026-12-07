@@ -356,6 +356,13 @@ verifiable version binding.
 
 ## Historical Codex dialogues
 
+> [!WARNING]
+> Archived dialogue can contain passwords, API keys, and other sensitive data.
+> SkillCraft masks recognized secrets. Undetected values can remain in the local
+> journal and reach the configured LLM provider during Reflect. This applies to
+> `--run` and to imported work processed later, even with `ab_before_apply: false`.
+> Use `--preview` for a local count without saving observations or calling the model.
+
 Use the owner-enrolled project's exact path and native session IDs. Pick local
 working sessions that contain decisions or corrections worth revisiting. For a
 dialogue without explicit durable teaching, select the completed turn that
@@ -372,17 +379,11 @@ For a CLI outside the standard installation locations, enroll its absolute
   "$PWD" --session SESSION_ID --turn TURN_ID --run
 ```
 
-The preview reports counts and reasons for skipped fragments after reading the
-local Codex history. The import stores one bounded, redacted owner statement per
-eligible turn with its native turn IDs. Select a turn whose first line gives a
-self-contained teaching instruction or correction. A confirmation can qualify
-when it states the behavior to keep. Contextual statements must end with
-sentence punctuation and omit comma-separated values. Separate supporting
-material with a blank line or Markdown fence. Pasted
-payloads, preceding dialogue and assistant answers stay in the native session.
-If the import cannot separate a short owner statement from the material, it
-reports `no_safe_owner_fragment` without quoting any of the text. It uses the
-exact project enrollment and keeps previously recorded feedback deduplicated.
+Run `import-history` without `--preview` to save the selected observations. The
+CLI prints the warning to stderr before saving them and returns JSON on stdout.
+The preview reports counts after reading the local Codex history. The import
+stores bounded, redacted dialogue excerpts with their native turn IDs. It uses
+the exact project enrollment and keeps previously recorded feedback deduplicated.
 It checks complete source text for approved holdouts before retaining excerpts.
 When the policy excludes skills, each source turn needs recorded skill bindings
 that rule out those exclusions.
@@ -392,9 +393,8 @@ the teaching turn alone. State the future-session scope explicitly, for example
 The Russian form is “Запомни: Для будущих сессий, всегда сохраняй владельца в
 списке задач.” A selected contextual turn can produce a private draft
 for review. Reflect holds that draft before automatic verification and publication.
-Earlier contextual observations without this restriction remain in the local
-journal. Reflect skips them. An explicit historical rule that would change
-during redaction cannot qualify for automatic publication.
+A historical assistant reply supplies context and cannot prove that a tool or
+script worked.
 
 `--run` processes only the selected imported work through the existing Reflect
 queue and model budget. A due scheduled batch keeps priority. Qualified explicit

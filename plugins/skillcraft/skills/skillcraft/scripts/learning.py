@@ -2149,6 +2149,12 @@ def native_inventory(project, harness, model=None, *, include_home=False, codex_
             'models': sorted(models)}
 
 
+HISTORY_IMPORT_WARNING = (
+    'Archived dialogue excerpts may still contain passwords, API keys, or other sensitive data after redaction. '
+    'Saving this import lets Reflect send those excerpts to the configured LLM provider, now or when queued work runs.'
+)
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
@@ -2228,7 +2234,8 @@ def main(argv=None):
             parser.add_argument('--repeats', type=int, default=3)
             parser.add_argument('--timeout', type=int, default=180)
     hermes_import = sub.add_parser('import-hermes', help='Import verified conversations from an enrolled Hermes profile')
-    history = sub.add_parser('import-history', help='Extract lessons from selected completed local Codex sessions')
+    history = sub.add_parser('import-history', help='Extract lessons from selected completed local Codex sessions',
+                             description=HISTORY_IMPORT_WARNING)
     history.add_argument('project', type=Path)
     history.add_argument('--session', action='append', required=True, help='Native Codex session ID; repeat as needed')
     history.add_argument('--turn', action='append', default=[], help='Selected completed native turn ID; repeat as needed')
@@ -2276,6 +2283,8 @@ def main(argv=None):
         if args.command == 'import-history':
             from scripts.learning_history import import_history
 
+            if not args.preview:
+                print(f'Warning: {HISTORY_IMPORT_WARNING}', file=sys.stderr, flush=True)
             print(json.dumps(import_history(args.project, args.session, turn_ids=args.turn,
                                             preview=args.preview, run=args.run), ensure_ascii=False))
             return 0
