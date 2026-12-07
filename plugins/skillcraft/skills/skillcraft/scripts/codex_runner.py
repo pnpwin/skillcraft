@@ -303,13 +303,15 @@ def _isolated_home(*, catalog_only=False):
     return root, home
 
 
-def _configure_home(home: Path, workspace: Path, collector_port: int, mode: str, codex_binary: Path):
+def _configure_home(home: Path, workspace: Path, collector_port: int, mode: str, codex_binary: Path,
+                    *, text_only=False):
     """Create a Codex-only permission profile and a loopback OTel exporter."""
     outputs = workspace / "outputs"
     output_permission = "read" if mode in {"judge", "optimizer"} else "write"
     config = home / "config.toml"
     lines = [
         'default_permissions = "skillcraft"',
+        *(['web_search = "disabled"'] if text_only else []),
         "", "[analytics]", "enabled = false", "",
         "[shell_environment_policy]", 'inherit = "none"', "",
         "[shell_environment_policy.set]", f"PATH = {json.dumps(os.defpath)}", "",
@@ -504,7 +506,7 @@ def run_request(r):
             collector_thread = threading.Thread(target=collector.serve_forever, daemon=True)
             collector_thread.start()
         _configure_home(isolated_home, Path(r["directory"]), collector.server_port if collector else None,
-                        r["mode"], codex_binary)
+                        r["mode"], codex_binary, text_only=r.get("text_only", False))
         exec_path = os.defpath if operation == "probe" else os.environ.get("PATH", os.defpath)
         env = {"PATH": exec_path, "HOME": str(isolated_root),
                "CODEX_HOME": str(isolated_home), "TMPDIR": str(isolated_root)}

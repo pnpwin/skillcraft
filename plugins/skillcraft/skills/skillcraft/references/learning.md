@@ -360,7 +360,8 @@ verifiable version binding.
 > Archived dialogue can contain passwords, API keys, and other sensitive data.
 > SkillCraft masks recognized secrets. Undetected values can remain in the local
 > journal and reach the configured LLM provider during Reflect. This applies to
-> `--run` and to imported work processed later, even with `ab_before_apply: false`.
+> `--run`, `--reflect-repeated`, and imported work processed later, even with
+> `ab_before_apply: false`.
 > Use `--preview` for a local count without saving observations or calling the model.
 
 Use the owner-enrolled project's exact path and native session IDs. Pick local
@@ -377,6 +378,8 @@ For a CLI outside the standard installation locations, enroll its absolute
   "$PWD" --session SESSION_ID --turn TURN_ID --preview
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
   "$PWD" --session SESSION_ID --turn TURN_ID --run
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
+  "$PWD" --session SESSION_ID --turn FIRST_TURN --turn SECOND_TURN --reflect-repeated
 ```
 
 Run `import-history` without `--preview` to save the selected observations. The
@@ -401,6 +404,19 @@ queue and model budget. A due scheduled batch keeps priority. Qualified explicit
 teaching follows the current publication policy, including `ab_before_apply`
 and the checks for scripts. Import with no mode flag saves eligible observations
 for ordinary Learning. Historical inputs come from local Codex sessions.
+
+Use `--reflect-repeated` to compare 2–12 explicitly selected completed turns in
+one review. It pairs each owner request with the final answer from that same
+turn and compares the pairs for repeated, actionable requirements. It checks
+holdouts and excluded skill bindings before sending redacted excerpts of up to
+4,000 characters per request or answer to the approved optimizer.
+
+Each saved lesson cites at least two selected turns with exact quotes from
+their requests and answers. The answer provides reported outcome evidence.
+Lesson records stay in the local journal for review, with no skill candidates,
+A/B runs, or publication. This mode can review turns already processed by
+ordinary Reflect. Repeating the same eligible inputs under the same policy
+returns the saved result without another model call.
 
 Immediately before an automatic write, SkillCraft rereads the archived source
 turn and later owner inputs from the approved local Codex profile. The latest

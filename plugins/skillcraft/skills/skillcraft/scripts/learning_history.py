@@ -1,6 +1,7 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
 import base64
 from bisect import bisect_right
+from hashlib import sha256
 from heapq import merge
 from html import unescape
 import json
@@ -9,12 +10,13 @@ from pathlib import Path
 import shlex
 import sqlite3
 from contextlib import closing
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl
 
 import yaml
 
 from scripts import learning_history_patterns as patterns
-from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key, sanitize
+from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
@@ -23,6 +25,15 @@ from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
 
 
 _EXCERPT_LIMIT = 700
+_PAIRED_EXCERPT_LIMIT = 4000
+_MAX_REPEATED_TURNS = 12
+_REPEATED_SOURCE_KIND = 'historical_repeated_source'
+_REPEATED_REVIEW_SCHEMA = """
+CREATE TABLE IF NOT EXISTS learning_repeated_history (
+    id TEXT PRIMARY KEY,
+    result TEXT NOT NULL
+)
+"""
 _AWS_VALUE_OPTIONS = {
     '--endpoint-url', '--output', '--query', '--profile', '--region', '--color', '--ca-bundle',
     '--cli-read-timeout', '--cli-connect-timeout', '--cli-binary-format', '--cli-error-format',
@@ -1279,7 +1290,7 @@ def _redact_shell_credentials(text):
     return _apply_redactions(text, edits)
 
 
-def _excerpt(raw):
+def _excerpt(raw, *, limit=_EXCERPT_LIMIT):
     # Find block boundaries on physical lines. A fold can create a false delimiter.
     protected = patterns.CREDENTIAL_HEREDOC.sub('[redacted]', raw)
     protected = patterns.ARMORED_CREDENTIAL.sub('[redacted]', protected)
@@ -1310,7 +1321,7 @@ def _excerpt(raw):
     scrubbed = patterns.PRIVATE_VALUE.sub('[redacted]', scrubbed)
     if protected == raw and scrubbed == folded and not SECRET.search(scrubbed):
         scrubbed = raw
-    return sanitize(scrubbed)[:_EXCERPT_LIMIT]
+    return SECRET.sub('[redacted]', scrubbed.strip())[:limit]
 
 
 def _holdout_text(raw):
@@ -1645,9 +1656,119 @@ def require_current_archive_consent(project_root, state_dir, record):
         raise ReviewConflict('Unable to verify current owner consent in the native archived session') from error
 
 
-def import_history(project, session_ids, *, turn_ids=(), preview=False, run=False):
+def _repeated_evidence(config, db, sessions, turn_ids):
+    """Pair only the selected native request and its own final answer."""
+    holdout = _holdout_cases(config, db)
+    heldout_ids, heldout_prompts = _holdout_terms(holdout)
+    excluded = set(config.get('excluded_skills', ()))
+    selected = {}
+    for session in sorted(sessions, key=lambda source: source['session']):
+        for turn in session['turns']:
+            turn_id = turn['id']
+            if turn_id not in turn_ids:
+                continue
+            if turn_id in selected:
+                raise ValueError('A selected turn is ambiguous across the native sessions')
+            selected[turn_id] = (session['session'], turn)
+    if set(selected) != set(turn_ids):
+        raise ValueError('A selected turn is missing or incomplete in the selected native sessions')
+
+    evidence = []
+    for turn_id, (session_id, turn) in selected.items():
+        if excluded:
+            bindings = _history_bindings(db, session_id, (turn_id,))
+            if not bindings or excluded.intersection(bindings):
+                continue
+        if _matches_holdout((turn['user'], turn['assistant']), heldout_ids, heldout_prompts):
+            continue
+        request = _excerpt(turn['user'], limit=_PAIRED_EXCERPT_LIMIT)
+        outcome = _excerpt(turn['assistant'], limit=_PAIRED_EXCERPT_LIMIT)
+        if request and outcome:
+            evidence.append({'id': len(evidence) + 1, 'session': session_id, 'turn': turn_id,
+                             'request': request, 'outcome': outcome})
+    return evidence
+
+
+def _history_digest(payload):
+    return sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _save_repeated_lessons(db, review_id, evidence, lessons):
+    from scripts.learning_reflection import SCHEMA, _persist
+
+    db.execute(SCHEMA)
+    sources = {}
+    cited_ids = {item['source_id'] for lesson in lessons for item in lesson['evidence']}
+    for source in evidence:
+        if source['id'] not in cited_ids:
+            continue
+        session, turn = source['session'], source['turn']
+        topic = topic_for(source['request']) or 'repeated-history'
+        details = {'history_import': True, 'historical_context': True,
+                   'history_feedback_turn': turn, 'prompt': source['request'], 'answer': source['outcome']}
+        content_key = _history_digest(details)
+        write_observation(db, 'codex', session, turn, content_key, _REPEATED_SOURCE_KIND, topic,
+                          f'prompt:{prompt_key(source["request"])}', excerpt=source['request'], details=details)
+        witness = json.dumps(['codex', session, turn, content_key, _REPEATED_SOURCE_KIND])
+        sources[source['id']] = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
+
+    saved = []
+    for position, lesson in enumerate(lessons):
+        citations = [{**item, 'source_id': sources[item['source_id']]['id']} for item in lesson['evidence']]
+        rows = [sources[item['source_id']] for item in lesson['evidence']]
+        source_ids = sorted(row['id'] for row in rows)
+        lesson_id = _history_digest([review_id, position])
+        topic = f'repeated-history-{lesson_id[:16]}'
+        record = {**lesson, 'evidence': citations, 'lesson_id': lesson_id, 'status': 'needs_review',
+                  'topic': topic, 'kind': ['historical_context'], 'source_ids': source_ids,
+                  'sources': [{key: row[key] for key in ('id', 'harness', 'session', 'turn')} for row in rows],
+                  'review_only_historical_source_ids': source_ids, 'historical_context_review_only': True,
+                  'archived_prior_lineage_checked': True, 'candidate_id': None}
+        _persist(db, lesson_id, topic, rows, record)
+        saved.append(record)
+    return saved
+
+
+def _reflect_repeated_history(config, db, sessions, turn_ids):
+    from scripts.learning_history_repeated import review_repeated
+
+    evidence = _repeated_evidence(config, db, sessions, turn_ids)
+    report = {'sessions': len(sessions), 'completed_turns_considered': len(turn_ids),
+              'eligible_turns': len(evidence), 'lessons': []}
+    if len(evidence) < 2:
+        return {**report, 'status': 'not_enough_evidence'}
+
+    identity = _history_digest(['repeated-history-v1', str(config['root']), config['fingerprint'], evidence])
+    db.execute(_REPEATED_REVIEW_SCHEMA)
+    previous = db.execute('SELECT result FROM learning_repeated_history WHERE id=?', (identity,)).fetchone()
+    if previous:
+        saved = json.loads(previous['result'])
+        return {**report, 'review_id': identity, 'lessons': saved['lessons'], 'status': 'already_reflected'}
+
+    with TemporaryDirectory(prefix='repeated-history-', dir=config['state']) as temporary:
+        lessons = review_repeated(config, evidence, Path(temporary) / 'reflector')
+    _require_unchanged_history_scope(config)
+    with db:
+        report.update(review_id=identity, status='done',
+                      lessons=_save_repeated_lessons(db, identity, evidence, lessons))
+        db.execute('INSERT INTO learning_repeated_history VALUES (?,?)',
+                   (identity, json.dumps(report, ensure_ascii=False)))
+    return report
+
+
+def _require_unchanged_history_scope(config):
+    current = _scope(config['root'])
+    if current['fingerprint'] != config['fingerprint'] or current['automation_inputs'] != config['automation_inputs']:
+        raise ValueError('Learning approval changed while reading historical sessions')
+    return current
+
+
+def import_history(project, session_ids, *, turn_ids=(), preview=False, run=False, reflect_repeated=False):
     from scripts.learning_worker import project_lock, work_imported_history
 
+    if reflect_repeated and (preview or run or not 2 <= len(set(turn_ids)) <= _MAX_REPEATED_TURNS
+                             or len(turn_ids) != len(set(turn_ids))):
+        raise ValueError(f'Repeated reflection requires 2–{_MAX_REPEATED_TURNS} distinct selected turns in its own mode')
     config = _scope(project)
     sessions = _read_history(config, session_ids, turn_ids)
     if preview:
@@ -1658,9 +1779,9 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
             _, report = _observations_for(config, db, sessions, turn_ids, True)
             return report
     with project_lock(config), connection(config) as db:
-        current = _scope(project)
-        if current['fingerprint'] != config['fingerprint'] or current['automation_inputs'] != config['automation_inputs']:
-            raise ValueError('Learning approval changed while reading historical sessions')
+        current = _require_unchanged_history_scope(config)
+        if reflect_repeated:
+            return _reflect_repeated_history(current, db, sessions, turn_ids)
         observations, report = _observations_for(current, db, sessions, turn_ids, False)
         if not observations:
             return report

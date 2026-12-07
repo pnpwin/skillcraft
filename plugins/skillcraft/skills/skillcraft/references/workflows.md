@@ -116,6 +116,8 @@ flowchart TD
     WORK["Explicit work command"] --> AUTO
     HISTORY_RUN["import-history --run"] --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
     HISTORY_QUEUE --> PREFLIGHT
+    HISTORY_REPEAT["import-history --reflect-repeated"] --> HISTORY_PAIRS["Compare selected requests with their own final answers"]
+    HISTORY_PAIRS --> HISTORY_LESSONS["Save repeated lessons with paired citations for review"]
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
