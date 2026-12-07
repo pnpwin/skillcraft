@@ -129,6 +129,33 @@ YAML_ALIAS = re.compile(r'(?<![\w-])\*[\w-]+')
 YAML_ESCAPED_ANCHOR = re.compile(r'\\(?:x26|u0026|U00000026)|&(?=\\[xuU])')
 YAML_ESCAPED_ALIAS = re.compile(r'\\(?:x2[aA]|u002[aA]|U0000002[aA])|\*(?=\\[xuU])')
 YAML_JSON_CONTROL = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
+_TOML_KEY_PART = r'''(?:[A-Za-z0-9_-]+|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*')'''
+_TOML_KEY = rf'{_TOML_KEY_PART}(?:[ \t]*\.[ \t]*{_TOML_KEY_PART})*'
+TOML_KEY_PART = re.compile(_TOML_KEY_PART)
+TOML_FIELD = re.compile(
+    rf'(?:(?<=[{{,])[ \t\r\n]*|(?<![^\r\n])[ \t]*)(?P<key>{_TOML_KEY})[ \t]*=[ \t]*',
+)
+TOML_SECTION = re.compile(
+    rf'(?<![^\r\n])[ \t]*(?:(?P<array>\[)?\[[ \t]*(?P<key>{_TOML_KEY})[ \t]*\](?(array)\])'
+    r'(?=[ \t]*(?:#|\r\n|[\r\n]|\Z))|(?:\x60{3,}|~{3,})[^\r\n]*)',
+)
+_TOML_STRING = (
+    r'''(?:"{3}(?:\\(?:[\s\S]|\Z)|"(?!"{2})|[^"\\])*(?:"{3,5}|\Z)|'{3}[\s\S]*?(?:'{3,5}|\Z)'''
+    r'''|"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|'[^'\r\n]*(?:'|(?=[\r\n]|\Z)))'''
+)
+TOML_STRING = re.compile(
+    r'''(?:"{3}(?:\\[\s\S]|"(?!"{2})|[^"\\])*"{3,5}|'{3}[\s\S]*?'{3,5}'''
+    r'''|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*')''',
+)
+TOML_STRUCTURE = re.compile(rf'(?P<string>{_TOML_STRING})|(?P<comment>#[^\r\n]*)|(?P<bracket>[\[\]{{}}])')
+TOML_VALUE_END = re.compile(r'[ \t]*(?=[,}\]#\r\n]|\Z)')
+_TOML_DIGITS = r'[0-9](?:_?[0-9])*'
+_TOML_TIME = r'\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?'
+TOML_BARE_VALUE = re.compile(
+    rf'(?:\d{{4}}-\d{{2}}-\d{{2}}(?:[Tt ]{_TOML_TIME}(?:[Zz]|[+-]\d{{2}}:\d{{2}})?)?|{_TOML_TIME}'
+    r'|true|false|[+-]?(?:inf|nan)|0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*'
+    rf'|[+-]?{_TOML_DIGITS}(?:\.{_TOML_DIGITS})?(?:[eE][+-]?{_TOML_DIGITS})?)',
+)
 CONFIG_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
 YAML_QUOTED_VALUE_END = re.compile(r'(?:[ \t]+#[^\r\n]*|[ \t]*)(?=[\r\n]|\Z)')
 YAML_SINGLE_QUOTED_VALUE = re.compile(r"'(?:''|[^'])*'" + YAML_QUOTED_VALUE_END.pattern)

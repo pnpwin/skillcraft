@@ -803,6 +803,42 @@ class LearningHistoryTests(unittest.TestCase):
                         self.assertNotIn('YAML_SCALAR_FIXTURE', field)
                         self.assertIn('visible: KEEP_AFTER', field)
 
+    def test_toml_credentials_are_hidden_before_persistence_and_reflect(self):
+        examples = (
+            'settings = { credentials = ["owner", "TOML_SECRET_FIXTURE"], visible = "KEEP_AFTER" }',
+            'settings = { "API Keys" = { current = "TOML_SECRET_FIXTURE" }, visible = "KEEP_AFTER" }',
+            'settings = { credentials.current = ["TOML_SECRET_FIXTURE", "quoted ]"], visible = "KEEP_AFTER" }',
+            'settings = { passwords = "first, TOML_SECRET_FIXTURE }", visible = "KEEP_AFTER" }',
+            'settings = { "API Keys" = 1122334455, visible = "KEEP_AFTER" }',
+            'settings = { "API Keys" = 09:08, visible = "KEEP_AFTER" }',
+            'settings = { "API Keys" = 2026-04-05T09:08Z, visible = "KEEP_AFTER" }',
+            '[settings.credentials]\ncurrent = ["owner", "TOML_SECRET_FIXTURE"]\n[public]\nvisible = "KEEP_AFTER"',
+            '[public]\nexamples = [\n  ["credentials"]\n]\nvisible = "KEEP_AFTER"',
+            '[[settings.credentials]]\ncurrent = {old = "TOML_SECRET_FIXTURE"}\n[public]\nvisible = "KEEP_AFTER"',
+            '[[passwords]]\ncurrent = "TOML_SECRET_FIXTURE"\n~~~\nvisible = "KEEP_AFTER"',
+            'credentials = ["owner", # fake ] boundary\n  "TOML_SECRET_FIXTURE"]\nvisible = "KEEP_AFTER"',
+            "credentials = ['''first ]\nTOML_SECRET_FIXTURE''', 'last']\nvisible = \"KEEP_AFTER\"",
+            'payload: |\n  settings = { credentials = ["owner", "TOML_SECRET_FIXTURE"\nvisible = "KEEP_AFTER"',
+        )
+        for line_break in ('\n', '\r\n'):
+            for example in examples:
+                with self.subTest(example=example, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
+                    db.row_factory = sqlite3.Row
+                    db.executescript(JOURNAL_SCHEMA)
+                    db.executescript(OBSERVATION_SCHEMA)
+                    text = example.replace('\n', line_break)
+                    rows, _ = history_observations([session(('task', text, text))], ['task'])
+                    _store_observations(db, rows)
+                    saved = db.execute('SELECT * FROM observations').fetchone()
+                    evidence = _evidence(saved)
+                    details = json.loads(saved['details'])
+                    for field in (saved['excerpt'], details['prompt'], details['answer'],
+                                  evidence['request'], evidence['answer'], evidence['feedback']):
+                        self.assertNotIn('TOML_SECRET_FIXTURE', field)
+                        self.assertNotIn('1122334455', field)
+                        self.assertNotIn('09:08', field)
+                        self.assertIn('visible = "KEEP_AFTER"', field)
+
     def test_encoded_yaml_aliases_keep_unrelated_values_readable(self):
         examples = (
             "'{defaults: &origin YAML_FLOW_FIXTURE, credentials: *origin, safe: KEEP_INNER}'",

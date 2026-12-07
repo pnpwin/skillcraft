@@ -1,6 +1,7 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
 import base64
 from bisect import bisect_right
+from heapq import merge
 from html import unescape
 import json
 import os
@@ -284,6 +285,93 @@ def _yaml_has_open_flow(text, start, position):
             else:
                 stack.clear()
     return bool(stack)
+
+
+def _toml_collection_end(text, start, limit):
+    closes = {'{': '}', '[': ']'}
+    stack = []
+    for token in patterns.TOML_STRUCTURE.finditer(text, start, limit):
+        bracket = token['bracket']
+        if bracket in closes:
+            stack.append(closes[bracket])
+        elif bracket:
+            if not stack or bracket != stack.pop():
+                break
+            if not stack:
+                if patterns.TOML_VALUE_END.match(text, token.end(), limit):
+                    return token.end()
+                break
+    return None
+
+
+def _is_toml_credential_path(key):
+    return any(
+        _is_serialized_credential_name(_yaml_scalar_value(part[0]))
+        for part in patterns.TOML_KEY_PART.finditer(key)
+    )
+
+
+def _redact_toml_credentials(text):
+    if not patterns.TOML_FIELD.search(text):
+        return text
+    blocks = iter(_yaml_scalar_ranges(text))
+    block = next(blocks, None)
+    tokens = (token for token in patterns.TOML_STRUCTURE.finditer(text) if not token['bracket'])
+    token = next(tokens, None)
+    edits = []
+    sensitive_sections = {}
+    end = 0
+    collection_end = 0
+    entries = merge(patterns.TOML_FIELD.finditer(text), patterns.TOML_SECTION.finditer(text), key=lambda entry: entry.start())
+    for field in entries:
+        begin = field.start()
+        if begin < end:
+            continue
+        while block and block[1] <= begin:
+            block = next(blocks, None)
+        scope_start, limit = block if block and block[0] <= begin else (0, len(text))
+        while token and token.end() <= begin:
+            token = next(tokens, None)
+        if token and token.start() < begin:
+            quote_width = 0
+            if token['string']:
+                marker = token[0][0]
+                quote_width = 3 if token[0].startswith(marker * 3) else 1
+                if not token[0].endswith(marker * quote_width):
+                    quote_width = 0
+            scope_start = max(scope_start, token.start() + quote_width)
+            limit = min(limit, token.end() - quote_width)
+        scope = scope_start, limit
+        if field.re is patterns.TOML_SECTION:
+            if field['key'] and begin < collection_end:
+                continue
+            sensitive_sections[scope] = bool(field['key']) and _is_toml_credential_path(field['key'])
+            continue
+        begin, start = field.start('key'), field.end()
+        if start >= limit:
+            continue
+        sensitive = sensitive_sections.get(scope) or _is_toml_credential_path(field['key'])
+        if text[start] in '[{':
+            if not sensitive and begin < collection_end:
+                continue
+            stop = _toml_collection_end(text, start, limit)
+            if stop is not None:
+                collection_end = max(collection_end, stop)
+            if not sensitive:
+                continue
+            end = stop if stop is not None else limit
+        elif not sensitive:
+            continue
+        else:
+            value = patterns.TOML_STRING.match(text, start, limit) or patterns.TOML_BARE_VALUE.match(text, start, limit)
+            if value is None or not patterns.TOML_VALUE_END.match(text, value.end(), limit):
+                continue
+            end = value.end()
+        if end == limit:
+            while end > start and text[end - 1] in '\r\n':
+                end -= 1
+        edits.append((begin, end, '[redacted]'))
+    return _apply_redactions(text, edits)
 
 
 def _yaml_scalar_value(label):
@@ -1203,6 +1291,7 @@ def _excerpt(raw):
     scrubbed = _redact_yaml_anchor_graph(scrubbed)
     scrubbed = _redact_yaml_flow_credentials(scrubbed)
     scrubbed = _redact_json_credentials(scrubbed)
+    scrubbed = _redact_toml_credentials(scrubbed)
     scrubbed = _redact_shell_credentials(scrubbed)
     scrubbed = patterns.QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = patterns.XML_CREDENTIAL.sub('[redacted]', scrubbed)
