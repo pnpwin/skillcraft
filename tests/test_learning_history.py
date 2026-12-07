@@ -13,10 +13,12 @@ sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_after_turn import enqueue_observations
-from scripts.learning_history import _check_session_scope, _scope, history_observations, import_history, _store_observations
+from scripts.learning_history import (_check_session_scope, _scope, history_observations, import_history,
+                                      _store_observations, require_current_archive_consent)
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_observations import save_feedback
 from scripts.learning_reflection import _evidence, _without_excluded, _without_holdout, basic_evidence
+from scripts.learning_reflection import ReviewConflict, SCHEMA as REFLECTION_SCHEMA
 
 
 def session(*turns):
@@ -66,7 +68,7 @@ class LearningHistoryTests(unittest.TestCase):
     def test_imported_history_covers_candidate_holdout_subset_without_group_identity(self):
         holdout = ({'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'},
                    {'id': 'case-2', 'prompt': 'Count the reports in the last operating period.'})
-        rule = 'Remember this rule: Always preserve the owner label in meeting action lists.'
+        rule = 'Remember this rule: For future sessions, always preserve the owner label in meeting action lists.'
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
             db.executescript(JOURNAL_SCHEMA)
@@ -345,7 +347,7 @@ class LearningHistoryTests(unittest.TestCase):
                     _check_session_scope(config, root / 'project')
 
     def test_explicit_standalone_rule_preserves_its_own_provenance(self):
-        text = 'Remember this rule: Always preserve the owner label in meeting action lists.'
+        text = 'Remember this rule: For future sessions, always preserve the owner label in meeting action lists.'
         data = [session(('unrelated', 'Look up internal inventory figures.', 'Here are the internal figures.'),
                         ('turn-1', text, 'I will remember.'))]
         rows, inspected = history_observations(data)
@@ -360,6 +362,9 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(row['details']['answer'], '')
         self.assertFalse(row['details']['historical_context'])
         self.assertIn('preserve the owner', row['excerpt'])
+        russian = 'Запомни: Для будущих сессий, всегда сохраняй владельца в списке задач.'
+        rows, _ = history_observations([session(('turn-ru', russian, 'Запомнил.'))])
+        self.assertFalse(rows[0]['details']['historical_context'])
 
     def test_unselected_task_and_assistant_recommendation_are_not_rules(self):
         data = [session(('task', 'Make an action list for this meeting.',
@@ -377,7 +382,13 @@ class LearningHistoryTests(unittest.TestCase):
             'Remember this rule: Always use Spanish. Forget this rule when we finish.',
             'Remember this rule: Always include timestamps without saving this rule.',
             'Remember this rule: For future sessions, never store this instruction.',
+            'Remember: Always preserve the owner label in meeting action lists.',
+            'Remember: For future sessions, always use Spanish until we finish chatting.',
+            'Remember: For future sessions, always use Spanish for this particular task only.',
+            'Remember: For future sessions, always use Spanish for the next fifteen minutes.',
+            'Remember: For future chats, always use Spanish for one reply only.',
             'Запомни: Всегда пиши сводки по-русски только на время нашей беседы.',
+            'Запомни: Для будущих сессий, всегда пиши по-русски ровно один ответ.',
         ):
             with self.subTest(text=text):
                 data = [session(('turn-1', text, 'Understood.'))]
@@ -416,8 +427,8 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_sensitive_or_truncated_rule_is_never_automatic(self):
         for text in (
-            'Remember this rule: Always use api_key=sk-secret123456789 for meeting summaries.',
-            'Remember this rule: Always preserve the owner label in meeting summaries. ' + 'x' * 2000,
+            'Remember this rule: For future sessions, always use api_key=sk-secret123456789 for meeting summaries.',
+            'Remember this rule: For future sessions, always preserve the owner label in meeting summaries. ' + 'x' * 2000,
         ):
             with self.subTest(text=text[:80]):
                 rows, _ = history_observations([session(('sensitive', text, 'Done.'))])
@@ -434,7 +445,8 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
-            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))])
+            'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',
+            'Understood.'))])
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
@@ -476,7 +488,8 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_reimport_refreshes_only_holdout_proof_for_unchanged_pending_and_done_sources(self):
         source = [session((
-            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))]
+            'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',
+            'Understood.'))]
         old_holdout = [{'id': 'case-old', 'prompt': 'Review the prior independent report.'}]
         new_holdout = [{'id': 'case-new', 'prompt': 'Count the unrelated archived entries.'}]
         completed_holdout = [{'id': 'case-later', 'prompt': 'Format a separate sample worksheet.'}]
@@ -517,10 +530,11 @@ class LearningHistoryTests(unittest.TestCase):
         holdout = [{'id': 'case-old', 'prompt': 'Review the prior independent report.'}]
         changed_holdout = [{'id': 'case-new', 'prompt': 'Count the unrelated archived entries.'}]
         source = [session((
-            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))]
+            'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',
+            'Understood.'))]
         original_rows, _ = history_observations(source, holdout=holdout)
         changed_source, _ = history_observations([session((
-            'rule', 'Remember this rule: Always preserve owner labels in weekly meeting action lists.',
+            'rule', 'Remember this rule: For future sessions, always preserve owner labels in weekly meeting action lists.',
             'Understood.'))], holdout=changed_holdout)
 
         for mismatch in ('source', 'witness'):
@@ -546,7 +560,8 @@ class LearningHistoryTests(unittest.TestCase):
 
     def test_replay_refreshes_checked_exclusion_bindings_and_preserves_them_without_recheck(self):
         source = [session((
-            'rule', 'Remember this rule: Always preserve owner labels in meeting action lists.', 'Understood.'))]
+            'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',
+            'Understood.'))]
         holdout = [{'id': 'case-1', 'prompt': 'Review a separate independent report.'}]
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
@@ -601,6 +616,62 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertNotIn('review_turn', details)
         self.assertEqual(details['history_feedback_turn'], 'task')
         self.assertEqual(_evidence(row)['kind'], 'historical_context')
+
+    def _archive_consent_fixture(self, root, *, archived_prior=False):
+        state = root / 'state'
+        state.mkdir()
+        journal = state / 'journal.sqlite'
+        with closing(sqlite3.connect(journal)) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(REFLECTION_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            observations = [
+                (1, 'current-witness', 'session-current', 'turn-current', '{}'),
+            ]
+            if archived_prior:
+                observations.append((2, 'prior-witness', 'session-prior', 'turn-prior',
+                                    json.dumps({'history_import': True})))
+            for observation_id, witness, session_id, turn_id, details in observations:
+                db.execute(
+                    'INSERT INTO observations '
+                    '(id,witness,harness,session,turn,kind,topic,skill,version,independent,excerpt,case_id,details) '
+                    'VALUES (?,?,\'codex\',?,?,\'correction\',\'same-topic\',NULL,NULL,\'owner\',?,NULL,?)',
+                    (observation_id, witness, session_id, turn_id, 'Keep owner labels in action lists.', details),
+                )
+            if archived_prior:
+                db.execute('INSERT INTO learning_lessons VALUES (?,?,?,?,?,?,?)', (
+                    'prior-lesson', 1, 'same-topic', '[]', '[2]',
+                    json.dumps({'rule': 'Preserve labels', 'applies_when': 'Making action lists'}),
+                    'prior-candidate',
+                ))
+            db.execute('INSERT INTO learning_lessons VALUES (?,?,?,?,?,?,?)', (
+                'current-lesson', 1, 'same-topic', '[]', '[1]',
+                json.dumps({'rule': 'Keep the current labels', 'applies_when': 'Making action lists'}),
+                'current-candidate',
+            ))
+            db.commit()
+        return state
+
+    def test_legacy_candidate_with_archived_prior_rule_requires_reflection_again(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state = self._archive_consent_fixture(Path(temporary), archived_prior=True)
+            record = {'id': 'current-candidate', 'kind': 'new',
+                      'lesson': {'lesson_id': 'current-lesson'}}
+            with self.assertRaisesRegex(ReviewConflict, 're-reflect'):
+                require_current_archive_consent(Path(temporary), state, record)
+
+    def test_legacy_live_candidate_without_history_does_not_reread_archive(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state = self._archive_consent_fixture(Path(temporary))
+            record = {'id': 'current-candidate', 'kind': 'new',
+                      'lesson': {'lesson_id': 'current-lesson'}}
+            with patch('scripts.learning_history._read_history') as read_history:
+                require_current_archive_consent(Path(temporary), state, record)
+            read_history.assert_not_called()
 
 
 if __name__ == '__main__':

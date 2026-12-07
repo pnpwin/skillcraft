@@ -13,7 +13,8 @@ from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_ke
 from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
-from scripts.learning_reflection import ReviewConflict, _holdout_cases, historical_rule, holdout_identities
+from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
+                                         _lesson_review_only_historical_ids, historical_rule, holdout_identities)
 
 
 _PRIVATE_VALUE = re.compile(
@@ -460,6 +461,51 @@ def _check_owner_inputs(inputs, turn_id, rule):
         raise ReviewConflict('A later owner turn withdrew or left the archived rule unconfirmed')
 
 
+def _legacy_candidate_may_include_archived_prior(db, current_row):
+    """Check legacy lineage through the exact four-row same-topic prompt windows."""
+    try:
+        lesson = json.loads(current_row['lesson'])
+        if not isinstance(lesson, dict):
+            raise ValueError('lesson is not an object')
+    except (KeyError, TypeError, ValueError) as error:
+        raise ReviewConflict('The original Reflect lesson is unavailable; re-reflect before publication') from error
+    if lesson.get('archived_prior_excluded') is True:
+        return False
+
+    def previous_rows(row_id):
+        return db.execute(
+            'SELECT rowid, topic, lesson, source_rows FROM learning_lessons '
+            'WHERE topic=? AND rowid < ? ORDER BY rowid DESC LIMIT 4',
+            (current_row['topic'], row_id),
+        ).fetchall()
+
+    pending = list(previous_rows(current_row['rowid']))
+    seen = set()
+
+    while pending:
+        prior = pending.pop()
+        row_id = prior['rowid']
+        if row_id in seen:
+            continue
+        seen.add(row_id)
+        try:
+            prior_lesson = json.loads(prior['lesson'])
+            if not isinstance(prior_lesson, dict):
+                raise ValueError('lesson is not an object')
+            if not prior_lesson.get('rule'):
+                continue
+            archived = _archived_owner_sources(db, prior)
+            review_only = _lesson_review_only_historical_ids(db, prior)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ReviewConflict(
+                'Legacy Reflect prior lineage is missing or ambiguous; re-reflect before publication') from error
+        if archived or review_only:
+            return True
+        if prior_lesson.get('archived_prior_excluded') is not True:
+            pending.extend(previous_rows(row_id))
+    return False
+
+
 def require_current_archive_consent(project_root, state_dir, record):
     """Re-read every archived owner source locally at the final write boundary."""
     lesson_id = (record.get('lesson') or {}).get('lesson_id')
@@ -469,11 +515,15 @@ def require_current_archive_consent(project_root, state_dir, record):
         journal = Path(state_dir) / 'journal.sqlite'
         with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
-            saved = db.execute('SELECT source_rows FROM learning_lessons WHERE id=? AND candidate_id=?',
+            saved = db.execute('SELECT rowid, topic, lesson, source_rows FROM learning_lessons WHERE id=? AND candidate_id=?',
                                (lesson_id, record['id'])).fetchone()
             if saved is None:
                 raise ReviewConflict('The reflected candidate is missing its original lesson')
             archived = _archived_owner_sources(db, saved)
+            legacy_prior = _legacy_candidate_may_include_archived_prior(db, saved)
+            if legacy_prior:
+                raise ReviewConflict(
+                    'This legacy Reflect candidate may include an archived prior rule; re-reflect it before publication')
         if not archived:
             return
         for row, details in archived:

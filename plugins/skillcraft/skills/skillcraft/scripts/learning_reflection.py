@@ -30,16 +30,23 @@ _TEACH_PREFIX = re.compile(r'^(?:remember(?:\s+this\s+rule)?|запомни(?:т
 _FUTURE_RULE = re.compile(
     r'\b(?:always|never|from now on|going forward|every time|next time|whenever|for future)\b|'
     r'\b(?:всегда|никогда|в дальнейшем|в будущем|в следующий раз|каждый раз|на будущее|впредь)\b', re.I)
+_ARCHIVE_SCOPE = re.compile(
+    r'(?:(?:for|in) (?:all )?future (?:sessions|conversations|chats)'
+    r'|для будущих (?:сессий|диалогов|чатов)'
+    r'|во всех будущих (?:сессиях|диалогах|чатах))[,:][ \t]+', re.I)
 _INTERACTION = r'(?:reply|chat|turn|session|conversation|thread|message|request|task|run)'
 _INTERACTION_RU = (r'(?:ответ\w*|чат\w*|ход\w*|сообщени\w*|сесси\w*|сеанс\w*|диалог\w*|'
                    r'бесед\w*|разговор\w*|запрос\w*|задач\w*|прогон\w*)')
 _TEMPORARY_TEACHING = re.compile(
-    rf'\b(?:(?:this|(?:the )?current)\s+(?:one\s+)?{_INTERACTION}'
+    rf'\b(?:(?:this|(?:the )?current)\s+(?:(?:one|particular|specific)\s+)?{_INTERACTION}'
+    rf'|(?:for|just)\s+(?:one|a single)\s+{_INTERACTION}'
     rf'|(?:rest|remainder|duration|end)\s+of\s+(?:the|our|my|this)\s+{_INTERACTION}'
     rf'|(?:only|just)\s+(?:in|for|during)\s+(?:the|our|my)\s+{_INTERACTION}'
+    r'|(?:for|over|during)\s+(?:the\s+)?(?:next|coming|first|last)\s+\w+'
     rf'|(?:эт\w+|данн\w+|текущ\w+)\s+{_INTERACTION_RU}'
     rf'|(?:до\s+конца|на\s+время|в\s+течение|только\s+в)\s+(?:наш\w+\s+)?{_INTERACTION_RU}'
-    r'|for now|today|tonight|tomorrow|temporar(?:y|ily)|на сегодня|сегодня|завтра|временн\w*|пока мы)\b', re.I)
+    r'|for now|today|tonight|tomorrow|until|temporar(?:y|ily)|сегодня|завтра|временн\w*|пока'
+    r'|ровно (?:один|одну)|на ближайш\w+|на следующ\w+ (?:недел\w*|час\w*|минут\w*))\b', re.I)
 _WITHHELD_TEACHING = re.compile(
     r"\b(?:forget|revoke|withdraw|discard|(?:never|do not|don['’]t)\s+"
     r'(?:remember|save|retain|keep|store|persist|record|learn|publish|apply)'
@@ -137,11 +144,17 @@ def standalone_rule(text):
 def historical_rule(text):
     """Treat only explicit durable teaching as evidence of owner authorization."""
     prefix = _TEACH_PREFIX.match(text)
-    if not prefix or not standalone_rule(text):
+    if not prefix:
         return False
     rule = text[prefix.end():]
-    return (len(rule.splitlines()) == 1 and not re.search(r'[;]|[.!?]\s+\S', rule)
-            and not _TEMPORARY_TEACHING.search(rule) and not _WITHHELD_TEACHING.search(rule))
+    scope = _ARCHIVE_SCOPE.match(rule)
+    if not scope:
+        return False
+    instruction = rule[scope.end():]
+    return bool(len(rule.split()) >= 5 and _DURABLE_RULE.search(instruction)
+                and len(instruction.splitlines()) == 1 and not _HEDGE.search(instruction) and '?' not in instruction
+                and not re.search(r'[;]|[.!?]\s+\S', instruction)
+                and not _TEMPORARY_TEACHING.search(instruction) and not _WITHHELD_TEACHING.search(instruction))
 
 
 def _historical_context(row, detail):
@@ -1330,6 +1343,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
     lesson['review_only_historical_source_ids'] = review_only_historical_ids
     lesson['historical_context_review_only'] = bool(review_only_historical_ids)
+    lesson['archived_prior_excluded'] = True
     origins = [json.loads(row['details']).get('home_route') for row in rows if row['id'] in cited]
     source_details = {row['id']: json.loads(row['details']) for row in rows if row['id'] in cited}
     for source in lesson['sources']:

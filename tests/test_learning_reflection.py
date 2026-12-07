@@ -272,7 +272,7 @@ class LearningReflectionTests(unittest.TestCase):
 
     def test_uncited_historical_context_taints_lesson_and_survives_restart_before_ab(self):
         historical = self.historical_turn(
-            index=1, excerpt="Remember this rule: Always preserve the [redacted] value from now on.",
+            index=1, excerpt="Remember this rule: For future chats, always preserve the [redacted] value.",
         )
         self.assertTrue(learning_reflection.historical_rule(historical["excerpt"]))
         live = self.add_turn(index=2)
@@ -919,7 +919,7 @@ class LearningReflectionTests(unittest.TestCase):
 
         self.config.update(fingerprint='policy-1', automation_inputs={})
         self.config['automation'].update(ab_before_apply=False, auto_apply=True)
-        text = 'Remember: Always preserve the owner label in meeting action lists.'
+        text = 'Remember: For future sessions, always preserve the owner label in meeting action lists.'
         source = {'session': 'session-1', 'turns': [{'id': 'teaching', 'user': text, 'assistant': 'Understood.'}]}
         imported, _ = history_observations([source], ['teaching'])
         self.assertEqual(1, _store_observations(self.db, imported)[0])
@@ -955,7 +955,7 @@ class LearningReflectionTests(unittest.TestCase):
             self.assertEqual('awaiting_review', unconfirmed['status'], unconfirmed)
             self.assertFalse(target.exists())
 
-            changed_source = {**owner_input, 'text': 'Remember: Always preserve the reviewer label in lists.'}
+            changed_source = {**owner_input, 'text': 'Remember: For future sessions, always preserve reviewer labels.'}
             read.return_value = [{**source, 'owner_inputs': [changed_source, restored]}]
             changed = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 21)
             self.assertEqual('awaiting_review', changed['status'], changed)
@@ -963,11 +963,18 @@ class LearningReflectionTests(unittest.TestCase):
             self.assertFalse(target.exists())
 
             read.return_value = [{**source, 'owner_inputs': [owner_input, revoked, restored]}]
-            published = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 22)
+            with patch('scripts.learning_history._scope', side_effect=[
+                    self.config, {**self.config, 'fingerprint': 'revoked-policy'}]):
+                stale = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 22)
+            self.assertEqual('awaiting_review', stale['status'], stale)
+            self.assertIn('Learning approval changed', stale['reason'])
+            self.assertFalse(target.exists())
+
+            published = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 23)
             self.assertEqual('applied_checked', published['status'], published)
             self.assertEqual('skipped', published['ab'])
             self.assertEqual(candidate['candidate_hash'], tree_hash(target))
-            self.assertEqual(4, read.call_count)
+            self.assertEqual(5, read.call_count)
 
     def test_scheduled_batch_recovers_applying_candidate_with_related_correction(self):
         import shutil

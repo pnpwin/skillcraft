@@ -379,7 +379,10 @@ It checks complete source text for approved holdouts before retaining excerpts.
 When the policy excludes skills, each source turn needs recorded skill bindings
 that rule out those exclusions.
 Without turn selection, it imports only explicit durable owner teaching using
-the teaching turn alone. A selected contextual turn can produce a private draft
+the teaching turn alone. State the future-session scope explicitly, for example
+“Remember: For future sessions, always preserve the owner in action lists.”
+The Russian form is “Запомни: Для будущих сессий, всегда сохраняй владельца в
+списке задач.” A selected contextual turn can produce a private draft
 for review. Reflect holds that draft before automatic verification and publication.
 A historical assistant reply supplies context and cannot prove that a tool or
 script worked.
