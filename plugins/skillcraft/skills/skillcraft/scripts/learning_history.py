@@ -506,6 +506,12 @@ def _legacy_candidate_may_include_archived_prior(db, current_row):
     return False
 
 
+def require_known_prior_lineage(db, lesson):
+    if _legacy_candidate_may_include_archived_prior(db, lesson):
+        raise ReviewConflict(
+            'This legacy Reflect candidate may include an archived prior rule; re-reflect it before publication')
+
+
 def require_current_archive_consent(project_root, state_dir, record):
     """Re-read every archived owner source locally at the final write boundary."""
     lesson_id = (record.get('lesson') or {}).get('lesson_id')
@@ -520,10 +526,7 @@ def require_current_archive_consent(project_root, state_dir, record):
             if saved is None:
                 raise ReviewConflict('The reflected candidate is missing its original lesson')
             archived = _archived_owner_sources(db, saved)
-            legacy_prior = _legacy_candidate_may_include_archived_prior(db, saved)
-            if legacy_prior:
-                raise ReviewConflict(
-                    'This legacy Reflect candidate may include an archived prior rule; re-reflect it before publication')
+            require_known_prior_lineage(db, saved)
         if not archived:
             return
         for row, details in archived:

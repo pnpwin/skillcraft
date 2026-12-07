@@ -359,6 +359,19 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertIn(healthy['rule'], calls[0][0])
         self.assertTrue(result['archived_prior_lineage_checked'])
 
+        # A candidate saved by an older Reflect build has no proof that its
+        # optimizer prompt excluded the archive. Block it before any A/B.
+        legacy = dict(result)
+        del legacy['archived_prior_lineage_checked']
+        self.db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
+                        (json.dumps(legacy), result['lesson_id']))
+        self.db.commit()
+        self.config['automation'].update(ab_before_apply=True, auto_apply=True)
+        with patch('scripts.learning_batch.create_candidate', side_effect=AssertionError('Legacy A/B started')):
+            evaluated = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [later], 18)
+        self.assertEqual('awaiting_review', evaluated['status'])
+        self.assertIn('re-reflect', evaluated['reason'])
+
     def test_one_correction_without_case_stages_text_draft_and_duplicate_reuses_it(self):
         row = self.add_turn()
         calls = []

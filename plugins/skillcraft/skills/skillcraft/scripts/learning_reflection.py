@@ -1555,11 +1555,12 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
+    from scripts.learning_history import require_known_prior_lineage
     from scripts.learning_home import validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
     from scripts.utils import tree_hash
 
-    row = db.execute('SELECT * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
+    row = db.execute('SELECT rowid, * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
     if row is None or not row['candidate_id']:
         return {'status': 'blocked', 'reason': 'The staged lesson does not exist'}
     lesson = json.loads(row['lesson'])
@@ -1579,13 +1580,20 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             result.update(status='awaiting_review',
                           reason='Historical context influenced the proposal without explicit owner teaching')
             return result
+        already_written = _candidate_already_written(config, candidate)
+        if not already_written:
+            try:
+                require_known_prior_lineage(db, row)
+            except ReviewConflict as error:
+                result.update(status='awaiting_review', reason=str(error))
+                return result
         skill = config.get('skills', {}).get(candidate['name'])
         from_home_route = bool(lesson.get('home_origins'))
         if from_home_route and candidate['status'] in {'applied_checked', 'applied_verified'}:
             return {**result, 'status': candidate['status'], 'candidate': candidate}
         if from_home_route and not rows:
             raise ValueError('The home lesson is missing its original evidence')
-        pending_write = candidate['status'] == 'applying' and _candidate_already_written(config, candidate)
+        pending_write = candidate['status'] == 'applying' and already_written
         try:
             validate_routes(config, rows, check_version=not pending_write)
         except (OSError, ValueError):
