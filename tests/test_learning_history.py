@@ -106,6 +106,7 @@ class LearningHistoryTests(unittest.TestCase):
         jose_header = base64.urlsafe_b64encode(b'{\n  "alg": "HS256", "typ": "JWT"\n}').decode().rstrip('=')
         discord_header = base64.urlsafe_b64encode(b'123456789012345678').decode().rstrip('=')
         databricks_pat = 'dapi' + bytes(range(16)).hex().upper()
+        new_relic_key = 'NRAK-' + bytes(range(32, 48)).hex().upper()
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
             ('PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nASSIGNED_PEM_FIXTURE\n-----END PRIVATE KEY-----',
@@ -278,6 +279,7 @@ class LearningHistoryTests(unittest.TestCase):
                 for kind in ('api', 'auth', 'client', 'scim', 'webhook')
             ),
             ('Databricks ' + databricks_pat, (databricks_pat,)),
+            ('New Relic ' + new_relic_key, (new_relic_key,)),
             ('age identity: AGE-SECRET-KEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-YUBIKEY-1' + age_body, (age_body,)),
             ('Plugin identity: AGE-PLUGIN-NAME_WITH.DOTS+MORE-1QPZRY9', ('QPZRY9',)),
