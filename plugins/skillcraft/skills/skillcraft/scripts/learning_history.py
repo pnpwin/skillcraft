@@ -98,12 +98,13 @@ _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+'''
 _SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
-_SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?:<<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
+_SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?P<operator><<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
 _CREDENTIAL_COMMAND = re.compile(
     r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
     r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
     r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|(?<![\w-])SSHPASS[ \t]*=''',
+    r'''|(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>]|&>))'''
+    r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
 )
 _AWS_VALUE_OPTIONS = {
     '--endpoint-url', '--output', '--query', '--profile', '--region', '--color', '--ca-bundle',
@@ -128,6 +129,18 @@ _MYSQL_VALUE_OPTIONS = {
     '--defaults-file', '--defaults-extra-file', '--defaults-group-suffix', '--default-character-set',
     '--ssl-ca', '--ssl-capath', '--ssl-cert', '--ssl-key',
 }
+_REDIS_PASSWORD_OPTIONS = {'-a', '--pass', '--cluster-from-pass'}
+_REDIS_ASKPASS_OPTIONS = {'--askpass', '--cluster-from-askpass'}
+_REDIS_DOUBLE_QUOTED = re.compile(r'"((?:\\[\s\S]|[^"\\])*)"')
+_REDIS_KEYWORD_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|(.))')
+_SHELL_PIPE_CONTINUATION = re.compile(r'(?<!\|)\|&?[ \t]*(?:#[^\r\n]*)?\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*\Z')
+_REDIS_VALUE_OPTIONS = set((
+    '-h -p -t -s -u -r -i -n -X -d -D --user --name --show-pushes --eval --rdb --functions-rdb '
+    '--pipe-timeout --memkeys-samples --keystats-samples --cursor --top --pattern --count --quoted-pattern '
+    '--lru-test --latency-percentiles --intrinsic-latency --sni --cacert --cacertdir --cert --key '
+    '--tls-ciphers --tls-ciphersuites --cluster-from-user --cluster-replicas --cluster-timeout '
+    '--cluster-pipeline --cluster-threshold --vset-recall --vset-recall-count --vset-recall-ef --vset-recall-ele'
+).split())
 _SHELL_VARIABLE = re.compile(r'\$(?:[a-zA-Z_]|[\d@*#?$!-]|\{)')
 _SHELL_EXPANSION = re.compile(r'[$<>]\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})|\x60')
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
@@ -285,6 +298,17 @@ def _shell_word_text(raw):
         return raw.lstrip("\"'")
 
 
+def _skip_shell_redirects(text, offset, *, redirects=None):
+    while redirect := _SHELL_REDIRECT.match(text, offset):
+        target = _SHELL_ARGUMENT.match(text, redirect.end())
+        if target is None or _shell_secret_end(text, *target.span('word')) != target.end():
+            return offset, False
+        if redirects is not None:
+            redirects.append((redirect['operator'], target))
+        offset = target.end()
+    return offset, True
+
+
 def _sshpass_option_edits(text, offset):
     """Yield edits for sshpass options before its child command."""
     while argument := _SHELL_ARGUMENT.match(text, offset):
@@ -397,15 +421,9 @@ def _mysql_password_edits(text, offset, executable):
     """Redact attached passwords, keeping a standalone -p prompt."""
     value_flags = _MYSQL_COMMON_VALUE_FLAGS + _MYSQL_EXTRA_VALUE_FLAGS.get(executable, '')
     while True:
-        redirect = _SHELL_REDIRECT.match(text, offset)
-        if redirect:
-            target = _SHELL_ARGUMENT.match(text, redirect.end())
-            if target is None or _shell_secret_end(text, *target.span('word')) != target.end():
-                break
-            offset = target.end()
-            continue
+        offset, resolved = _skip_shell_redirects(text, offset)
         argument = _SHELL_ARGUMENT.match(text, offset)
-        if argument is None:
+        if argument is None or not resolved:
             break
         begin, offset = argument.span('word')
         word = _shell_word_text(argument['word'])
@@ -427,11 +445,144 @@ def _mysql_password_edits(text, offset, executable):
             # Keep checking option-shaped arguments when clients disagree on flag arity.
             if not _shell_word_text(value['word']).startswith('-'):
                 offset = value.end()
-    if redirect or _SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
+    if not resolved or _SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
         yield from _mysql_opaque_argument_edits(text, offset, value_flags)
 
 
-def _redact_shell_credentials(text):
+def _redis_command_arguments(text, offset, redirects):
+    arguments = []
+    while True:
+        offset, resolved = _skip_shell_redirects(text, offset, redirects=redirects)
+        argument = _SHELL_ARGUMENT.match(text, offset)
+        if not resolved or _SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
+            return arguments, offset
+        if argument is None or argument['word'].startswith('#'):
+            return arguments, None
+        start, offset = argument.span('word')
+        if _shell_secret_end(text, start, offset) != offset:
+            return arguments, start
+        arguments.append((_shell_word_text(argument['word']), start, offset))
+
+
+def _redis_stdin_edits(text, command_start, redirects, *, continuations_folded):
+    # A pipeline or heredoc can store the password outside the Redis arguments.
+    line_start = max(text.rfind('\n', 0, command_start), text.rfind('\r', 0, command_start)) + 1
+    while continuation := _SHELL_PIPE_CONTINUATION.search(text[:line_start]):
+        pipe = continuation.start()
+        line_start = max(text.rfind('\n', 0, pipe), text.rfind('\r', 0, pipe)) + 1
+    if '|' in text[line_start:command_start]:
+        yield line_start, command_start, '[redacted] | '
+    prefix_redirects = []
+    for redirect in _SHELL_REDIRECT.finditer(text, line_start, command_start):
+        operator = redirect['operator']
+        following = text[redirect.end():command_start].lstrip(' \t')
+        if operator in {'<', '<<<'} and _SHELL_EXPANSION.match(following):
+            yield redirect.end(), command_start, ' [redacted] '
+        elif operator in {'<<<', '<<', '<<-'}:
+            target = _SHELL_ARGUMENT.match(text, redirect.end(), command_start)
+            if target is not None:
+                prefix_redirects.append((operator, target))
+    heredocs = []
+    for operator, target in prefix_redirects + redirects:
+        if operator == '<<<':
+            start, end = target.span('word')
+            limit = command_start if start < command_start else len(text)
+            yield start, min(limit, _shell_secret_end(text, start, end)), '[redacted]'
+        elif operator in {'<<', '<<-'}:
+            heredocs.append((operator, target))
+    if heredocs:
+        header_end = text.find('\n', heredocs[-1][1].end())
+        if header_end != -1:
+            body_start = end = header_end + 1
+            if continuations_folded:
+                # Folding can manufacture a delimiter inside a quoted body.
+                yield body_start, len(text), '[redacted]'
+                return
+            for operator, target in heredocs:
+                delimiter = re.escape(_shell_word_text(target['word']))
+                tabs = r'\t*' if operator == '<<-' else ''
+                closing = re.compile(rf'^{tabs}{delimiter}\r?$', re.M).search(text, end)
+                end = closing.end() if closing else len(text)
+            yield body_start, end, '[redacted]'
+
+
+def _redis_keyword(word, quoted_input):
+    # Redis can interpret another layer of quotes after the shell splits argv.
+    if quoted_input:
+        def decode_quoted(quote):
+            decoded = _REDIS_KEYWORD_ESCAPE.sub(
+                lambda match: chr(int(match[1], 16)) if match[1] else match[2], quote[1],
+            )
+            return shlex.quote(decoded)
+
+        word = _shell_word_text(_REDIS_DOUBLE_QUOTED.sub(decode_quoted, word))
+    return word.casefold()
+
+
+def _redis_hello_passwords(arguments, quoted_input):
+    position = 1  # The first argument to HELLO is its protocol version.
+    while position < len(arguments):
+        option = _redis_keyword(arguments[position][0], quoted_input)
+        if option == 'auth' and position + 2 < len(arguments):
+            yield arguments[position + 2]
+            position += 3
+        elif option == 'setname' and position + 1 < len(arguments):
+            position += 2
+        else:
+            return
+
+
+def _redis_cli_edits(text, command, *, continuations_folded):
+    redirects = []
+    arguments, opaque = _redis_command_arguments(text, command.end(), redirects)
+    if opaque is not None:
+        yield opaque, len(text), ' [redacted]'
+    value_for = ''
+    cluster = False
+    reads_stdin = False
+    reads_password = False
+    quoted_input = False
+    for index, (word, start, end) in enumerate(arguments):
+        if value_for in _REDIS_PASSWORD_OPTIONS:
+            yield start, end, '[redacted]'
+        if value_for:
+            value_for = ''
+            continue
+        flag, separator, _ = word.partition('=')
+        if flag in _REDIS_PASSWORD_OPTIONS:
+            if separator:
+                yield start, end, flag + '=[redacted]'
+            else:
+                value_for = flag
+        elif word in {'-x', '-X'}:
+            reads_stdin = True
+            if word == '-X':
+                value_for = word
+        elif word in _REDIS_ASKPASS_OPTIONS:
+            reads_password = True
+        elif word == '--quoted-input':
+            quoted_input = True
+        elif word in _REDIS_VALUE_OPTIONS:
+            value_for = word
+        elif word == '--cluster':
+            cluster = True
+        elif not cluster and not word.startswith('-'):
+            name = _redis_keyword(word, quoted_input)
+            operands = arguments[index + 1:]
+            if name == 'auth' and operands:
+                # The password is the first argument with no username and the second otherwise.
+                _, begin, stop = operands[min(len(operands), 2) - 1]
+                yield begin, stop, '[redacted]'
+            elif name == 'hello':
+                for _, begin, stop in _redis_hello_passwords(operands, quoted_input):
+                    yield begin, stop, '[redacted]'
+            reads_password = reads_password or (reads_stdin and name in {'auth', 'hello'})
+            break
+    if reads_password:
+        yield from _redis_stdin_edits(text, command.start(), redirects, continuations_folded=continuations_folded)
+
+
+def _redact_shell_credentials(text, *, continuations_folded=False):
     edits = []
     for source in _CREDENTIAL_COMMAND.finditer(text):
         if source['sshpass']:
@@ -441,8 +592,10 @@ def _redact_shell_credentials(text):
         elif source['mysql']:
             executable = source['mysql'].rstrip("\"'").removesuffix('.exe')
             edits.extend(_mysql_password_edits(text, source.end(), executable))
+        elif source['redis']:
+            edits.extend(_redis_cli_edits(text, source, continuations_folded=continuations_folded))
         else:
-            value = _SHELL_ARGUMENT.match(text, source.end())
+            value = _SHELL_ARGUMENT.match(text, source.start() if source['env_quote'] else source.end())
             if value is not None:
                 edits.append((source.start(), _shell_secret_end(text, *value.span('word')), '[redacted]'))
     parts = []
@@ -463,7 +616,7 @@ def _excerpt(raw):
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = _SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
     scrubbed = _redact_escaped_json_credentials(scrubbed)
-    scrubbed = _redact_shell_credentials(scrubbed)
+    scrubbed = _redact_shell_credentials(scrubbed, continuations_folded=folded != protected)
     scrubbed = _QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = _XML_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _YAML_FLOW_PLAIN_CREDENTIAL.sub('[redacted]', _redact_config_fields(scrubbed))

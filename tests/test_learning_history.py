@@ -340,6 +340,58 @@ class LearningHistoryTests(unittest.TestCase):
              ('MYSQL_PREFIX', 'MYSQL_SUBSTITUTION_FIXTURE')),
             ('mysql -h $(printf example) -pMYSQL_OPAQUE_HOST_FIXTURE sampledb',
              ('MYSQL_OPAQUE_HOST_FIXTURE',)),
+            ('redis-cli -a REDIS_PASSWORD_FIXTURE PING', ('REDIS_PASSWORD_FIXTURE',)),
+            ("redis-cli -h localhost -p 6379 '--pass' 'REDIS_QUOTED_FIXTURE value' PING",
+             ('REDIS_QUOTED_FIXTURE',)),
+            ('redis-cli<test.in --pass=REDIS_REDIRECT_FIXTURE PING', ('REDIS_REDIRECT_FIXTURE',)),
+            ('redis-cli --pass 2>/dev/null REDIS_INTERLEAVED_REDIRECT_FIXTURE PING',
+             ('REDIS_INTERLEAVED_REDIRECT_FIXTURE',)),
+            ("redis-cli -h $(printf localhost) -a REDIS_DYNAMIC_HOST_FIXTURE PING",
+             ('REDIS_DYNAMIC_HOST_FIXTURE',)),
+            ("valkey-cli -a prefix$(printf '%s' REDIS_DYNAMIC_SECRET_FIXTURE) PING",
+             ('REDIS_DYNAMIC_SECRET_FIXTURE',)),
+            ("REDISCLI_AUTH='REDIS_ENV_FIXTURE value' redis-cli PING", ('REDIS_ENV_FIXTURE',)),
+            ('REDISCLI_AUTH=$(printf %s REDIS_DYNAMIC_ENV_FIXTURE) redis-cli PING',
+             ('REDIS_DYNAMIC_ENV_FIXTURE',)),
+            ('env "REDISCLI_AUTH=start REDIS_QUOTED_ASSIGNMENT_FIXTURE" redis-cli PING',
+             ('REDIS_QUOTED_ASSIGNMENT_FIXTURE',)),
+            ("env 'VALKEYCLI_AUTH=start VALKEY_QUOTED_ASSIGNMENT_FIXTURE' valkey-cli PING",
+             ('VALKEY_QUOTED_ASSIGNMENT_FIXTURE',)),
+            ('export "REDISCLI_AUTH=start REDIS_QUOTED_EXPORT_FIXTURE"; redis-cli PING',
+             ('REDIS_QUOTED_EXPORT_FIXTURE',)),
+            ('redis-cli -u rediss://default:REDIS_URI_FIXTURE@host.example/0 PING', ('REDIS_URI_FIXTURE',)),
+            ('redis-cli AUTH REDIS_AUTH_FIXTURE', ('REDIS_AUTH_FIXTURE',)),
+            ('redis-cli --raw AUTH example-user REDIS_ACL_AUTH_FIXTURE', ('REDIS_ACL_AUTH_FIXTURE',)),
+            ('redis-cli AUTH REDIS_COMMENT_FIXTURE # preserve this comment', ('REDIS_COMMENT_FIXTURE',)),
+            ('redis-cli AUTH default REDIS_ACL_COMMENT_FIXTURE # preserve this comment', ('REDIS_ACL_COMMENT_FIXTURE',)),
+            ("redis-cli AUTH '#REDIS_QUOTED_HASH_FIXTURE'", ('REDIS_QUOTED_HASH_FIXTURE',)),
+            ("redis-cli --quoted-input '\"AUTH\"' REDIS_QUOTED_INPUT_FIXTURE", ('REDIS_QUOTED_INPUT_FIXTURE',)),
+            (r'''redis-cli --quoted-input HELLO 3 'A"\x55TH"' default REDIS_QUOTED_HELLO_FIXTURE''',
+             ('REDIS_QUOTED_HELLO_FIXTURE',)),
+            ('redis-cli HELLO 3 SETNAME example AUTH default REDIS_HELLO_FIXTURE', ('REDIS_HELLO_FIXTURE',)),
+            ('redis-cli -x AUTH <<< REDIS_STDIN_FIXTURE', ('REDIS_STDIN_FIXTURE',)),
+            ("<<<'REDIS_PREFIX_STDIN_FIXTURE' redis-cli -x AUTH", ('REDIS_PREFIX_STDIN_FIXTURE',)),
+            ('<<<$(printf %s REDIS_PREFIX_DYNAMIC_STDIN_FIXTURE) redis-cli -x AUTH',
+             ('REDIS_PREFIX_DYNAMIC_STDIN_FIXTURE',)),
+            ('< <(printf %s REDIS_PREFIX_PROCESS_STDIN_FIXTURE) redis-cli -x AUTH',
+             ('REDIS_PREFIX_PROCESS_STDIN_FIXTURE',)),
+            ('redis-cli -X pass_arg AUTH default pass_arg <<< REDIS_TAGGED_STDIN_FIXTURE',
+             ('REDIS_TAGGED_STDIN_FIXTURE',)),
+            ('redis-cli -x AUTH <<END\nREDIS_HEREDOC_STDIN_FIXTURE\nEND', ('REDIS_HEREDOC_STDIN_FIXTURE',)),
+            ('<<END redis-cli -x AUTH\nREDIS_PREFIX_HEREDOC_FIXTURE\nEND', ('REDIS_PREFIX_HEREDOC_FIXTURE',)),
+            ('cat <<END | redis-cli -x AUTH\nREDIS_PIPE_HEREDOC_FIXTURE\nEND', ('REDIS_PIPE_HEREDOC_FIXTURE',)),
+            ("redis-cli -x AUTH <<'EOF'\nEO\\\nF\nREDIS_QUOTED_HEREDOC_FIXTURE\nEOF",
+             ('REDIS_QUOTED_HEREDOC_FIXTURE',)),
+            ('redis-cli --askpass <<< REDIS_ASKPASS_FIXTURE', ('REDIS_ASKPASS_FIXTURE',)),
+            ('redis-cli --cluster import dest:6379 --cluster-from src:6379 --cluster-from-askpass '
+             '<<< REDIS_CLUSTER_ASKPASS_FIXTURE', ('REDIS_CLUSTER_ASKPASS_FIXTURE',)),
+            ("printf '%s' REDIS_PIPE_STDIN_FIXTURE | redis-cli -x AUTH", ('REDIS_PIPE_STDIN_FIXTURE',)),
+            ("printf '%s' REDIS_MULTILINE_STDIN_FIXTURE | # note\n redis-cli -x AUTH",
+             ('REDIS_MULTILINE_STDIN_FIXTURE',)),
+            ("printf '%s' REDIS_PIPE_COMMENT_STDIN_FIXTURE |\n# note\n redis-cli -x AUTH",
+             ('REDIS_PIPE_COMMENT_STDIN_FIXTURE',)),
+            ('redis-cli --cluster rebalance local.example:6379 --cluster-from-pass REDIS_CLUSTER_FIXTURE',
+             ('REDIS_CLUSTER_FIXTURE',)),
             ('aws --profile $(printf example) sts get-caller-identity; '
              'sshpass -p NEIGHBOR_SSH_FIXTURE ssh example; aws configure set aws_session_token NEIGHBOR_AWS_FIXTURE',
              ('NEIGHBOR_SSH_FIXTURE', 'NEIGHBOR_AWS_FIXTURE')),
@@ -579,6 +631,24 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertIn('mysql -p secondary_db', evidence[field])
             self.assertIn('mysqldump -rprod.sql', evidence[field])
             self.assertNotIn('MYSQL_FIXTURE', evidence[field])
+
+    def test_redis_passwords_are_hidden_before_persistence_and_reflect(self):
+        plain = 'redis-cli --raw -p 6379 GET redis-cli:AUTH; printf info | redis-cli -x SET sample:key'
+        user = f'redis-cli -a REDIS_USER_FIXTURE PING; {plain}'
+        assistant = 'redis-cli -p 6380 AUTH default REDIS_ASSISTANT_FIXTURE # check the connection'
+        rows, _ = history_observations([session(('task', user, assistant))], ['task'])
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            _store_observations(db, rows)
+            saved = db.execute('SELECT * FROM observations').fetchone()
+            evidence = _evidence(saved)
+            combined = json.dumps([dict(saved), evidence])
+            for marker in ('REDIS_USER_FIXTURE', 'REDIS_ASSISTANT_FIXTURE'):
+                self.assertNotIn(marker, combined)
+            self.assertIn(plain, evidence['request'])
+            self.assertIn('AUTH default [redacted] # check the connection', evidence['answer'])
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
