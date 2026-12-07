@@ -439,8 +439,11 @@ class LearningHistoryTests(unittest.TestCase):
         body = bytes(range(20, 40)).hex()
         grafana_body = 'Aa09' * 8
         grafana_token = f'glsa_{grafana_body}_a5b34f01'
-        secrets = (*(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_', 'sqb_')), grafana_token)
-        control = f'Document identifiers squ_{body[:-1]}, artifact-sqp_{body}, and glsa_{grafana_body[:-1]}_a5b34f01.'
+        supabase_body = 'Aa09-_' * 3 + 'Bb8_'
+        supabase_key = f'sb_secret_{supabase_body}_xY7_Zw-2'
+        secrets = (*(prefix + body for prefix in ('squ_', 'sqp_', 'sqa_', 'sqb_')), grafana_token, supabase_key)
+        control = (f'Document identifiers squ_{body[:-1]}, artifact-sqp_{body}, glsa_{grafana_body[:-1]}_a5b34f01,\n'
+                   f'and the publishable key sb_publishable_{supabase_body}_xY7_Zw-2.')
         text = 'Compare ' + ', '.join(f'({secret})' for secret in secrets) + f'.\n{control}'
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
