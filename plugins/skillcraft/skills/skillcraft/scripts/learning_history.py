@@ -29,10 +29,12 @@ _CREDENTIAL_FIELD = (
     r'[\w-]{0,120}(?:access[_-]?key(?:[_-]?id)?|account[_-]?key|api[_-]?key'
     r'|auth|client[_-]?secret|cookie|credentials?|(?:client[_-]?)?(?:certificate|key)[_-]?data'
     r'|pgpassword|password|passwd|passphrase|pwd|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?'
+    r'|(?:pre[_-]?shared|client|server|encryption|signing|ssh)[_-]?key'
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
 _ARCHIVE_SECRET = re.compile(
-    r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?)-----'
+    r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?'
+    r'|OpenVPN (?:Static key V[0-9]+|tls-crypt-v2 (?:client|server) key))-----'
     r'[\s\S]*?(?:(?<![^\r\n])[ \t]*-----END (?-i:(?P=armor))-----[ \t]*(?=[\r\n]|\Z)|\Z)'
     r'|\bPuTTY-User-Key-File-[1-9][0-9]*:[^\r\n]*[\s\S]*?(?:(?<![^\r\n])Private-(?:MAC|Hash):[^\r\n]*|\Z)'
     r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*'
@@ -83,7 +85,8 @@ _YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
 )
 _YAML_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
 _XML_CREDENTIAL = re.compile(
-    rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}))(?=[\s>])'
+    rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}'
+    r'|auth-user-pass|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
     r'''(?:[^>"']|"[^"]*"|'[^']*')*(?<!/)>[\s\S]*?(?:</(?P=tag)\s*>|$)''', re.I,
 )
 _NETRC_HINT = re.compile(r'(?<!\w)\.netrc\b|\bmachine[ \t]+\S+|\bdefault\s+(?:login|account|password)\b', re.I)

@@ -112,6 +112,12 @@ class LearningHistoryTests(unittest.TestCase):
             ('-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nPGP_TRUNCATED_FIXTURE', ('PGP_TRUNCATED_FIXTURE',)),
             ('PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\n'
              'PUTTY_PRIVATE_FIXTURE\nPrivate-MAC: PUTTY_MAC_FIXTURE', ('PUTTY_PRIVATE_FIXTURE', 'PUTTY_MAC_FIXTURE')),
+            ('-----BEGIN OpenVPN Static key V1-----\n' + '01' * 256 + '\n-----END OpenVPN Static key V1-----',
+             ('01' * 16,)),
+            ('-----BEGIN OpenVPN tls-crypt-v2 client key-----\nVPN_CLIENT_FIXTURE\n'
+             '-----END OpenVPN tls-crypt-v2 client key-----', ('VPN_CLIENT_FIXTURE',)),
+            ('<auth-user-pass>\nowner\nVPN_INLINE_FIXTURE\n</auth-user-pass>', ('VPN_INLINE_FIXTURE',)),
+            ('PresharedKey = WIREGUARD_PRESHARED_FIXTURE', ('WIREGUARD_PRESHARED_FIXTURE',)),
             ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
             ('Set-Cookie: SID=COOKIE_FIXTURE', ('COOKIE_FIXTURE',)),
             ('AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', ('ACCESS_FIXTURE',)),
