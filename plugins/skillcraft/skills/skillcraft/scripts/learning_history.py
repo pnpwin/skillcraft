@@ -41,9 +41,16 @@ _MYSQL_VALUE_OPTIONS = {
 _REDIS_PASSWORD_OPTIONS = {'-a', '--pass', '--cluster-from-pass'}
 _REDIS_ASKPASS_OPTIONS = {'--askpass', '--cluster-from-askpass'}
 _REDIS_QUOTED_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'a': '\a'}
-_DOCKER_VALUE_OPTIONS = {
+_REGISTRY_VALUE_OPTIONS = {
     '-c', '-H', '-l', '-u', '--config', '--context', '--host', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
     '--username',
+}
+_PODMAN_VALUE_OPTIONS = {
+    '--authfile', '--cdi-spec-dir', '--cert-dir', '--cgroup-manager', '--compat-auth-file', '--conmon',
+    '--connection', '--events-backend', '--hooks-dir', '--identity', '--imagestore', '--module',
+    '--network-cmd-path', '--network-config-dir', '--out', '--root', '--runroot', '--runtime', '--runtime-flag',
+    '--secret', '--ssh', '--storage-driver', '--storage-opt', '--tls-ca', '--tls-cert', '--tls-details', '--tls-key',
+    '--tmpdir', '--url', '--volumepath',
 }
 _REDIS_VALUE_OPTIONS = set((
     '-h -p -t -s -u -r -i -n -X -d -D --user --name --show-pushes --eval --rdb --functions-rdb '
@@ -127,18 +134,71 @@ def _redact_signed_query(match):
     return match[0]
 
 
-def _redact_escaped_json_credentials(text):
+def _structured_json_end(text, start, quote_width):
+    closes = {'{': '}', '[': ']'}
+    stack = []
+    in_string = False
+    for token in patterns.JSON_STRUCTURE.finditer(text, start):
+        value = token[0]
+        if value.endswith('"'):
+            if len(value) % (2 * quote_width) == quote_width:
+                in_string = not in_string
+        elif not in_string:
+            if value in closes:
+                stack.append(closes[value])
+            elif not stack or value != stack.pop():
+                break
+            elif not stack:
+                if patterns.ESCAPED_JSON_VALUE_END.match(text, token.end()):
+                    return token.end()
+                break
+    return len(text)
+
+
+def _json_quote_view(text):
+    """Normalize Unicode-escaped quotes while retaining original redaction offsets."""
     parts = []
+    offsets = []
+    removed = [0]
+    end = 0
+    for token in patterns.JSON_UNICODE_QUOTE.finditer(text):
+        slash_count = len(token['escapes'])
+        # A wrapper doubles each slash and adds a slash to literal quotes. The
+        # odd factor counts the Unicode introducer plus preceding encoded slashes.
+        wrapper_width = slash_count & -slash_count
+        quote = '\\' * (slash_count + wrapper_width - 1) + '"'
+        parts.extend((text[end:token.start()], quote))
+        removed.append(removed[-1] + len(token[0]) - len(quote))
+        offsets.append(token.end() - removed[-1])
+        end = token.end()
+
+    def original_offset(position):
+        return position + removed[bisect_right(offsets, position)]
+
+    return ''.join(parts) + text[end:], original_offset
+
+
+def _redact_json_credentials(raw):
+    text, original_offset = _json_quote_view(raw)
+    edits = []
     end = 0
     for field in patterns.JSON_FIELD.finditer(text):
-        if field.start() < end or (not field['escapes'] and '\\' not in field['key']):
-            continue
-        key = patterns.JSON_CODEPOINT.sub(lambda escape: chr(int(escape[1], 16)), field['key'])
-        if not patterns.CREDENTIAL_NAME.fullmatch(key):
+        if field.start() < end:
             continue
         start = field.end()
+        structured = text[start:start + 1] in {'[', '{'}
+        if not structured and not field['escapes'] and '\\' not in field['key']:
+            continue
+        key = patterns.JSON_CODEPOINT.sub(lambda escape: chr(int(escape[1], 16)), field['key'])
+        if structured:
+            key = patterns.JSON_KEY_SPACE.sub('_', key.strip())
+        names = patterns.STRUCTURED_CREDENTIAL_NAME if structured else patterns.CREDENTIAL_NAME
+        if not names.fullmatch(key):
+            continue
         delimiter = field['escapes'] + '"'
-        if text.startswith(delimiter, start):
+        if structured:
+            value_end = _structured_json_end(text, start, len(delimiter))
+        elif text.startswith(delimiter, start):
             # At this encoding depth each original slash expands to one
             # delimiter width. An odd multiple closes the value.
             width = len(delimiter)
@@ -150,9 +210,9 @@ def _redact_escaped_json_credentials(text):
             primitive = patterns.JSON_PRIMITIVE.match(text, start)
             value_end = (primitive.end() if primitive and patterns.ESCAPED_JSON_VALUE_END.match(text, primitive.end())
                          else len(text))
-        parts.extend((text[end:field.start()], '[redacted]'))
+        edits.append((original_offset(field.start()), original_offset(value_end), '[redacted]'))
         end = value_end
-    return ''.join(parts) + text[end:]
+    return _apply_redactions(raw, edits)
 
 
 def _shell_secret_end(text, start, end):
@@ -503,7 +563,9 @@ def _shell_command_without_expansions(text, offset):
     return _apply_redactions(text[:end], edits)
 
 
-def _docker_login_edits(text, command, *, collect_heredocs=None):
+def _registry_login_edits(text, command, *, collect_heredocs=None):
+    podman = command['registry'].startswith('podman')
+    value_options = _REGISTRY_VALUE_OPTIONS | _PODMAN_VALUE_OPTIONS if podman else _REGISTRY_VALUE_OPTIONS
     redirects = []
     arguments, opaque = _shell_command_arguments(text, command.end(), redirects)
     if opaque is not None:
@@ -513,6 +575,7 @@ def _docker_login_edits(text, command, *, collect_heredocs=None):
     value_for = ''
     login = False
     reads_password = False
+    podman_prompts = podman
     for word, start, end in arguments:
         if value_for:
             if value_for == 'password':
@@ -526,12 +589,13 @@ def _docker_login_edits(text, command, *, collect_heredocs=None):
             break
         flag, separator, value = word.partition('=')
         if word.startswith('-') and not word.startswith('--'):
-            short = word[1:].lstrip('Dh')
+            short = word[1:].lstrip('Dhrv' if podman else 'Dh')
             if short and short[0] in 'cHlup':
                 flag = '-' + short[0]
                 value = short[1:].removeprefix('=')
                 separator = '=' if len(short) > 1 else ''
         if login and flag in {'-p', '--password'}:
+            podman_prompts = False
             if not separator:
                 value_for = 'password'
             elif value == '-':
@@ -540,11 +604,16 @@ def _docker_login_edits(text, command, *, collect_heredocs=None):
                 yield start, end, flag + '=[redacted]'
         elif login and flag == '--password-stdin':
             reads_password = reads_password or not separator or value.casefold() in {'1', 't', 'true'}
-        elif flag in _DOCKER_VALUE_OPTIONS and not separator:
-            value_for = 'option'
+        elif flag in value_options:
+            if not separator:
+                value_for = 'option'
+            if login and flag == '--secret':
+                podman_prompts = False
+        elif login and flag == '--get-login' and (not separator or value.casefold() in {'1', 't', 'true'}):
+            podman_prompts = False
         elif not login and not word.startswith('-'):
             computed_login = (opaque is not None and text[start:end] != view[start:end]
-                              and patterns.DOCKER_COMPUTED_LOGIN.search(text, start, end))
+                              and patterns.REGISTRY_COMPUTED_LOGIN.search(text, start, end))
             if word != 'login' and not computed_login:
                 return
             login = True
@@ -552,7 +621,7 @@ def _docker_login_edits(text, command, *, collect_heredocs=None):
         yield opaque, len(view), ' [redacted]'
         # A shell expansion can supply the stdin flag or the password operand.
         reads_password = True
-    if reads_password:
+    if reads_password or (login and podman_prompts):
         if collect_heredocs is not None:
             collect_heredocs(command.start(), redirects, True)
         else:
@@ -679,7 +748,7 @@ def _redact_shell_heredocs(raw):
 
     # This pass handles only bodies. Regular CLI arguments are handled after folding.
     for command in patterns.STDIN_CREDENTIAL_COMMAND.finditer(folded):
-        edit = _redis_cli_edits if command['redis'] else _docker_login_edits
+        edit = _redis_cli_edits if command['redis'] else _registry_login_edits
         for _ in edit(folded, command, collect_heredocs=collect):
             pass
     return _apply_redactions(raw, edits)
@@ -697,8 +766,8 @@ def _redact_shell_credentials(text):
             edits.extend(_mysql_password_edits(text, source.end(), executable))
         elif source['redis']:
             edits.extend(_redis_cli_edits(text, source))
-        elif source['docker']:
-            edits.extend(_docker_login_edits(text, source))
+        elif source['registry']:
+            edits.extend(_registry_login_edits(text, source))
         else:
             value = patterns.SHELL_ARGUMENT.match(text, source.start() if source['env_quote'] else source.end())
             if value is not None:
@@ -715,7 +784,7 @@ def _excerpt(raw):
     folded = patterns.SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = patterns.SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
-    scrubbed = _redact_escaped_json_credentials(scrubbed)
+    scrubbed = _redact_json_credentials(scrubbed)
     scrubbed = _redact_shell_credentials(scrubbed)
     scrubbed = patterns.QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)
     scrubbed = patterns.XML_CREDENTIAL.sub('[redacted]', scrubbed)

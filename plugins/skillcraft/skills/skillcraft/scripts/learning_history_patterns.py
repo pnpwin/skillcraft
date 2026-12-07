@@ -21,6 +21,7 @@ _CREDENTIAL_FIELD = (
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
 CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})', re.I)
+STRUCTURED_CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})s?', re.I)
 ARMORED_CREDENTIAL = re.compile(
     r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?'
     r'|OpenVPN (?:Static key V[0-9]+|tls-crypt-v2 (?:client|server) key))-----'
@@ -59,11 +60,14 @@ COMPACT_CREDENTIAL = re.compile(
 # Serialized credentials and configuration files.
 _ESCAPED_JSON_SPACE = r'(?:\s|\\+[nrt])*'
 JSON_FIELD = re.compile(
-    rf'(?<!\\)(?P<escapes>\\*)"(?P<key>(?:[\w.\[\]-]|\\+u[0-9a-f]{{4}}){{1,160}})'
+    rf'(?<!\\)(?P<escapes>\\*)"(?P<key>(?:[\w.\[\] -]|\\+u[0-9a-f]{{4}}){{1,160}})'
     rf'(?P=escapes)"{_ESCAPED_JSON_SPACE}:{_ESCAPED_JSON_SPACE}', re.I,
 )
 JSON_CODEPOINT = re.compile(r'\\+u([0-9a-fA-F]{4})')
+JSON_UNICODE_QUOTE = re.compile(r'(?<!\\)(?P<escapes>\\+)u0022', re.I)
+JSON_KEY_SPACE = re.compile(r'\s+')
 JSON_QUOTE = re.compile(r'(?<!\\)\\*"')
+JSON_STRUCTURE = re.compile(JSON_QUOTE.pattern + r'|[{}\[\]]')
 ESCAPED_JSON_VALUE_END = re.compile(_ESCAPED_JSON_SPACE + r'(?=[,}\]]|\Z)')
 JSON_PRIMITIVE = re.compile(r'(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 ODBC_CREDENTIAL = re.compile(
@@ -120,13 +124,13 @@ _SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+
 SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
 SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?P<operator><<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
 _REDIS_COMMAND = r'''(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>;\r\n)|&]|\Z))'''
-_DOCKER_COMMAND = r'''(?P<docker>\bdocker(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-STDIN_CREDENTIAL_COMMAND = re.compile(_REDIS_COMMAND + '|' + _DOCKER_COMMAND)
+_REGISTRY_COMMAND = r'''(?P<registry>\b(?:docker|podman(?:-remote)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
+STDIN_CREDENTIAL_COMMAND = re.compile(_REDIS_COMMAND + '|' + _REGISTRY_COMMAND)
 CREDENTIAL_COMMAND = re.compile(
     r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
     r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
     r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
-    r'''|''' + _REDIS_COMMAND + '|' + _DOCKER_COMMAND
+    r'''|''' + _REDIS_COMMAND + '|' + _REGISTRY_COMMAND
     + r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
 )
 AWS_CONFIGURATION_HINT = re.compile(
@@ -134,7 +138,7 @@ AWS_CONFIGURATION_HINT = re.compile(
 )
 MYSQL_LONG_PASSWORD = re.compile(r'--password[123]?=')
 MYSQL_PASSWORD_HINT = re.compile(r'''(?<!\S)["']?(?P<flag>-[A-Za-z]*?p|--password[123]?=)(?=[^\s;|&])''')
-DOCKER_COMPUTED_LOGIN = re.compile(r'\blogin\b')
+REGISTRY_COMPUTED_LOGIN = re.compile(r'\blogin\b')
 SHELL_COMMAND_TOKEN = re.compile(
     _QUOTED_CREDENTIAL + r'''|`(?:\\[\s\S]|[^`\\])*(?:`|\Z)|\\[\s\S]'''
     r'''|(?<!\S)#[^\r\n]*|&>>?|[<>]&|>\||\$\{|[(){}|&;\r\n]''',
