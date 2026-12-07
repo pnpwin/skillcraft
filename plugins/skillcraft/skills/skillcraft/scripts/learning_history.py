@@ -1,11 +1,13 @@
 """Import selected native dialogues into the normal Learning reflection queue."""
 import base64
+from html import unescape
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 from contextlib import closing
+from urllib.parse import parse_qsl
 
 from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key, sanitize
 from scripts.learning_after_turn import enqueue_observations
@@ -66,6 +68,9 @@ _PGPASS_HOST = r"""(?:\\[^\r\n]|[^:\s`'"\\]){1,512}"""
 _PGPASS_FIELD = r'(?:\\[^\r\n]|[^:\\\r\n])*'
 _PGPASS_RECORD = re.compile(r'(?<![\w/])' + _PGPASS_HOST + r':(?:[0-9]{1,5}|\*):'
                             + _PGPASS_FIELD + ':' + _PGPASS_FIELD + r':[^\r\n]+')
+_QUERY_PAIR = r'''[a-z][a-z0-9_-]*=[^&\s<>"'`;,)]*'''
+_QUERY_CLUSTER = re.compile(rf'(?<![\w-])\??(?:{_QUERY_PAIR}&(?:amp;|#(?:0*38|x0*26);)?)+{_QUERY_PAIR}', re.I)
+_SAS_VERSION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
 _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
@@ -139,6 +144,22 @@ def _redact_jose(match):
     return match[0]
 
 
+def _redact_signed_query(match):
+    query = unescape(match[0]).removeprefix('?')
+    try:
+        fields = [(name.casefold(), value) for name, value in parse_qsl(query, max_num_fields=128) if value]
+    except ValueError:
+        return '[redacted]'
+    names = {name for name, _ in fields}
+    if 'sig' in names and any(name == 'sv' and _SAS_VERSION.fullmatch(value) for name, value in fields):
+        return '[redacted]'
+    if any({prefix + '-algorithm', prefix + '-signature'} <= names for prefix in ('x-amz', 'x-goog')):
+        return '[redacted]'
+    if 'signature' in names and names.intersection({'key-pair-id', 'ossaccesskeyid'}):
+        return '[redacted]'
+    return match[0]
+
+
 def _excerpt(raw):
     # Find heredoc boundaries on physical lines. A fold can create a false delimiter.
     protected = _CREDENTIAL_HEREDOC.sub('[redacted]', raw)
@@ -151,6 +172,7 @@ def _excerpt(raw):
     scrubbed = netrc_password.sub('[redacted]', scrubbed)
     scrubbed = _ODBC_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _PGPASS_RECORD.sub('[redacted]', scrubbed)
+    scrubbed = _QUERY_CLUSTER.sub(_redact_signed_query, scrubbed)
     scrubbed = _JOSE_COMPACT.sub(_redact_jose, scrubbed)
     scrubbed = _RAW_CREDENTIAL.sub('[redacted]', scrubbed)
     scrubbed = _ARCHIVE_SECRET.sub('[redacted]', scrubbed)

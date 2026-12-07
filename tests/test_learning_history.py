@@ -153,6 +153,14 @@ class LearningHistoryTests(unittest.TestCase):
              ('ACCOUNT_KEY_FIXTURE',)),
             ('AccountName=example;SharedAccessSignature=sv=fixture&sig=SHARED_SIGNATURE_FIXTURE;',
              ('SHARED_SIGNATURE_FIXTURE',)),
+            ('?sv=2024-11-04&sp=r&sig=AZURE_SAS_SIGNATURE_FIXTURE%2F%3D', ('AZURE_SAS_SIGNATURE_FIXTURE',)),
+            ('sig=AZURE_FIRST_SIGNATURE_FIXTURE%3D&amp;sv=2024-11-04&amp;sp=r', ('AZURE_FIRST_SIGNATURE_FIXTURE',)),
+            ('?sv=2024-11-04&#38;sig=AZURE_ESCAPED_SEPARATOR_FIXTURE%3D', ('AZURE_ESCAPED_SEPARATOR_FIXTURE',)),
+            ('?X-Amz-Signature=AWS_QUERY_SIGNATURE_FIXTURE&X-Amz-Algorithm=AWS4-HMAC-SHA256',
+             ('AWS_QUERY_SIGNATURE_FIXTURE',)),
+            ('X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=GOOGLE_QUERY_SIGNATURE_FIXTURE',
+             ('GOOGLE_QUERY_SIGNATURE_FIXTURE',)),
+            ('?Signature=CLOUDFRONT_SIGNATURE_FIXTURE&Key-Pair-Id=fixture', ('CLOUDFRONT_SIGNATURE_FIXTURE',)),
             ('Endpoint=sb://example.invalid/;SharedAccessKeyName=example;SharedAccessKey=SHARED_KEY_FIXTURE==;',
              ('SHARED_KEY_FIXTURE',)),
             ('Driver={ODBC Fixture};Server=example.invalid;Uid=owner;Pwd=ODBC_PASSWORD_FIXTURE;Encrypt=yes',
@@ -250,6 +258,11 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertNotIn(marker, serialized)
         for marker in ('KEEP_TASK_FIXTURE', 'KEEP_OWNER_FIXTURE'):
             self.assertIn(marker, serialized)
+
+    def test_historical_excerpt_preserves_sig_outside_signed_parameter_cluster(self):
+        prompt = 'Compare the flags ?sig=keep-this-label&sv=application-version.'
+        rows, _ = history_observations([session(('selected', prompt, 'Confirmed.'))], ['selected'])
+        self.assertIn('sig=keep-this-label', _evidence(evidence_row(rows[0]))['request'])
 
     def test_holdout_excludes_original_prompt_after_excerpt_transforms(self):
         for prompt in (
