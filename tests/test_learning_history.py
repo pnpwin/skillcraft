@@ -809,6 +809,65 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertIn('mysqldump -rprod.sql', evidence[field])
             self.assertNotIn('MYSQL_FIXTURE', evidence[field])
 
+    def test_sqlcmd_passwords_are_hidden_before_persistence_and_reflect(self):
+        controls = "sqlcmd -p1 -Q '-P is query text'; other-sqlcmd -P KEEP_OTHER; KEEP_AFTER=visible"
+        fixtures = (
+            'sqlcmd -S localhost -U owner -P SQLCMD_SECRET_FIXTURE -d sample',
+            r'"C:\Program Files\SQLCMD.EXE" -U owner "-P" "SQLCMD_SECRET_FIXTURE with spaces"',
+            "sqlcmd.exe -PSQLCMD_SECRET_FIXTURE -z 'SQLCMD_NEW_FIXTURE with spaces'",
+            'sqlcmd -P=SQLCMD_SECRET_FIXTURE -Z=SQLCMD_NEW_FIXTURE',
+            'sqlcmd -S "$(printf local)" -P "$(printf SQLCMD_SECRET_FIXTURE)"',
+            'sqlcmd -S $(\n  printf local\n) -P SQLCMD_SECRET_FIXTURE',
+            'sqlcmd&>output.log -P SQLCMD_SECRET_FIXTURE',
+            "SQLCMDPASSWORD='SQLCMD_SECRET_FIXTURE with spaces' sqlcmd -U owner",
+            'set "OSQLPASSWORD=SQLCMD_SECRET_FIXTURE with spaces"',
+            'SET SQLCMDPASSWORD=first SQLCMD_SECRET_FIXTURE third',
+            '@SET SQLCMDPASSWORD=first SQLCMD_SECRET_FIXTURE & echo KEEP_ON_LINE',
+            'IF DEFINED RUNMODE SET SQLCMDPASSWORD=first SQLCMD_SECRET_FIXTURE & echo KEEP_ON_LINE',
+            r'SQLCMDPASSWORD=first\ SQLCMD_SECRET_FIXTURE sqlcmd -d sample',
+            'SQLCMDPASSWORD=first"SQLCMD_SECRET_FIXTURE" sqlcmd -d sample',
+            'set SQLCMDPASSWORD=first^&SQLCMD_SECRET_FIXTURE',
+            'set SQLCMDPASSWORD="first & SQLCMD_SECRET_FIXTURE',
+            'set SQLCMDPASSWORD=first^\r\n SQLCMD_SECRET_FIXTURE & echo KEEP_ON_LINE',
+            'SQLCMD.EXE -S localhost ^\r\n -P SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd -S localhost `\n -P SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd -P `\r\n SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd -PSQLCMD_SECRET_^\r\nFIXTURE -d sample',
+            'sqlcmd.exe -P first^&SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd.exe ^-P SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd -P first`&SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd --% -P first;SQLCMD_SECRET_FIXTURE -d sample',
+            'sqlcmd -P --% first;SQLCMD_SECRET_FIXTURE -d sample | echo KEEP_ON_LINE',
+            'sqlcmd -d --% sample -P first;SQLCMD_SECRET_FIXTURE',
+            'sqlcmd -P "--%" -P SQLCMD_SECRET_FIXTURE -d sample',
+            "sqlcmd -d '-P' --% -P first;SQLCMD_SECRET_FIXTURE -d sample",
+            'sqlcmd --% -P "first| SQLCMD_SECRET_FIXTURE" -d sample',
+            'sqlcmd --% -P SQLCMD_SECRET_FIXTURE | echo KEEP_ON_LINE',
+            '''sqlcmd -Q "SELECT 'SET SQLCMDPASSWORD=SQLCMD_SECRET_FIXTURE'" -d sample; echo KEEP_ON_LINE''',
+        )
+        for sample in fixtures:
+            with self.subTest(sample=sample), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                text = sample + '\n' + controls
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                evidence = _evidence(saved)
+                details = json.loads(saved['details'])
+                for field in (saved['excerpt'], details['prompt'], details['answer'],
+                              evidence['request'], evidence['answer'], evidence['feedback']):
+                    self.assertNotIn('SQLCMD_SECRET_FIXTURE', field)
+                    self.assertNotIn('SQLCMD_SECRET_', field)
+                    self.assertNotIn('FIXTURE -d', field)
+                    self.assertNotIn('SQLCMD_NEW_FIXTURE', field)
+                    self.assertIn(controls, field)
+                    if '-d sample' in sample:
+                        self.assertIn('-d sample', field)
+                    if 'KEEP_ON_LINE' in sample:
+                        self.assertIn('echo KEEP_ON_LINE', field)
+
     def test_redis_passwords_are_hidden_before_persistence_and_reflect(self):
         plain = 'redis-cli --raw -p 6379 GET redis-cli:AUTH; printf info | redis-cli -x SET sample:key'
         user = f'redis-cli -a REDIS_USER_FIXTURE PING; {plain}'

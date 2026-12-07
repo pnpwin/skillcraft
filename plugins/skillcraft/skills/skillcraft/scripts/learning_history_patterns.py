@@ -135,13 +135,32 @@ SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
 SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?P<operator><<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
 _REDIS_COMMAND = r'''(?P<redis>\b(?:redis|valkey)-cli(?:\.exe)?["']?(?=[ \t<>;\r\n)|&]|\Z))'''
 _REGISTRY_COMMAND = r'''(?P<registry>\b(?:docker|podman(?:-remote)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
+_SQLCMD_PASSWORD_ENV = r'(?i:SQLCMDPASSWORD|OSQLPASSWORD)'
 STDIN_CREDENTIAL_COMMAND = re.compile(_REDIS_COMMAND + '|' + _REGISTRY_COMMAND)
 CREDENTIAL_COMMAND = re.compile(
     r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
     r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
     r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
+    r'''|(?P<sqlcmd>(?<![\w-])(?i:sqlcmd(?:\.exe)?)["']?(?=[ \t<>]|&>))'''
     r'''|''' + _REDIS_COMMAND + '|' + _REGISTRY_COMMAND
     + r'''|(?<![\w-])(?P<env_quote>["']?)(?:SSHPASS|REDISCLI_AUTH|VALKEYCLI_AUTH)[ \t]*=''',
+)
+SQLCMD_CONTINUATION = re.compile(r'(?<![\x60^])(?:\^\^|\x60\x60)*(?P<continuation>[\x60^]\r?\n)')
+SQLCMD_SHELL_ESCAPE = re.compile(r"""[\x60^](?P<character>[\x60^ \t&|<>()"'\\;-])""")
+SQLCMD_LITERAL_ARGUMENT = re.compile(
+    r'[ \t]*(?P<word>(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|[^ \t\r\n"|])+)',
+)
+SQLCMD_SET_PASSWORD = re.compile(
+    rf'(?<![\w-])(?i:set)[ \t]+(?:"{_SQLCMD_PASSWORD_ENV}=[^"\r\n]*(?:"|(?=[\r\n]|\Z))'
+    rf'|{_SQLCMD_PASSWORD_ENV}=(?:\^(?:\r?\n|[^\r\n])|"[^"\r\n]*(?:"|(?=[\r\n]|\Z))|[^&|<>\r\n^"])*)',
+)
+SQLCMD_SET_START = re.compile(rf'(?<![\w-])(?i:set)[ \t]+"?{_SQLCMD_PASSWORD_ENV}=')
+SQLCMD_SET_PREFIX = re.compile(r'@?[ \t]*(?:if[ \t][^\r\n]+|cmd(?:\.exe)?[ \t]+/[ck][ \t]*)?', re.I)
+_SQLCMD_ENV_ASSIGNMENT = rf'(?<![\w-]){_SQLCMD_PASSWORD_ENV}[ \t]*=[ \t]*'
+SQLCMD_ENV_ASSIGNMENT = re.compile(_SQLCMD_ENV_ASSIGNMENT)
+SQLCMD_ENV_PASSWORD = re.compile(
+    _SQLCMD_ENV_ASSIGNMENT +
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|'[^'\r\n]*(?:'|(?=[\r\n]|\Z))|[^\s"';&|<>]+)""",
 )
 AWS_CONFIGURATION_HINT = re.compile(
     r'''\b(?:configure|aws_(?:access_key_id|secret_access_key|session_token))\b["']?''', re.I,

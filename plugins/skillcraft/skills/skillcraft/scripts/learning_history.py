@@ -38,6 +38,12 @@ _MYSQL_VALUE_OPTIONS = {
     '--defaults-file', '--defaults-extra-file', '--defaults-group-suffix', '--default-character-set',
     '--ssl-ca', '--ssl-capath', '--ssl-cert', '--ssl-key',
 }
+_SQLCMD_PASSWORD_OPTIONS = {'-P', '-z', '-Z'}
+_SQLCMD_VALUE_OPTIONS = {
+    '-a', '-c', '-d', '-f', '-F', '-h', '-H', '-i', '-J', '-K', '-l', '-m',
+    '-o', '-q', '-Q', '-s', '-S', '-t', '-U', '-v', '-V', '-w', '-y', '-Y',
+    '--authentication-method', '--driver-logging-level',
+}
 _REDIS_PASSWORD_OPTIONS = {'-a', '--pass', '--cluster-from-pass'}
 _REDIS_ASKPASS_OPTIONS = {'--askpass', '--cluster-from-askpass'}
 _REDIS_QUOTED_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'a': '\a'}
@@ -658,6 +664,47 @@ def _shell_command_without_expansions(text, offset):
     return _apply_redactions(text[:end], edits)
 
 
+def _sqlcmd_arguments(text, offset):
+    # Windows transcripts can use CMD or PowerShell continuations.
+    command, to_raw = _fold_with_offsets(text[offset:], patterns.SQLCMD_CONTINUATION, 'continuation')
+    command = patterns.SQLCMD_SHELL_ESCAPE.sub(lambda escape: '\\' + escape['character'], command)
+    arguments, opaque = _shell_command_arguments(command, 0, [])
+    if opaque is not None:
+        view = _shell_command_without_expansions(command, 0)
+        arguments, _ = _shell_command_arguments(view, 0, [])
+    for word, start, end in arguments:
+        start, end = offset + to_raw(start), offset + to_raw(end)
+        if word == '--%' and text[start:start + 3] == '--%':
+            # PowerShell passes this part literally up to a pipeline or a newline.
+            end = start + 3
+            while argument := patterns.SQLCMD_LITERAL_ARGUMENT.match(text, end):
+                begin, end = argument.span('word')
+                yield _shell_word_text(argument['word']), begin, end
+            return
+        yield word, start, end
+
+
+def _sqlcmd_password_edits(text, offset):
+    value_for = ''
+    for word, start, end in _sqlcmd_arguments(text, offset):
+        if value_for in _SQLCMD_PASSWORD_OPTIONS:
+            yield start, end, '[redacted]'
+        if value_for:
+            value_for = ''
+            continue
+        if word == '--':
+            return
+        flag = word[:2]
+        if flag in _SQLCMD_PASSWORD_OPTIONS:
+            if len(word) == 2:
+                value_for = flag
+            else:
+                separator = '=' if word[2] == '=' else ''
+                yield start, end, flag + separator + '[redacted]'
+        elif word in _SQLCMD_VALUE_OPTIONS:
+            value_for = word
+
+
 def _registry_login_edits(text, command, *, collect_heredocs=None):
     podman = command['registry'].startswith('podman')
     value_options = _REGISTRY_VALUE_OPTIONS | _PODMAN_VALUE_OPTIONS if podman else _REGISTRY_VALUE_OPTIONS
@@ -849,7 +896,38 @@ def _redact_shell_heredocs(raw):
     return _apply_redactions(raw, edits)
 
 
+def _redact_sqlcmd_environment(text):
+    edits = []
+    for candidate in patterns.SQLCMD_SET_START.finditer(text):
+        begin = candidate.start()
+        line_start = max(text.rfind('\n', 0, begin), text.rfind('\r', 0, begin)) + 1
+        command_start, _ = _shell_prefix_redirects(text, line_start, begin)
+        if patterns.SQLCMD_SET_PREFIX.fullmatch(text[command_start:begin].strip()):
+            if assignment := patterns.SQLCMD_SET_PASSWORD.match(text, begin):
+                edits.append((begin, assignment.end(), '[redacted]'))
+
+    text = _apply_redactions(text, edits)
+    if not patterns.SQLCMD_ENV_ASSIGNMENT.search(text):
+        return text
+
+    edits = []
+    quotes = (token for token in patterns.SHELL_COMMAND_TOKEN.finditer(text) if token[0][0] in "'\"\x60")
+    quote = next(quotes, None)
+    for assignment in patterns.SQLCMD_ENV_ASSIGNMENT.finditer(text):
+        position = assignment.start()
+        while quote and quote.end() <= position:
+            quote = next(quotes, None)
+        if quote and quote.start() < position:
+            # Keep quote boundaries around text embedded in a query.
+            if value := patterns.SQLCMD_ENV_PASSWORD.match(text, position, quote.end() - 1):
+                edits.append((position, value.end(), '[redacted]'))
+        elif value := patterns.SHELL_ARGUMENT.match(text, assignment.end()):
+            edits.append((position, _shell_secret_end(text, *value.span('word')), '[redacted]'))
+    return _apply_redactions(text, edits)
+
+
 def _redact_shell_credentials(text):
+    text = _redact_sqlcmd_environment(text)
     edits = []
     for source in patterns.CREDENTIAL_COMMAND.finditer(text):
         if source['sshpass']:
@@ -859,6 +937,8 @@ def _redact_shell_credentials(text):
         elif source['mysql']:
             executable = source['mysql'].rstrip("\"'").removesuffix('.exe')
             edits.extend(_mysql_password_edits(text, source.end(), executable))
+        elif source['sqlcmd']:
+            edits.extend(_sqlcmd_password_edits(text, source.end()))
         elif source['redis']:
             edits.extend(_redis_cli_edits(text, source))
         elif source['registry']:
