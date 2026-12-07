@@ -62,6 +62,7 @@ _RAW_CREDENTIAL = re.compile(
     r'|pypi-|npm_|hf_|GOCSPX-|do[por]_v1_|shp(?:at|ca|pa|ss)_|ops_|dckr_pat_|lin_api_|ntn_'
     r'|tskey-(?:api|auth|client|scim|webhook)-)[A-Za-z0-9_-]{8,}(?![\w-])'
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
+    r'|(?<![\w-])dapi[0-9a-fA-F]{32}(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
 )
 _COMPACT_CREDENTIAL = re.compile(
