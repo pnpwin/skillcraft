@@ -98,8 +98,12 @@ _CURL_COMMAND = re.compile(r'\bcurl\b')
 _CURL_SECRET = re.compile(r'(?<!\S)-[buU][ \t]*' + _CREDENTIAL_VALUE)
 _SHELL_WORD = r'(?:' + _QUOTED_CREDENTIAL + r'''|\\[\s\S]|[^\s;|&<>()"'\\\x60])+'''
 _SHELL_ARGUMENT = re.compile(r'[ \t]*(?P<word>' + _SHELL_WORD + ')')
+_SHELL_REDIRECT = re.compile(r'[ \t]*(?:[0-9]+)?(?:<<<|<<-?|[<>]&|<>|&>>?|>>|>\||[<>])')
 _CREDENTIAL_COMMAND = re.compile(
-    r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))|(?<![\w-])SSHPASS[ \t]*=''',
+    r'''(?P<sshpass>\bsshpass["']?(?=[ \t]))|(?P<aws>\baws(?:\.exe)?["']?(?=[ \t]))'''
+    r'''|(?P<mysql>\b(?:mysql(?:admin|binlog|check|dump|import|pump|sh|show|slap)?'''
+    r'''|mariadb(?:-admin|-binlog|-check|-dump|-import|-show|-slap)?)(?:\.exe)?["']?(?=[ \t<>]|&>))'''
+    r'''|(?<![\w-])SSHPASS[ \t]*=''',
 )
 _AWS_VALUE_OPTIONS = {
     '--endpoint-url', '--output', '--query', '--profile', '--region', '--color', '--ca-bundle',
@@ -109,6 +113,21 @@ _AWS_VALUE_OPTIONS = {
 _AWS_CONFIGURATION_HINT = re.compile(
     r'''\b(?:configure|aws_(?:access_key_id|secret_access_key|session_token))\b["']?''', re.I,
 )
+_MYSQL_LONG_PASSWORD = re.compile(r'--password[123]?=')
+_MYSQL_PASSWORD_HINT = re.compile(r'''(?<!\S)["']?(?P<flag>-[A-Za-z]*?p|--password[123]?=)(?=[^\s;|&])''')
+_MYSQL_COMMON_VALUE_FLAGS = 'PShu'
+# Some clients reuse the same flag for a different purpose, such as dump -e.
+_MYSQL_EXTRA_VALUE_FLAGS = {
+    'mysql': 'De', 'mariadb': 'De', 'mysqlsh': 'De',
+    'mysqladmin': 'ci', 'mariadb-admin': 'ci',
+    'mysqlbinlog': 'dlor', 'mariadb-binlog': 'dlor',
+    'mysqldump': 'rTw', 'mariadb-dump': 'rTw', 'mysqlpump': 'r',
+}
+_MYSQL_VALUE_OPTIONS = {
+    '--database', '--execute', '--host', '--port', '--socket', '--user', '--protocol',
+    '--defaults-file', '--defaults-extra-file', '--defaults-group-suffix', '--default-character-set',
+    '--ssl-ca', '--ssl-capath', '--ssl-cert', '--ssl-key',
+}
 _SHELL_VARIABLE = re.compile(r'\$(?:[a-zA-Z_]|[\d@*#?$!-]|\{)')
 _SHELL_EXPANSION = re.compile(r'[$<>]\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})|\x60')
 _SHELL_CONTINUATION = re.compile(r'\\\r?\n')
@@ -350,6 +369,68 @@ def _aws_configure_edits(text, offset):
         yield from _aws_opaque_argument_edits(text, offset, configuring=position > 0)
 
 
+def _mysql_opaque_argument_edits(text, offset, value_flags):
+    for option in _MYSQL_PASSWORD_HINT.finditer(text, offset):
+        flag = option['flag']
+        if flag.startswith('--') or not set(flag[1:-1]).intersection(value_flags):
+            yield option.start(), len(text), flag + '[redacted]'
+            return
+
+
+def _mysql_option(word, value_flags):
+    """Find the first short option in the bundle that takes an argument."""
+    if word.startswith('--'):
+        password = _MYSQL_LONG_PASSWORD.match(word)
+        return (password[0] if password else ''), word in _MYSQL_VALUE_OPTIONS
+    if word.startswith('-'):
+        for index, flag in enumerate(word[1:], 2):
+            if flag == 'p':
+                return word[:index], False
+            if flag in value_flags:
+                return '', index == len(word)
+            if not (flag.isascii() and flag.isalpha()):
+                break
+    return '', False
+
+
+def _mysql_password_edits(text, offset, executable):
+    """Redact attached passwords, keeping a standalone -p prompt."""
+    value_flags = _MYSQL_COMMON_VALUE_FLAGS + _MYSQL_EXTRA_VALUE_FLAGS.get(executable, '')
+    while True:
+        redirect = _SHELL_REDIRECT.match(text, offset)
+        if redirect:
+            target = _SHELL_ARGUMENT.match(text, redirect.end())
+            if target is None or _shell_secret_end(text, *target.span('word')) != target.end():
+                break
+            offset = target.end()
+            continue
+        argument = _SHELL_ARGUMENT.match(text, offset)
+        if argument is None:
+            break
+        begin, offset = argument.span('word')
+        word = _shell_word_text(argument['word'])
+        if word == '--':
+            return
+        password, needs_value = _mysql_option(word, value_flags)
+        end = _shell_secret_end(text, begin, offset)
+        if password and (len(password) < len(word) or end != offset):
+            yield begin, end, password + '[redacted]'
+            offset = end
+        elif end != offset:
+            yield from _mysql_opaque_argument_edits(text, begin, value_flags)
+            return
+        elif needs_value:
+            value = _SHELL_ARGUMENT.match(text, offset)
+            if value is None or _shell_secret_end(text, *value.span('word')) != value.end():
+                yield from _mysql_opaque_argument_edits(text, offset, value_flags)
+                return
+            # Keep checking option-shaped arguments when clients disagree on flag arity.
+            if not _shell_word_text(value['word']).startswith('-'):
+                offset = value.end()
+    if redirect or _SHELL_EXPANSION.match(text[offset:].lstrip(' \t')):
+        yield from _mysql_opaque_argument_edits(text, offset, value_flags)
+
+
 def _redact_shell_credentials(text):
     edits = []
     for source in _CREDENTIAL_COMMAND.finditer(text):
@@ -357,6 +438,9 @@ def _redact_shell_credentials(text):
             edits.extend(_sshpass_option_edits(text, source.end()))
         elif source['aws']:
             edits.extend(_aws_configure_edits(text, source.end()))
+        elif source['mysql']:
+            executable = source['mysql'].rstrip("\"'").removesuffix('.exe')
+            edits.extend(_mysql_password_edits(text, source.end(), executable))
         else:
             value = _SHELL_ARGUMENT.match(text, source.end())
             if value is not None:

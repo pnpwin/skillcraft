@@ -318,6 +318,28 @@ class LearningHistoryTests(unittest.TestCase):
             ('key=aws_session_token; aws configure set --profile $(printf example) '
              '"profile.example.${key}" AWS_COMBINED_SCOPED_FIXTURE',
              ('AWS_COMBINED_SCOPED_FIXTURE',)),
+            ('mysql -pMYSQL_ATTACHED_FIXTURE -P 3306 sampledb', ('MYSQL_ATTACHED_FIXTURE',)),
+            ('mysql -rpMYSQL_WITH_RAW_FLAG_FIXTURE -P 3306 sampledb', ('MYSQL_WITH_RAW_FLAG_FIXTURE',)),
+            ('mysql -wpMYSQL_WAIT_FIXTURE -P 3306 sampledb', ('MYSQL_WAIT_FIXTURE',)),
+            ('mariadb "-wpMYSQL_MARIADB_WAIT_FIXTURE" -P 3306 sampledb', ('MYSQL_MARIADB_WAIT_FIXTURE',)),
+            ('mysqldump -dpMYSQL_DUMP_FIXTURE sampledb', ('MYSQL_DUMP_FIXTURE',)),
+            ('mariadb-dump -dpMYSQL_MARIADB_DUMP_FIXTURE sampledb', ('MYSQL_MARIADB_DUMP_FIXTURE',)),
+            ('mysqldump -e -pMYSQL_EXTENDED_INSERT_FIXTURE sampledb', ('MYSQL_EXTENDED_INSERT_FIXTURE',)),
+            ('mariadb-dump -epMYSQL_BUNDLED_INSERT_FIXTURE sampledb', ('MYSQL_BUNDLED_INSERT_FIXTURE',)),
+            ('mysqlimport -DpMYSQL_IMPORT_FIXTURE sampledb sample.csv', ('MYSQL_IMPORT_FIXTURE',)),
+            ('mysql < query.sql -pMYSQL_INPUT_REDIRECT_FIXTURE sampledb', ('MYSQL_INPUT_REDIRECT_FIXTURE',)),
+            ('mysql 2>/dev/null -wpMYSQL_FD_REDIRECT_FIXTURE -P 3306 sampledb', ('MYSQL_FD_REDIRECT_FIXTURE',)),
+            ('mysql<query.sql -pMYSQL_JOINED_INPUT_FIXTURE sampledb', ('MYSQL_JOINED_INPUT_FIXTURE',)),
+            ('mysqldump>dump.sql -dpMYSQL_JOINED_OUTPUT_FIXTURE sampledb', ('MYSQL_JOINED_OUTPUT_FIXTURE',)),
+            ('mysql&>result.log -pMYSQL_JOINED_STREAMS_FIXTURE sampledb', ('MYSQL_JOINED_STREAMS_FIXTURE',)),
+            ('mysql <$(printf source) -pMYSQL_DYNAMIC_REDIRECT_FIXTURE sampledb',
+             ('MYSQL_DYNAMIC_REDIRECT_FIXTURE',)),
+            ("mariadb -vNp'MYSQL_QUOTED_FIXTURE with whitespace' sampledb", ('MYSQL_QUOTED_FIXTURE',)),
+            ('mysqldump "--password2=MYSQL_MULTIFACTOR_FIXTURE" sampledb', ('MYSQL_MULTIFACTOR_FIXTURE',)),
+            ("mysql -pMYSQL_PREFIX$(printf '%s' 'MYSQL_SUBSTITUTION_FIXTURE') sampledb",
+             ('MYSQL_PREFIX', 'MYSQL_SUBSTITUTION_FIXTURE')),
+            ('mysql -h $(printf example) -pMYSQL_OPAQUE_HOST_FIXTURE sampledb',
+             ('MYSQL_OPAQUE_HOST_FIXTURE',)),
             ('aws --profile $(printf example) sts get-caller-identity; '
              'sshpass -p NEIGHBOR_SSH_FIXTURE ssh example; aws configure set aws_session_token NEIGHBOR_AWS_FIXTURE',
              ('NEIGHBOR_SSH_FIXTURE', 'NEIGHBOR_AWS_FIXTURE')),
@@ -547,6 +569,16 @@ class LearningHistoryTests(unittest.TestCase):
             self.assertIn('aws configure set region us-west-2', evidence[field])
             self.assertIn('aws_secret_access_key [redacted] --profile example', evidence[field])
             self.assertNotIn('AWS_SECRET_FIXTURE', evidence[field])
+
+    def test_mysql_password_redaction_preserves_port_database_and_prompt(self):
+        text = 'mysql -upeter -P 3306 -pMYSQL_FIXTURE primary_db; mysql -p secondary_db; mysqldump -rprod.sql'
+        rows, _ = history_observations([session(('task', text, text))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertIn('mysql -upeter -P 3306 -p[redacted] primary_db', evidence[field])
+            self.assertIn('mysql -p secondary_db', evidence[field])
+            self.assertIn('mysqldump -rprod.sql', evidence[field])
+            self.assertNotIn('MYSQL_FIXTURE', evidence[field])
 
     def test_reimport_resumes_pending_queue_without_duplicate_observations(self):
         rows, _ = history_observations([session((
