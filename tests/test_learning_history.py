@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
@@ -668,6 +670,124 @@ class LearningHistoryTests(unittest.TestCase):
                     self.assertNotIn('UNICODE_QUOTE_FIXTURE', field)
                     self.assertIn('KEEP_AFTER', field)
                 text = json.dumps(text)
+
+    def test_yaml_flow_credentials_are_hidden_before_persistence_and_reflect(self):
+        examples = (
+            'settings: {credentials: [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            "settings: {'API Keys': {role: owner, nested: ['quoted ]', YAML_FLOW_FIXTURE]}, visible: KEEP_AFTER}",
+            'settings: {passwords: [owner, # fake ] boundary\n  YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: {credentials: &archive [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: {credentials: # context\n  [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: {credentials: &archive # context\n  [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: [credentials: [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER]',
+            'settings: {? credentials : [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: {&label credentials: [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: {!!str credentials: [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'settings: {! credentials: [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'keyname: &label credentials\nsettings: {*label : [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            'defaults: &origin [owner, YAML_FLOW_FIXTURE]\nsettings: {credentials: *origin, visible: KEEP_AFTER}',
+            'defaults: &origin "YAML_FLOW_FIXTURE"\nsettings: {credentials: *origin, visible: KEEP_AFTER}',
+            'defaults: &origin\n  - owner\n  - YAML_FLOW_FIXTURE\nsettings: {credentials: *origin, visible: KEEP_AFTER}',
+            'defaults: &origin YAML_FLOW_FIXTURE\nsettings: {credentials: [owner, *origin], visible: KEEP_AFTER}',
+            'first: &origin YAML_FLOW_FIXTURE\nsecond: &group [owner, *origin]\n'
+            'settings: {credentials: *group, visible: KEEP_AFTER}',
+            'defaults: &origin [YAML_FLOW_FIXTURE, *origin]\nsettings: {credentials: *origin, visible: KEEP_AFTER}',
+            'Task context\nfirst: &origin {secret: YAML_FLOW_FIXTURE}\n'
+            'settings: {credentials: *origin, visible: KEEP_AFTER}',
+            'See the configuration.\n~~~yaml\nfirst: &origin [owner, YAML_FLOW_FIXTURE]\n'
+            'settings: {credentials: *origin, visible: KEEP_AFTER}\n~~~\nKeep the rest.',
+            'first: &origin YAML_FLOW_FIXTURE_FIRST\nsettings: {credentials: *origin}\n'
+            'The following is another example.\n'
+            'defaults: &origin YAML_FLOW_FIXTURE_SECOND\nsettings: {credentials: [owner, *origin], visible: KEEP_AFTER}',
+            'settings: {defaults: &origin YAML_FLOW_FIXTURE_FIRST, credentials: [owner, *origin]}\n'
+            'Now consider a second example.\n'
+            'defaults: &origin YAML_FLOW_FIXTURE_SECOND\nsettings: {credentials: *origin, visible: KEEP_AFTER}',
+            'User asks\n{defaults: &origin [owner, YAML_FLOW_FIXTURE], '
+            'settings: {credentials: *origin, visible: KEEP_AFTER}}',
+            'User asks\n- &origin [owner, YAML_FLOW_FIXTURE]\n- {credentials: *origin, visible: KEEP_AFTER}',
+            'payload: |\n  defaults: &origin [owner, YAML_FLOW_FIXTURE]\n'
+            '  settings: {credentials: *origin, visible: KEEP_AFTER}',
+            "payload: '{defaults: &origin YAML_FLOW_FIXTURE, credentials: *origin}'\nvisible: KEEP_AFTER",
+            'payload: "{defaults: &origin YAML_FLOW_FIXTURE, credentials: *origin}"\nvisible: KEEP_AFTER',
+            "payload: '{defaults: &origin ''YAML_FLOW_FIXTURE'', credentials: *origin}'\nvisible: KEEP_AFTER",
+            r'payload: "{defaults: &origin \"YAML_FLOW_FIXTURE\", credentials: *origin}"' '\nvisible: KEEP_AFTER',
+            r'payload: "{defaults: &origin YAML_FLOW_FIXTURE, \"credentials\": *origin}"' '\nvisible: KEEP_AFTER',
+            "payload: '{defaults: &origin YAML_FLOW_FIXTURE, ''credentials'': *origin}'\nvisible: KEEP_AFTER",
+            r'payload: "defaults: &origin YAML_FLOW_FIXTURE\ncredentials: *origin"' '\nvisible: KEEP_AFTER',
+            '{"credentials": [owner, # fake ], boundary\n  YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            r'settings: {"\x63redentials": [owner, YAML_FLOW_FIXTURE], visible: KEEP_AFTER}',
+            '# quoted example: "unfinished\nsettings: {credentials: [owner, "YAML_FLOW_FIXTURE"], visible: KEEP_AFTER}',
+            'credentials: [owner, YAML_FLOW_FIXTURE]\nvisible: KEEP_AFTER',
+            'payload: |\n  settings: {credentials: [owner, YAML_FLOW_FIXTURE\nvisible: KEEP_AFTER',
+        )
+        for line_break in ('\n', '\r\n'):
+            for example in examples:
+                with self.subTest(example=example, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
+                    db.row_factory = sqlite3.Row
+                    db.executescript(JOURNAL_SCHEMA)
+                    db.executescript(OBSERVATION_SCHEMA)
+                    text = example.replace('\n', line_break)
+                    rows, _ = history_observations([session(('task', text, text))], ['task'])
+                    _store_observations(db, rows)
+                    saved = db.execute('SELECT * FROM observations').fetchone()
+                    evidence = _evidence(saved)
+                    details = json.loads(saved['details'])
+                    for field in (saved['excerpt'], details['prompt'], details['answer'],
+                                  evidence['request'], evidence['answer'], evidence['feedback']):
+                        self.assertNotIn('YAML_FLOW_FIXTURE', field)
+                        self.assertIn('visible: KEEP_AFTER', field)
+
+        ordinary = 'keyname: &label roles\nsettings: {*label : [observer, maintainer], visible: KEEP_AFTER}'
+        for text in (ordinary, f'Context\n~~~yaml\n{ordinary}\n~~~'):
+            rows, _ = history_observations([session(('task', text, text))], ['task'])
+            self.assertIn('[observer, maintainer]', _evidence(evidence_row(rows[0]))['request'])
+
+    def test_yaml_flow_redaction_does_not_consume_adjacent_json_fields(self):
+        examples = (
+            '{"visible":"KEEP_BEFORE, credentials: [owner, YAML_FLOW_FIXTURE]","next":"KEEP_AFTER"}',
+            '{"visible":"KEEP_BEFORE","credentials":[\t"YAML_FLOW_FIXTURE"],"next":"KEEP_AFTER"}',
+            'visible: &example "KEEP_BEFORE, credentials: [owner, YAML_FLOW_FIXTURE]"\nnext: KEEP_AFTER',
+            '{\n\t"visible": "KEEP_BEFORE",\n\t"credentials": [\n\t"YAML_FLOW_FIXTURE"\n\t],\n\t"next": "KEEP_AFTER"\n}',
+        )
+        for text in (*examples, *(example.replace('\n', '\r\n') for example in examples)):
+            with self.subTest(text=text):
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                evidence = _evidence(evidence_row(rows[0]))
+                for field in ('request', 'answer', 'feedback'):
+                    self.assertNotIn('YAML_FLOW_FIXTURE', evidence[field])
+                    self.assertIn('KEEP_BEFORE', evidence[field])
+                    self.assertIn('KEEP_AFTER', evidence[field])
+
+    def test_encoded_yaml_aliases_keep_unrelated_values_readable(self):
+        examples = (
+            "'{defaults: &origin YAML_FLOW_FIXTURE, credentials: *origin, safe: KEEP_INNER}'",
+            '"{defaults: &origin YAML_FLOW_FIXTURE, credentials: *origin, safe: KEEP_INNER}"',
+            "'{defaults: &origin ''YAML_FLOW_FIXTURE'', credentials: *origin, safe: KEEP_INNER}'",
+            r'"{defaults: &origin \"YAML_FLOW_FIXTURE\", credentials: *origin, safe: KEEP_INNER}"',
+            r'"{defaults: &origin YAML_FLOW_FIXTURE, \"credentials\": *origin, safe: KEEP_INNER}"',
+            "'{defaults: &origin YAML_FLOW_FIXTURE, ''credentials'': *origin, safe: KEEP_INNER}'",
+            r'"defaults: &origin YAML_FLOW_FIXTURE\ncredentials: *origin\nsafe: KEEP_INNER"',
+            r'"{defaults: \u0026origin YAML_FLOW_FIXTURE, credentials: *origin, safe: KEEP_INNER}"',
+            r'"{defaults: \x26origin YAML_FLOW_FIXTURE, credentials: \x2Aorigin, safe: KEEP_INNER}"',
+        )
+        for line_break in ('\n', '\r\n'):
+            for value in examples:
+                with self.subTest(value=value, line_break=line_break), closing(sqlite3.connect(':memory:')) as db:
+                    db.row_factory = sqlite3.Row
+                    db.executescript(JOURNAL_SCHEMA)
+                    db.executescript(OBSERVATION_SCHEMA)
+                    text = f'payload: {value}{line_break}visible: KEEP_AFTER'
+                    rows, _ = history_observations([session(('task', text, text))], ['task'])
+                    _store_observations(db, rows)
+                    saved = db.execute('SELECT * FROM observations').fetchone()
+                    evidence = _evidence(saved)
+                    details = json.loads(saved['details'])
+                    for field in (saved['excerpt'], details['prompt'], details['answer'],
+                                  evidence['request'], evidence['answer'], evidence['feedback']):
+                        self.assertNotIn('YAML_FLOW_FIXTURE', field)
+                        outer = yaml.safe_load(field)
+                        self.assertEqual('KEEP_AFTER', outer['visible'])
+                        self.assertEqual('KEEP_INNER', yaml.safe_load(outer['payload'])['safe'])
 
     def test_json_credential_aliases_also_hide_scalar_values(self):
         text = json.dumps({

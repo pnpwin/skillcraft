@@ -10,6 +10,8 @@ import sqlite3
 from contextlib import closing
 from urllib.parse import parse_qsl
 
+import yaml
+
 from scripts import learning_history_patterns as patterns
 from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key, sanitize
 from scripts.learning_after_turn import enqueue_observations
@@ -215,6 +217,194 @@ def _yaml_scalar_ranges(text):
         else:
             continue
         yield start, end
+
+
+def _yaml_flow_collection_end(text, start, limit):
+    pairs = {
+        yaml.tokens.FlowSequenceStartToken: yaml.tokens.FlowSequenceEndToken,
+        yaml.tokens.FlowMappingStartToken: yaml.tokens.FlowMappingEndToken,
+    }
+    closes = set(pairs.values())
+    stack = []
+    try:
+        for token in yaml.scan(text[start:limit], Loader=yaml.SafeLoader):
+            kind = type(token)
+            if kind in pairs:
+                stack.append(pairs[kind])
+            elif kind in closes:
+                if not stack or kind != stack.pop():
+                    break
+                if not stack:
+                    end = start + token.end_mark.index
+                    if patterns.YAML_FLOW_COLLECTION_END.match(text, end, limit):
+                        return end
+                    break
+    except yaml.YAMLError:
+        pass
+    try:
+        # JSON permits tab whitespace in a collection. The YAML scanner can
+        # reject it even when the JSON value is complete.
+        _, end = json.JSONDecoder().raw_decode(text[start:limit])
+    except (ValueError, RecursionError):
+        return limit
+    if patterns.YAML_FLOW_COLLECTION_END.match(text, start + end, limit):
+        return start + end
+    return limit
+
+
+def _yaml_scalar_value(label):
+    if not label.startswith(("'", '"')):
+        return label
+    try:
+        for token in yaml.scan(label, Loader=yaml.SafeLoader):
+            if isinstance(token, yaml.tokens.ScalarToken):
+                return token.value
+    except yaml.YAMLError:
+        pass
+    return label[1:-1]
+
+
+def _yaml_anchor_documents(text):
+    """Find YAML documents in a dialogue without constructing tagged objects."""
+    ranges = []
+    end = 0
+    for fence in patterns.YAML_FENCE.finditer(text):
+        ranges.extend(((end, fence.start()), fence.span('body')))
+        end = fence.end()
+    ranges.append((end, len(text)))
+    ranges.extend(
+        (header.end(), _config_value_end(text, header))
+        for header in patterns.YAML_SCALAR_HEADER.finditer(text)
+        if patterns.YAML_BLOCK_VALUE.fullmatch(header['value'])
+    )
+    ranges.reverse()
+    while ranges:
+        start, limit = ranges.pop()
+        if not (patterns.YAML_ANCHOR.search(text, start, limit) and patterns.YAML_ALIAS.search(text, start, limit)):
+            continue
+        try:
+            roots = list(yaml.compose_all(text[start:limit], Loader=yaml.SafeLoader))
+        except RecursionError:
+            continue
+        except yaml.YAMLError as error:
+            for mark in (getattr(error, 'problem_mark', None), getattr(error, 'context_mark', None)):
+                if mark is None:
+                    continue
+                stop = start + mark.index
+                line_start = max(text.rfind('\n', start, stop), text.rfind('\r', start, stop)) + 1
+                if (start < line_start < limit and patterns.YAML_ANCHOR.search(text, start, line_start)
+                        and patterns.YAML_ALIAS.search(text, start, line_start)):
+                    ranges.extend(((line_start, limit), (start, line_start)))
+                    break
+            else:
+                anchor = patterns.YAML_ANCHOR_LINE.search(text, start, limit)
+                if anchor and anchor.start() > start:
+                    ranges.append((anchor.start(), limit))
+        else:
+            for root in roots:
+                yield start, root
+
+
+def _yaml_sensitive_alias_edits(text, start, stop, sensitive_spans):
+    sensitive_anchors = set()
+    try:
+        for token in yaml.scan(text[start:stop], Loader=yaml.SafeLoader):
+            position = start + token.start_mark.index
+            if isinstance(token, yaml.tokens.AnchorToken):
+                if any(begin <= position < end for begin, end, _ in sensitive_spans):
+                    sensitive_anchors.add(token.value)
+            elif isinstance(token, yaml.tokens.AliasToken) and token.value in sensitive_anchors:
+                yield position, start + token.end_mark.index, '"[redacted]"'
+    except yaml.YAMLError:
+        return
+
+
+def _has_yaml_anchor_links(text):
+    return (
+        (patterns.YAML_ANCHOR.search(text) or patterns.YAML_ESCAPED_ANCHOR.search(text))
+        and (patterns.YAML_ALIAS.search(text) or patterns.YAML_ESCAPED_ALIAS.search(text))
+    )
+
+
+def _redact_yaml_anchor_graph(text):
+    if not _has_yaml_anchor_links(text):
+        return text
+    quoted_edits = []
+    for token in patterns.YAML_FLOW_VALUE_RANGE.finditer(text):
+        source = token['quoted']
+        if not source or not _has_yaml_anchor_links(source):
+            continue
+        decoded = _yaml_scalar_value(source)
+        try:
+            redacted = _redact_yaml_anchor_graph(decoded)
+        except RecursionError:
+            redacted = '[redacted]'
+        if redacted != decoded:
+            quoted_edits.append((*token.span('quoted'), json.dumps(redacted)))
+    text = _apply_redactions(text, quoted_edits)
+    edits = []
+    for offset, root in _yaml_anchor_documents(text):
+        if root is None:
+            continue
+        sensitive_spans = []
+        pending = [(root, False)]
+        visited = set()
+        while pending:
+            node, sensitive = pending.pop()
+            state = (id(node), sensitive)
+            if state in visited:
+                continue
+            visited.add(state)
+            if sensitive:
+                start = offset + node.start_mark.index
+                end = offset + node.end_mark.index
+                while end > start and text[end - 1] in ' \t\r\n':
+                    end -= 1
+                if start < end:
+                    sensitive_spans.append((start, end, '"[redacted]"'))
+            if isinstance(node, yaml.nodes.MappingNode):
+                for key, value in node.value:
+                    secret_key = isinstance(key, yaml.nodes.ScalarNode) and _is_serialized_credential_name(key.value)
+                    # A neutral key and quoted value keep the mapping readable
+                    # and prevent later text scrubbers from reinterpreting it.
+                    pending.extend(((key, sensitive or secret_key), (value, sensitive or secret_key)))
+            elif isinstance(node, yaml.nodes.SequenceNode):
+                pending.extend((child, sensitive) for child in node.value)
+        if sensitive_spans:
+            edits.extend(sensitive_spans)
+            edits.extend(_yaml_sensitive_alias_edits(
+                text, offset + root.start_mark.index, offset + root.end_mark.index, sensitive_spans,
+            ))
+    return _apply_redactions(text, edits)
+
+
+def _redact_yaml_flow_credentials(text):
+    edits = []
+    scope_ranges = iter(_yaml_scalar_ranges(text))
+    scope = next(scope_ranges, None)
+    inline_ranges = (
+        (token.start('quoted') + 1, token.end('quoted') - 1) if token['quoted'] else token.span('comment')
+        for token in patterns.YAML_FLOW_VALUE_RANGE.finditer(text)
+    )
+    inline = next(inline_ranges, None)
+    end = 0
+    for field in patterns.YAML_FLOW_COLLECTION_FIELD.finditer(text):
+        begin = field.start('key')
+        if begin < end or not _is_serialized_credential_name(_yaml_scalar_value(field['key'])):
+            continue
+        while scope and scope[1] <= begin:
+            scope = next(scope_ranges, None)
+        limit = scope[1] if scope and scope[0] <= begin else len(text)
+        while inline and inline[1] <= begin:
+            inline = next(inline_ranges, None)
+        if inline and inline[0] <= begin:
+            limit = min(limit, inline[1])
+        end = _yaml_flow_collection_end(text, field.start('opener'), limit)
+        if end == limit:
+            while end > begin and text[end - 1] in '\r\n':
+                end -= 1
+        edits.append((begin, end, '[redacted]'))
+    return _apply_redactions(text, edits)
 
 
 def _json_object_boundaries(text, yaml_ranges):
@@ -959,6 +1149,8 @@ def _excerpt(raw):
     folded = patterns.SHELL_CONTINUATION.sub('', protected)
     # A credential substitution can contain nested commands and multiple heredocs.
     scrubbed = patterns.SHELL_CREDENTIAL_SUBSTITUTION.sub('[redacted]', folded)
+    scrubbed = _redact_yaml_anchor_graph(scrubbed)
+    scrubbed = _redact_yaml_flow_credentials(scrubbed)
     scrubbed = _redact_json_credentials(scrubbed)
     scrubbed = _redact_shell_credentials(scrubbed)
     scrubbed = patterns.QUOTED_CONFIG_CREDENTIAL.sub(_redact_multiline_quote, scrubbed)

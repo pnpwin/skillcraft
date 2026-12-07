@@ -99,6 +99,31 @@ YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
     rf'(?<=[{{,])[ \t]*["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?[ \t]*:'
     r'[ \t]*(?=[^ \t\r\n"\'{\[])[^,}]+(?=[,}])', re.I,
 )
+_YAML_FLOW_TRIVIA = r'(?:[ \t\r\n]|#[^\r\n]*(?:\r\n|[\r\n]|\Z))*'
+_YAML_FLOW_PROPERTIES = rf'(?:(?:!<[^>\r\n]+>|![^\s,\[\]{{}}]*|&[^\s,\[\]{{}}]+)(?=[ \t\r\n]){_YAML_FLOW_TRIVIA})*'
+YAML_FLOW_COLLECTION_FIELD = re.compile(
+    rf'''(?:(?<=[{{,\[]){_YAML_FLOW_TRIVIA}|(?<![^\r\n])[ \t]*(?:-[ \t]+)?)(?:\?(?=[ \t\r\n]){_YAML_FLOW_TRIVIA})?'''
+    rf'{_YAML_FLOW_PROPERTIES}'
+    r'''(?P<key>[a-zA-Z0-9_][\w.\[\] -]{0,159}|'(?:''|[^'\r\n]){1,160}'|"(?:\\[^\r\n]|[^"\\\r\n]){1,160}")'''
+    rf'''{_YAML_FLOW_TRIVIA}:{_YAML_FLOW_TRIVIA}{_YAML_FLOW_PROPERTIES}(?P<opener>[\[{{])''',
+)
+YAML_FLOW_COLLECTION_END = re.compile(r'[ \t]*(?=[,}\]\r\n]|[ \t]+#|\Z)')
+YAML_FLOW_VALUE_RANGE = re.compile(
+    rf'''(?P<comment>(?<!\S)#[^\r\n]*)|(?:\A|(?<=[{{\[,:])){_YAML_FLOW_TRIVIA}{_YAML_FLOW_PROPERTIES}'''
+    r'''(?P<quoted>"(?:\\[\s\S]|[^"\\])*"|'(?:''|[^'])*')''',
+)
+YAML_FENCE = re.compile(
+    r'^[ \t]*(?P<fence>\x60{3,}|~{3,})[ \t]*ya?ml(?:[ \t]+[^\r\n]*)?\r?\n'
+    r'(?P<body>[\s\S]*?)(?:^[ \t]*(?P=fence)[\x60~]*[ \t]*(?:\r?\n|\Z)|\Z)', re.I | re.M,
+)
+YAML_ANCHOR_LINE = re.compile(
+    r'''(?<![^\r\n])[ \t]*(?:[\[{]|(?:(?:[-?][ \t]+)?(?:[\w.-]+|"[^"\r\n]+"|'[^'\r\n]+')[ \t]*:[ \t]*'''
+    r'|-[ \t]+)(?:![^\s]+[ \t]+)*(?:&[\w-]+|[\[{]))',
+)
+YAML_ANCHOR = re.compile(r'(?<![\w-])&[\w-]+')
+YAML_ALIAS = re.compile(r'(?<![\w-])\*[\w-]+')
+YAML_ESCAPED_ANCHOR = re.compile(r'\\(?:x26|u0026|U00000026)[\w-]+')
+YAML_ESCAPED_ALIAS = re.compile(r'\\(?:x2[aA]|u002[aA]|U0000002[aA])[\w-]+')
 CONFIG_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
 YAML_QUOTED_VALUE_END = re.compile(r'(?:[ \t]+#[^\r\n]*|[ \t]*)(?=[\r\n]|\Z)')
 YAML_SINGLE_QUOTED_VALUE = re.compile(r"'(?:''|[^'])*'" + YAML_QUOTED_VALUE_END.pattern)
