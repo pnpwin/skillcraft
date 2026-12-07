@@ -502,6 +502,7 @@ def _redact_json_credentials(raw):
     edits = []
     end = 0
     object_boundaries = None
+    config_fields = None
     for field in patterns.JSON_FIELD.finditer(text):
         if field.start() < end:
             continue
@@ -542,9 +543,10 @@ def _redact_json_credentials(raw):
                     object_boundaries = _json_object_boundaries(text, yaml_ranges)
                 starts, ends = object_boundaries
                 if bisect_right(starts, position) == bisect_right(ends, position):
-                    line_start = max(text.rfind('\n', 0, position), text.rfind('\r', 0, position)) + 1
-                    config = patterns.CONFIG_FIELD.match(text, line_start)
-                    if config and config.start('key') == position:
+                    if config_fields is None:
+                        config_fields = {match.start('key'): match for match in patterns.CONFIG_FIELD.finditer(text)}
+                    config = config_fields.get(position)
+                    if config:
                         if not quoted_value or (
                             close and close.end() <= _config_value_end(text, config)
                             and patterns.YAML_QUOTED_VALUE_END.match(text, close.end())
