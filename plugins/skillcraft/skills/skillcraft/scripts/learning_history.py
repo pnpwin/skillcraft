@@ -340,7 +340,11 @@ def _redact_yaml_anchor_graph(text):
         except RecursionError:
             redacted = '[redacted]'
         if redacted != decoded:
-            quoted_edits.append((*token.span('quoted'), json.dumps(redacted)))
+            # Use full Unicode code points. JSON surrogate pairs are not valid
+            # supplementary characters for consumers that parse this as YAML.
+            encoded = json.dumps(redacted, ensure_ascii=False)
+            encoded = patterns.YAML_JSON_CONTROL.sub(lambda control: f'\\u{ord(control[0]):04x}', encoded)
+            quoted_edits.append((*token.span('quoted'), encoded))
     text = _apply_redactions(text, quoted_edits)
     edits = []
     for offset, root in _yaml_anchor_documents(text):

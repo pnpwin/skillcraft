@@ -769,6 +769,9 @@ class LearningHistoryTests(unittest.TestCase):
             r'"defaults: &origin YAML_FLOW_FIXTURE\ncredentials: *origin\nsafe: KEEP_INNER"',
             r'"{defaults: \u0026origin YAML_FLOW_FIXTURE, credentials: *origin, safe: KEEP_INNER}"',
             r'"{defaults: \x26origin YAML_FLOW_FIXTURE, credentials: \x2Aorigin, safe: KEEP_INNER}"',
+            r'"{defaults: \u0026\u006frigin YAML_FLOW_FIXTURE, credentials: \u002a\u006frigin, safe: KEEP_INNER}"',
+            r'"{defaults: &\u006frigin YAML_FLOW_FIXTURE, credentials: *\u006frigin, safe: KEEP_INNER🌱}"',
+            r'"{defaults: &origin YAML_FLOW_FIXTURE, \"credentials\": *origin, safe: KEEP_INNER🌱}"',
         )
         for line_break in ('\n', '\r\n'):
             for value in examples:
@@ -777,6 +780,7 @@ class LearningHistoryTests(unittest.TestCase):
                     db.executescript(JOURNAL_SCHEMA)
                     db.executescript(OBSERVATION_SCHEMA)
                     text = f'payload: {value}{line_break}visible: KEEP_AFTER'
+                    expected = yaml.safe_load(yaml.safe_load(text)['payload'])['safe']
                     rows, _ = history_observations([session(('task', text, text))], ['task'])
                     _store_observations(db, rows)
                     saved = db.execute('SELECT * FROM observations').fetchone()
@@ -787,7 +791,7 @@ class LearningHistoryTests(unittest.TestCase):
                         self.assertNotIn('YAML_FLOW_FIXTURE', field)
                         outer = yaml.safe_load(field)
                         self.assertEqual('KEEP_AFTER', outer['visible'])
-                        self.assertEqual('KEEP_INNER', yaml.safe_load(outer['payload'])['safe'])
+                        self.assertEqual(expected, yaml.safe_load(outer['payload'])['safe'])
 
     def test_json_credential_aliases_also_hide_scalar_values(self):
         text = json.dumps({
