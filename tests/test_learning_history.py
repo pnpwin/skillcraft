@@ -104,6 +104,12 @@ class LearningHistoryTests(unittest.TestCase):
         age_body = ('QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L' * 2)[:58]
         fixtures = (
             ('-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE\n-----END PRIVATE KEY-----', ('PRIVATE_FIXTURE',)),
+            ('-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nPGP_PRIVATE_FIXTURE\n-----END PRIVATE KEY-----\n'
+             'PGP_AFTER_WRONG_FOOTER_FIXTURE\n-----END PGP PRIVATE KEY BLOCK-----',
+             ('PGP_PRIVATE_FIXTURE', 'PGP_AFTER_WRONG_FOOTER_FIXTURE')),
+            ('-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nPGP_TRUNCATED_FIXTURE', ('PGP_TRUNCATED_FIXTURE',)),
+            ('PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\n'
+             'PUTTY_PRIVATE_FIXTURE\nPrivate-MAC: PUTTY_MAC_FIXTURE', ('PUTTY_PRIVATE_FIXTURE', 'PUTTY_MAC_FIXTURE')),
             ('Authorization: Basic B64_FIXTURE', ('B64_FIXTURE',)),
             ('Set-Cookie: SID=COOKIE_FIXTURE', ('COOKIE_FIXTURE',)),
             ('AWS_SECRET_ACCESS_KEY=ACCESS_FIXTURE', ('ACCESS_FIXTURE',)),

@@ -31,7 +31,9 @@ _CREDENTIAL_FIELD = (
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
 _ARCHIVE_SECRET = re.compile(
-    r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)'
+    r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?)-----'
+    r'[\s\S]*?(?:(?<![^\r\n])[ \t]*-----END (?-i:(?P=armor))-----[ \t]*(?=[\r\n]|\Z)|\Z)'
+    r'|\bPuTTY-User-Key-File-[1-9][0-9]*:[^\r\n]*[\s\S]*?(?:(?<![^\r\n])Private-(?:MAC|Hash):[^\r\n]*|\Z)'
     r'|\bLS0tLS1CRUdJ[A-Za-z0-9+/]{20,}={0,2}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2}(?=[ \t]*["\']?[ \t]*(?:\r?\n|$)))*'
     + r'|["\']' + _HEADER_CREDENTIALS + r'["\']\s*:\s*' + _CREDENTIAL_VALUE
     + r'|\b' + _HEADER_CREDENTIALS + r'\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*'
