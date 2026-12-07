@@ -108,6 +108,7 @@ class LearningHistoryTests(unittest.TestCase):
         jose_header = base64.urlsafe_b64encode(b'{\n  "alg": "HS256", "typ": "JWT"\n}').decode().rstrip('=')
         discord_header = base64.urlsafe_b64encode(b'123456789012345678').decode().rstrip('=')
         databricks_pat = 'dapi' + bytes(range(16)).hex().upper()
+        pulumi_pat = 'pul-' + bytes(range(20)).hex()
         new_relic_key = 'NRAK-' + bytes(range(32, 48)).hex().upper()
         escaped_secret = json.dumps({'client_secret': 'ESCAPED_JSON_FIXTURE"ESCAPED_JSON_SUFFIX',
                                     'visible': 'Keep this metadata.'}, indent=2)
@@ -287,6 +288,7 @@ class LearningHistoryTests(unittest.TestCase):
                 for kind in ('api', 'auth', 'client', 'scim', 'webhook')
             ),
             ('Databricks ' + databricks_pat, (databricks_pat,)),
+            ('Keep Pulumi setup: (' + pulumi_pat + '), then use the selected stack.', (pulumi_pat,)),
             ('New Relic ' + new_relic_key, (new_relic_key,)),
             (escaped_json, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
             (unicode_key, ('ESCAPED_JSON_FIXTURE', 'ESCAPED_JSON_SUFFIX')),
@@ -666,6 +668,84 @@ class LearningHistoryTests(unittest.TestCase):
                     self.assertNotIn('UNICODE_QUOTE_FIXTURE', field)
                     self.assertIn('KEEP_AFTER', field)
                 text = json.dumps(text)
+
+    def test_json_credential_aliases_also_hide_scalar_values(self):
+        text = json.dumps({
+            'visible': 'KEEP_BEFORE',
+            'Secret Access Key': 'SCALAR_ALIAS_FIXTURE',
+            'passwords': 'PLURAL_PASSWORD_FIXTURE',
+            'API Keys': 5192398439024,
+            'next': 'KEEP_AFTER',
+        }).replace('Secret Access Key', r'Secret\u0020Access\u0020Key')
+        for layer in range(4):
+            with self.subTest(layer=layer), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                evidence = _evidence(saved)
+                details = json.loads(saved['details'])
+                for field in (saved['excerpt'], details['prompt'], details['answer'],
+                              evidence['request'], evidence['answer'], evidence['feedback']):
+                    for marker in ('SCALAR_ALIAS_FIXTURE', 'PLURAL_PASSWORD_FIXTURE', '5192398439024'):
+                        self.assertNotIn(marker, field)
+                    self.assertIn('KEEP_BEFORE', field)
+                    self.assertIn('KEEP_AFTER', field)
+                text = json.dumps(text)[1:-1]
+
+        fragment = '"API Keys": "SCALAR_ALIAS_FIXTURE", "next": "KEEP_AFTER"'
+        rows, _ = history_observations([session(('task', fragment, fragment))], ['task'])
+        evidence = _evidence(evidence_row(rows[0]))
+        for field in ('request', 'answer', 'feedback'):
+            self.assertNotIn('SCALAR_ALIAS_FIXTURE', evidence[field])
+            self.assertIn('KEEP_AFTER', evidence[field])
+
+    def test_malformed_json_scalars_are_not_treated_as_yaml(self):
+        for text in (
+            '"visible": "KEEP_BEFORE", "API Keys": "MALFORMED_SCALAR_FIXTURE',
+            '"API Keys": "head\nMALFORMED_SCALAR_FIXTURE',
+            '"visible": "KEEP_BEFORE",\r\n"API Keys": "head\r\nMALFORMED_SCALAR_FIXTURE',
+            '{\n  "visible": "KEEP_BEFORE",\n  "passwords": "head\nMALFORMED_SCALAR_FIXTURE\n}',
+            'Literal " in a note.\n{\n  "passwords": "head\nMALFORMED_SCALAR_FIXTURE\n}',
+            '{\r\n  "passwords": "head"bad\r\nMALFORMED_SCALAR_FIXTURE\r\n}',
+        ):
+            with self.subTest(text=text):
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                self.assertNotIn(
+                    'MALFORMED_SCALAR_FIXTURE', json.dumps([rows, _evidence(evidence_row(rows[0]))]))
+
+    def test_quoted_yaml_credential_preserves_sibling_fields(self):
+        single_line = "visible: 'KEEP_BEFORE with the JSON example { \"name\":'"
+        multiline = "visible: 'KEEP_BEFORE\n  another JSON example { \"name\":'"
+        block = 'visible: |\n  KEEP_BEFORE\n  example { "name":'
+        for preceding, key, value in (
+            (single_line, '"password"', '"YAML_PASSWORD_FIXTURE"'),
+            (single_line, '"password"', '"YAML_PASSWORD_FIXTURE" # config comment'),
+            (single_line, '"password"', '"first line\n  YAML_PASSWORD_FIXTURE"'),
+            (single_line, '"password"', 'YAML_PASSWORD_FIXTURE'),
+            (single_line, '"password"', '|\n  YAML_PASSWORD_FIXTURE'),
+            (single_line, '"passwords"', '|\n  YAML_PASSWORD_FIXTURE'),
+            (single_line, "'API Keys'", '|\n  YAML_PASSWORD_FIXTURE'),
+            (multiline, '"API Keys"', '|-\n  YAML_PASSWORD_FIXTURE'),
+            (block, '"API Keys"', '|2- # credential\n  YAML_PASSWORD_FIXTURE'),
+        ):
+            with self.subTest(preceding=preceding, key=key, value=value), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                text = f'{preceding}\nnotes: Details,\n{key}: {value}\nregion: "KEEP_AFTER"'
+                rows, _ = history_observations([session(('task', text, text))], ['task'])
+                _store_observations(db, rows)
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                evidence = _evidence(saved)
+                details = json.loads(saved['details'])
+                for field in (saved['excerpt'], details['prompt'], details['answer'],
+                              evidence['request'], evidence['answer'], evidence['feedback']):
+                    self.assertNotIn('YAML_PASSWORD_FIXTURE', field)
+                    self.assertIn('KEEP_BEFORE', field)
+                    self.assertIn('KEEP_AFTER', field)
 
     def test_aws_configure_preserves_nonsensitive_values_and_profile(self):
         text = ('aws configure set region us-west-2; '

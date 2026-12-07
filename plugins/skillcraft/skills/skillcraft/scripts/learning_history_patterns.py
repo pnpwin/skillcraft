@@ -21,7 +21,7 @@ _CREDENTIAL_FIELD = (
     r'|shared[_-]?access[_-]?(?:key|signature)|(?:(?:access|auth|id|oauth|refresh|sas|security|session)[_-]?)?token)'
 )
 CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})', re.I)
-STRUCTURED_CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})s?', re.I)
+SERIALIZED_CREDENTIAL_NAME = re.compile(rf'(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})s?', re.I)
 ARMORED_CREDENTIAL = re.compile(
     r'-----BEGIN (?P<armor>(?:[A-Z0-9 ]+ )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?'
     r'|OpenVPN (?:Static key V[0-9]+|tls-crypt-v2 (?:client|server) key))-----'
@@ -51,6 +51,7 @@ RAW_CREDENTIAL = re.compile(
     r'|tskey-(?:api|auth|client|scim|webhook)-|NRAK-)[A-Za-z0-9_-]{8,}(?![\w-])'
     r'|(?<![\w-])(?:AIza[A-Za-z0-9_-]{35}|ASIA[A-Z0-9]{16}|(?:ya29|mfa|hv[sbr])\.[A-Za-z0-9_-]{16,})(?![\w-])'
     r'|(?<![\w-])dapi[0-9a-fA-F]{32}(?![\w-])'
+    r'|(?<![\w-])pul-[0-9a-fA-F]{40}(?![\w-])'
     r'|(?<![\w-])(?i:age-(?:secret-key-1[a-z0-9]{20,}|plugin-[a-z0-9+._-]+-1[a-z0-9]{6,}))(?![\w-])',
 )
 COMPACT_CREDENTIAL = re.compile(
@@ -65,9 +66,10 @@ JSON_FIELD = re.compile(
 )
 JSON_CODEPOINT = re.compile(r'\\+u([0-9a-fA-F]{4})')
 JSON_UNICODE_QUOTE = re.compile(r'(?<!\\)(?P<escapes>\\+)u0022', re.I)
-JSON_KEY_SPACE = re.compile(r'\s+')
+SERIALIZED_KEY_SPACE = re.compile(r'\s+')
 JSON_QUOTE = re.compile(r'(?<!\\)\\*"')
 JSON_STRUCTURE = re.compile(JSON_QUOTE.pattern + r'|[{}\[\]]')
+JSON_OBJECT_HEAD = re.compile(r'\{\s*(?="(?:[^"\\\r\n]|\\[^\r\n])*"\s*:)')
 ESCAPED_JSON_VALUE_END = re.compile(_ESCAPED_JSON_SPACE + r'(?=[,}\]]|\Z)')
 JSON_PRIMITIVE = re.compile(r'(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 ODBC_CREDENTIAL = re.compile(
@@ -89,7 +91,8 @@ QUOTED_CONFIG_CREDENTIAL = re.compile(
     _QUOTED_CONFIG_HEADER + r'(?=["\'])' + _CREDENTIAL_VALUE, re.I,
 )
 CONFIG_CREDENTIAL_FIELD = re.compile(
-    rf'(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>["\']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["\']?)'
+    rf'''(?<![^\r\n])[ \t]*(?:-[ \t]+)?(?P<key>(?P<quoted>["'])(?P<label>[^\r\n"']{{1,160}})(?P=quoted)'''
+    rf'''|["']?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD})["']?)'''
     r'[ \t]*[:=][ \t]*(?P<value>[^\r\n]*)(?:\r\n|[\r\n]|$)', re.I,
 )
 YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
@@ -97,6 +100,9 @@ YAML_FLOW_PLAIN_CREDENTIAL = re.compile(
     r'[ \t]*(?=[^ \t\r\n"\'{\[])[^,}]+(?=[,}])', re.I,
 )
 CONFIG_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n]|$)')
+YAML_QUOTED_VALUE_END = re.compile(r'(?:[ \t]+#[^\r\n]*|[ \t]*)(?=[\r\n]|\Z)')
+YAML_SINGLE_QUOTED_VALUE = re.compile(r"(?<=[ \t:])'(?:''|[^'\r\n])*'" + YAML_QUOTED_VALUE_END.pattern)
+YAML_BLOCK_VALUE = re.compile(r'[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?[ \t]*\Z')
 XML_CREDENTIAL = re.compile(
     rf'<(?P<tag>(?:[\w.-]+:)?(?:{_HEADER_CREDENTIALS}|{_CREDENTIAL_FIELD}'
     r'|auth-user-pass|http-proxy-user-pass|pkcs12|tls-(?:auth|crypt(?:-v2)?)))(?=[\s>])'
