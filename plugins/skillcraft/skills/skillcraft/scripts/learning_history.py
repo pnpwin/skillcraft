@@ -469,7 +469,7 @@ def _legacy_candidate_may_include_archived_prior(db, current_row):
             raise ValueError('lesson is not an object')
     except (KeyError, TypeError, ValueError) as error:
         raise ReviewConflict('The original Reflect lesson is unavailable; re-reflect before publication') from error
-    if lesson.get('archived_prior_excluded') is True:
+    if lesson.get('archived_prior_lineage_checked') is True:
         return False
 
     def previous_rows(row_id):
@@ -501,7 +501,7 @@ def _legacy_candidate_may_include_archived_prior(db, current_row):
                 'Legacy Reflect prior lineage is missing or ambiguous; re-reflect before publication') from error
         if archived or review_only:
             return True
-        if prior_lesson.get('archived_prior_excluded') is not True:
+        if prior_lesson.get('archived_prior_lineage_checked') is not True:
             pending.extend(previous_rows(row_id))
     return False
 

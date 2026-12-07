@@ -42,11 +42,12 @@ _TEMPORARY_TEACHING = re.compile(
     rf'|(?:for|just)\s+(?:one|a single)\s+{_INTERACTION}'
     rf'|(?:rest|remainder|duration|end)\s+of\s+(?:the|our|my|this)\s+{_INTERACTION}'
     rf'|(?:only|just)\s+(?:in|for|during)\s+(?:the|our|my)\s+{_INTERACTION}'
-    r'|(?:for|over|during)\s+(?:the\s+)?(?:next|coming|first|last)\s+\w+'
+    r'|(?:for|over|during)\s+(?:(?:the|our|my)\s+)?(?:next|coming|first|last)\s+\w+'
+    r'|for\s+(?:(?:just|only)\s+)?[\w-]+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)'
     rf'|(?:эт\w+|данн\w+|текущ\w+)\s+{_INTERACTION_RU}'
     rf'|(?:до\s+конца|на\s+время|в\s+течение|только\s+в)\s+(?:наш\w+\s+)?{_INTERACTION_RU}'
     r'|for now|today|tonight|tomorrow|until|temporar(?:y|ily)|сегодня|завтра|временн\w*|пока'
-    r'|ровно (?:один|одну)|на ближайш\w+|на следующ\w+ (?:недел\w*|час\w*|минут\w*))\b', re.I)
+    r'|ровно (?:один|одну)|на ближайш\w+|на (?:\w+\s+)?(?:секунд\w*|минут\w*|час\w*|сутк\w*|недел\w*|месяц\w*|год\w*))\b', re.I)
 _WITHHELD_TEACHING = re.compile(
     r"\b(?:forget|revoke|withdraw|discard|(?:never|do not|don['’]t)\s+"
     r'(?:remember|save|retain|keep|store|persist|record|learn|publish|apply)'
@@ -1017,7 +1018,7 @@ def _linked_patch(config, rows, evidence, bound, identity):
 def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             early_attempt_batch_id=None, now=None):
     from scripts.learning import sanitize, staged_candidates
-    from scripts.learning_history import _archived_owner_sources
+    from scripts.learning_history import _archived_owner_sources, _legacy_candidate_may_include_archived_prior
     from scripts.learning_home import validate_routes
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import require_model_consent, run_model
@@ -1067,17 +1068,17 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     catalog, targets, truncated = _catalog(config, bound, evidence)
     # Previously distilled rules are relevant context for detecting contradictions.
     prior = []
-    for row in db.execute('SELECT * FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4',
+    for row in db.execute('SELECT rowid, * FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4',
                           (topic,)):
         entry = json.loads(row['lesson'])
         if entry.get('rule'):
             try:
-                archive_sources = _archived_owner_sources(db, row)
-            except ReviewConflict:
-                continue
-            if archive_sources or _lesson_review_only_historical_ids(db, row):
                 # The earlier archive authorization does not carry over to a
                 # separate proposal that cannot verify its original owner turn.
+                if (_archived_owner_sources(db, row) or _lesson_review_only_historical_ids(db, row)
+                        or _legacy_candidate_may_include_archived_prior(db, row)):
+                    continue
+            except ReviewConflict:
                 continue
             if holdout or excluded:
                 provenance = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',
@@ -1343,7 +1344,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
     lesson['review_only_historical_source_ids'] = review_only_historical_ids
     lesson['historical_context_review_only'] = bool(review_only_historical_ids)
-    lesson['archived_prior_excluded'] = True
+    lesson['archived_prior_lineage_checked'] = True
     origins = [json.loads(row['details']).get('home_route') for row in rows if row['id'] in cited]
     source_details = {row['id']: json.loads(row['details']) for row in rows if row['id'] in cited}
     for source in lesson['sources']:

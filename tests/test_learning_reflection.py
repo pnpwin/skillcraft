@@ -331,6 +331,34 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertNotIn(prior["rule"], calls[0][0])
         self.assertFalse(result["historical_context_review_only"])
 
+    def test_prior_summary_with_transitive_archived_lineage_is_not_optimizer_input(self):
+        from scripts.learning_history import _store_observations, history_observations
+
+        live = self.add_turn(index=1)
+        topic = live['topic']
+        healthy = {'rule': 'Previously approved owner formatting note.', 'applies_when': 'During action lists.'}
+        learning_reflection._persist(self.db, 'healthy', topic, [live], healthy)
+        rule = 'Remember: For future sessions, always preserve the owner label in meeting action lists.'
+        source = {'session': 'native', 'turns': [{'id': 'teaching', 'user': rule, 'assistant': 'Understood.'}]}
+        imported, _ = history_observations([source], ['teaching'])
+        _store_observations(self.db, imported)
+        archived = self.db.execute('SELECT * FROM observations WHERE session=?', ('native',)).fetchone()
+        learning_reflection._persist(self.db, 'archive', topic, [archived],
+                                     {'rule': rule, 'applies_when': 'During action lists.'})
+        inherited = {'rule': 'A legacy summary derived from an archived teaching.',
+                     'applies_when': 'During action lists.'}
+        learning_reflection._persist(self.db, 'inherited', topic, [live], inherited)
+        self.db.commit()
+
+        later = self.add_turn(index=2)
+        calls = []
+        result = self.reflect_with_model(later, self.proposal(later), calls)
+        self.assertEqual('awaiting_checks', result['status'])
+        self.assertNotIn(rule, calls[0][0])
+        self.assertNotIn(inherited['rule'], calls[0][0])
+        self.assertIn(healthy['rule'], calls[0][0])
+        self.assertTrue(result['archived_prior_lineage_checked'])
+
     def test_one_correction_without_case_stages_text_draft_and_duplicate_reuses_it(self):
         row = self.add_turn()
         calls = []

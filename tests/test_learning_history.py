@@ -386,9 +386,11 @@ class LearningHistoryTests(unittest.TestCase):
             'Remember: For future sessions, always use Spanish until we finish chatting.',
             'Remember: For future sessions, always use Spanish for this particular task only.',
             'Remember: For future sessions, always use Spanish for the next fifteen minutes.',
+            'Remember: For future sessions, always use Spanish for a week.',
             'Remember: For future chats, always use Spanish for one reply only.',
             'Запомни: Всегда пиши сводки по-русски только на время нашей беседы.',
             'Запомни: Для будущих сессий, всегда пиши по-русски ровно один ответ.',
+            'Запомни: Для будущих сессий, всегда пиши по-русски на месяц.',
         ):
             with self.subTest(text=text):
                 data = [session(('turn-1', text, 'Understood.'))]
