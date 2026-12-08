@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -155,6 +156,15 @@ class CodexRunnerTests(unittest.TestCase):
                                                    "path": str(skill_b)}], True, "0.171.0")
         self.assertEqual(one["background"], two["background"])
         self.assertEqual(one["configuration_fingerprint"], two["configuration_fingerprint"])
+
+    def test_text_only_profile_disables_web_search_at_startup(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            binary = Path("/opt/homebrew/bin/codex")
+            text = codex_runner._configure_home(root, root, None, "optimizer", binary, text_only=True).read_text()
+            self.assertEqual(tomllib.loads(text)["web_search"], "disabled")
+            normal = codex_runner._configure_home(root, root, None, "optimizer", binary).read_text()
+            self.assertNotIn("web_search", tomllib.loads(normal))
 
     def test_probe_environment_contract_is_codex_scoped(self):
         with patch.object(codex_runner.subprocess, "run") as command:

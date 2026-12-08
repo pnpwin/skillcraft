@@ -2242,6 +2242,8 @@ def main(argv=None):
     history_mode = history.add_mutually_exclusive_group()
     history_mode.add_argument('--preview', action='store_true', help='Show the import counts without saving observations')
     history_mode.add_argument('--run', action='store_true', help='Evaluate only the selected imported work through Reflect')
+    history_mode.add_argument('--reflect-repeated', action='store_true',
+                              help='Compare 2–12 selected turns and save repeated lessons for review')
     hermes_import.add_argument('project', type=Path)
     hermes_import.add_argument('--from-profile', type=Path, required=True, help='Hermes profile home directory')
     periodic_turn = sub.add_parser('periodic-turn', help=argparse.SUPPRESS)
@@ -2286,7 +2288,8 @@ def main(argv=None):
             if not args.preview:
                 print(f'Warning: {HISTORY_IMPORT_WARNING}', file=sys.stderr, flush=True)
             print(json.dumps(import_history(args.project, args.session, turn_ids=args.turn,
-                                            preview=args.preview, run=args.run), ensure_ascii=False))
+                                            preview=args.preview, run=args.run,
+                                            reflect_repeated=args.reflect_repeated), ensure_ascii=False))
             return 0
         if args.command == 'sync-hermes':
             if home is None or not args.session:
