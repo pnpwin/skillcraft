@@ -98,14 +98,19 @@ copy is still a review candidate, never an automatically installed or approved s
 Quality failures retain ordinary benchmark semantics; compliance does not rewrite
 expectation scores, critique results or historical artifacts.
 
-### Implemented standalone standard validator
+### Standalone validation and authoring lint
 
-`quick_validate.py SKILL [--json] [--lint]` checks Agent Skills only. Its result
-contains schema_version, check=`agent_skills`, contract_revision, status, issues,
+`quick_validate.py SKILL [--json]` checks Agent Skills and reports
+`check: agent_skills`. Adding `--lint` runs SkillCraft authoring lint and reports
+`check: skillcraft_lint`. Lint accepts an optional top-level `short_description`
+as a YAML string with 1–200 Unicode code points after trimming leading and
+trailing Unicode whitespace.
+
+Both results contain schema_version, check, contract_revision, status, issues,
 recommendations, evidence and skill_md_sha256 (the entire SKILL.md file hash).
-It does not set a live OpenCode PASS. The tuple helper `validate_skill()` now
-enforces this strict standard, while `validate_opencode_static()` is explicitly
-separate and leaves opencode_compatibility=NOT_RUN.
+The contract revision identifies the base Agent Skills specification.
+`validate_skill()` enforces that specification. `validate_opencode_static()`
+leaves opencode_compatibility=NOT_RUN.
 
 Exit codes: 0=PASS, 1=FAIL, 2=NOT_RUN, 3=ERROR. This local check normally runs to
 PASS/FAIL/ERROR; 2 is reserved for the shared status contract, not a way to skip a

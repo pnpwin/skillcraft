@@ -47,6 +47,13 @@ Name spelling must match the directory; do not silently repair or normalize the
 file while validating it. Prefer ASCII lowercase kebab-case for portable new names,
 without treating that recommendation as a ban on valid Unicode names.
 
+`quick_validate.py --lint` applies the base checks with one SkillCraft
+authoring extension. The optional top-level `short_description` is a YAML
+string of 1–200 Unicode code points after trimming leading and trailing
+Unicode whitespace. Internal spaces and line breaks count toward the limit.
+The JSON result uses `check: skillcraft_lint`. Standard compliance and Learning
+publication use the Agent Skills contract.
+
 ## Frontmatter examples and field selection
 
 ### Minimal portable skill
@@ -300,8 +307,9 @@ A/B (test_description_reformulation.py and retained live evidence). Stage 7 adds
 explicit intent confirmation, applicable defaults/Gotchas/checklists and the full
 script-design.md guide without shortening the existing authoring method.
 
-Use quick_validate.py for standard-only checks, compliance.py for two-contract
-acceptance, and package_skill.py with a representative --run for distribution.
+Use quick_validate.py without --lint for standard-only checks, compliance.py
+for two-contract acceptance, and package_skill.py with a representative --run
+for distribution.
 shrink_description.py owns the narrow oversized-baseline comparison. Stage 8's
 final E2E and clean-install report must bind those results to the actual release;
 the ledger's presence alone does not certify a future archive.

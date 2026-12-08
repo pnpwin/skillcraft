@@ -447,7 +447,7 @@ for the full current option list.
 | `grade.py` | Run directory positional argument | Optional `--judge-model`, `--profile`, `--output`, `--rubric`, `--timeout` (180), `--harness`. |
 | `generate_review.py` | Evaluation workspace | `--port` (0 chooses a free port), `--no-browser`, `--static` (HTML output), `--import-feedback`, `--selection`, `--feedback-output`, `--skill-name`, `--previous-workspace`, `--benchmark`. |
 | `package_skill.py` | Skill directory positional argument | Packaging requires repeated `--run [HARNESS=]PATH` for accepted runs. Optional output directory, `--verification-dir`, `--openai-plugin-version`. |
-| `quick_validate.py` | Skill directory positional argument | `--json`, `--lint`. Checks Agent Skills format only. |
+| `quick_validate.py` | Skill directory positional argument | `--json`, `--lint`. The default checks Agent Skills format. Authoring lint accepts an optional top-level `short_description` as a YAML string with 1–200 Unicode code points after trimming leading and trailing Unicode whitespace. |
 
 See [prompt A/B](prompt-ab-evaluation.md) for instruction placement and pair accounting.
 Review feedback and benchmark data default to `feedback.json` and

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict Agent Skills validation; independent of live OpenCode compatibility."""
+"""Check Agent Skills format or run SkillCraft authoring lint."""
 import argparse
 import hashlib
 import json
@@ -19,21 +19,46 @@ from scripts.utils import parse_frontmatter
 REVISION = '83021e2be457a9b6679148719c1f6074f0ad975e'
 ALLOWED_FIELDS = {'name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools'}
 EXIT_CODES = {'PASS': 0, 'FAIL': 1, 'NOT_RUN': 2, 'ERROR': 3}
+SHORT_DESCRIPTION_LIMIT = 200
+# Unicode White_Space for trimming the catalog summary.
+UNICODE_WHITE_SPACE = (
+    '\t\n\v\f\r \u0085\u00a0\u1680'
+    '\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+    '\u2028\u2029\u202f\u205f\u3000'
+)
 
 
 def issue(field, code, message, **details):
     return {'field': field, 'code': code, 'message': message, **details}
 
 
-def validate_metadata(data, directory_name):
-    """Validate parsed values without mutating, trimming or coercing the input."""
+def _short_description_issues(value):
+    field = 'short_description'
+    if not isinstance(value, str):
+        return [issue(field, 'type', 'Must be a string', actual_type=type(value).__name__)]
+    value = value.strip(UNICODE_WHITE_SPACE)
+    if not value:
+        return [issue(field, 'empty', 'Must contain text after trimming whitespace')]
+    length = len(value)
+    if length > SHORT_DESCRIPTION_LIMIT:
+        return [issue(
+            field, 'length',
+            f'Must contain at most {SHORT_DESCRIPTION_LIMIT} Unicode code points after trimming whitespace',
+            actual_length=length, maximum=SHORT_DESCRIPTION_LIMIT,
+        )]
+    return []
+
+
+def validate_metadata(data, directory_name, *, allow_short_description=False):
+    """Validate parsed values without modifying the input."""
+    allowed_fields = ALLOWED_FIELDS | {'short_description'} if allow_short_description else ALLOWED_FIELDS
     issues = []
     for key in data:
         if not isinstance(key, str):
             issues.append(issue('frontmatter', 'key_type', 'Top-level keys must be strings', actual_type=type(key).__name__))
-        elif key not in ALLOWED_FIELDS:
+        elif key not in allowed_fields:
             issues.append(issue(key, 'unknown_field', 'Unsupported top-level field; use appropriate string metadata'))
-    for key in ['name', 'description']:
+    for key in ('name', 'description'):
         if key not in data:
             issues.append(issue(key, 'required', 'Required field is missing'))
         elif not isinstance(data[key], str):
@@ -54,6 +79,8 @@ def validate_metadata(data, directory_name):
     description = data.get('description')
     if isinstance(description, str) and len(description) > 1024:
         issues.append(issue('description', 'length', 'Must contain at most 1024 Unicode characters', actual_length=len(description), maximum=1024))
+    if allow_short_description and 'short_description' in data:
+        issues.extend(_short_description_issues(data['short_description']))
 
     for key in ['license', 'compatibility', 'allowed-tools']:
         if key not in data:
@@ -93,10 +120,10 @@ def recommendations(data, text, body):
     return result
 
 
-def validate_standard(skill_path):
+def _validate_artifact(skill_path, *, lint_mode):
     """Return this static check's result, never a combined acceptance verdict."""
     root = Path(skill_path)
-    result = {'schema_version': 1, 'check': 'agent_skills', 'contract_revision': REVISION,
+    result = {'schema_version': 1, 'check': 'skillcraft_lint' if lint_mode else 'agent_skills', 'contract_revision': REVISION,
               'status': 'NOT_RUN', 'issues': [], 'recommendations': [], 'evidence': [],
               'skill_md_sha256': None}
     try:
@@ -128,7 +155,8 @@ def validate_standard(skill_path):
             message = 'Invalid UTF-8 encoding' if isinstance(error, UnicodeError) else 'Recursive YAML exceeds parser limits' if isinstance(error, RecursionError) else str(error)
             result['issues'] = [issue('frontmatter', 'parse', message)]
             return result
-        result['issues'] = validate_metadata(data, Path(os.path.abspath(root)).name)
+        result['issues'] = validate_metadata(data, Path(os.path.abspath(root)).name,
+                                             allow_short_description=lint_mode)
         literal_root = Path(os.path.abspath(root))
         if literal_root.name not in {entry.name for entry in literal_root.parent.iterdir()}:
             result['issues'].append(issue('name', 'directory_spelling', 'Skill path must use the exact directory-entry spelling; filesystem aliases do not establish a name match'))
@@ -139,6 +167,14 @@ def validate_standard(skill_path):
         result['status'] = 'ERROR'
         result['issues'] = [issue('SKILL.md', 'io', 'Unable to read the skill artifact', error_type=type(error).__name__, errno=error.errno)]
     return result
+
+
+def validate_standard(skill_path):
+    return _validate_artifact(skill_path, lint_mode=False)
+
+
+def validate_lint(skill_path):
+    return _validate_artifact(skill_path, lint_mode=True)
 
 
 def validate_opencode_static(skill_path):
@@ -168,20 +204,20 @@ def validate_skill(skill_path):
 
 
 def lint(skill_path):
-    return validate_standard(skill_path)['recommendations']
+    return validate_lint(skill_path)['recommendations']
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, epilog='Exit codes: 0 PASS, 1 FAIL, 2 NOT_RUN, 3 ERROR. This command checks Agent Skills only; it does not certify OpenCode compatibility.')
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Exit codes: 0 PASS, 1 FAIL, 2 NOT_RUN, 3 ERROR. This command does not certify live runtime compatibility.')
     parser.add_argument('skill', type=Path)
-    parser.add_argument('--lint', action='store_true', help='Also print nonblocking authoring recommendations')
+    parser.add_argument('--lint', action='store_true', help='Run authoring lint and print nonblocking recommendations')
     parser.add_argument('--json', action='store_true', help='Emit this check as structured JSON')
     args = parser.parse_args()
-    result = validate_standard(args.skill)
+    result = validate_lint(args.skill) if args.lint else validate_standard(args.skill)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print('Agent Skills:', result['status'])
+        print('SkillCraft lint:' if args.lint else 'Agent Skills:', result['status'])
         for row in result['issues']:
             details = ', '.join(f'{k}={v}' for k, v in row.items() if k not in {'field', 'code', 'message'})
             print(f'{row["field"]} [{row["code"]}]: {row["message"]}' + (f' ({details})' if details else ''))

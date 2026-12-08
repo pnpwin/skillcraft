@@ -69,6 +69,36 @@ class StandardValidation(unittest.TestCase):
         self.assertIn('unknown_field', [i['code'] for i in validate_metadata(dict(d, author='team'), 'example')])
         self.assertTrue(validate_metadata({**self.data, 1: 'not a string key'}, 'example'))
 
+    def test_lint_accepts_an_optional_short_description(self):
+        self.assertEqual(validate_metadata(self.data, 'example', allow_short_description=True), [])
+        cases = [('', 'empty'), (' \u00a0\u3000\n', 'empty'), (42, 'type'), (None, 'type'), ('文' * 201, 'length')]
+        for value, code in cases:
+            with self.subTest(code=code):
+                data = dict(self.data, short_description=value)
+                issues = validate_metadata(data, 'example', allow_short_description=True)
+                self.assertEqual([(i['field'], i['code']) for i in issues], [('short_description', code)])
+        for length in (1, 200):
+            data = dict(self.data, short_description='文' * length)
+            self.assertEqual(validate_metadata(data, 'example', allow_short_description=True), [])
+        data = dict(self.data, short_description='Catalog summary.', author='team')
+        issues = validate_metadata(data, 'example', allow_short_description=True)
+        self.assertEqual([(i['field'], i['code']) for i in issues], [('author', 'unknown_field')])
+
+    def test_lint_counts_code_points_after_trimming_unicode_whitespace(self):
+        mixed = 'Latin, кириллица, 中文 — 🧪\nSecond line.'
+        for value in (mixed, '\u00a0' + '🧪' * 200 + '\u3000\n', '🧪' * 198 + '\na'):
+            data = dict(self.data, short_description=value)
+            self.assertEqual(validate_metadata(data, 'example', allow_short_description=True), [])
+            self.assertEqual(data['short_description'], value)
+
+        for value in ('\u00a0' + '🧪' * 201 + '\u3000\n', '🧪' * 199 + '\na', '🧪' * 200 + '\x1c'):
+            with self.subTest(value=value[-4:]):
+                data = dict(self.data, short_description=value)
+                issues = validate_metadata(data, 'example', allow_short_description=True)
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(issues[0]['code'], 'length')
+                self.assertEqual(issues[0]['actual_length'], 201)
+
     def test_metadata_types_are_not_coerced(self):
         for value in [None, [], 'x', True, {'x': False}, {'x': 1.0}, {1: 'x'}, {'x': {'name': 'team'}}, {'x': ['v']}]:
             self.assertTrue(validate_metadata(dict(self.data, metadata=value), 'example'), value)
@@ -135,6 +165,19 @@ class StandardValidation(unittest.TestCase):
             self.assertEqual(result['status'], 'PASS' if expected == 0 else 'FAIL')
             self.assertNotIn('OpenCode compatibility: PASS', p.stdout)
             self.assertEqual(self.file.read_bytes(), before)
+
+    def test_lint_cli_accepts_short_description_and_labels_its_result(self):
+        self.write(dict(self.data, short_description='\u00a0' + '🧪' * 200 + '\u3000\n'))
+        command = [sys.executable, str(SKILL / 'scripts/quick_validate.py'), str(self.root), '--json']
+        strict = subprocess.run(command, capture_output=True, text=True)
+        lint = subprocess.run([*command, '--lint'], capture_output=True, text=True)
+        self.assertEqual(strict.returncode, 1, strict.stderr)
+        default_result = json.loads(strict.stdout)
+        self.assertEqual(default_result['check'], 'agent_skills')
+        self.assertEqual(default_result['issues'][0]['code'], 'unknown_field')
+        self.assertEqual(lint.returncode, 0, lint.stderr)
+        result = json.loads(lint.stdout)
+        self.assertEqual((result['check'], result['status'], result['issues']), ('skillcraft_lint', 'PASS', []))
 
     def test_cli_io_error_and_useful_text_diagnostics(self):
         self.write(dict(self.data, description='x'*1025))
