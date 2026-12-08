@@ -1360,7 +1360,7 @@ def _history_bindings(db, session, turns):
 
 
 def _history_binding_map(db, session, turn):
-    """Return the saved exact skill/version binding for one native turn."""
+    """Return all saved skill/version bindings for one native turn."""
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
         return None
     row = db.execute("SELECT bindings FROM messages WHERE harness='codex' AND session=? AND turn=? "
@@ -1369,9 +1369,9 @@ def _history_binding_map(db, session, turn):
         bindings = json.loads(row['bindings']) if row else None
     except (TypeError, ValueError):
         return None
-    if (not isinstance(bindings, dict) or len(bindings) != 1
-            or any(not isinstance(key, str) or not key or not isinstance(value, str) or not value
-                   for key, value in bindings.items())):
+    if (not isinstance(bindings, dict) or not bindings
+            or any(not name or name != name.strip() or not isinstance(version, str) or len(version) != 64
+                   or not set(version).issubset('0123456789abcdef') for name, version in bindings.items())):
         return None
     return bindings
 
@@ -1726,10 +1726,9 @@ def _repeated_evidence(config, db, sessions, turn_ids):
 
     evidence = []
     for turn_id, (session_id, turn) in selected.items():
-        if excluded:
-            bindings = _history_bindings(db, session_id, (turn_id,))
-            if not bindings or excluded.intersection(bindings):
-                continue
+        bindings = _history_binding_map(db, session_id, turn_id)
+        if excluded and (not bindings or excluded.intersection(bindings)):
+            continue
         if _matches_holdout((turn['user'], turn['assistant']), heldout_ids, heldout_prompts):
             continue
         request = _excerpt(turn['user'], limit=_PAIRED_EXCERPT_LIMIT)
@@ -1739,7 +1738,7 @@ def _repeated_evidence(config, db, sessions, turn_ids):
                              'request': request, 'outcome': outcome,
                              'request_raw': turn['user'], 'history_holdout': sorted(holdout_identities(holdout)),
                              'outcome_raw': turn['assistant'],
-                             'history_bindings': _history_binding_map(db, session_id, turn_id)})
+                             'history_bindings': bindings})
     return evidence
 
 

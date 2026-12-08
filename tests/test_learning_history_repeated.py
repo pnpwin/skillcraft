@@ -182,8 +182,7 @@ class RepeatedHistoryTests(unittest.TestCase):
 
     def test_saved_history_bindings_remain_exclusion_filter_compatible(self):
         config = {**self.config, 'excluded_skills': ['another-skill']}
-        with (patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}),
-              patch('scripts.learning_history._history_bindings', return_value=['sample-skill'])):
+        with patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}):
             result, _ = self.run_import(model=self.lessons, scope=lambda _: config)
         self.assertEqual(len(result['lessons']), 2)
         from scripts.learning_reflection import _without_excluded
@@ -195,6 +194,59 @@ class RepeatedHistoryTests(unittest.TestCase):
             for row in rows:
                 self.assertEqual(json.loads(row['details'])['history_bindings'], ['sample-skill'])
             self.assertEqual(len(_without_excluded(db, rows, {'another-skill'})), len(rows))
+
+    def test_multiple_native_bindings_preserve_context_under_unrelated_exclusions(self):
+        from scripts.learning import SCHEMA
+        from scripts.learning_reflection import _without_excluded
+
+        config = {**self.config, 'excluded_skills': ['excluded-skill']}
+        binding_map = {'sample-skill': 'a' * 64, 'another-skill': 'b' * 64}
+        instruction = 'Remember: For all future sessions, always preserve source dates.'
+        for turn in self.sessions[0]['turns'][1:]:
+            turn['user'] = instruction
+
+        def exact_rule(_config, evidence, _attempt):
+            return [{'rule': instruction, 'applies_when': 'Preparing action lists',
+                     'reason': 'Repeated exact owner instruction', 'evidence': [
+                         {'source_id': x['id'], 'request_quote': x['request'], 'outcome_quote': x['outcome']}
+                         for x in evidence]}]
+
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db, db:
+            db.executescript(SCHEMA)
+            db.executemany("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('codex','native-1',?,'assistant',?)",
+                           [(turn, json.dumps(binding_map)) for turn in ('one', 'two')])
+
+        result, _ = self.run_import(model=exact_rule, scope=lambda _: config)
+        self.assertEqual(result['eligible_turns'], 2)
+        lesson, = result['lessons']
+        self.assertTrue(lesson['historical_context_review_only'])
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',
+                              (json.dumps(lesson['source_ids']),)).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM observations WHERE kind='correction'").fetchone()[0], 0)
+            for row in rows:
+                self.assertEqual(json.loads(row['details'])['history_bindings'], sorted(binding_map))
+            self.assertEqual(_without_excluded(db, rows, {'excluded-skill'}), rows)
+            self.assertEqual(_without_excluded(db, rows, {'another-skill'}), [])
+
+        invalid_sources = (
+            '{}',
+            '{',
+            json.dumps({**binding_map, 'excluded-skill': 'c' * 64}),
+            json.dumps({**binding_map, 'another-skill': 'invalid-digest'}),
+            json.dumps({**binding_map, ' ': 'c' * 64}),
+        )
+        for stored_bindings in invalid_sources:
+            with self.subTest(stored_bindings=stored_bindings):
+                with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db, db:
+                    db.execute("UPDATE messages SET bindings=? WHERE turn='two'", (stored_bindings,))
+                report, review = self.run_import(model=exact_rule, scope=lambda _: config)
+                self.assertEqual(report['eligible_turns'], 1)
+                self.assertEqual(report['status'], 'not_enough_evidence')
+                review.assert_not_called()
 
     def test_cached_explicit_queue_blocks_when_native_binding_proof_disappears(self):
         self.sessions[0]['turns'][1]['user'] = ('Remember: For all future sessions, always preserve the '
