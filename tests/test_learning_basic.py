@@ -132,6 +132,139 @@ class BasicPublicationTests(unittest.TestCase):
         self.evaluate.assert_not_called()
         self.test_execution.assert_not_called()
 
+    def run_repeated_archive_revision(self, *, withdrawn=False, protected_later=False, binding_changes=False,
+                                      binding_lost_after_staging=False, excluded_after_staging=False):
+        from datetime import timedelta
+
+        from scripts.learning_history import _history_binding_map, import_history
+
+        self.revision = True
+        skill = self.project / '.agents' / 'skills' / self.target_name
+        skill.mkdir(parents=True)
+        markdown = skill / 'SKILL.md'
+        original = ('---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
+                    'List each action.\n')
+        markdown.write_text(original, encoding='utf-8')
+        config = self.enroll(self.project)
+        instruction = 'For future sessions, always also preserve source dates.'
+        owner_input = 'Remember: ' + instruction
+        turn_ids = ('native-1', 'native-2')
+        version = tree_hash(skill)
+        current = learning_batch._utc()
+        protected = False
+        stale = False
+        with learning.connection(config) as db:
+            learning_batch._ensure_schema(db)
+            db.execute('INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) '
+                       'VALUES(1,?,?,?)', (learning_batch._stamp(current + timedelta(days=7)),
+                                           learning_batch._stamp(current), learning_batch._stamp(current)))
+            for turn_id in turn_ids:
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('codex','native-session',?,'assistant',?)",
+                           (turn_id, json.dumps({self.target_name: version})))
+
+        def native_history(_config, _sessions, _turns, *, include_owner_input=False):
+            nonlocal protected
+            turns = [{'id': turn_id, 'user': owner_input, 'assistant': 'I preserved the source dates.'}
+                     for turn_id in turn_ids]
+            session = {'session': 'native-session', 'turns': turns}
+            if include_owner_input:
+                protected = protected_later
+                inputs = [{'turn': item['id'], 'text': item['user']} for item in turns]
+                if withdrawn:
+                    inputs.append({'turn': 'later', 'text': 'I withdraw the rule about preserving source dates.'})
+                session['owner_inputs'] = inputs
+            return [session]
+
+        def extract(_config, evidence, _attempt):
+            nonlocal stale
+            stale = binding_changes
+            return [{'rule': instruction, 'applies_when': 'Creating action lists.', 'reason': 'Repeated teaching.',
+                     'evidence': [{'source_id': item['id'], 'request_quote': item['request'],
+                                   'outcome_quote': item['outcome']} for item in evidence]}]
+
+        def propose(prompt, output, model, **kwargs):
+            nonlocal stale
+            result = self.reflect(prompt, output, model, **kwargs)
+            material = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])[0]
+            response = output / 'response.txt'
+            proposal = json.loads(response.read_text(encoding='utf-8'))
+            proposal.update(rule=instruction, source_ids=[item['id'] for item in material['turns']])
+            response.write_text(json.dumps(proposal), encoding='utf-8')
+            stale = binding_lost_after_staging
+            return result
+
+        def binding(db, session, turn):
+            if stale:
+                return None if binding_lost_after_staging else {'another-skill': 'b' * 64}
+            return _history_binding_map(db, session, turn)
+
+        def holdout(_config, _db):
+            return [{'id': 'new-protected-case', 'prompt': owner_input}] if protected else []
+
+        evaluate = learning_reflection.evaluate
+
+        def verify(config, *args, **kwargs):
+            if excluded_after_staging:
+                config = {**config, 'excluded_skills': [self.target_name]}
+            return evaluate(config, *args, **kwargs)
+
+        with (patch('scripts.learning_history._read_history', side_effect=native_history) as native,
+              patch('scripts.learning_history._history_binding_map', side_effect=binding),
+              patch('scripts.learning_history._holdout_cases', side_effect=holdout),
+              patch('scripts.learning_history_repeated.review_repeated', side_effect=extract),
+              patch('scripts.learning_reflection.evaluate', side_effect=verify),
+              patch('scripts.runtime.run_model', side_effect=propose) as optimizer):
+            report = import_history(self.project, ['native-session'], turn_ids=turn_ids, reflect_repeated=True)
+            if binding_changes:
+                blocked, = report['lesson_links'][0]['outcome']['items']
+                self.assertIn('lost its native skill binding', blocked['reason'])
+                self.assertEqual(original, markdown.read_text(encoding='utf-8'))
+                optimizer.assert_not_called()
+                stale = False
+                resumed = import_history(self.project, ['native-session'], turn_ids=turn_ids, reflect_repeated=True)
+                self.assertEqual('already_reflected', resumed['status'])
+                self.assertEqual(report['lesson_links'][0]['queue_id'], resumed['lesson_links'][0]['queue_id'])
+                report = resumed
+
+        result, = report['lesson_links'][0]['outcome']['items']
+        self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
+        self.assertIs(config['automation']['ab_before_apply'], False)
+        if binding_lost_after_staging or excluded_after_staging:
+            self.assertIn('lost its allowed native skill binding before verification', result['reason'])
+            self.assertEqual('awaiting_review', result['status'])
+            self.assertEqual(original, markdown.read_text(encoding='utf-8'))
+            self.review_model.assert_not_called()
+            self.assertFalse(any(call.kwargs.get('include_owner_input') for call in native.call_args_list))
+            return
+        self.assertTrue(any(call.kwargs.get('include_owner_input') for call in native.call_args_list))
+        if withdrawn or protected_later:
+            reason = 'archived rule unconfirmed' if withdrawn else 'current holdout and exclusions'
+            self.assertIn(reason, result['reason'])
+            self.assertEqual(original, markdown.read_text(encoding='utf-8'))
+        else:
+            self.assertEqual('applied_checked', result['status'], result)
+            self.assertEqual(original + '\n' + instruction + '\n', markdown.read_text(encoding='utf-8'))
+
+    def test_exact_repeated_owner_rule_updates_enrolled_skill_without_ab(self):
+        self.run_repeated_archive_revision()
+
+    def test_withdrawn_repeated_owner_rule_leaves_existing_skill_unchanged(self):
+        self.run_repeated_archive_revision(withdrawn=True)
+
+    def test_new_holdout_blocks_repeated_publication_at_write(self):
+        self.run_repeated_archive_revision(protected_later=True)
+
+    def test_changed_native_binding_blocks_model_and_can_resume_after_reproof(self):
+        self.run_repeated_archive_revision(binding_changes=True)
+
+    def test_lost_native_binding_after_staging_blocks_verification(self):
+        self.run_repeated_archive_revision(binding_lost_after_staging=True)
+
+    def test_excluded_native_skill_after_staging_blocks_verification(self):
+        self.run_repeated_archive_revision(excluded_after_staging=True)
+
     def draft_new_skill_with_scripts(self, feedback, scripts=None, *, templates=None, root=None, direct=True):
         self.draft_counter += 1
         draft_number = self.draft_counter

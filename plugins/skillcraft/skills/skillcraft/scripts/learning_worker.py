@@ -1605,13 +1605,14 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 report = run_batch(config, db, reflect_topic=reflect_topic,
                                    reload_config=reload_config, update=update)
                 if (reflect_topic is None and report.get('status') == 'not_due'
-                        and config.get('activity_v1') is True
                         and (config.get('automation') or {}).get('reflect') is True):
-                    from scripts.learning_after_turn import budget_available, ensure_schema
+                    from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX, budget_available, ensure_schema
                     ensure_schema(db)
                     queued = db.execute(
                         "SELECT id,status FROM after_turn_queue WHERE status IN ('running','pending') "
-                        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1"
+                        "AND (? OR instr(witness,?)=1) "
+                        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
+                        (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX),
                     ).fetchone()
                     if queued and (queued['status'] == 'running' or budget_available(db)):
                         report = run_batch(config, db, after_turn_id=queued['id'],
@@ -1647,13 +1648,15 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             from scripts.learning_periodic_schedule import active_batch, ensure_schema
             ensure_schema(db)
             pending = pending or active_batch(db) is not None
-        if report is not None and config.get('activity_v1') is True:
-            from scripts.learning_after_turn import budget_available, ensure_schema
+        if report is not None and (config.get('automation') or {}).get('reflect') is True:
+            from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX, budget_available, ensure_schema
             from scripts.learning_batch import due
             ensure_schema(db)
             pending = pending or (budget_available(db) and db.execute(
-                "SELECT 1 FROM after_turn_queue WHERE status='pending' LIMIT 1").fetchone() is not None)
-            pending = pending or due(db, config['automation'])
+                "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1) LIMIT 1",
+                (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX)).fetchone() is not None)
+            if config.get('activity_v1') is True:
+                pending = pending or due(db, config['automation'])
     if pending:
         wake(config)
     if report is not None:

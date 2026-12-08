@@ -2243,7 +2243,7 @@ def main(argv=None):
     history_mode.add_argument('--preview', action='store_true', help='Show the import counts without saving observations')
     history_mode.add_argument('--run', action='store_true', help='Evaluate only the selected imported work through Reflect')
     history_mode.add_argument('--reflect-repeated', action='store_true',
-                              help='Compare 2–12 selected turns and save repeated lessons for review')
+                              help='Compare 2–12 selected turns and queue supported lessons for Learning')
     hermes_import.add_argument('project', type=Path)
     hermes_import.add_argument('--from-profile', type=Path, required=True, help='Hermes profile home directory')
     periodic_turn = sub.add_parser('periodic-turn', help=argparse.SUPPRESS)

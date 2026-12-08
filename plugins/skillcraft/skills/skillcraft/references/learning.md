@@ -413,10 +413,23 @@ holdouts and excluded skill bindings before sending redacted excerpts of up to
 
 Each saved lesson cites at least two selected turns with exact quotes from
 their requests and answers. The answer provides reported outcome evidence.
-Lesson records stay in the local journal for review, with no skill candidates,
-A/B runs, or publication. This mode can review turns already processed by
-ordinary Reflect. Repeating the same eligible inputs under the same policy
-returns the saved result without another model call.
+The command saves each lesson in the local journal and gives it one entry in the
+ordinary Learning queue. Learning checks the current skill instructions for
+coverage and stages a draft when the cited evidence supports a useful change.
+The report includes the queue decision or the reason work is pending. A due
+scheduled batch keeps priority and the ordinary Reflect model budget applies.
+The current policy governs A/B and automatic publication. A lesson inferred
+from contextual requests may produce a private draft. Automatic publication
+requires exact durable owner teaching and the existing publication checks. A
+text-only publication preserves the owner's complete addition. Changes to a
+script or reference require the owner to explicitly direct edits to the changed paths and pass the
+applicable independent checks. Learning checks the complete original evidence
+set against the current holdouts, exclusions, and native skill bindings before
+publishing or retrying a write.
+
+This mode can review turns already processed by ordinary Reflect. Repeating
+the same eligible inputs under the same policy reuses the saved lesson and
+resumes outstanding queue work without repeating a completed review.
 
 Immediately before an automatic write, SkillCraft rereads the archived source
 turn and later owner inputs from the approved local Codex profile. The latest

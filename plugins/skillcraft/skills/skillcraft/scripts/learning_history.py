@@ -22,6 +22,7 @@ from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
 from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
                                          _lesson_review_only_historical_ids, historical_rule, holdout_identities)
+from scripts.utils import safe_id
 
 
 _EXCERPT_LIMIT = 700
@@ -1359,6 +1360,25 @@ def _history_bindings(db, session, turns):
     return sorted(names)
 
 
+def _history_binding_map(db, session, turn):
+    """Return all saved skill/version bindings for one native turn."""
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
+        return None
+    row = db.execute("SELECT bindings FROM messages WHERE harness='codex' AND session=? AND turn=? "
+                     "AND role='assistant'", (session, turn)).fetchone()
+    try:
+        bindings = json.loads(row['bindings']) if row else None
+        if not isinstance(bindings, dict) or not bindings:
+            return None
+        for name, version in bindings.items():
+            safe_id(name)
+            if not isinstance(version, str) or len(version) != 64 or not set(version).issubset('0123456789abcdef'):
+                return None
+    except (TypeError, ValueError):
+        return None
+    return bindings
+
+
 def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None):
     """Keep exact durable owner rules and selected context with native provenance."""
     selected = set(turn_ids)
@@ -1611,6 +1631,32 @@ def require_known_prior_lineage(db, lesson):
             'This legacy Reflect candidate may include an archived prior rule; re-reflect it before publication')
 
 
+def _require_repeated_publication_scope(db, config, saved, seed_id, archived, sessions):
+    from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX
+    from scripts.learning_reflection import repeated_change_review_reason
+
+    seed = db.execute('SELECT topic,lesson,source_rows FROM learning_lessons WHERE id=?', (seed_id,)).fetchone()
+    queued = db.execute('SELECT topic,row_ids FROM after_turn_queue WHERE witness=?',
+                        (REPEATED_WITNESS_PREFIX + seed_id,)).fetchone()
+    ids = {row['id'] for row, _ in archived}
+    if (not seed or not queued or seed['topic'] != saved['topic'] or queued['topic'] != saved['topic']
+            or ids != set(json.loads(saved['source_rows'])) or ids != set(json.loads(seed['source_rows']))
+            or ids != set(json.loads(queued['row_ids']))):
+        raise ReviewConflict('The repeated lesson no longer matches its complete archived source set')
+    seed_lesson = json.loads(seed['lesson'])
+    if seed_lesson.get('historical_context_review_only') is not False or seed_lesson.get('queue_blocked_reason'):
+        raise ReviewConflict('The repeated lesson does not have current owner teaching approval')
+    pairs = {(row['session'], row['turn']) for row, _ in archived}
+    evidence = _repeated_evidence(config, db, sessions, {turn for _, turn in pairs})
+    if len(pairs) < 2 or {(item['session'], item['turn']) for item in evidence} != pairs:
+        raise ReviewConflict('The repeated lesson no longer passes the current holdout and exclusions')
+    bindings = {(row['session'], row['turn']): {row['skill']: row['version']} for row, _ in archived}
+    if any(item['history_bindings'] != bindings[(item['session'], item['turn'])] for item in evidence):
+        raise ReviewConflict('The repeated owner instruction no longer has its exact native skill binding')
+    if reason := repeated_change_review_reason(json.loads(saved['lesson']), [row for row, _ in archived]):
+        raise ReviewConflict(reason)
+
+
 def require_current_archive_consent(project_root, state_dir, record):
     """Re-read every archived owner source locally at the final write boundary."""
     lesson_id = (record.get('lesson') or {}).get('lesson_id')
@@ -1624,9 +1670,13 @@ def require_current_archive_consent(project_root, state_dir, record):
                                (lesson_id, record['id'])).fetchone()
             if saved is None:
                 raise ReviewConflict('The reflected candidate is missing its original lesson')
+            saved_lesson = json.loads(saved['lesson'])
+            repeated_seed_id = saved_lesson.get('repeated_lesson_id') if isinstance(saved_lesson, dict) else None
             archived = _archived_owner_sources(db, saved)
             require_known_prior_lineage(db, saved)
         if not archived:
+            if repeated_seed_id:
+                raise ReviewConflict('The repeated lesson is missing its archived owner teaching')
             return
         for row, details in archived:
             if (row['kind'] != 'correction' or row['harness'] != 'codex'
@@ -1650,6 +1700,10 @@ def require_current_archive_consent(project_root, state_dir, record):
         if (latest['fingerprint'] != config['fingerprint']
                 or latest['automation_inputs'] != config['automation_inputs']):
             raise ReviewConflict('Learning approval changed while checking archived owner consent')
+        if repeated_seed_id:
+            with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                _require_repeated_publication_scope(db, latest, saved, repeated_seed_id, archived, sessions)
     except ReviewConflict:
         raise
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RuntimeError) as error:
@@ -1675,17 +1729,19 @@ def _repeated_evidence(config, db, sessions, turn_ids):
 
     evidence = []
     for turn_id, (session_id, turn) in selected.items():
-        if excluded:
-            bindings = _history_bindings(db, session_id, (turn_id,))
-            if not bindings or excluded.intersection(bindings):
-                continue
+        bindings = _history_binding_map(db, session_id, turn_id)
+        if excluded and (not bindings or excluded.intersection(bindings)):
+            continue
         if _matches_holdout((turn['user'], turn['assistant']), heldout_ids, heldout_prompts):
             continue
         request = _excerpt(turn['user'], limit=_PAIRED_EXCERPT_LIMIT)
         outcome = _excerpt(turn['assistant'], limit=_PAIRED_EXCERPT_LIMIT)
         if request and outcome:
             evidence.append({'id': len(evidence) + 1, 'session': session_id, 'turn': turn_id,
-                             'request': request, 'outcome': outcome})
+                             'request': request, 'outcome': outcome,
+                             'request_raw': turn['user'], 'history_holdout': sorted(holdout_identities(holdout)),
+                             'outcome_raw': turn['assistant'],
+                             'history_bindings': bindings})
     return evidence
 
 
@@ -1693,44 +1749,11 @@ def _history_digest(payload):
     return sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def _save_repeated_lessons(db, review_id, evidence, lessons):
-    from scripts.learning_reflection import SCHEMA, _persist
-
-    db.execute(SCHEMA)
-    sources = {}
-    cited_ids = {item['source_id'] for lesson in lessons for item in lesson['evidence']}
-    for source in evidence:
-        if source['id'] not in cited_ids:
-            continue
-        session, turn = source['session'], source['turn']
-        topic = topic_for(source['request']) or 'repeated-history'
-        details = {'history_import': True, 'historical_context': True,
-                   'history_feedback_turn': turn, 'prompt': source['request'], 'answer': source['outcome']}
-        content_key = _history_digest(details)
-        write_observation(db, 'codex', session, turn, content_key, _REPEATED_SOURCE_KIND, topic,
-                          f'prompt:{prompt_key(source["request"])}', excerpt=source['request'], details=details)
-        witness = json.dumps(['codex', session, turn, content_key, _REPEATED_SOURCE_KIND])
-        sources[source['id']] = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
-
-    saved = []
-    for position, lesson in enumerate(lessons):
-        citations = [{**item, 'source_id': sources[item['source_id']]['id']} for item in lesson['evidence']]
-        rows = [sources[item['source_id']] for item in lesson['evidence']]
-        source_ids = sorted(row['id'] for row in rows)
-        lesson_id = _history_digest([review_id, position])
-        topic = f'repeated-history-{lesson_id[:16]}'
-        record = {**lesson, 'evidence': citations, 'lesson_id': lesson_id, 'status': 'needs_review',
-                  'topic': topic, 'kind': ['historical_context'], 'source_ids': source_ids,
-                  'sources': [{key: row[key] for key in ('id', 'harness', 'session', 'turn')} for row in rows],
-                  'review_only_historical_source_ids': source_ids, 'historical_context_review_only': True,
-                  'archived_prior_lineage_checked': True, 'candidate_id': None}
-        _persist(db, lesson_id, topic, rows, record)
-        saved.append(record)
-    return saved
-
-
 def _reflect_repeated_history(config, db, sessions, turn_ids):
-    from scripts.learning_history_repeated import review_repeated
+    from scripts.learning_history_repeated import (enqueue_repeated_lessons,
+                                                   restore_repeated_citations,
+                                                   review_repeated,
+                                                   save_repeated_lessons)
 
     evidence = _repeated_evidence(config, db, sessions, turn_ids)
     report = {'sessions': len(sessions), 'completed_turns_considered': len(turn_ids),
@@ -1738,21 +1761,36 @@ def _reflect_repeated_history(config, db, sessions, turn_ids):
     if len(evidence) < 2:
         return {**report, 'status': 'not_enough_evidence'}
 
-    identity = _history_digest(['repeated-history-v1', str(config['root']), config['fingerprint'], evidence])
+    identity_evidence = [{key: item[key] for key in ('id', 'session', 'turn', 'request', 'outcome')}
+                         for item in evidence]
+    identity = _history_digest(['repeated-history-v1', str(config['root']), config['fingerprint'], identity_evidence])
     db.execute(_REPEATED_REVIEW_SCHEMA)
     previous = db.execute('SELECT result FROM learning_repeated_history WHERE id=?', (identity,)).fetchone()
     if previous:
         saved = json.loads(previous['result'])
-        return {**report, 'review_id': identity, 'lessons': saved['lessons'], 'status': 'already_reflected'}
-
-    with TemporaryDirectory(prefix='repeated-history-', dir=config['state']) as temporary:
-        lessons = review_repeated(config, evidence, Path(temporary) / 'reflector')
-    _require_unchanged_history_scope(config)
-    with db:
-        report.update(review_id=identity, status='done',
-                      lessons=_save_repeated_lessons(db, identity, evidence, lessons))
+        lessons = restore_repeated_citations(db, saved['lessons'], evidence)
+        report['status'] = 'already_reflected'
+    else:
+        model_evidence = [{key: item[key] for key in ('id', 'session', 'turn', 'request', 'outcome')}
+                          for item in evidence]
+        with TemporaryDirectory(prefix='repeated-history-', dir=config['state']) as temporary:
+            lessons = review_repeated(config, model_evidence, Path(temporary) / 'reflector')
+        _require_unchanged_history_scope(config)
+        lessons = save_repeated_lessons(db, identity, evidence, lessons, digest=_history_digest,
+                                        excerpt_limit=_EXCERPT_LIMIT, source_kind=_REPEATED_SOURCE_KIND)
+        report['status'] = 'done'
         db.execute('INSERT INTO learning_repeated_history VALUES (?,?)',
-                   (identity, json.dumps(report, ensure_ascii=False)))
+                   (identity, json.dumps({**report, 'review_id': identity, 'lessons': lessons}, ensure_ascii=False)))
+    # Also backfill exact corrections on a cache hit after re-reading and
+    # checking the current native source turns above.
+    if previous:
+        lessons = save_repeated_lessons(db, identity, evidence, lessons, digest=_history_digest,
+                                        excerpt_limit=_EXCERPT_LIMIT, source_kind=_REPEATED_SOURCE_KIND)
+    report.update(review_id=identity, lessons=lessons)
+    links, queue_ids = enqueue_repeated_lessons(db, lessons)
+    report['lesson_links'] = links
+    db.commit()
+    report['_queue_ids'] = queue_ids
     return report
 
 
@@ -1781,7 +1819,24 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
     with project_lock(config), connection(config) as db:
         current = _require_unchanged_history_scope(config)
         if reflect_repeated:
-            return _reflect_repeated_history(current, db, sessions, turn_ids)
+            report = _reflect_repeated_history(current, db, sessions, turn_ids)
+            queue_ids = report.pop('_queue_ids', [])
+            for link in report.get('lesson_links', []):
+                if link['queue_status'] == 'done' and link.get('batch_id') is not None:
+                    link['outcome'] = {'status': 'completed', 'batch_id': link['batch_id']}
+            if queue_ids:
+                results = work_imported_history(current, db, queue_ids)
+                result_by_queue = {item['queue_id']: item for item in results}
+                for link in report['lesson_links']:
+                    result = result_by_queue.get(link['queue_id'])
+                    if result is not None:
+                        link['outcome'] = result
+                    queued = db.execute('SELECT status,batch_id FROM after_turn_queue WHERE id=?',
+                                        (link['queue_id'],)).fetchone()
+                    if queued:
+                        link['queue_status'] = queued['status']
+                        link['batch_id'] = queued['batch_id']
+            return report
         observations, report = _observations_for(current, db, sessions, turn_ids, False)
         if not observations:
             return report

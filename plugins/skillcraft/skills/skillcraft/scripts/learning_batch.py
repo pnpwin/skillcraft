@@ -1460,9 +1460,15 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                        ('pending' if budget_deferred else 'done', _stamp(), batch['after_turn_id']))
         if (not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
                 and _table_exists(db, 'after_turn_queue')):
+            from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX
+
             # A due batch that has now distilled a queued lesson owns its reuse;
             # mark the early row consumed so the event path cannot regenerate it.
-            for queued in db.execute("SELECT id,row_ids FROM after_turn_queue WHERE status='pending'").fetchall():
+            for queued in db.execute("SELECT id,witness,row_ids FROM after_turn_queue WHERE status='pending'").fetchall():
+                # Repeated archive lessons share source rows and already have journal
+                # entries before the worker makes a decision on each individual lesson.
+                if queued['witness'].startswith(REPEATED_WITNESS_PREFIX):
+                    continue
                 ids = json.loads(queued['row_ids'])
                 if not ids:
                     continue
