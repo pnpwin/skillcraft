@@ -210,6 +210,118 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["result"]["candidate"]["candidate_id"], lesson["candidate_id"])
         self.assertEqual(due_at, self.db.execute("SELECT next_due_at FROM learning_automation_schedule").fetchone()[0])
 
+    def test_repeated_lessons_with_shared_sources_get_separate_coverage_reviews(self):
+        from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX, ensure_schema
+        from scripts.learning_batch import run_batch
+
+        self.config['automation'].update(ab_before_apply=False, auto_apply=True)
+        package = self.root / '.agents' / 'skills' / 'meeting-actions'
+        package.mkdir(parents=True)
+        body = 'Preserve the owner label for each action.'
+        example = 'redis-cli -a fixture-private-password PING'
+        markdown = package / 'SKILL.md'
+        markdown.write_text('---\nname: meeting-actions\ndescription: Prepare meeting action lists.\n---\n\n'
+                            + 'Keep the action list in the order of the meeting notes.\n' * 30
+                            + example + '\n' + body + '\n',
+                            encoding='utf-8')
+        self.config['skills']['meeting-actions'] = {'source': str(package.relative_to(self.root))}
+        rows = [self.historical_turn(index=index) for index in range(2)]
+        ids = [row['id'] for row in rows]
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        ensure_schema(self.db)
+        queues = []
+        for rule in (body, 'Include the due date for each action.'):
+            seed_id = sha256(rule.encode()).hexdigest()
+            topic = 'repeated-history-' + seed_id[:16]
+            learning_reflection._persist(self.db, seed_id, topic, rows,
+                                         {'rule': rule, 'applies_when': 'Preparing a meeting action list.'})
+            queues.append(self.db.execute(
+                'INSERT INTO after_turn_queue(witness,topic,row_ids,source_harness,source_session,source_turn,'
+                'created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+                (REPEATED_WITNESS_PREFIX + seed_id, topic, json.dumps(ids), 'codex', rows[0]['session'],
+                 rows[0]['turn'], now.isoformat(), now.isoformat()),
+            ).lastrowid)
+        self.db.commit()
+        calls = []
+        covered = self.proposal(rows[0], matches=['meeting-actions'], decision='skip')
+        covered.update(source_ids=ids, reason='The current instruction already preserves the owner label.')
+        novel = self.proposal(rows[0], matches=['meeting-actions'], old_text=body,
+                              new_text=body + '\nInclude the due date for each action.')
+        novel.update(source_ids=ids, rule='Include the due date for each action.')
+
+        def run_model(prompt, output, model, **kwargs):
+            proposal = covered if not calls else novel
+            self.assertIn('repeated_lesson', prompt)
+            details = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])[0]
+            current = details['catalog'][0]['skills'][0]
+            self.assertIn(body, current['excerpt'])
+            self.assertTrue(current['complete'])
+            self.assertNotIn('fixture-private-password', current['excerpt'])
+            return self.fake_model(proposal, calls)(prompt, output, model, **kwargs)
+
+        def update(*_args):
+            self.fail('Repeated lessons must use the stock Reflect path')
+
+        stale_creation = {'name': 'meeting-actions', 'id': 'old-creation', 'kind': 'new', 'status': 'staged'}
+        with (patch('scripts.learning.staged_candidates', return_value=[stale_creation]),
+              patch('scripts.runtime.run_model', side_effect=run_model),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext())):
+            with patch('scripts.learning_batch._plan', return_value=[]):
+                run_batch(self.config, self.db, update=update, now=now)
+            outcomes = [run_batch(self.config, self.db, after_turn_id=queue, update=update, now=now)
+                        for queue in queues]
+        first, second = [batch['items'][0]['result'] for batch in outcomes]
+        self.assertEqual('nothing_to_save', first['status'])
+        self.assertIsNone(first['candidate']['candidate_id'])
+        self.assertEqual('awaiting_review', second['status'])
+        self.assertTrue(second['candidate']['candidate_id'])
+        self.assertIn('without explicit owner teaching', second['candidate']['reason'])
+        self.assertEqual(2, len(calls))
+        self.assertEqual(4, self.db.execute('SELECT count(*) FROM learning_lessons').fetchone()[0])
+        self.assertEqual(2, self.db.execute("SELECT count(*) FROM after_turn_queue WHERE status='done'").fetchone()[0])
+        self.assertNotIn('due date', markdown.read_text(encoding='utf-8'))
+
+    def test_repeated_resource_change_needs_an_explicit_edit_to_the_exact_path(self):
+        row = self.add_turn(excerpt='Remember: For future sessions, always update scripts/read.py to preserve dates.')
+        lesson = {'repeated_lesson_id': 'seed', 'script_changes': ['scripts/write.py'],
+                  'repeated_resource_creations': []}
+        self.assertIn('does not explicitly authorize the operation',
+                      learning_reflection.repeated_change_review_reason(lesson, [row]))
+        lesson['script_changes'] = ['scripts/read.py']
+        self.assertIsNone(learning_reflection.repeated_change_review_reason(lesson, [row]))
+        for action in ('read', 'leave'):
+            mention = dict(row, excerpt=f'Remember: For future sessions, always {action} scripts/read.py unchanged.')
+            self.assertIn('does not explicitly authorize the operation',
+                          learning_reflection.repeated_change_review_reason(lesson, [mention]))
+        creation = dict(row, excerpt='Remember: For future sessions, always create scripts/read.py to preserve dates.')
+        self.assertIsNotNone(learning_reflection.repeated_change_review_reason(lesson, [creation]))
+        lesson['repeated_resource_creations'] = ['scripts/read.py']
+        self.assertIsNotNone(learning_reflection.repeated_change_review_reason(lesson, [row]))
+        self.assertIsNone(learning_reflection.repeated_change_review_reason(lesson, [creation]))
+
+    def test_repeated_catalog_omits_body_for_ambiguous_or_stale_binding(self):
+        package = self.root / '.agents' / 'skills' / 'meeting-actions'
+        other = self.home / '.agents' / 'skills' / 'meeting-actions'
+        text = '---\nname: meeting-actions\ndescription: Prepare meeting action lists.\n---\n\n'
+        package.mkdir(parents=True)
+        other.mkdir(parents=True)
+        (package / 'SKILL.md').write_text(text + 'Prepare the action list.\n', encoding='utf-8')
+        duplicate = other / 'SKILL.md'
+        duplicate.write_text(text + 'This body belongs to a different copy.\n', encoding='utf-8')
+        self.config['skills']['meeting-actions'] = {'source': str(package.relative_to(self.root))}
+        bound = {'meeting-actions': tree_hash(package)}
+        seed = {'rule': 'Preserve action owners.', 'applies_when': 'Preparing a meeting action list.'}
+        catalog, _, _ = learning_reflection._catalog(
+            self.config, bound, [{'request': 'Prepare the meeting action list.'}], repeated_lesson=seed)
+        self.assertTrue(catalog['meeting-actions']['ambiguous'])
+        self.assertTrue(all(not entry['excerpt'] for entry in catalog['meeting-actions']['skills']))
+        duplicate.unlink()
+        (package / 'SKILL.md').write_text(text + 'Prepare the revised action list.\n', encoding='utf-8')
+        catalog, _, _ = learning_reflection._catalog(
+            self.config, bound, [{'request': 'Prepare the meeting action list.'}], repeated_lesson=seed)
+        self.assertFalse(catalog['meeting-actions']['ambiguous'])
+        self.assertFalse(catalog['meeting-actions']['skills'][0]['excerpt'])
+
     def approve_holdout(self, filename, cases):
         dataset = self.root / filename
         dataset.write_text(json.dumps({"evals": cases}), encoding="utf-8")

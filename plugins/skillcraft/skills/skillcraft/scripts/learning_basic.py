@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from scripts.learning import SECRET
-from scripts.learning_reflection import _DURABLE_RULE, _evidence, basic_evidence
+from scripts.learning_reflection import _ARCHIVE_SCOPE, _DURABLE_RULE, _evidence, basic_evidence, historical_rule
 from scripts.utils import digest, parse_frontmatter, tree_hash
 
 
@@ -63,8 +63,14 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None, script_
             raise ValueError('Publication without A/B requires a complete, clear owner instruction')
         if original is not None:
             exact_source = e['skill'] == name and e['version'] == version
-            addition = _ADDITION.match(instruction)
-            if not exact_source or not addition or _REPLACEMENT.search(instruction[addition.end():]):
+            additive_text = instruction
+            if (lesson.get('repeated_lesson_id') and historical_rule(e['feedback'])
+                    and (scope := _ARCHIVE_SCOPE.match(instruction))):
+                # Check the action after the required future-session scope.
+                # Keep the entire owner instruction in the published text.
+                additive_text = instruction[scope.end():]
+            addition = _ADDITION.match(additive_text)
+            if not exact_source or not addition or _REPLACEMENT.search(additive_text[addition.end():]):
                 raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
         if rule is not None and rule != instruction:
             raise ValueError('Conflicting owner instructions require review')

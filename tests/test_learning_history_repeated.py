@@ -41,8 +41,11 @@ class RepeatedHistoryTests(unittest.TestCase):
               patch('scripts.learning_worker.project_lock', return_value=nullcontext()),
               patch('scripts.learning_history_repeated.review_repeated', side_effect=model) as review,
               patch('scripts.learning_worker.work_imported_history') as worker):
+            worker.return_value = []
             result = import_history(self.root, ['native-1'], turn_ids=turns, reflect_repeated=True, **kwargs)
-            worker.assert_not_called()
+            if result.get('lesson_links') and not all(
+                    link.get('outcome', {}).get('status') == 'blocked' for link in result['lesson_links']):
+                self.assertTrue(worker.called)
             return result, review
 
     @staticmethod
@@ -68,21 +71,161 @@ class RepeatedHistoryTests(unittest.TestCase):
         self.assertEqual(len(result['lessons']), 2)
         self.assertEqual({x['rule'] for x in result['lessons']}, {'Preserve owners.', 'Preserve dates.'})
         review.assert_called_once()
+        self.assertEqual(len(result['lesson_links']), 2)
         with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
-            rows = db.execute('SELECT source_rows, lesson, candidate_id FROM learning_lessons').fetchall()
+            rows = db.execute('SELECT id,topic,source_rows,lesson,candidate_id FROM learning_lessons').fetchall()
             self.assertEqual(len(rows), 2)
-            for source_rows, lesson, candidate in rows:
+            queue_rows = db.execute("SELECT witness,topic,row_ids FROM after_turn_queue "
+                                    "WHERE witness LIKE 'repeated-history:%'").fetchall()
+            self.assertEqual(len(queue_rows), 2)
+            by_witness = {row[0]: row for row in queue_rows}
+            for lesson_id, topic, source_rows, lesson, candidate in rows:
                 self.assertIsNone(candidate)
                 self.assertEqual(len(set(json.loads(source_rows))), 2)
                 ids = json.loads(source_rows)
                 native = db.execute('SELECT session, turn FROM observations WHERE id IN (?, ?)', ids).fetchall()
                 self.assertEqual(set(native), {('native-1', 'one'), ('native-1', 'two')})
                 self.assertTrue(json.loads(lesson)['historical_context_review_only'])
+                queued = by_witness[f'repeated-history:{lesson_id}']
+                self.assertEqual(queued[1], topic)
+                self.assertEqual(json.loads(queued[2]), ids)
         repeated, review = self.run_import(model=self.lessons)
         self.assertEqual(repeated['status'], 'already_reflected')
         review.assert_not_called()
         with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM learning_lessons').fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM after_turn_queue "
+                                        "WHERE witness LIKE 'repeated-history:%'").fetchone()[0], 2)
+
+    def test_exact_repeated_owner_rule_uses_pr45_corrections(self):
+        self.sessions[0]['turns'][1]['user'] = ('Remember: For all future sessions, always preserve the complete '
+                                               'owner and due date.')
+        self.sessions[0]['turns'][2]['user'] = self.sessions[0]['turns'][1]['user']
+
+        def exact_rule(config, evidence, attempt):
+            citations = [{'source_id': x['id'], 'request_quote': x['request'], 'outcome_quote': x['outcome']}
+                         for x in evidence]
+            return [{'rule': evidence[0]['request'], 'applies_when': 'Preparing action lists',
+                     'reason': 'Repeated exact owner instruction', 'evidence': citations}]
+
+        # A normal history import may already have the canonical correction
+        # rows, with an intentionally empty answer for standalone rules.
+        with (patch('scripts.learning_history._scope', return_value=self.config),
+              patch('scripts.learning_history._read_history', return_value=self.sessions),
+              patch('scripts.learning_history._holdout_cases', return_value=()),
+              patch('scripts.learning_worker.project_lock', return_value=nullcontext())):
+            import_history(self.root, ['native-1'], turn_ids=('one', 'two'))
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            original_ids = {row[0] for row in db.execute("SELECT id FROM observations WHERE kind='correction'")}
+        with patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}):
+            result, review = self.run_import(model=exact_rule)
+        self.assertEqual(len(result['lessons']), 1)
+        lesson = result['lessons'][0]
+        self.assertFalse(lesson['historical_context_review_only'])
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute('SELECT source_rows FROM learning_lessons WHERE id=?', (lesson['lesson_id'],)).fetchone()
+            source_ids = json.loads(row['source_rows'])
+            sources = db.execute('SELECT id,kind,session,turn,skill,version,details FROM observations '
+                                 'WHERE id IN (SELECT value FROM json_each(?))',
+                                 (json.dumps(source_ids),)).fetchall()
+            self.assertEqual({source['kind'] for source in sources}, {'correction'})
+            for source in sources:
+                details = json.loads(source['details'])
+                self.assertTrue(details['history_import'])
+                self.assertFalse(details['historical_context'])
+                self.assertEqual(details['review_turn'], source['turn'])
+                self.assertEqual(source['kind'], 'correction')
+                self.assertEqual((source['skill'], source['version']), ('sample-skill', 'a' * 64))
+                self.assertEqual(details['answer'], '')
+                self.assertIn(source['id'], original_ids)
+            queue = db.execute("SELECT witness,topic,row_ids FROM after_turn_queue "
+                                "WHERE witness LIKE 'repeated-history:%'").fetchone()
+            self.assertEqual(queue['witness'], f"repeated-history:{lesson['lesson_id']}")
+            self.assertEqual(queue['topic'], lesson['topic'])
+            self.assertEqual(json.loads(queue['row_ids']), source_ids)
+
+    def test_cached_result_rebuilds_missing_queue_without_reextracting(self):
+        first, _ = self.run_import(model=self.lessons)
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            db.execute('DELETE FROM after_turn_queue')
+            db.commit()
+        cached, review = self.run_import(model=self.lessons)
+        self.assertEqual(cached['status'], 'already_reflected')
+        review.assert_not_called()
+        self.assertEqual([x['seed_lesson_id'] for x in cached['lesson_links']],
+                         [x['lesson_id'] for x in first['lessons']])
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM after_turn_queue "
+                                        "WHERE witness LIKE 'repeated-history:%'").fetchone()[0], 2)
+
+    def test_mixed_owner_and_context_cohort_never_writes_correction(self):
+        self.sessions[0]['turns'][1]['user'] = ('Remember: For all future sessions, always preserve the '
+                                               'complete owner and due date.')
+
+        def mixed(config, evidence, attempt):
+            citations = [{'source_id': x['id'], 'request_quote': x['request'], 'outcome_quote': x['outcome']}
+                         for x in evidence]
+            return [{'rule': 'Preserve action details.', 'applies_when': 'Preparing action lists',
+                     'reason': 'Repeated requests', 'evidence': citations}]
+
+        with patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}):
+            result, _ = self.run_import(model=mixed)
+        self.assertTrue(result['lessons'][0]['historical_context_review_only'])
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM observations WHERE kind='correction'").fetchone()[0], 0)
+            ids = json.loads(db.execute('SELECT source_rows FROM learning_lessons').fetchone()[0])
+            kinds = {row[0] for row in db.execute('SELECT kind FROM observations '
+                                                  'WHERE id IN (SELECT value FROM json_each(?))',
+                                                  (json.dumps(ids),))}
+            self.assertEqual(kinds, {'historical_repeated_source'})
+
+    def test_saved_history_bindings_remain_exclusion_filter_compatible(self):
+        config = {**self.config, 'excluded_skills': ['another-skill']}
+        with (patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}),
+              patch('scripts.learning_history._history_bindings', return_value=['sample-skill'])):
+            result, _ = self.run_import(model=self.lessons, scope=lambda _: config)
+        self.assertEqual(len(result['lessons']), 2)
+        from scripts.learning_reflection import _without_excluded
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            db.row_factory = sqlite3.Row
+            ids = json.loads(db.execute('SELECT source_rows FROM learning_lessons LIMIT 1').fetchone()[0])
+            rows = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?))',
+                              (json.dumps(ids),)).fetchall()
+            for row in rows:
+                self.assertEqual(json.loads(row['details'])['history_bindings'], ['sample-skill'])
+            self.assertEqual(len(_without_excluded(db, rows, {'another-skill'})), len(rows))
+
+    def test_cached_explicit_queue_blocks_when_native_binding_proof_disappears(self):
+        self.sessions[0]['turns'][1]['user'] = ('Remember: For all future sessions, always preserve the '
+                                               'complete owner and due date.')
+        self.sessions[0]['turns'][2]['user'] = self.sessions[0]['turns'][1]['user']
+
+        def exact_rule(config, evidence, attempt):
+            citations = [{'source_id': x['id'], 'request_quote': x['request'], 'outcome_quote': x['outcome']}
+                         for x in evidence]
+            return [{'rule': evidence[0]['request'], 'applies_when': 'Preparing action lists',
+                     'reason': 'Repeated exact owner instruction', 'evidence': citations}]
+
+        with patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}):
+            first, _ = self.run_import(model=exact_rule)
+        ids = first['lessons'][0]['source_ids']
+        cached, review = self.run_import(model=exact_rule)
+        self.assertEqual(cached['status'], 'already_reflected')
+        review.assert_not_called()
+        self.assertEqual(cached['lesson_links'][0]['outcome']['status'], 'blocked')
+        self.assertEqual(cached['lesson_links'][0]['queue_status'], 'pending')
+        again, review = self.run_import(model=exact_rule)
+        self.assertEqual(again['lesson_links'][0]['outcome']['status'], 'blocked')
+        review.assert_not_called()
+        with closing(sqlite3.connect(self.state / 'journal.sqlite')) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM after_turn_queue "
+                                        "WHERE witness LIKE 'repeated-history:%'").fetchone()[0], 1)
+            saved = db.execute('SELECT source_rows,lesson FROM learning_lessons').fetchone()
+            self.assertEqual(json.loads(saved[0]), ids)
+            saved_lesson = json.loads(saved[1])
+            self.assertFalse(saved_lesson['historical_context_review_only'])
+            self.assertTrue(saved_lesson['queue_blocked_reason'])
 
     def test_holdout_blocks_matching_turn_before_model(self):
         result, review = self.run_import(holdout=({'id': 'hidden', 'prompt': 'Preserve action assignees and due dates.'},))
