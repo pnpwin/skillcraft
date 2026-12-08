@@ -132,7 +132,8 @@ class BasicPublicationTests(unittest.TestCase):
         self.evaluate.assert_not_called()
         self.test_execution.assert_not_called()
 
-    def run_repeated_archive_revision(self, *, withdrawn=False, protected_later=False, binding_changes=False):
+    def run_repeated_archive_revision(self, *, withdrawn=False, protected_later=False, binding_changes=False,
+                                      binding_lost_after_staging=False, excluded_after_staging=False):
         from datetime import timedelta
 
         from scripts.learning_history import _history_binding_map, import_history
@@ -183,24 +184,36 @@ class BasicPublicationTests(unittest.TestCase):
                                    'outcome_quote': item['outcome']} for item in evidence]}]
 
         def propose(prompt, output, model, **kwargs):
+            nonlocal stale
             result = self.reflect(prompt, output, model, **kwargs)
             material = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])[0]
             response = output / 'response.txt'
             proposal = json.loads(response.read_text(encoding='utf-8'))
             proposal.update(rule=instruction, source_ids=[item['id'] for item in material['turns']])
             response.write_text(json.dumps(proposal), encoding='utf-8')
+            stale = binding_lost_after_staging
             return result
 
         def binding(db, session, turn):
-            return {'another-skill': 'b' * 64} if stale else _history_binding_map(db, session, turn)
+            if stale:
+                return None if binding_lost_after_staging else {'another-skill': 'b' * 64}
+            return _history_binding_map(db, session, turn)
 
         def holdout(_config, _db):
             return [{'id': 'new-protected-case', 'prompt': owner_input}] if protected else []
+
+        evaluate = learning_reflection.evaluate
+
+        def verify(config, *args, **kwargs):
+            if excluded_after_staging:
+                config = {**config, 'excluded_skills': [self.target_name]}
+            return evaluate(config, *args, **kwargs)
 
         with (patch('scripts.learning_history._read_history', side_effect=native_history) as native,
               patch('scripts.learning_history._history_binding_map', side_effect=binding),
               patch('scripts.learning_history._holdout_cases', side_effect=holdout),
               patch('scripts.learning_history_repeated.review_repeated', side_effect=extract),
+              patch('scripts.learning_reflection.evaluate', side_effect=verify),
               patch('scripts.runtime.run_model', side_effect=propose) as optimizer):
             report = import_history(self.project, ['native-session'], turn_ids=turn_ids, reflect_repeated=True)
             if binding_changes:
@@ -215,10 +228,17 @@ class BasicPublicationTests(unittest.TestCase):
                 report = resumed
 
         result, = report['lesson_links'][0]['outcome']['items']
-        self.assertTrue(any(call.kwargs.get('include_owner_input') for call in native.call_args_list))
         self.evaluate.assert_not_called()
         self.test_execution.assert_not_called()
         self.assertIs(config['automation']['ab_before_apply'], False)
+        if binding_lost_after_staging or excluded_after_staging:
+            self.assertIn('lost its allowed native skill binding before verification', result['reason'])
+            self.assertEqual('awaiting_review', result['status'])
+            self.assertEqual(original, markdown.read_text(encoding='utf-8'))
+            self.review_model.assert_not_called()
+            self.assertFalse(any(call.kwargs.get('include_owner_input') for call in native.call_args_list))
+            return
+        self.assertTrue(any(call.kwargs.get('include_owner_input') for call in native.call_args_list))
         if withdrawn or protected_later:
             reason = 'archived rule unconfirmed' if withdrawn else 'current holdout and exclusions'
             self.assertIn(reason, result['reason'])
@@ -238,6 +258,12 @@ class BasicPublicationTests(unittest.TestCase):
 
     def test_changed_native_binding_blocks_model_and_can_resume_after_reproof(self):
         self.run_repeated_archive_revision(binding_changes=True)
+
+    def test_lost_native_binding_after_staging_blocks_verification(self):
+        self.run_repeated_archive_revision(binding_lost_after_staging=True)
+
+    def test_excluded_native_skill_after_staging_blocks_verification(self):
+        self.run_repeated_archive_revision(excluded_after_staging=True)
 
     def draft_new_skill_with_scripts(self, feedback, scripts=None, *, templates=None, root=None, direct=True):
         self.draft_counter += 1

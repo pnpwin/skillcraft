@@ -1682,7 +1682,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
-    from scripts.learning_history import require_known_prior_lineage
+    from scripts.learning_history import _history_binding_map, require_known_prior_lineage
     from scripts.learning_home import validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
     from scripts.utils import tree_hash
@@ -1713,6 +1713,12 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         if not already_written:
             try:
                 require_known_prior_lineage(db, row)
+                if lesson.get('repeated_lesson_id') and (
+                        source_rows != {item['id'] for item in rows}
+                        or any(item['skill'] in config.get('excluded_skills', ())
+                               or _history_binding_map(db, item['session'], item['turn']) != {item['skill']: item['version']}
+                               for item in rows)):
+                    raise ReviewConflict('The repeated lesson lost its allowed native skill binding before verification')
             except ReviewConflict as error:
                 result.update(status='awaiting_review', reason=str(error))
                 return result

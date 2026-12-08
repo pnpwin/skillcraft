@@ -22,6 +22,7 @@ from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
 from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
                                          _lesson_review_only_historical_ids, historical_rule, holdout_identities)
+from scripts.utils import safe_id
 
 
 _EXCERPT_LIMIT = 700
@@ -1367,11 +1368,13 @@ def _history_binding_map(db, session, turn):
                      "AND role='assistant'", (session, turn)).fetchone()
     try:
         bindings = json.loads(row['bindings']) if row else None
+        if not isinstance(bindings, dict) or not bindings:
+            return None
+        for name, version in bindings.items():
+            safe_id(name)
+            if not isinstance(version, str) or len(version) != 64 or not set(version).issubset('0123456789abcdef'):
+                return None
     except (TypeError, ValueError):
-        return None
-    if (not isinstance(bindings, dict) or not bindings
-            or any(not name or name != name.strip() or not isinstance(version, str) or len(version) != 64
-                   or not set(version).issubset('0123456789abcdef') for name, version in bindings.items())):
         return None
     return bindings
 

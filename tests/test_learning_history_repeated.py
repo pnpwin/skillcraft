@@ -238,6 +238,7 @@ class RepeatedHistoryTests(unittest.TestCase):
             json.dumps({**binding_map, 'excluded-skill': 'c' * 64}),
             json.dumps({**binding_map, 'another-skill': 'invalid-digest'}),
             json.dumps({**binding_map, ' ': 'c' * 64}),
+            json.dumps({**binding_map, 'invalid/name': 'c' * 64}),
         )
         for stored_bindings in invalid_sources:
             with self.subTest(stored_bindings=stored_bindings):
