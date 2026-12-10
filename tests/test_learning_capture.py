@@ -1,10 +1,14 @@
+from contextlib import closing
+import fcntl
 import importlib.util
 import io
 import json
 import os
 import shutil
+import sqlite3
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -76,6 +80,49 @@ class LearningCaptureTests(unittest.TestCase):
     def invoke(self, event):
         with mock.patch.object(capture.sys, 'stdin', io.StringIO(json.dumps(event))):
             return capture.main()
+
+    def test_installed_hooks_collect_a_turn_without_python_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory).resolve()
+            home = fixture / 'home'
+            profile = home / '.codex'
+            project = home / 'project'
+            project.mkdir(parents=True)
+            (project / 'AGENTS.md').touch()
+            plugin = profile / 'plugins/cache/pnpwin/skillcraft/0.1.0'
+            shutil.copytree(CAPTURE.parents[1], plugin, ignore=shutil.ignore_patterns(
+                '.venv', 'node_modules', '__pycache__',
+            ))
+            python_env = fixture / 'python'
+            subprocess.run([sys.executable, '-I', '-m', 'venv', '--without-pip', str(python_env)],
+                           check=True, timeout=30)
+            python = python_env / 'bin/python'
+            subprocess.run([str(python), '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("yaml") is None'],
+                           check=True, timeout=10)
+            env = {
+                'HOME': str(home), 'PATH': os.defpath, 'CODEX_HOME': str(profile),
+                'PLUGIN_DATA': str(profile / 'plugins/data/skillcraft'),
+            }
+            event = {'cwd': str(project), 'session_id': 'session', 'turn_id': 'turn'}
+            def invoke_installed(callback):
+                subprocess.run([str(python), str(plugin / 'hooks/learning_capture.py')],
+                               cwd=project, env=env, input=json.dumps(callback), text=True,
+                               check=True, capture_output=True, timeout=10)
+
+            invoke_installed({**event, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'Fixture question'})
+            state = home / '.local/share/skillcraft/learning'
+            enrolled = [json.loads(marker.read_text())['root'] for marker in state.glob('*/defaults-v1.json')]
+            self.assertCountEqual(enrolled, [str(project), str(home)])
+            journal, = state.glob('*/journal.sqlite')
+            # This test checks capture. Keep a scheduled worker out of the
+            # disposable journal so cleanup cannot race a detached process.
+            with (journal.parent / 'worker.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                invoke_installed({**event, 'hook_event_name': 'Stop', 'last_assistant_message': 'Fixture answer'})
+            with closing(sqlite3.connect(journal)) as database:
+                rows = database.execute('SELECT turn, role FROM messages ORDER BY seq').fetchall()
+            self.assertEqual(rows, [('turn', 'user'), ('turn', 'assistant')])
+            self.assertFalse((project / '.skillcraft/learning.json').exists())
 
     def test_installed_default_capture_keeps_the_native_scope_across_the_turn(self):
         with tempfile.TemporaryDirectory() as directory:

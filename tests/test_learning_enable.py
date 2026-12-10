@@ -1,3 +1,4 @@
+import fcntl
 import io
 import json
 import os
@@ -163,7 +164,12 @@ class LearningEnableTests(unittest.TestCase):
         context.session_cwd.return_value = str(self.root)
         context.session_surface.return_value = 'cli'
         constants = SimpleNamespace(get_hermes_home=lambda: profile)
-        with patch.dict(os.environ, HOME=str(self.home)), patch.dict('sys.modules', hermes_constants=constants):
+        worker_lock = learning.learning_state(self.root) / 'worker.lock'
+        with worker_lock.open('a') as lock, patch.dict(os.environ, HOME=str(self.home)), \
+                patch.dict('sys.modules', hermes_constants=constants):
+            # Import uses a CLI subprocess. Keep it from launching a detached
+            # worker against the fixture while we inspect and remove it.
+            fcntl.flock(lock, fcntl.LOCK_EX)
             skillcraft.register(context)
             hooks = dict(call.args for call in context.register_hook.call_args_list)
             skill = self.alpha.resolve()

@@ -12,8 +12,6 @@ import subprocess
 import sys
 from threading import Lock
 
-import yaml
-
 SCRIPT = Path(__file__).resolve().parents[2] / 'skills/skillcraft/scripts/learning.py'
 LOCAL_SURFACES = {'cli', 'tui', 'desktop'}
 MAX_SESSIONS = 128
@@ -22,13 +20,11 @@ LOG = logging.getLogger(__name__)
 
 
 def run_learning(home, verb, *args, payload=None, interactive=False):
-    # Hermes can load its managed PyYAML outside the interpreter's normal site
-    # directories. Pass only trusted package roots without inherited Python paths.
-    # Descendant workers use `python -m scripts.hermes_runner`; safe-path mode
-    # deliberately excludes their working directory from module discovery.
+    # Learning uses its bundled YAML fallback when the interpreter has no
+    # PyYAML. Pass the skill root for descendant workers that use
+    # `python -m scripts.hermes_runner` and exclude inherited Python paths.
     env = {key: value for key, value in os.environ.items() if not key.startswith('PYTHON')}
-    env.update(PYTHONPATH=os.pathsep.join((str(SCRIPT.parent.parent),
-                                         str(Path(yaml.__file__).resolve().parents[1]))),
+    env.update(PYTHONPATH=str(SCRIPT.parent.parent),
                PYTHONNOUSERSITE='1', PYTHONSAFEPATH='1')
     env.setdefault('HERMES_HOME', str(home.resolve()))
     env.setdefault('SKILLCRAFT_HERMES_PYTHON', sys.executable)

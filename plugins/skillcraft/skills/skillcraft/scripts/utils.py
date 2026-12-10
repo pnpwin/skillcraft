@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shutil
 
-import yaml
+from scripts.yaml_dependency import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED = {'.git', 'node_modules', '.venv', '__pycache__', '.DS_Store'}

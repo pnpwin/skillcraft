@@ -343,7 +343,8 @@ def selected_profile():
 
 
 def read_profile_config(source):
-    import yaml
+    from scripts.yaml_dependency import yaml
+
     path = source / 'config.yaml'
     return (yaml.safe_load(path.read_text()) or {}) if path.is_file() else {}
 

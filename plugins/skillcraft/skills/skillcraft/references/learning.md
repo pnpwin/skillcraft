@@ -13,6 +13,12 @@ existing policy, including one that is disabled or needs fresh approval,
 takes precedence over the built-in policy. SkillCraft stores the built-in
 enrollment in its user state without writing a project policy file.
 
+On the local OpenCode service, the first project turn can activate Home
+when the Home Location independently lists the official Git package as
+active and provides its own default model. Project-only registration never
+authorizes Home enrollment. Other installation sources can activate Home
+from an ordinary turn in the Home Location.
+
 New scopes collect session and evaluation evidence and select all eligible
 local skills. Reflect, scheduled creation and improvement, and automatic
 publication of eligible candidates are enabled. `ab_before_apply` is `false`

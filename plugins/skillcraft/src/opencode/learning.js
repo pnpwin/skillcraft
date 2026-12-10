@@ -1,7 +1,64 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const SKILLCRAFT_GIT_SOURCE = /^github:pnpwin\/skillcraft#(?:main|[0-9a-f]{40})::path:plugins\/skillcraft$/;
+
+export async function localServiceEndpoint(path, pid) {
+  if (!isAbsolute(path) || !process.getuid) return null;
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077)) return null;
+    const bytes = Buffer.alloc(4097);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead >= bytes.length) return null;
+    const registration = JSON.parse(bytes.toString('utf8', 0, bytesRead));
+    if (registration.pid !== pid || typeof registration.url !== 'string'
+        || (registration.password !== undefined && typeof registration.password !== 'string')) return null;
+    const url = new URL(registration.url);
+    if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)
+        || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return null;
+    return {
+      url: url.origin,
+      auth: registration.password === undefined
+        ? undefined : { type: 'basic', username: 'opencode', password: registration.password },
+    };
+  } finally {
+    await file.close();
+  }
+}
+
+export async function homeLearningModel(client, directory, pid, skillPath, signal) {
+  const options = { signal };
+  // The plugin context is bound to the project even when it receives a Location
+  // argument. Use the same native server's HTTP client to inspect Home.
+  if ((await client.server.info({}, options)).pid !== pid) return null;
+  const input = { location: { directory } };
+  let plugins;
+  do {
+    plugins = await client.plugin.list(input, options);
+    if (plugins.location.directory !== directory) return null;
+    if (plugins.data.length) break;
+    // A new Location can initially return an empty catalog while it loads.
+    await delay(150, undefined, options);
+  } while (!signal.aborted);
+  if (signal.aborted) return null;
+  const active = plugins.data.filter((plugin) => plugin.id === 'skillcraft' && plugin.state.status === 'active');
+  if (active.length !== 1 || active[0].source.type !== 'package'
+      || !SKILLCRAFT_GIT_SOURCE.test(active[0].source.target)) return null;
+  const skills = await client.skill.list(input, options);
+  if (skills.location.directory !== directory) return null;
+  const matches = skills.data.filter((skill) => skill.id === 'skillcraft');
+  // The caller runs Python from its own package. Bind it to the package
+  // registered in Home so a project override cannot supply those bytes.
+  if (matches.length !== 1 || matches[0].path !== skillPath) return null;
+  const model = await client.model.default(input, options);
+  return model.location.directory === directory ? model.data : null;
+}
 
 export const learningEventTypes = [
   'session.inbox.enqueued', 'session.inbox.delivered',
@@ -155,6 +212,25 @@ export function turnsAfter(messages, cursor) {
     });
   }
   return turns;
+}
+
+export function confirmedNewUserTurn(messages, cursor, inboxID) {
+  const turns = turnsAfter(messages, cursor);
+  // Delivery identifies the new user message even if streaming finished
+  // before the event consumer saw it. Legacy busy events lack that identity.
+  const turn = inboxID ? turns.find((item) => item.user.id === inboxID)
+    : turns.findLast((item) => !item.final);
+  return turn?.user?.id ?? null;
+}
+
+export async function inventoryBeforeCompletion(inventory, readMessages, { userID, pendingAfter }) {
+  const versions = await inventory;
+  if (!versions) return null;
+  const messages = await readMessages();
+  if (!messages) return null;
+  const current = selectTurn(messages);
+  if (userID && current?.user.id === userID) return current.final ? null : versions;
+  return (current?.user.id ?? null) === pendingAfter ? versions : null;
 }
 
 export async function reconcileProjection(messages, state, capture) {

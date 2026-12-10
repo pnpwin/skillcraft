@@ -13,8 +13,6 @@ from contextlib import closing
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl
 
-import yaml
-
 from scripts import learning_history_patterns as patterns
 from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key
 from scripts.learning_after_turn import enqueue_observations
@@ -23,6 +21,7 @@ from scripts.learning_observations import TOPIC_TAG, topic_for, write_observatio
 from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
                                          _lesson_review_only_historical_ids, historical_rule, holdout_identities)
 from scripts.utils import safe_id
+from scripts.yaml_dependency import yaml
 
 
 _EXCERPT_LIMIT = 700

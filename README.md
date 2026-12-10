@@ -16,7 +16,8 @@ for setup and verification in a local ChatGPT desktop chat.
 
 ## Requirements
 
-- Python **3.11+** and the dependencies in the skill's `requirements.txt`.
+- Python **3.11+**. The skill includes a pure Python copy of PyYAML for installations
+  without the optional virtual environment.
 - For Codex, a CLI with the required App Server APIs, Git and an authorized model connection. See the
   [Codex runner guide](plugins/skillcraft/skills/skillcraft/references/codex-runner.md).
 - For OpenCode, a server with the required V2 APIs, a configured model, and Node.js **22+**.
@@ -49,7 +50,10 @@ codex plugin marketplace add pnpwin/skillcraft --ref main
 codex plugin add skillcraft@pnpwin
 ```
 
-Review and trust the plugin hooks through Codex before the first session.
+In Codex CLI, open `/hooks` and review and trust SkillCraft's four hooks.
+In the desktop app, use the Hooks settings. The first ordinary turn in a
+project then enrolls the project and Home. Use the same review after an update
+changes the hooks.
 
 Update with `codex plugin marketplace upgrade pnpwin`.
 
@@ -72,8 +76,11 @@ The OpenCode package registers the same skill directory used by the Codex plugin
 The shared package declares Codex hooks in `.codex-plugin/plugin.json` and
 the OpenCode entry points in `package.json`. The terminal shows the A/B and
 model-quota notice on first plugin activation. The Desktop plugin supplies the
-same notice when it loads in a window. OpenCode activates a new scope from its
-own Location. Open a session in the home Location to activate home Learning.
+same notice when it loads in a window. On the first project turn, SkillCraft
+also checks the Home Location on the same local OpenCode service. It activates
+Home when the official Git package is active there and Home has a model.
+For servers outside the locally registered service or other package sources,
+open a session in the Home Location to activate it.
 
 **Hermes Agent**
 
@@ -134,11 +141,15 @@ Copy the `plugins/skillcraft/skills/skillcraft/` directory from a checkout into
 `<project>/.agents/skills/skillcraft/`. An exported `.skill` archive contains
 the same standalone directory.
 
-**Evaluation dependencies**
+**Optional Python environment and standalone OpenCode runner**
 
-For a standalone installation, run `export SKILLCRAFT="$PWD/.agents/skills/skillcraft"`
-from the project root. For a Git plugin installation, set `SKILLCRAFT` to the
-absolute directory containing `SKILL.md` in the runtime's skill registry.
+The Git plugin can run Learning as soon as the harness activates it and can
+find Python 3.11 or newer. The OpenCode Git plugin supplies its runner
+dependencies through the package install.
+
+To use a separate Python environment, set `SKILLCRAFT` to the absolute directory
+containing `SKILL.md`. In a standalone installation this is typically
+`$PWD/.agents/skills/skillcraft`.
 Keep `SKILLCRAFT_VENV` at an absolute, writable path outside the skill directory
 so plugin updates can replace the package without removing Python dependencies.
 The setup below can also recreate a previous package-local virtualenv at the new path.
@@ -147,11 +158,8 @@ The setup below can also recreate a previous package-local virtualenv at the new
 export SKILLCRAFT_VENV="${SKILLCRAFT_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv}"
 python3 -m venv "$SKILLCRAFT_VENV"
 "$SKILLCRAFT_VENV/bin/python" -m pip install -r "$SKILLCRAFT/requirements.txt"
-npm --prefix "$SKILLCRAFT/scripts/opencode-runner" ci  # required for OpenCode
+npm --prefix "$SKILLCRAFT/scripts/opencode-runner" ci  # standalone OpenCode runner
 ```
-
-After an OpenCode Git plugin update, run this `npm ci` for the newly loaded
-package before running A/B or resuming model-driven Learning.
 
 The skill directory is named `skillcraft`, matching its frontmatter name.
 
@@ -415,6 +423,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │       ├── assets/
 │       ├── references/
 │       └── scripts/                     # Shared Learning, A/B, and run adapters
+│           └── _vendor/                 # Bundled pure Python dependency
 └── tests/                                # Regression tests and fixtures
 ```
 
@@ -427,3 +436,4 @@ recorded separately from automated grades.
 See [LICENSE.txt](plugins/skillcraft/skills/skillcraft/LICENSE.txt) for Apache-2.0. The authoring method incorporates
 Anthropic's upstream skill-creator; its original identity, pinned source and
 attribution are preserved in [UPSTREAM.md](plugins/skillcraft/skills/skillcraft/UPSTREAM.md).
+The bundled PyYAML source includes its [upstream license](plugins/skillcraft/skills/skillcraft/scripts/_vendor/PyYAML-LICENSE).

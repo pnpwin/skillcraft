@@ -67,6 +67,20 @@ model-work approval. Linked sources can contribute evidence and receive
 candidate reports. Their source files are read-only to Learning promotion and
 rollback.
 
+On the local OpenCode service, the first eligible project turn can activate
+Home independently of the project journal.
+
+```mermaid
+flowchart TD
+    OC["Confirmed OpenCode project turn with a native model"] --> LOCAL{"Private loopback registration matches this server process?"}
+    LOCAL -->|Yes| PACKAGE{"Official Git package active in Home and skill path matches?"}
+    PACKAGE -->|Yes| MODEL{"Home Location supplies its own model?"}
+    MODEL -->|Yes| HOME["Activate the separate Home Learning scope"]
+    LOCAL -->|No| DIRECT["Home can activate from a turn in its own Location"]
+    PACKAGE -->|No| DIRECT
+    MODEL -->|No| DIRECT
+```
+
 ```mermaid
 flowchart TD
     A["Find the closest learning configuration"] --> PR{"Project configuration found?"}

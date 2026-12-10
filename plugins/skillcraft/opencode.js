@@ -1,12 +1,15 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { OpenCode } from '@opencode/client';
+import { fallback as serviceRegistration, Service } from '@opencode/client/service';
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, consumeWithReconnect, initialCursor, learningEventPhase, learningEventTypes, messageText,
+  completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
+  inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
   reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
@@ -61,15 +64,6 @@ function sessionState(messages, includePending = false, inboxID) {
   };
 }
 
-function confirmedNewUserTurn(messages, state, event) {
-  const pending = turnsAfter(messages, state.cursor).filter((turn) => !turn.final);
-  const inboxID = event?.data?.inboxID;
-  const turn = inboxID
-    ? pending.find((item) => item.user.id === inboxID)
-    : pending.at(-1);
-  return turn?.user?.id ?? null;
-}
-
 function resolvedModelArgument(model) {
   if (typeof model?.providerID !== 'string' || !model.providerID.trim()
       || typeof model?.id !== 'string' || !model.id.trim()) return null;
@@ -118,26 +112,33 @@ function baselineForTurn(state, userID, messages) {
   return pending.inventory;
 }
 
-async function rememberStart({ session, messages }, state, event) {
+async function rememberStart({ session, messages }, state, event, readMessages) {
   const project = session.location.directory;
+  const current = selectTurn(messages);
   if (event.type !== 'session.status') {
     // OpenCode promotes an inbox item to a message with the same ID.
     const { inboxID } = event.data;
-    if (!inboxID || state.baselines.has(inboxID)) return;
+    if (!inboxID || state.baselines.get(inboxID)) return;
     const turn = turnsAfter(messages, state.cursor).find(({ user }) => user.id === inboxID);
     if (turn?.final || (!turn && event.type === 'session.inbox.delivered')) return;
     if (!turn && messages.some((message) => message.id === inboxID)) return;
-    state.baselines.set(inboxID, await inventory(project));
+    const anchor = { userID: inboxID, ...(turn ? {} : { pendingAfter: current?.user.id ?? null }) };
+    const versions = await inventoryBeforeCompletion(inventory(project), readMessages, anchor);
+    if (versions && !state.baselines.get(inboxID)) state.baselines.set(inboxID, versions);
     return;
   }
-  const current = selectTurn(messages);
   if (current && !current.final) {
     baselineForTurn(state, current.user.id, messages);
-    if (!state.baselines.has(current.user.id)) {
-      state.baselines.set(current.user.id, await inventory(project));
+    if (!state.baselines.get(current.user.id)) {
+      const versions = await inventoryBeforeCompletion(inventory(project), readMessages, {
+        userID: current.user.id,
+      });
+      if (versions && !state.baselines.get(current.user.id)) state.baselines.set(current.user.id, versions);
     }
   } else if (!state.pendingBaseline) {
-    state.pendingBaseline = { afterUserID: current?.user.id, inventory: await inventory(project) };
+    const afterUserID = current?.user.id;
+    const versions = await inventoryBeforeCompletion(inventory(project), readMessages, { pendingAfter: afterUserID ?? null });
+    if (versions) state.pendingBaseline = { afterUserID, inventory: versions };
   }
 }
 
@@ -226,6 +227,7 @@ export default Plugin.define({
     const bootstrapInFlight = new Set();
     const bootstrapAttempted = new Map();
     const bootstrappedProjects = new Set();
+    let homeBootstrap = null;
     const scopeRoots = new Map();
     const inspectSession = async (sessionID) => {
       const session = await ctx.session.get({ sessionID });
@@ -234,29 +236,56 @@ export default Plugin.define({
       if (resolve(session.location.directory) !== resolve(ctx.location.directory)) return null;
       return { session, messages: await ctx.session.context({ sessionID }) };
     };
+    const readMessages = async (sessionID) => (await inspectSession(sessionID))?.messages;
+    const maybeBootstrapHome = (project) => {
+      if (homeBootstrap || abort.signal.aborted) return;
+      homeBootstrap = (async () => {
+        const home = await realpath(homedir());
+        if (home === project) return true;
+        const endpoint = await localServiceEndpoint(serviceRegistration(), process.pid);
+        if (!endpoint) return false;
+        const client = OpenCode.make({
+          baseUrl: endpoint.url,
+          headers: Service.headers(endpoint),
+          fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
+        });
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
+        const model = await homeLearningModel(client, home, process.pid, skillPath, signal);
+        if (signal.aborted || !resolvedModelArgument(model)) return false;
+        return (await bootstrap(home, model))?.root === home;
+      })().catch(() => false).then((enrolled) => {
+        if (!enrolled) homeBootstrap = null;
+      });
+    };
     const maybeBootstrap = async (sessionID, userID, model) => {
       if (confirmedTurns.get(sessionID) !== userID) return;
       const projection = await inspectSession(sessionID);
-      if (!projection || selectTurn(projection.messages)?.user.id !== userID) return;
+      const current = projection && selectTurn(projection.messages);
+      if (current?.user.id !== userID) return;
       const project = resolve(projection.session.location.directory);
       const hasModel = Boolean(resolvedModelArgument(model));
-      if (bootstrappedProjects.has(project) || (!hasModel && scopeRoots.has(project))) return;
+      if (bootstrappedProjects.has(project)) {
+        if (hasModel) maybeBootstrapHome(project);
+        return;
+      }
+      if (!hasModel && scopeRoots.has(project)) return;
       const key = `${project}\0${userID}`;
       const turnKey = `${sessionID}\0${userID}`;
       if (bootstrapInFlight.has(key) || bootstrapAttempted.get(turnKey) === hasModel) return;
       bootstrapAttempted.set(turnKey, hasModel);
       bootstrapInFlight.add(key);
       try {
-        // The SDK exposes package/local source, not which config file registered it.
-        // A project-loaded package can share OpenCode's npm cache with a global package,
-        // so this adapter never opts into home activation.
         const inventory = await bootstrap(project, model);
         if (inventory) {
-          if (hasModel) bootstrappedProjects.add(project);
+          if (hasModel) {
+            bootstrappedProjects.add(project);
+            maybeBootstrapHome(project);
+          }
           scopeRoots.set(project, inventory.root);
           const state = sessions.get(sessionID);
-          if (state && (state.baselines.get(userID) === null || !state.baselines.has(userID))) {
-            state.baselines.set(userID, inventory.versions);
+          if (!current.final && state && !state.baselines.get(userID)) {
+            const versions = await inventoryBeforeCompletion(inventory.versions, () => readMessages(sessionID), { userID });
+            if (versions && !state.baselines.get(userID)) state.baselines.set(userID, versions);
           }
         }
       } catch {
@@ -331,8 +360,8 @@ export default Plugin.define({
           return;
         }
         if (phase === 'start') {
-          await rememberStart(projection, state, event);
-          const userID = confirmedNewUserTurn(projection.messages, state, event);
+          await rememberStart(projection, state, event, () => readMessages(sessionID));
+          const userID = confirmedNewUserTurn(projection.messages, state.cursor, event.data.inboxID);
           if (userID) {
             confirmedTurns.set(sessionID, userID);
             const model = modelsByTurn.get(`${sessionID}\0${userID}`);
