@@ -339,6 +339,14 @@ class LearningCaptureTests(unittest.TestCase):
             })
             self.assertLessEqual(events[0]['native_command']['end'], events[1]['native_command']['start'])
 
+            for size, truncated in [(554, False), (8192, False), (8193, True)]:
+                probe = command('probe', 1_797_000_000_000_000_000, 1_000_000_000, 'a' * size)
+                item = probe['payload']['item']
+                item['command'][2] = 'python3 -I -B learning.py verify-artifact'
+                evidence = capture.native_command_evidence(probe, probe['payload'], item)
+                self.assertEqual(evidence['output'], 'a' * min(size, 8192))
+                self.assertIs(evidence['output_truncated'], truncated)
+
             def other(kind):
                 return {'type': 'event_msg', 'payload': {'type': 'item_completed',
                         'thread_id': 's', 'turn_id': 't', 'item': {'type': kind, 'id': 'other'}}}

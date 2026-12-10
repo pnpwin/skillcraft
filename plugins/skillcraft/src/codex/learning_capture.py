@@ -15,6 +15,7 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 SUBPROCESS_TIMEOUT_SECONDS = 4
+INSPECTION_OUTPUT_LIMIT = 8192  # Keep in sync with learning_native_inspection.MAX_RECEIPT.
 
 
 def read_state(path):
@@ -275,9 +276,13 @@ def native_command_evidence(row, payload, item):
             cwd = unquote(parsed_cwd.path)
     except (OverflowError, TypeError, ValueError):
         return None
+    parts = [command] if isinstance(command, str) else command
+    inspection = exit_code == 0 and any('verify-artifact' in part for part in parts)
+    limit = INSPECTION_OUTPUT_LIMIT if inspection else 512
     return {
         'command': command,
-        'output': output[:512],
+        'output': output[:limit],
+        **({'output_truncated': len(output) > limit} if inspection else {}),
         'exit_code': exit_code,
         'start': start,
         'end': end,

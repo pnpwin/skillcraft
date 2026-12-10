@@ -149,8 +149,11 @@ def _native_terminal_command(args, result, status):
     expected_status = 'ok' if exit_code == 0 else 'error'
     if status != expected_status:
         return None
+    inspection = exit_code == 0 and 'verify-artifact' in command
+    limit = 8192 if inspection else 512  # Match learning_native_inspection.MAX_RECEIPT.
     return {
-        'command': command, 'output': output[:512], 'exit_code': exit_code,
+        'command': command, 'output': output[:limit], 'exit_code': exit_code,
+        **({'output_truncated': len(output) > limit} if inspection else {}),
         'cwd': workdir,
     }
 

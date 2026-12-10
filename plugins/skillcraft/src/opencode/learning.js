@@ -156,16 +156,20 @@ export function nativeCommandEvidence(segment, project) {
       // Built-in shell defaults to the session's project directory when no workdir is saved.
       const cwd = workdir === undefined ? project : resolve(project, workdir);
       const cwd_explicit = workdir !== undefined;
+      const parts = Array.isArray(command) ? command : [command];
+      const inspection = exits[0] === 0 && parts.some((part) => part.includes('verify-artifact'));
+      const outputLimit = inspection ? 8192 : 512; // Match learning_native_inspection.MAX_RECEIPT.
       let outputEnd = 0;
       let outputChars = 0;
       for (const character of output) {
-        if (outputChars === 512) break;
+        if (outputChars === outputLimit) break;
         outputChars += 1;
         outputEnd += character.length;
       }
       const evidence = {
         command,
         output: output.slice(0, outputEnd),
+        ...(inspection ? { output_truncated: outputEnd < output.length || metadata.truncated === true } : {}),
         exit_code: exits[0],
         start,
         end,

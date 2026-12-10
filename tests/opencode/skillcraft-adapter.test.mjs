@@ -323,6 +323,22 @@ test('tool evidence includes native calls persisted on the final assistant messa
   }]);
 });
 
+test('preserves bounded native inspection output and identifies truncation', () => {
+  for (const [size, alreadyTruncated, expectedTruncation] of [
+    [554, false, false], [554, true, true], [8192, false, false], [8193, false, true],
+  ]) {
+    const [entry] = nativeCommandEvidence([{ type: 'assistant', content: [{
+      type: 'tool', id: 'inspection', tool: 'shell', state: {
+        status: 'completed', input: { command: 'python3 -I -B learning.py verify-artifact' },
+        output: 'a'.repeat(size), metadata: { exit: 0, truncated: alreadyTruncated },
+        time: { start: 100, end: 110 },
+      },
+    }] }], '/workspace/project');
+    assert.equal(entry.evidence.output, 'a'.repeat(Math.min(size, 8192)));
+    assert.equal(entry.evidence.output_truncated, expectedTruncation);
+  }
+});
+
 test('OpenCode snapshot preflight respects the cursor set when attaching to an existing chat', () => {
   const prior = { id: 'existing', type: 'user', text: 'already pending when the plugin attached' };
   const attachedCursor = initialCursor([prior]);

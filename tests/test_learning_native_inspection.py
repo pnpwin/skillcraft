@@ -198,6 +198,17 @@ class InspectionPairTests(TestCase):
             events[-1]['status'] = status
             self.assertIsNone(inspection_pair(events, ROOT, LAUNCHER))
 
+    def test_complete_receipts_with_long_case_and_topic_identifiers(self):
+        events = fixture()
+        for item, phase in zip(events[::2], ('before', 'after'), strict=True):
+            command = argv(phase)
+            command[7] = 't' * 64
+            command[9] = 'c' * 64
+            output = json.dumps({**receipt(phase), 'topic': command[7], 'case_id': command[9]})
+            self.assertGreater(len(output), 512)
+            item['native_command'].update(command=command, output=output, output_truncated=False)
+        self.assertIsNotNone(inspection_pair(events, ROOT, LAUNCHER))
+
     def test_two_matching_unapproved_interpreters_do_not_form_a_pair(self):
         events = fixture()
         for item, phase in zip(events[::2], ('before', 'after'), strict=True):

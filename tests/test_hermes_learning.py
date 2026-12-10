@@ -161,6 +161,14 @@ class HermesLearningTest(unittest.TestCase):
         turn = self.hooks['post_llm_call'].__self__.sessions[(self.home.resolve(), 'same-session')]
         self.assertTrue(all('native_command' not in event for event in turn.tool_events.values()))
 
+    def test_native_terminal_keeps_complete_bounded_inspection_output(self):
+        args = {'command': 'python3 -I -B learning.py verify-artifact', 'workdir': str(self.project)}
+        for size, truncated in [(554, False), (8192, False), (8193, True)]:
+            result = json.dumps({'output': 'a' * size, 'exit_code': 0})
+            evidence = hermes_learning._native_terminal_command(args, result, 'ok')
+            self.assertEqual(evidence['output'], 'a' * min(size, 8192))
+            self.assertIs(evidence['output_truncated'], truncated)
+
     def test_terminal_hook_requires_explicit_workdir_and_trustworthy_result(self):
         output = json.dumps({'output': 'ok', 'exit_code': 0, 'error': None})
         valid = {'command': 'echo ok', 'workdir': str(self.project)}
