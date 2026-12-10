@@ -234,12 +234,15 @@ class StandardValidation(unittest.TestCase):
         self.write()
         installed = Path(self.tmp.name) / 'installed-validator'
         (installed / 'scripts').mkdir(parents=True)
-        for name in ['__init__.py', 'quick_validate.py', 'utils.py']:
+        for name in ['__init__.py', 'quick_validate.py', 'utils.py', 'yaml_dependency.py']:
             target = installed / 'scripts' / name
             shutil.copy2(SKILL / 'scripts' / name, target)
             target.chmod(0o444)
+        shutil.copytree(SKILL / 'scripts/_vendor', installed / 'scripts/_vendor',
+                        ignore=shutil.ignore_patterns('__pycache__'))
         before = tree_hash(installed)
-        p = subprocess.run([sys.executable, str(installed / 'scripts/quick_validate.py'), str(self.root), '--json'], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, '-I', '-S', str(installed / 'scripts/quick_validate.py'),
+                            str(self.root), '--json'], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(tree_hash(installed), before)
         self.assertFalse((installed / 'scripts/__pycache__').exists())

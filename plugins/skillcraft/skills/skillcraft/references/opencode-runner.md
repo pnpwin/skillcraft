@@ -26,8 +26,10 @@ export SKILLCRAFT="$PWD/.agents/skills/skillcraft"
 For a Git plugin installation, set `SKILLCRAFT` to the absolute directory
 containing the `SKILL.md` reported by the OpenCode skill registry.
 
-Install the evaluation dependencies with Python 3.11+ and Node 22+.
-Use an absolute, writable `SKILLCRAFT_VENV` outside the skill directory.
+Use Python 3.11+ and Node 22+. The Git plugin supplies the runner's Node
+dependencies through the package install. Run `npm ci` for a standalone
+runner. The Python virtual environment is optional. If you use one, choose an
+absolute, writable `SKILLCRAFT_VENV` outside the skill directory.
 
 ```sh
 export SKILLCRAFT_VENV="${SKILLCRAFT_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv}"

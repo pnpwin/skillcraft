@@ -1,12 +1,14 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { OpenCode } from '@opencode/client';
+import { Service } from '@opencode/client/service';
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, consumeWithReconnect, initialCursor, learningEventPhase, learningEventTypes, messageText,
+  completedModelSteps, completedToolEvents, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase, learningEventTypes, messageText,
   reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
@@ -226,6 +228,7 @@ export default Plugin.define({
     const bootstrapInFlight = new Set();
     const bootstrapAttempted = new Map();
     const bootstrappedProjects = new Set();
+    let homeBootstrap = null;
     const scopeRoots = new Map();
     const inspectSession = async (sessionID) => {
       const session = await ctx.session.get({ sessionID });
@@ -234,25 +237,47 @@ export default Plugin.define({
       if (resolve(session.location.directory) !== resolve(ctx.location.directory)) return null;
       return { session, messages: await ctx.session.context({ sessionID }) };
     };
+    const maybeBootstrapHome = (project) => {
+      if (homeBootstrap || abort.signal.aborted) return;
+      homeBootstrap = (async () => {
+        const home = await realpath(homedir());
+        if (home === project) return true;
+        const endpoint = await Service.discover({ version: ctx.app.version });
+        if (!endpoint) return false;
+        const url = new URL(endpoint.url);
+        if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)) return false;
+        const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
+        const model = await homeLearningModel(client, home, process.pid, skillPath, signal);
+        if (signal.aborted || !resolvedModelArgument(model)) return false;
+        return (await bootstrap(home, model))?.root === home;
+      })().catch(() => false).then((enrolled) => {
+        if (!enrolled) homeBootstrap = null;
+      });
+    };
     const maybeBootstrap = async (sessionID, userID, model) => {
       if (confirmedTurns.get(sessionID) !== userID) return;
       const projection = await inspectSession(sessionID);
       if (!projection || selectTurn(projection.messages)?.user.id !== userID) return;
       const project = resolve(projection.session.location.directory);
       const hasModel = Boolean(resolvedModelArgument(model));
-      if (bootstrappedProjects.has(project) || (!hasModel && scopeRoots.has(project))) return;
+      if (bootstrappedProjects.has(project)) {
+        if (hasModel) maybeBootstrapHome(project);
+        return;
+      }
+      if (!hasModel && scopeRoots.has(project)) return;
       const key = `${project}\0${userID}`;
       const turnKey = `${sessionID}\0${userID}`;
       if (bootstrapInFlight.has(key) || bootstrapAttempted.get(turnKey) === hasModel) return;
       bootstrapAttempted.set(turnKey, hasModel);
       bootstrapInFlight.add(key);
       try {
-        // The SDK exposes package/local source, not which config file registered it.
-        // A project-loaded package can share OpenCode's npm cache with a global package,
-        // so this adapter never opts into home activation.
         const inventory = await bootstrap(project, model);
         if (inventory) {
-          if (hasModel) bootstrappedProjects.add(project);
+          if (hasModel) {
+            bootstrappedProjects.add(project);
+            maybeBootstrapHome(project);
+          }
           scopeRoots.set(project, inventory.root);
           const state = sessions.get(sessionID);
           if (state && (state.baselines.get(userID) === null || !state.baselines.has(userID))) {

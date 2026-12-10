@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { completedModelSteps, completedToolEvents, initialCursor, learningEventPhase, learningEventTypes } from '../../plugins/skillcraft/src/opencode/learning.js';
+import { completedModelSteps, completedToolEvents, homeLearningModel, initialCursor, learningEventPhase, learningEventTypes } from '../../plugins/skillcraft/src/opencode/learning.js';
 
 test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary capture', async () => {
   const adapter = await readFile(new URL('../../plugins/skillcraft/opencode.js', import.meta.url), 'utf8');
@@ -15,6 +15,54 @@ test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary captu
   assert.match(adapter, /'inventory', project/);
   assert.match(adapter, /scope_root: scopeRoot/);
   assert.doesNotMatch(adapter, /--include-home/);
+});
+
+test('enrolls Home using its own model from the same server and active official Git package', async (t) => {
+  const directory = '/fixture/home';
+  const location = { directory };
+  const project = { directory: `${directory}/project` };
+  const skillPath = '/fixture/packages/skillcraft/SKILL.md';
+  const skill = { id: 'skillcraft', path: skillPath };
+  const model = { providerID: 'openai', id: 'home-model' };
+  const plugin = {
+    id: 'skillcraft',
+    state: { status: 'active' },
+    source: { type: 'package', target: 'github:pnpwin/skillcraft#main::path:plugins/skillcraft' },
+  };
+  const makeClient = ({
+    pid = 123, pluginsAt = location, plugins = [plugin], skillsAt = location, skills = [skill], modelAt = location,
+  } = {}) => ({
+    server: { info: t.mock.fn(async () => ({ pid })) },
+    plugin: { list: t.mock.fn(async () => ({ location: pluginsAt, data: plugins })) },
+    skill: { list: t.mock.fn(async () => ({ location: skillsAt, data: skills })) },
+    model: { default: t.mock.fn(async () => ({ location: modelAt, data: model })) },
+  });
+  const signal = new AbortController().signal;
+  const client = makeClient();
+  assert.deepEqual(await homeLearningModel(client, directory, 123, skillPath, signal), model);
+  assert.deepEqual(client.plugin.list.mock.calls[0].arguments, [{ location }, { signal }]);
+  assert.deepEqual(client.skill.list.mock.calls[0].arguments, [{ location }, { signal }]);
+  assert.deepEqual(client.model.default.mock.calls[0].arguments, [{ location }, { signal }]);
+  const otherServer = makeClient({ pid: 321 });
+  assert.equal(await homeLearningModel(otherServer, directory, 123, skillPath, signal), null);
+  assert.equal(otherServer.plugin.list.mock.callCount(), 0);
+  const projectOnly = { id: 'opencode', source: { type: 'builtin' }, state: { status: 'active' } };
+  for (const options of [
+    { pluginsAt: project },
+    { plugins: [projectOnly] },
+    { plugins: [{ ...plugin, state: { status: 'failed' } }] },
+    { plugins: [{ ...plugin, source: { type: 'local', path: '/fixture/plugin' } }] },
+    { plugins: [{ ...plugin, source: { type: 'package', target: 'github:someone/skillcraft#main' } }] },
+    { plugins: [plugin, plugin] },
+    { skillsAt: project },
+    { skills: [] },
+    { skills: [{ ...skill, path: `${project.directory}/skillcraft/SKILL.md` }] },
+  ]) {
+    const invalid = makeClient(options);
+    assert.equal(await homeLearningModel(invalid, directory, 123, skillPath, signal), null);
+    assert.equal(invalid.model.default.mock.callCount(), 0);
+  }
+  assert.equal(await homeLearningModel(makeClient({ modelAt: project }), directory, 123, skillPath, signal), null);
 });
 
 test('learns from native OpenCode execution and inbox events without a legacy status event', () => {
