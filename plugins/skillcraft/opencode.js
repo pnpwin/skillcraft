@@ -8,7 +8,7 @@ import { fallback as serviceRegistration, Service } from '@opencode/client/servi
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
+  completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
   learningEventTypes, localServiceEndpoint, messageText,
   reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
@@ -62,15 +62,6 @@ function sessionState(messages, includePending = false, inboxID) {
     baselines: new Map(),
     pendingBaseline: null,
   };
-}
-
-function confirmedNewUserTurn(messages, state, event) {
-  const pending = turnsAfter(messages, state.cursor).filter((turn) => !turn.final);
-  const inboxID = event?.data?.inboxID;
-  const turn = inboxID
-    ? pending.find((item) => item.user.id === inboxID)
-    : pending.at(-1);
-  return turn?.user?.id ?? null;
 }
 
 function resolvedModelArgument(model) {
@@ -261,7 +252,8 @@ export default Plugin.define({
     const maybeBootstrap = async (sessionID, userID, model) => {
       if (confirmedTurns.get(sessionID) !== userID) return;
       const projection = await inspectSession(sessionID);
-      if (!projection || selectTurn(projection.messages)?.user.id !== userID) return;
+      const current = projection && selectTurn(projection.messages);
+      if (current?.user.id !== userID) return;
       const project = resolve(projection.session.location.directory);
       const hasModel = Boolean(resolvedModelArgument(model));
       if (bootstrappedProjects.has(project)) {
@@ -283,7 +275,7 @@ export default Plugin.define({
           }
           scopeRoots.set(project, inventory.root);
           const state = sessions.get(sessionID);
-          if (state && (state.baselines.get(userID) === null || !state.baselines.has(userID))) {
+          if (!current.final && state && (state.baselines.get(userID) === null || !state.baselines.has(userID))) {
             state.baselines.set(userID, inventory.versions);
           }
         }
@@ -360,7 +352,7 @@ export default Plugin.define({
         }
         if (phase === 'start') {
           await rememberStart(projection, state, event);
-          const userID = confirmedNewUserTurn(projection.messages, state, event);
+          const userID = confirmedNewUserTurn(projection.messages, state.cursor, event.data.inboxID);
           if (userID) {
             confirmedTurns.set(sessionID, userID);
             const model = modelsByTurn.get(`${sessionID}\0${userID}`);

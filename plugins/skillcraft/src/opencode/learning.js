@@ -214,6 +214,15 @@ export function turnsAfter(messages, cursor) {
   return turns;
 }
 
+export function confirmedNewUserTurn(messages, cursor, inboxID) {
+  const turns = turnsAfter(messages, cursor);
+  // Delivery identifies the new user message even if streaming finished
+  // before the event consumer saw it. Legacy busy events lack that identity.
+  const turn = inboxID ? turns.find((item) => item.user.id === inboxID)
+    : turns.findLast((item) => !item.final);
+  return turn?.user?.id ?? null;
+}
+
 export async function reconcileProjection(messages, state, capture) {
   for (const turn of turnsAfter(messages, state.cursor)) {
     const key = `${turn.user.id}/${turn.final?.id ?? 'pending'}`;
