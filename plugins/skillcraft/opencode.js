@@ -9,7 +9,7 @@ import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
   completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
-  learningEventTypes, localServiceEndpoint, messageText,
+  inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
   reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
@@ -112,26 +112,33 @@ function baselineForTurn(state, userID, messages) {
   return pending.inventory;
 }
 
-async function rememberStart({ session, messages }, state, event) {
+async function rememberStart({ session, messages }, state, event, readMessages) {
   const project = session.location.directory;
+  const current = selectTurn(messages);
   if (event.type !== 'session.status') {
     // OpenCode promotes an inbox item to a message with the same ID.
     const { inboxID } = event.data;
-    if (!inboxID || state.baselines.has(inboxID)) return;
+    if (!inboxID || state.baselines.get(inboxID)) return;
     const turn = turnsAfter(messages, state.cursor).find(({ user }) => user.id === inboxID);
     if (turn?.final || (!turn && event.type === 'session.inbox.delivered')) return;
     if (!turn && messages.some((message) => message.id === inboxID)) return;
-    state.baselines.set(inboxID, await inventory(project));
+    const anchor = { userID: inboxID, ...(turn ? {} : { pendingAfter: current?.user.id ?? null }) };
+    const versions = await inventoryBeforeCompletion(inventory(project), readMessages, anchor);
+    if (versions && !state.baselines.get(inboxID)) state.baselines.set(inboxID, versions);
     return;
   }
-  const current = selectTurn(messages);
   if (current && !current.final) {
     baselineForTurn(state, current.user.id, messages);
-    if (!state.baselines.has(current.user.id)) {
-      state.baselines.set(current.user.id, await inventory(project));
+    if (!state.baselines.get(current.user.id)) {
+      const versions = await inventoryBeforeCompletion(inventory(project), readMessages, {
+        userID: current.user.id,
+      });
+      if (versions && !state.baselines.get(current.user.id)) state.baselines.set(current.user.id, versions);
     }
   } else if (!state.pendingBaseline) {
-    state.pendingBaseline = { afterUserID: current?.user.id, inventory: await inventory(project) };
+    const afterUserID = current?.user.id;
+    const versions = await inventoryBeforeCompletion(inventory(project), readMessages, { pendingAfter: afterUserID ?? null });
+    if (versions) state.pendingBaseline = { afterUserID, inventory: versions };
   }
 }
 
@@ -229,6 +236,7 @@ export default Plugin.define({
       if (resolve(session.location.directory) !== resolve(ctx.location.directory)) return null;
       return { session, messages: await ctx.session.context({ sessionID }) };
     };
+    const readMessages = async (sessionID) => (await inspectSession(sessionID))?.messages;
     const maybeBootstrapHome = (project) => {
       if (homeBootstrap || abort.signal.aborted) return;
       homeBootstrap = (async () => {
@@ -275,8 +283,9 @@ export default Plugin.define({
           }
           scopeRoots.set(project, inventory.root);
           const state = sessions.get(sessionID);
-          if (!current.final && state && (state.baselines.get(userID) === null || !state.baselines.has(userID))) {
-            state.baselines.set(userID, inventory.versions);
+          if (!current.final && state && !state.baselines.get(userID)) {
+            const versions = await inventoryBeforeCompletion(inventory.versions, () => readMessages(sessionID), { userID });
+            if (versions && !state.baselines.get(userID)) state.baselines.set(userID, versions);
           }
         }
       } catch {
@@ -351,7 +360,7 @@ export default Plugin.define({
           return;
         }
         if (phase === 'start') {
-          await rememberStart(projection, state, event);
+          await rememberStart(projection, state, event, () => readMessages(sessionID));
           const userID = confirmedNewUserTurn(projection.messages, state.cursor, event.data.inboxID);
           if (userID) {
             confirmedTurns.set(sessionID, userID);

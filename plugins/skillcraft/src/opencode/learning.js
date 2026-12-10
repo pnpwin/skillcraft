@@ -223,6 +223,16 @@ export function confirmedNewUserTurn(messages, cursor, inboxID) {
   return turn?.user?.id ?? null;
 }
 
+export async function inventoryBeforeCompletion(inventory, readMessages, { userID, pendingAfter }) {
+  const versions = await inventory;
+  if (!versions) return null;
+  const messages = await readMessages();
+  if (!messages) return null;
+  const current = selectTurn(messages);
+  if (userID && current?.user.id === userID) return current.final ? null : versions;
+  return (current?.user.id ?? null) === pendingAfter ? versions : null;
+}
+
 export async function reconcileProjection(messages, state, capture) {
   for (const turn of turnsAfter(messages, state.cursor)) {
     const key = `${turn.user.id}/${turn.final?.id ?? 'pending'}`;

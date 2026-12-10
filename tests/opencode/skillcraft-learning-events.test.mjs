@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, homeLearningModel, initialCursor, learningEventPhase, learningEventTypes, localServiceEndpoint } from '../../plugins/skillcraft/src/opencode/learning.js';
+import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, homeLearningModel, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint } from '../../plugins/skillcraft/src/opencode/learning.js';
 
 test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary capture', async () => {
   const adapter = await readFile(new URL('../../plugins/skillcraft/opencode.js', import.meta.url), 'utf8');
@@ -118,6 +118,21 @@ test('a delayed inbox event still anchors the cursor before its own completed tu
   assert.equal(confirmedNewUserTurn(messages, 'earlier', 'unknown'), null);
   assert.equal(confirmedNewUserTurn(messages.slice(0, -1), 'earlier'), null);
   assert.equal(confirmedNewUserTurn(messages, 'earlier'), 'later');
+});
+
+test('a late inventory cannot become the baseline of a completed turn', async () => {
+  const user = { type: 'user', id: 'turn' };
+  const answer = { type: 'assistant', id: 'reply', finish: 'stop', time: { completed: 1 } };
+  const versions = [{ path: '/fixture/skill/SKILL.md' }];
+  const { promise, resolve } = Promise.withResolvers();
+  let messages = [user];
+  const inventory = inventoryBeforeCompletion(promise, async () => messages, { userID: user.id });
+  messages = [user, answer];
+  resolve(versions);
+  assert.equal(await inventory, null);
+  assert.equal(await inventoryBeforeCompletion(versions, async () => [user], { userID: user.id }), versions);
+  assert.equal(await inventoryBeforeCompletion(versions, async () => [], { userID: user.id, pendingAfter: null }), versions);
+  assert.equal(await inventoryBeforeCompletion(versions, async () => [user, answer], { pendingAfter: null }), null);
 });
 
 test('retains legacy busy and idle compatibility', () => {
