@@ -4,11 +4,12 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { OpenCode } from '@opencode/client';
-import { Service } from '@opencode/client/service';
+import { fallback as serviceRegistration, Service } from '@opencode/client/service';
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase, learningEventTypes, messageText,
+  completedModelSteps, completedToolEvents, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
+  learningEventTypes, localServiceEndpoint, messageText,
   reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
@@ -242,11 +243,13 @@ export default Plugin.define({
       homeBootstrap = (async () => {
         const home = await realpath(homedir());
         if (home === project) return true;
-        const endpoint = await Service.discover({ version: ctx.app.version });
+        const endpoint = await localServiceEndpoint(serviceRegistration(), process.pid);
         if (!endpoint) return false;
-        const url = new URL(endpoint.url);
-        if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)) return false;
-        const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
+        const client = OpenCode.make({
+          baseUrl: endpoint.url,
+          headers: Service.headers(endpoint),
+          fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
+        });
         const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
         const model = await homeLearningModel(client, home, process.pid, skillPath, signal);
         if (signal.aborted || !resolvedModelArgument(model)) return false;

@@ -1,10 +1,36 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const SKILLCRAFT_GIT_SOURCE = /^github:pnpwin\/skillcraft#(?:main|[0-9a-f]{40})::path:plugins\/skillcraft$/;
+
+export async function localServiceEndpoint(path, pid) {
+  if (!isAbsolute(path) || !process.getuid) return null;
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077)) return null;
+    const bytes = Buffer.alloc(4097);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead >= bytes.length) return null;
+    const registration = JSON.parse(bytes.toString('utf8', 0, bytesRead));
+    if (registration.pid !== pid || typeof registration.url !== 'string'
+        || (registration.password !== undefined && typeof registration.password !== 'string')) return null;
+    const url = new URL(registration.url);
+    if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)
+        || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return null;
+    return {
+      url: url.origin,
+      auth: registration.password === undefined
+        ? undefined : { type: 'basic', username: 'opencode', password: registration.password },
+    };
+  } finally {
+    await file.close();
+  }
+}
 
 export async function homeLearningModel(client, directory, pid, skillPath, signal) {
   const options = { signal };

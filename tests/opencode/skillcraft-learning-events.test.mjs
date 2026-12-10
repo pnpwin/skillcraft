@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { completedModelSteps, completedToolEvents, homeLearningModel, initialCursor, learningEventPhase, learningEventTypes } from '../../plugins/skillcraft/src/opencode/learning.js';
+import { completedModelSteps, completedToolEvents, homeLearningModel, initialCursor, learningEventPhase, learningEventTypes, localServiceEndpoint } from '../../plugins/skillcraft/src/opencode/learning.js';
 
 test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary capture', async () => {
   const adapter = await readFile(new URL('../../plugins/skillcraft/opencode.js', import.meta.url), 'utf8');
@@ -15,6 +17,28 @@ test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary captu
   assert.match(adapter, /'inventory', project/);
   assert.match(adapter, /scope_root: scopeRoot/);
   assert.doesNotMatch(adapter, /--include-home/);
+});
+
+test('validates the private same-process service registration before contacting OpenCode', async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), 'skillcraft-service-'));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const path = join(fixture, 'service.json');
+  const local = { url: 'http://127.0.0.1:4141', pid: 123, password: 'fixture-only' };
+  await writeFile(path, JSON.stringify(local), { mode: 0o600 });
+  assert.deepEqual(await localServiceEndpoint(path, 123), {
+    url: local.url, auth: { type: 'basic', username: 'opencode', password: local.password },
+  });
+  assert.equal(await localServiceEndpoint(path, 321), null);
+  for (const url of ['http://192.0.2.1:4141', 'http://user@127.0.0.1:4141', 'http://127.0.0.1:4141/prefix']) {
+    await writeFile(path, JSON.stringify({ ...local, url }));
+    assert.equal(await localServiceEndpoint(path, 123), null);
+  }
+  await writeFile(path, JSON.stringify(local));
+  const alias = join(fixture, 'alias.json');
+  await symlink(path, alias);
+  await assert.rejects(localServiceEndpoint(alias, 123), { code: 'ELOOP' });
+  await chmod(path, 0o644);
+  assert.equal(await localServiceEndpoint(path, 123), null);
 });
 
 test('enrolls Home using its own model from the same server and active official Git package', async (t) => {
