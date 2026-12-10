@@ -955,6 +955,10 @@ The local adapters and their journal run under the current user account.
 Artifact evidence links the events reported by those adapters to checked files.
 Only trusted local integrations should submit observations to Learning.
 
+After confirmed interruption, the native adapters retire the affected artifact
+window. Hermes uses its turn-end hook and retries an unfinished window before
+recording a new prompt in that session.
+
 To compare all rows with an approved JSON input, declare its destination in
 `files` and add a `json_multiset_matches_input` check. `path` selects the output
 array. `input.file` names the fixture destination and `input.path` selects its

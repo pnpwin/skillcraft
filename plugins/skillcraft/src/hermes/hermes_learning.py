@@ -338,6 +338,8 @@ class Turn:
     tool_events: dict = field(default_factory=dict)
     model_steps: set = field(default_factory=set)
     finished: bool = False
+    abandoned: bool = False
+    prior_turn_ids: set = field(default_factory=set)
 
 
 class Learning:
@@ -369,6 +371,16 @@ class Learning:
             payload['scope_root'] = str(scope_root)
         return run_learning(key[0], 'observe', payload=payload)['inserted']
 
+    def abandon(self, key, turn):
+        try:
+            self.record(key, turn.id, turn.project, 'abandoned', '',
+                        scope_root=turn.project if turn.managed_defaults else None)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            LOG.debug('Could not close the unfinished Hermes artifact window', exc_info=True)
+            return False
+        turn.abandoned = True
+        return True
+
     def start(self, *, session_id=None, turn_id=None, user_message=None,
               parent_session_id=None, conversation_history=None, **kwargs):
         key = self.key(session_id, turn_id)
@@ -378,7 +390,9 @@ class Learning:
         cwd = self.context.session_cwd()
         with self.lock:
             prior = self.sessions.get(key)
-            if prior and prior.id == turn_id:
+            if prior and (prior.id == turn_id or turn_id in prior.prior_turn_ids):
+                return
+            if prior and not (prior.finished or prior.abandoned) and not self.abandon(key, prior):
                 return
             if not cwd or not isinstance(user_message, str) or not user_message.strip():
                 self.sessions.pop(key, None)
@@ -410,14 +424,27 @@ class Learning:
             inventory = {version['path']: version for version in enrollment['versions']}
             receipts = enrollment.get('skill_view_receipts', {})
             prior_views, prior_ids = _prior_skill_views(conversation_history, inventory, receipts)
+            prior_turn_ids = prior.prior_turn_ids if prior else set()
+            if prior:
+                prior_turn_ids.add(prior.id)
             self.sessions[key] = Turn(turn_id, project, inventory, enrollment.get('auto_import', False),
                                       user_message=user_message,
                                       managed_defaults=managed,
                                       model_missing=(managed and 'hermes' not in enrollment.get('models', [])),
-                                      prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts))
+                                      prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts),
+                                      prior_turn_ids=prior_turn_ids)
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
                 self.sessions.popitem(last=False)
+
+    def end(self, *, session_id=None, turn_id=None, failed=False, interrupted=False, **kwargs):
+        key = self.key(session_id, turn_id)
+        if not key or (failed is not True and interrupted is not True):
+            return
+        with self.lock:
+            turn = self.sessions.get(key)
+            if turn and turn.id == turn_id and not (turn.finished or turn.abandoned):
+                self.abandon(key, turn)
 
     def tool(self, *, session_id=None, turn_id=None, tool_name=None, args=None,
              result=None, status=None, **kwargs):
@@ -442,7 +469,7 @@ class Learning:
                 and isinstance(args, dict) and not args.get('file_path') else None)
         with self.lock:
             turn = self.sessions.get(key)
-            if not turn or turn.id != turn_id or turn.finished:
+            if not turn or turn.id != turn_id or turn.finished or turn.abandoned:
                 return
             if (stable_id in turn.prior_ids
                     or stable_id and sha256(stable_id.encode()).hexdigest() in turn.prior_call_hashes):
@@ -486,7 +513,7 @@ class Learning:
             return
         with self.lock:
             turn = self.sessions.get(key)
-            if turn and turn.id == turn_id and not turn.finished:
+            if turn and turn.id == turn_id and not (turn.finished or turn.abandoned):
                 turn.model_steps.add(step)
                 runtime_model = _runtime_model_ref(kwargs.get('provider'), kwargs.get('model'))
                 if turn.managed_defaults and runtime_model:
@@ -508,7 +535,7 @@ class Learning:
             return
         with self.lock:
             turn = self.sessions.get(key)
-            if not turn or turn.id != turn_id or turn.finished:
+            if not turn or turn.id != turn_id or turn.finished or turn.abandoned:
                 return
             try:
                 if turn.managed_defaults and turn.model_missing and turn.runtime_model:

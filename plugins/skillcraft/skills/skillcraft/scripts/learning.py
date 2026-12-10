@@ -1016,7 +1016,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     if role == 'abandoned':
         from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
 
-        if (config['state'] / 'journal.sqlite').exists():
+        if config.get('automation') is not None and (config['state'] / 'journal.sqlite').exists():
             with connection(config) as db:
                 clear_artifact_inspection(db, harness, session, turn)
         if not close_artifact_turn(config, harness, session, turn):

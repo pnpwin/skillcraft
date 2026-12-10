@@ -463,6 +463,26 @@ class LearningCaptureTests(unittest.TestCase):
             self.assertEqual((payloads[1]['session'], payloads[1]['turn'], payloads[1]['text']),
                              ('session', 'turn', ''))
 
+    def test_next_prompt_retries_a_confirmed_abandonment_before_recording_a_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            rollout = project / 'rollout.jsonl'
+            rollout.write_text(json.dumps({'type': 'event_msg', 'payload': {
+                'type': 'turn_aborted', 'thread_id': 'session', 'turn_id': 'old',
+            }}) + '\n')
+            env = {'PLUGIN_ROOT': str(CAPTURE.parents[1]), 'PLUGIN_DATA': str(project / 'data')}
+            base = {'cwd': str(project), 'session_id': 'session', 'transcript_path': str(rollout),
+                    'hook_event_name': 'UserPromptSubmit', 'prompt': 'Build a report.'}
+            with mock.patch.dict(capture.os.environ, env, clear=False), \
+                    mock.patch.object(capture, 'enabled', return_value=True), \
+                    mock.patch.object(capture, 'inventory', return_value=[]), \
+                    mock.patch.object(capture, 'observe', side_effect=[True, False, True, True]) as observe:
+                self.invoke({**base, 'turn_id': 'old'})
+                self.invoke({**base, 'turn_id': 'next'})
+                self.invoke({**base, 'turn_id': 'next'})
+            self.assertEqual([(call.args[2]['turn'], call.args[2]['role']) for call in observe.call_args_list],
+                             [('old', 'user'), ('old', 'abandoned'), ('old', 'abandoned'), ('next', 'user')])
+
 
 if __name__ == '__main__':
     unittest.main()

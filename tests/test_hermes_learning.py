@@ -94,7 +94,9 @@ class HermesLearningTest(unittest.TestCase):
         self.assertEqual(name, 'skillcraft')
         self.assertTrue(path.is_file())
         self.assertTrue((path.parent / 'references/learning.md').is_file())
-        self.assertEqual(set(self.hooks), {'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call'})
+        self.assertEqual(set(self.hooks), {
+            'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
+        })
         manifest = yaml.safe_load(Path(skillcraft.__file__).with_name('plugin.yaml').read_text())
         self.assertCountEqual(manifest['provides_hooks'], self.hooks)
         self.command('enable')
@@ -160,6 +162,42 @@ class HermesLearningTest(unittest.TestCase):
         self.assertEqual(first['start'], second['start'], 'same assistant batch has no inferred order')
         turn = self.hooks['post_llm_call'].__self__.sessions[(self.home.resolve(), 'same-session')]
         self.assertTrue(all('native_command' not in event for event in turn.tool_events.values()))
+
+    def test_interrupted_turn_retires_its_window_before_the_next_prompt(self):
+        self.command('enable')
+        self.start('cancelled')
+        learner = self.hooks['on_session_end'].__self__
+        observations = []
+
+        def capture(home, verb, *args, payload=None, **kwargs):
+            if verb == 'observe':
+                observations.append((payload['turn'], payload['role']))
+                if payload['role'] == 'abandoned':
+                    if observations.count(('cancelled', 'abandoned')) == 1:
+                        raise RuntimeError('busy ledger')
+                    return {'inserted': False}
+            return original(home, verb, *args, payload=payload, **kwargs)
+
+        original = hermes_learning.run_learning
+        with patch.object(hermes_learning, 'run_learning', side_effect=capture):
+            self.emit('on_session_end', 'cancelled', interrupted=True)
+            self.assertEqual(learner.sessions[(self.home, 'same-session')].id, 'cancelled')
+            self.start('next')
+            self.emit('on_session_end', 'cancelled', interrupted=True)
+            self.assertEqual(learner.sessions[(self.home, 'same-session')].id, 'next')
+        self.assertEqual(observations, [('cancelled', 'abandoned'), ('cancelled', 'abandoned'), ('next', 'user')])
+
+    def test_failed_end_retires_only_the_matching_unfinished_turn(self):
+        self.command('enable')
+        self.start('active')
+        with patch.object(hermes_learning, 'run_learning', return_value={'inserted': False}) as observe:
+            self.emit('on_session_end', 'old', failed=True)
+            self.emit('on_session_end', 'active', completed=True)
+            observe.assert_not_called()
+            self.emit('on_session_end', 'active', failed=True)
+            self.emit('on_session_end', 'active', failed=True)
+        observe.assert_called_once()
+        self.assertEqual(observe.call_args.kwargs['payload']['role'], 'abandoned')
 
     def test_native_terminal_keeps_complete_bounded_inspection_output(self):
         args = {'command': 'python3 -I -B learning.py verify-artifact', 'workdir': str(self.project)}

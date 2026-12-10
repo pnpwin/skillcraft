@@ -623,7 +623,12 @@ def main():
             return 0
         # A newer prompt supersedes any unfinished turn; confirmation cannot
         # be attributed to an older completed answer across that gap.
-        target_turn = None if state.get('pending_turn') else state.get('last_assistant_turn')
+        pending = state.get('pending_turn')
+        target_turn = None if pending else state.get('last_assistant_turn')
+        if (isinstance(pending, str) and aborted_turn(event.get('transcript_path'), session, pending)
+                and not observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
+                                                 'turn': pending, 'role': 'abandoned', 'text': '', 'loaded': []})):
+            return 0
         accepted = observe(python, script, {
             'project': project,
             **({'scope_root': project} if automatic else {}),
