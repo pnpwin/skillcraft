@@ -230,7 +230,10 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
             reviews.mkdir(mode=0o700, exist_ok=True)
             parent = Path(tempfile.mkdtemp(prefix='attempt-', dir=reviews))
             limits = ['SKILL.md'] if record.get('lesson') else SCHEDULED_EDITABLE
-            supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits)
+            from scripts.learning_experience import holdout_resource_guard
+
+            supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits,
+                                      protected=holdout_resource_guard(latest))
             lesson = record.get('lesson') or {}
             evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
                                             if isinstance(lesson.get(key), str))]
@@ -410,6 +413,10 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
             return {'status': 'awaiting_checks', 'candidate': existing_candidate,
                     'reason': 'Approve train and independent holdout cases for this skill'}
     if isinstance(approved, dict) and "train" in approved and "holdout" in approved:
+        from scripts.learning_automation import projected_splits_overlap
+
+        if projected_splits_overlap(approved):
+            return {"status": "blocked", "reason": "Training and holdout schedules overlap"}
         splits = {}
         for split in ("train", "holdout"):
             snapshot = approved[split]
@@ -738,7 +745,7 @@ def _filter_reflection_holdout(config, db, observations):
     from scripts.learning_reflection import _holdout_cases, _without_excluded, _without_holdout
 
     try:
-        allowed = _without_holdout(db, observations, _holdout_cases(config, db))
+        allowed = _without_holdout(db, observations, _holdout_cases(config, db), config=config)
         return _without_excluded(db, allowed, set(config.get('excluded_skills', ())))
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
         raise ValueError('Unable to verify approved reflection holdouts') from error
@@ -852,8 +859,11 @@ def _load_approved_splits(config, approved):
     from hashlib import sha256
 
     from scripts.learning import dataset_snapshot, local_path
+    from scripts.learning_automation import projected_splits_overlap
 
     if not isinstance(approved, dict) or not {'train', 'holdout'} <= approved.keys():
+        return None
+    if projected_splits_overlap(approved):
         return None
     splits = {}
     for split in ('train', 'holdout'):
@@ -1460,14 +1470,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                        ('pending' if budget_deferred else 'done', _stamp(), batch['after_turn_id']))
         if (not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
                 and _table_exists(db, 'after_turn_queue')):
-            from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX
+            from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
 
             # A due batch that has now distilled a queued lesson owns its reuse;
             # mark the early row consumed so the event path cannot regenerate it.
             for queued in db.execute("SELECT id,witness,row_ids FROM after_turn_queue WHERE status='pending'").fetchall():
-                # Repeated archive lessons share source rows and already have journal
-                # entries before the worker makes a decision on each individual lesson.
-                if queued['witness'].startswith(REPEATED_WITNESS_PREFIX):
+                # Seeded lessons own their queue entries even when a scheduled
+                # review already considered one of the source observations.
+                if queued['witness'].startswith((REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)):
                     continue
                 ids = json.loads(queued['row_ids'])
                 if not ids:

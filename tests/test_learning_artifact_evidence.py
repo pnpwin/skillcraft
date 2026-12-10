@@ -65,6 +65,244 @@ class ArtifactEvidenceTests(unittest.TestCase):
                          learning.source_inventory(self.config) if bound else [],
                          tool_events=[{'id': f'{session}-tool', 'tool': 'terminal', 'status': status}])
 
+    def begin_artifact_turn(self, harness, session, turn, *, prompt='Create a summary from notes.md.', profile=None):
+        learning.observe(self.project, harness, session, turn, 'user', prompt, [], hermes_home=profile)
+
+    def complete_artifact_turn(self, harness, session, turn, *, tool='write', profile=None, observed=True):
+        events = [{'id': f'{session}-{turn}', 'tool': tool, 'status': 'ok', 'completed': True}]
+        learning.observe(self.project, harness, session, turn, 'assistant', 'Summary ready.', [],
+                         hermes_home=profile, tool_events=events if observed else [])
+
+    def write_summary(self, text='APPROVED'):
+        outputs = self.project / 'outputs'
+        outputs.mkdir(exist_ok=True)
+        (outputs / 'summary.txt').write_text(text)
+        write_json(outputs / 'meta.json', {'value': text})
+
+    def test_shared_outputs_withhold_both_overlapping_native_proofs(self):
+        for index, order in enumerate((('codex','opencode'), ('opencode','codex'))):
+            with self.subTest(order=order):
+                for harness in order:
+                    self.begin_artifact_turn(harness, harness, str(index))
+                # Only one turn writes the artifacts; whichever finishes first
+                # must not leave the second turn a usable exclusive window.
+                self.write_summary(f'APPROVED {index}')
+                for harness in reversed(order):
+                    self.complete_artifact_turn(harness, harness, str(index),
+                                                tool='read' if harness == 'codex' else 'write')
+                    self.assertFalse(learning.verify_artifact(self.project, harness, harness, str(index))['verified'])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='tool'").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind IN ('failure','success','correction')").fetchone()[0], 0)
+        self.begin_artifact_turn('codex', 'sequential', 'clean')
+        self.write_summary('APPROVED sequential')
+        self.complete_artifact_turn('codex', 'sequential', 'clean')
+        proof = learning.verify_artifact(self.project, 'codex', 'sequential', 'clean')
+        self.assertTrue(proof['verified'])
+        self.assertFalse(proof['inserted'])
+        self.assertEqual(proof['proof']['output_window'], 'exclusive')
+
+    def test_failed_registration_blocks_preexisting_and_later_overlapping_proofs(self):
+        from scripts.learning_artifact_windows import window_transaction
+
+        self.begin_artifact_turn('codex', 'early-reader', 'a')
+        with window_transaction(self.config) as locked:
+            self.assertIsNotNone(locked)
+            self.begin_artifact_turn('opencode', 'writer', 'b')
+        self.write_summary('APPROVED first')
+        self.complete_artifact_turn('codex', 'early-reader', 'a', tool='read')
+        self.assertFalse(learning.verify_artifact(self.project, 'codex', 'early-reader', 'a')['verified'])
+
+        self.begin_artifact_turn('codex', 'late-reader', 'c')
+        self.write_summary('APPROVED later')
+        self.complete_artifact_turn('opencode', 'writer', 'b')
+        self.complete_artifact_turn('codex', 'late-reader', 'c', tool='read')
+        self.assertFalse(learning.verify_artifact(self.project, 'codex', 'late-reader', 'c')['verified'])
+
+        self.begin_artifact_turn('codex', 'independent-writer', 'd')
+        self.write_summary('APPROVED independent')
+        self.complete_artifact_turn('codex', 'independent-writer', 'd')
+        self.assertTrue(learning.verify_artifact(self.project, 'codex', 'independent-writer', 'd')['verified'])
+
+    def test_turn_without_completed_tool_events_releases_its_window(self):
+        self.begin_artifact_turn('codex', 'no-tool', 'a')
+        self.complete_artifact_turn('codex', 'no-tool', 'a', observed=False)
+        self.begin_artifact_turn('opencode', 'writer', 'b')
+        self.write_summary()
+        self.complete_artifact_turn('opencode', 'writer', 'b')
+        self.assertTrue(learning.verify_artifact(self.project, 'opencode', 'writer', 'b')['verified'])
+
+    def test_confirmed_abandonment_releases_only_the_cancelled_window(self):
+        self.begin_artifact_turn('codex', 'cancelled', 'a')
+        self.assertFalse(learning.observe(self.project, 'codex', 'cancelled', 'a', 'abandoned', '', []))
+        self.begin_artifact_turn('opencode', 'writer', 'b')
+        self.write_summary()
+        self.complete_artifact_turn('opencode', 'writer', 'b')
+        self.assertTrue(learning.verify_artifact(self.project, 'opencode', 'writer', 'b')['verified'])
+        self.assertFalse(learning.verify_artifact(self.project, 'codex', 'cancelled', 'a')['verified'])
+
+    def test_overlapping_different_paths_keep_both_proofs(self):
+        train = self.project / 'evals/train.json'
+        data = json.loads(train.read_text())
+        data['evals'].append({**data['evals'][0], 'id': 'case-b', 'prompt': 'Create another summary.',
+                              'checks': [{'text': 'Separate output exists.', 'type': 'exists',
+                                          'file': 'separate.txt'}]})
+        write_json(train, data)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.begin_artifact_turn('codex', 'left', 'a')
+        self.begin_artifact_turn('opencode', 'right', 'b', prompt='Create another summary.')
+        self.write_summary()
+        (self.project / 'outputs/separate.txt').write_text('independent')
+        self.complete_artifact_turn('codex', 'left', 'a')
+        self.complete_artifact_turn('opencode', 'right', 'b')
+        self.assertTrue(learning.verify_artifact(self.project, 'codex', 'left', 'a')['verified'])
+        self.assertTrue(learning.verify_artifact(self.project, 'opencode', 'right', 'b')['verified'])
+
+    def test_hermes_shared_outputs_cannot_masquerade_as_codex_evidence(self):
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['--hermes-home', str(profile), 'enable', str(self.project),
+                                            '--auto-import']), 0)
+        self.begin_artifact_turn('hermes', 'other-profile', 'a', profile=profile)
+        self.begin_artifact_turn('codex', 'project', 'b')
+        self.write_summary()
+        self.complete_artifact_turn('hermes', 'other-profile', 'a', profile=profile)
+        self.complete_artifact_turn('codex', 'project', 'b', tool='read')
+        result = learning.import_hermes(self.project, profile, completed_session='other-profile', automatic=True)
+        self.assertEqual(result['observations'], 1)  # Only the native tool observation is imported.
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE json_extract(details,'$.proof') IS NOT NULL")
+                             .fetchone()[0], 0)
+
+    def test_other_profile_cannot_close_a_writer_before_reader_registers_its_baseline(self):
+        from unittest.mock import patch
+
+        from scripts import learning_observations
+
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['--hermes-home', str(profile), 'enable', str(self.project),
+                                            '--auto-import']), 0)
+        self.begin_artifact_turn('codex', 'writer', 'a')
+        snapshot = learning_observations._output_snapshot
+        paused = False
+
+        def complete_writer_after_reading_baseline(*args):
+            nonlocal paused
+            before = snapshot(*args)
+            if not paused:
+                paused = True
+                self.write_summary()
+                self.complete_artifact_turn('codex', 'writer', 'a')
+            return before
+
+        with patch.object(learning_observations, '_output_snapshot', complete_writer_after_reading_baseline):
+            self.begin_artifact_turn('hermes', 'reader', 'b', profile=profile)
+        self.complete_artifact_turn('hermes', 'reader', 'b', profile=profile, tool='read')
+        learning.import_hermes(self.project, profile, completed_session='reader', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE json_extract(details,'$.proof') IS NOT NULL")
+                             .fetchone()[0], 0)
+
+    def test_hermes_import_binds_proof_and_tool_checks_to_same_profile(self):
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['--hermes-home', str(profile), 'enable', str(self.project),
+                                            '--auto-import']), 0)
+        self.begin_artifact_turn('hermes', 'shared-id', 'a', profile=profile)
+        self.write_summary()
+        self.complete_artifact_turn('hermes', 'shared-id', 'a', profile=profile)
+        self.assertEqual(learning.import_hermes(self.project, profile, completed_session='shared-id',
+                                                automatic=True)['observations'], 2)
+        with learning.connection(self.config) as db:
+            evidence = [(row['kind'], json.loads(row['details'])) for row in
+                        db.execute("SELECT kind,details FROM observations WHERE harness='hermes' ORDER BY id")]
+        self.assertEqual([kind for kind, _ in evidence], ['tool', 'success'])
+        self.assertEqual(evidence[0][1]['hermes_profile'], evidence[1][1]['hermes_profile'])
+        self.assertEqual(evidence[1][1]['proof']['output_window'], 'exclusive')
+
+        second = self.home / 'hermes-profile-two'
+        second.mkdir()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['--hermes-home', str(second), 'enable', str(self.project),
+                                            '--auto-import']), 0)
+        self.begin_artifact_turn('hermes', 'shared-id', 'a', profile=second)
+        self.write_summary('APPROVED second')
+        self.complete_artifact_turn('hermes', 'shared-id', 'a', profile=second)
+        self.assertEqual(learning.import_hermes(self.project, second, completed_session='shared-id',
+                                                automatic=True)['observations'], 2)
+        self.assertEqual(learning.import_hermes(self.project, second, completed_session='shared-id',
+                                                automatic=True)['observations'], 0)
+        with learning.connection(self.config) as db:
+            pairs = db.execute("SELECT witness,details FROM observations WHERE harness='hermes' AND kind='tool'"
+                               " ORDER BY id").fetchall()
+        self.assertEqual(len(pairs), 2)
+        tool_witnesses = [json.loads(row['witness']) for row in pairs]
+        self.assertEqual(tool_witnesses[0][:5], tool_witnesses[1][:5])
+        self.assertNotEqual(tool_witnesses[0][5], tool_witnesses[1][5])
+
+    def test_proof_grades_the_bytes_it_hashes_even_when_a_read_can_observe_a_rewrite(self):
+        from hashlib import sha256
+
+        path = self.project / 'outputs/summary.txt'
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['--hermes-home', str(profile), 'enable', str(self.project),
+                                            '--auto-import']), 0)
+        original_read_text = Path.read_text
+
+        def read_during_rewrite(current, *args, **kwargs):
+            if current != path:
+                return original_read_text(current, *args, **kwargs)
+            metadata = current.stat()
+            try:
+                current.write_text('Incomplete report.')
+                return original_read_text(current, *args, **kwargs)
+            finally:
+                current.write_bytes(original)
+                os.utime(current, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+
+        for harness, profile_home in (('codex', None), ('opencode', None), ('hermes', profile)):
+            with self.subTest(harness=harness):
+                self.begin_artifact_turn(harness, 'snapshot', 'a', profile=profile_home)
+                self.write_summary(f'APPROVED complete report for {harness}')
+                original = path.read_bytes()
+                with patch.object(Path, 'read_text', read_during_rewrite):
+                    self.complete_artifact_turn(harness, 'snapshot', 'a', profile=profile_home)
+                if profile_home:
+                    learning.import_hermes(self.project, profile_home, completed_session='snapshot', automatic=True)
+                with learning.connection(self.config) as db:
+                    receipt, = db.execute("SELECT kind,details FROM observations WHERE harness=? AND session='snapshot' "
+                                          "AND kind IN ('failure','success','correction')", (harness,)).fetchall()
+                details = json.loads(receipt['details'])
+                self.assertEqual(receipt['kind'], 'success')
+                self.assertEqual(details['proof']['artifacts']['summary.txt'], sha256(original).hexdigest())
+                self.assertTrue(all(check['passed'] for check in details['checks']))
+
+    def test_capture_does_not_follow_a_replaced_project_directory(self):
+        from scripts.learning_observations import _capture_outputs
+
+        self.write_summary()
+        nested = self.project / 'nested'
+        (nested / 'outputs').mkdir(parents=True)
+        (nested / 'outputs/summary.txt').write_text('APPROVED')
+        redirected = self.project / 'redirected'
+        redirected.mkdir()
+        (redirected / 'outputs').symlink_to(self.project / 'outputs', target_is_directory=True)
+        alias = self.home / 'replaced'
+        alias.symlink_to(self.project, target_is_directory=True)
+        checks = [{'type': 'exists', 'text': 'Find report', 'file': 'summary.txt'}]
+        self.assertIsNotNone(_capture_outputs(self.project, checks, evaluate=True))
+        self.assertIsNotNone(_capture_outputs(nested, checks, evaluate=True))
+        for path in (alias, alias / 'nested', redirected):
+            with self.subTest(path=path):
+                self.assertIsNone(_capture_outputs(path, checks, evaluate=True))
+
     def test_completed_tool_turn_records_multi_check_proof_and_idempotent_evidence(self):
         outputs = self.project / 'outputs'
         outputs.mkdir()
@@ -190,6 +428,48 @@ class ArtifactEvidenceTests(unittest.TestCase):
             self.assertNotIn('skill', proof)
             self.assertNotIn('version', proof)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM evidence WHERE origin='tool_check'").fetchone()[0], 0)
+
+    def test_standalone_inspection_checks_current_approved_bytes_without_writing(self):
+        def inspect(phase):
+            stream = io.StringIO()
+            with patch.object(learning, 'connection', side_effect=AssertionError('inspection opened a journal')):
+                with redirect_stdout(stream):
+                    self.assertEqual(learning.main(['verify-artifact', str(self.project), '--topic',
+                                                    'demo-topic', '--case', 'case-a', '--inspect', phase]), 0)
+            return json.loads(stream.getvalue())
+
+        before = inspect('before')
+        self.assertTrue(before['inspected'])
+        self.assertEqual(before['phase'], 'before')
+        self.assertIsNone(before['passed'])
+        self.assertEqual(before, inspect('before'))
+        self.assertFalse(inspect('after')['inspected'])
+        self.write_summary('Incomplete summary')
+        failed = inspect('after')
+        self.assertTrue(failed['inspected'])
+        self.assertFalse(failed['passed'])
+        self.write_summary('APPROVED summary')
+        after = inspect('after')
+        self.assertTrue(after['passed'])
+        self.assertEqual(after['phase'], 'after')
+        for key in ('input_hash', 'dataset_sha256', 'config_sha256'):
+            self.assertEqual(before[key], failed[key])
+            self.assertEqual(failed[key], after[key])
+        states = {point['output_state_sha256'] for point in (before, failed, after)}
+        self.assertEqual(len(states), 3)
+        (self.project / 'evals/notes.md').write_text('Changed after approval.')
+        self.assertFalse(inspect('after')['inspected'])
+
+    def test_artifact_inspection_rejects_unpinned_input_links(self):
+        source = self.project / 'evals/notes.md'
+        outside = self.home / 'outside.md'
+        outside.write_bytes(source.read_bytes())
+        self.assertTrue(learning.verify_artifact(self.project, topic='demo-topic', case_id='case-a',
+                                                 inspect='before')['inspected'])
+        source.unlink()
+        os.link(outside, source)
+        self.assertFalse(learning.verify_artifact(self.project, topic='demo-topic', case_id='case-a',
+                                                  inspect='before')['inspected'])
 
     def test_cli_standalone_path_records_manual_proof_without_fake_session_or_skill(self):
         outputs = self.project / 'outputs'

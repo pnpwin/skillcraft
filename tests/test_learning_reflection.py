@@ -623,6 +623,145 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual(content, (snapshot / path).read_text())
         self.assertIn(f"]({path})", (snapshot / "SKILL.md").read_text())
 
+    def test_reflect_keeps_holdout_file_copies_out_of_editable_context(self):
+        from scripts.learning_automation import automation_approval
+
+        source = self.root / ".agents/skills/meeting-actions"
+        (source / "references").mkdir(parents=True)
+        (source / "scripts").mkdir()
+        (source / "SKILL.md").write_text(
+            "---\nname: meeting-actions\ndescription: Create a meeting action list.\n---\n# Rules\n")
+        (source / "references/public.md").write_text("Plain approved operating notes.\n")
+        held = ["SC_HELDOUT_ALPHA", "SC_HELDOUT_ALPHA", "SC_HELDOUT_BETA"]
+        fixture = json.dumps({"schedule": held})
+        (source / "scripts/copied.py").write_text(fixture)
+        (source / "references/reformatted.txt").write_text(
+            "\ufeff" + json.dumps({"other": list(reversed(held))}, indent=2))
+        (source / "references/projected.txt").write_text(json.dumps(
+            {"other": [{"case": "SC_HELDOUT_PROJECTED", "repeat": 2, "arm": "B", "metadata": "extra"}]},
+            indent=2))
+        (source / "references/other.txt").write_text(json.dumps({"other": ["x", "x", "y"]}))
+        (self.root / "evals").mkdir()
+        (self.root / "evals/fixture.json").write_text(fixture)
+        (self.root / "evals/projected.json").write_text(
+            json.dumps({"schedule": [["SC_HELDOUT_PROJECTED", 2, "B"]]}))
+        train = {"id": "train", "prompt": "Process a training report."}
+        heldout = {"id": "holdout", "prompt": "Process a separate protected report.",
+                   "files": ["evals/fixture.json", "evals/projected.json"],
+                   "checks": [{"type": "json_multiset_matches_input", "text": "Preserve the schedule.",
+                               "file": "report.json", "input": {"file": "fixture.json", "path": ["schedule"]}},
+                              {"type": "json_multiset_matches_input", "text": "Preserve the projected schedule.",
+                               "file": "projected-report.json", "row_fields": ["case", "repeat", "arm"],
+                               "input": {"file": "projected.json", "path": ["schedule"]}}]}
+        (self.root / "evals/train.json").write_text(json.dumps([train]))
+        (self.root / "evals/holdout.json").write_text(json.dumps([heldout]))
+        self.config["automation"]["cases"] = {"meeting-actions": {"train": "evals/train.json",
+                                                                  "holdout": "evals/holdout.json"}}
+        self.config["automation_inputs"] = automation_approval(self.config)
+        self.config["skills"] = {"meeting-actions": {"source": ".agents/skills/meeting-actions",
+                                                    "editable": ["SKILL.md", "references/*", "scripts/*"]}}
+        row = self.add_turn(skill="meeting-actions", version=tree_hash(source))
+        calls = []
+        self.reflect_with_model(row, self.proposal(row, matches=["meeting-actions"], decision="skip"), calls)
+        prompt = calls[0][0]
+        self.assertIn("Plain approved operating notes.", prompt)
+        self.assertIn("references/other.txt", prompt)
+        self.assertNotIn("SC_HELDOUT_ALPHA", prompt)
+        self.assertNotIn("SC_HELDOUT_PROJECTED", prompt)
+        self.assertNotIn("scripts/copied.py", prompt)
+        self.assertNotIn("references/reformatted.txt", prompt)
+        for validate, target in (
+            (learning_reflection._validate_script_changes, "scripts/copied.py"),
+            (learning_reflection._validate_reference_changes, "references/reformatted.txt"),
+            (learning_reflection._validate_reference_changes, "references/projected.txt"),
+        ):
+            with self.assertRaisesRegex(ValueError, "protected holdout"):
+                validate(self.config, "meeting-actions", source, tree_hash(source),
+                         [{"path": target, "content": "Replace the hidden example.\n"}])
+
+    def test_reflect_catalog_omits_approved_skill_text(self):
+        from scripts.learning_automation import automation_approval
+
+        source = self.root / ".agents/skills/meeting-actions"
+        source.mkdir(parents=True)
+        private = "---\nname: meeting-actions\ndescription: SC_CATALOG_PRIVATE\n---\nPrivate evaluation answer.\n"
+        (source / "SKILL.md").write_text(private)
+        visible = self.root / ".agents/skills/public-notes"
+        visible.mkdir()
+        (visible / "SKILL.md").write_text("---\nname: public-notes\ndescription: Visible operating notes.\n---\n")
+        train = {"id": "train", "prompt": "Process a training report."}
+        heldout = {"id": "protected", "prompt": "Process an independent protected report.",
+                   "files": [".agents/skills/meeting-actions/SKILL.md"]}
+        (self.root / "train.json").write_text(json.dumps([train]))
+        (self.root / "holdout.json").write_text(json.dumps([heldout]))
+        self.config["automation"]["cases"] = {"meeting-actions": {"train": "train.json", "holdout": "holdout.json"}}
+        self.config["automation_inputs"] = automation_approval(self.config)
+        self.config["skills"] = {"meeting-actions": {"source": ".agents/skills/meeting-actions",
+                                                    "editable": ["SKILL.md", "references/*"]}}
+        row = self.add_turn(skill="meeting-actions", version=tree_hash(source))
+        calls = []
+        self.reflect_with_model(row, self.proposal(row, matches=["meeting-actions"], decision="skip"), calls)
+        prompt = calls[0][0]
+        self.assertIn("Visible operating notes.", prompt)
+        self.assertNotIn("SC_CATALOG_PRIVATE", prompt)
+        self.assertNotIn("Private evaluation answer.", prompt)
+        self.assertIn('"name": "meeting-actions", "skills": [{"description": "", "excerpt": ""}], '
+                      '"ambiguous": false, "editable": false', prompt)
+
+    def test_linked_catalog_checks_the_owning_scope(self):
+        from scripts.learning_automation import automation_approval
+
+        owner_root = self.root / "linked-owner"
+        source = owner_root / ".agents/skills/owner-notes"
+        source.mkdir(parents=True)
+        path = source / "SKILL.md"
+        path.write_text("---\nname: owner-notes\ndescription: Owner notes canary.\n---\nProtected owner content.\n")
+        local_link = self.root / ".agents/skills/owner-notes"
+        local_link.parent.mkdir(parents=True)
+        local_link.symlink_to(source, target_is_directory=True)
+        self.config["linked_skill_roots"] = (owner_root,)
+        self.config["skills"] = {"owner-notes": {"source": ".agents/skills/owner-notes", "linked_target": str(source)}}
+        owner = {"root": owner_root, "scope": "project", "approval": {},
+                 "skills": {"owner-notes": {"source": ".agents/skills/owner-notes"}},
+                 "automation": {"harnesses": {}, "cases": {"owner-notes": {"train": "train.json",
+                                                                          "holdout": "holdout.json"}}}}
+        (owner_root / "train.json").write_text(json.dumps([{"id": "train", "prompt": "Ordinary notes."}]))
+        (owner_root / "holdout.json").write_text(json.dumps([
+            {"id": "secret", "prompt": "Owner-protected task.", "files": [".agents/skills/owner-notes/SKILL.md"]}]))
+        owner["automation_inputs"] = automation_approval(owner)
+        bound = {"owner-notes": tree_hash(source)}
+        with patch("scripts.learning.config_for", return_value=owner) as resolve:
+            catalog, targets, _ = learning_reflection._catalog(self.config, bound, [])
+        resolve.assert_called_once_with(source, trusted_internal=True)
+        self.assertEqual(catalog["owner-notes"]["skills"], [{"description": "", "excerpt": ""}])
+        self.assertEqual(targets, {})
+        for incomplete in ({**owner, "automation_inputs": None, "automation_needs_approval": True},
+                           {**owner, "automation_inputs": {"cases": {}, "binary": None}}):
+            with patch("scripts.learning.config_for", return_value=incomplete):
+                catalog, _, _ = learning_reflection._catalog(self.config, bound, [])
+            self.assertEqual(catalog["owner-notes"]["skills"], [{"description": "", "excerpt": ""}])
+        visible = {**owner, "automation": {**owner["automation"], "cases": {}},
+                   "automation_inputs": {"cases": {}, "binary": None}}
+        with patch("scripts.learning.config_for", return_value=visible):
+            catalog, _, _ = learning_reflection._catalog(self.config, bound, [])
+        self.assertIn("Protected owner content.", catalog["owner-notes"]["skills"][0]["excerpt"])
+
+    def test_reflect_rejects_complete_holdout_before_staging_new_skill(self):
+        from scripts.learning_automation import automation_approval
+
+        row = self.add_turn()
+        proposal = self.proposal(row)
+        fixture = self.root / "protected-answer.md"
+        fixture.write_text(proposal["skill_md"])
+        (self.root / "train.json").write_text(json.dumps([{"id": "train", "prompt": "Ordinary notes."}]))
+        (self.root / "holdout.json").write_text(json.dumps([
+            {"id": "secret", "prompt": "Protected review task.", "files": [fixture.name]}]))
+        self.config["automation"]["cases"] = {"meeting-actions": {"train": "train.json", "holdout": "holdout.json"}}
+        self.config["automation_inputs"] = automation_approval(self.config)
+        with self.assertRaisesRegex(ValueError, "protected holdout"):
+            learning_reflection._draft(self.config, "meeting-actions", None, proposal, "protected-answer", {}, [row])
+        self.assertFalse((self.state / "candidates/protected-answer").exists())
+
     def test_strict_ab_reference_only_scope_stages_candidate_for_review(self):
         source = self.root / ".agents/skills/meeting-actions"
         (source / "references").mkdir(parents=True)
@@ -825,6 +964,10 @@ class LearningReflectionTests(unittest.TestCase):
                 self.assertEqual(["holdout-case"], [case["id"] for case in ab_inputs["holdout"]])
                 self.assertEqual({"train-case", "holdout-case"}, ab_inputs["protected"])
                 self.assertTrue(Path(ab_inputs["fixture_base"]).is_relative_to(self.state))
+                for case in ab_inputs['train'] + ab_inputs['holdout']:
+                    file, = case['files']
+                    actual = sha256(Path(file['source']).read_bytes()).hexdigest()
+                    self.assertEqual(actual, ab_inputs['fixture_hashes'][case['id']][file['destination']])
                 ab_inputs["before_model"]()
             captured.append(ab_inputs)
             with promotion_guard():

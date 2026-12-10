@@ -1263,6 +1263,55 @@ class LearningTest(unittest.TestCase):
         self.assertIn('unapproved path', json.loads(Path(item['report']).read_text())['reason'])
         self.assertEqual(original, tree_hash(self.source))
 
+    def test_scheduled_optimizer_omits_holdout_files_and_rejects_hidden_replacement(self):
+        references = self.source / 'references'
+        references.mkdir()
+        heldout = 'SC_SCHEDULED_PRIVATE_ROW\n'
+        for path in ('case.md', 'copy.md'):
+            (references / path).write_text(heldout)
+        fixture = self.project / 'heldout-fixture.md'
+        fixture.write_text(heldout)
+        (references / 'ordinary.md').write_text('Read the ordinary reference.\n')
+        self.configuration['automation'] = {'improve': True, 'auto_apply': False, 'ab_before_apply': False}
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        evals = json.loads((self.project / 'holdout.json').read_bytes())
+        evals['evals'][0]['files'] = [str(fixture)]
+        write_json(self.project / 'holdout.json', evals)
+        self.enable()
+
+        def optimizer(prompt, output, _model, **_kwargs):
+            self.assertIn('Read the ordinary reference.', prompt)
+            self.assertNotIn('SC_SCHEDULED_PRIVATE_ROW', prompt)
+            self.assertNotIn('references/case.md', prompt)
+            self.assertNotIn('references/copy.md', prompt)
+            write_json(output / 'response.txt', {'rationale': 'Attempt to replace hidden bytes.',
+                                                 'changes': [{'path': 'references/copy.md', 'content': 'Replace.'}]})
+            return {'status': 'completed'}
+
+        with (patch.object(learning_worker, 'run_model', side_effect=optimizer) as model,
+              patch.object(learning_worker, 'run_quality') as quality):
+            report = learning_worker.work(self.config)
+        model.assert_called_once()
+        quality.assert_not_called()
+        item = report['items'][0]['result']['candidate']
+        self.assertEqual('blocked', item['status'])
+        self.assertIn('protected holdout', json.loads(Path(item['report']).read_text())['reason'])
+        self.assertEqual(heldout, (references / 'copy.md').read_text())
+
+        from shutil import copytree
+
+        proposed = copytree(self.source, self.home / 'independent-proposal')
+        (proposed / 'references/added.md').write_text(heldout)
+        settings = self.config['skills']['demo']
+        with patch.object(learning_worker, 'run_model') as judge:
+            with self.assertRaisesRegex(ValueError, 'protected holdout'):
+                learning_worker.judge_revision(self.config, 'demo', settings, settings['harnesses'],
+                                               self.source, proposed, self.home / 'independent-review',
+                                               scheduled=True, supplied_paths={'SKILL.md'})
+        judge.assert_not_called()
+
     def test_interrupted_scheduled_revision_does_not_block_future_batches(self):
         from scripts.learning_batch import due, run_batch
 

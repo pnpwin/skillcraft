@@ -290,6 +290,34 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(3)['status'], 'empty')
         self.assertEqual(len(self.quality_calls), 3)
 
+    def test_periodic_optimizer_omits_holdout_copies_in_frozen_skill(self):
+        references = self.home / 'proposal' / 'references'
+        references.mkdir(parents=True)
+        protected = '{"schedule":["SC_PERIODIC_HELDOUT_ALPHA","SC_PERIODIC_HELDOUT_ALPHA","SC_PERIODIC_HELDOUT_BETA"]}'
+        (references / 'copy.md').write_text(protected)
+        (references / 'reformatted.txt').write_text(
+            '{"rows": ["SC_PERIODIC_HELDOUT_BETA", "SC_PERIODIC_HELDOUT_ALPHA", "SC_PERIODIC_HELDOUT_ALPHA"]}')
+        (references / 'public.md').write_text('Keep the ordinary Periodic notes.')
+        (self.project / 'fixture.json').write_text(protected)
+        heldout = json.loads((self.project / 'holdout.json').read_bytes())
+        case = heldout['evals'][0]
+        case['files'] = ['fixture.json']
+        case['checks'].append({'type': 'json_multiset_matches_input', 'text': 'Protect the scheduled rows.',
+                               'file': 'report.json', 'input': {'file': 'fixture.json', 'path': ['schedule']}})
+        self.policy['defaults']['editable'] = ['SKILL.md', 'references/*']
+        write_json(self.project / 'holdout.json', heldout)
+        self.enroll()
+        self.publish('Use the word correct.')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.publish('Use the word incorrect.')
+        report = self.review(2)
+        self.assertEqual(report['items'][0]['status'], 'applied', report['items'][0].get('reason'))
+        prompt, = self.optimizer_calls
+        self.assertIn('Keep the ordinary Periodic notes.', prompt)
+        self.assertNotIn('SC_PERIODIC_HELDOUT_ALPHA', prompt)
+        self.assertNotIn('references/copy.md', prompt)
+        self.assertNotIn('references/reformatted.txt', prompt)
+
     def test_periodic_script_revision_uses_static_review_without_candidate_execution(self):
         self.policy['skills'] = {'fixture-skill': {'editable': ['scripts/*.sh']}}
         self.enroll()
@@ -369,7 +397,11 @@ class PeriodicReviewTest(unittest.TestCase):
         static_calls = []
 
         def static_pair(_config, _name, versions, cases, output, harness, models, *, repeats, timeout,
-                        fixture_base, before_model=None):
+                        fixture_base, before_model=None, expected_fixture_hashes=None):
+            from hashlib import sha256
+
+            expected, = [hashes['notes.md'] for hashes in expected_fixture_hashes.values() if 'notes.md' in hashes]
+            self.assertEqual(expected, sha256(fixture_path.read_bytes()).hexdigest())
             static_calls.append((versions, cases, output, fixture_base, before_model))
             active = (versions['with_skill'] / 'SKILL.md').read_text(encoding='utf-8')
             comparisons = {}
@@ -418,7 +450,9 @@ class PeriodicReviewTest(unittest.TestCase):
 
         def publish(_config, candidate, _settings, **kwargs):
             inputs = kwargs['ab_inputs']
-            self.assertEqual({'train', 'holdout'}, set(inputs) - {'fixture_base', 'protected', 'before_model'})
+            self.assertEqual({'train', 'holdout'}, set(inputs) - {
+                'fixture_base', 'protected', 'before_model', 'fixture_hashes'})
+            self.assertEqual(digest(fixture_path), inputs['fixture_hashes']['holdout']['notes.md'])
             self.assertEqual({'train'}, {row['id'] for row in inputs['train']})
             self.assertEqual({'holdout', 'explicit-protected'}, {row['id'] for row in inputs['holdout']})
             self.assertEqual({'holdout', 'explicit-protected'}, inputs['protected'])

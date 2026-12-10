@@ -177,6 +177,7 @@ def _qualify_ab(config, name, source, snapshot, record, directory, harnesses, in
             config, name, {'with_skill': snapshot, 'previous_skill': original},
             cases, directory / harness, harness, models, repeats=repeats, timeout=timeout,
             fixture_base=inputs['fixture_base'], before_model=before_model,
+            expected_fixture_hashes=inputs.get('fixture_hashes'),
         )
         comparison = result.get('comparisons', {}).get('previous_skill', {})
         checks = comparison.get('checks', [])
@@ -326,7 +327,10 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
                 raise ValueError('Revision review artifacts cannot be written through a symlink')
             directory.mkdir(mode=0o700, exist_ok=True)
             attempt = Path(tempfile.mkdtemp(prefix='attempt-', dir=directory))
-            inputs = selected_files(original, approved_settings['editable'], ())
+            from scripts.learning_experience import holdout_resource_guard
+
+            inputs = selected_files(original, approved_settings['editable'], (),
+                                    protected=holdout_resource_guard(latest))
             receipt = judge_revision(latest, name, approved_settings, harnesses, original, staged,
                                      attempt / 'review', scheduled=False, supplied_paths=inputs,
                                      evidence=review_evidence, text_only=True)

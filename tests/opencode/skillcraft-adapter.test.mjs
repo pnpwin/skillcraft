@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } fr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { consumeWithReconnect, initialCursor, messageText, reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills } from '../../plugins/skillcraft/src/opencode/learning.js';
+import { completedToolEvents, consumeWithReconnect, initialCursor, messageText, nativeCommandEvidence, pendingBeforeToolUse, reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills } from '../../plugins/skillcraft/src/opencode/learning.js';
 import tui from '../../plugins/skillcraft/src/opencode/tui.js';
 import gui from '../../plugins/skillcraft/src/opencode/gui-experimental.cjs';
 
@@ -130,6 +130,209 @@ test('does not carry a skill attachment across an interrupted turn boundary', ()
   ]);
   assert.equal(selected.user.id, 'u2');
   assert.deepEqual(selected.segment.map((message) => message.id), ['u2']);
+});
+
+test('artifact baseline considers tools only from the current unfinished turn', () => {
+  const prior = { id: 'u1', type: 'user', text: 'previous task' };
+  const oldTool = { id: 'a1', type: 'assistant', content: [
+    { type: 'tool', id: 'old-call', name: 'shell', state: { status: 'completed' } },
+  ] };
+  const current = { id: 'u2', type: 'user', text: 'current task' };
+  const tool = { id: 'a2', type: 'assistant', content: [
+    { type: 'tool', id: 'new-call', name: 'shell', state: { status: 'running' } },
+  ] };
+  assert.equal(pendingBeforeToolUse(selectTurn([prior, oldTool, current])), true);
+  assert.equal(pendingBeforeToolUse(selectTurn([prior, oldTool, current, tool])), false);
+  const toolWithoutId = { ...tool, content: [{ type: 'tool', name: 'shell' }] };
+  assert.equal(pendingBeforeToolUse(selectTurn([current, toolWithoutId])), false);
+  assert.equal(pendingBeforeToolUse(selectTurn([current, {
+    id: 'a3', type: 'assistant', time: { completed: 1 }, finish: 'stop', content: [],
+  }])), false);
+});
+
+test('native bash evidence requires a completed result with native exit and ordered times', () => {
+  const project = '/workspace/project';
+  const bash = {
+    type: 'assistant',
+    content: [{
+      type: 'tool', id: 'part-1', callID: 'call-1', tool: 'bash',
+      state: {
+        status: 'completed', input: { command: ['git', 'status'] }, output: 'clean',
+        metadata: { exitCode: 0 }, time: { start: 100, end: 125 },
+      },
+    }],
+  };
+  assert.deepEqual(nativeCommandEvidence([bash], project), [{
+    id: 'part-1', evidence: {
+      command: ['git', 'status'], output: 'clean', exit_code: 0, start: 100, end: 125, cwd: project, cwd_explicit: false,
+    },
+  }]);
+  assert.deepEqual(completedToolEvents([bash], project), [{
+    id: 'part-1', tool: 'bash', status: 'ok', completed: true,
+    native_command: {
+      command: ['git', 'status'], output: 'clean', exit_code: 0,
+      start: 100, end: 125, cwd: project, cwd_explicit: false,
+    },
+  }]);
+  const legacy = structuredClone(bash);
+  legacy.content[0].state.metadata = { exit: 2 };
+  legacy.content[0].state.input = { command: 'git status', workdir: 'nested' };
+  assert.deepEqual(nativeCommandEvidence([legacy], project), [{
+    id: 'part-1', evidence: {
+      command: 'git status', output: 'clean', exit_code: 2, start: 100, end: 125, cwd: '/workspace/project/nested',
+      cwd_explicit: true,
+    },
+  }]);
+
+  const nonzeroOutput = structuredClone(bash);
+  nonzeroOutput.content[0].state.output = 'x'.repeat(513);
+  assert.equal(nativeCommandEvidence([nonzeroOutput], project)[0].evidence.output.length, 512);
+  for (const mutate of [
+    (part) => { part.state.status = 'running'; },
+    (part) => { delete part.state.metadata.exitCode; },
+    (part) => { part.state.metadata.exitCode = '0'; },
+    (part) => { part.state.time.end = part.state.time.start; },
+    (part) => { part.state.input.workdir = ''; },
+  ]) {
+    const invalid = structuredClone(bash);
+    mutate(invalid.content[0]);
+    assert.deepEqual(nativeCommandEvidence([invalid], project), []);
+  }
+  const unsupported = structuredClone(bash);
+  delete unsupported.content[0].state.metadata;
+  assert.deepEqual(nativeCommandEvidence([unsupported], project), []);
+  assert.deepEqual(completedToolEvents([unsupported]), [
+    { id: 'part-1', tool: 'bash', status: 'ok', completed: true },
+  ]);
+  assert.deepEqual(completedToolEvents([unsupported], project), completedToolEvents([unsupported]));
+  assert.deepEqual(nativeCommandEvidence([bash], 'relative/project'), []);
+});
+
+test('native bash evidence preserves ordered failed and successful calls, rejecting overlap and conflicts', () => {
+  const project = '/workspace/project';
+  const bash = (id, command, start, end, exitCode, workdir) => ({
+    type: 'assistant', content: [{ type: 'tool', id, tool: 'bash', state: {
+      status: 'completed', input: { command, ...(workdir ? { workdir } : {}) },
+      output: `${command} output`, metadata: { exitCode }, time: { start, end },
+    } }],
+  });
+  const ordered = [
+    bash('python-call', 'python -c "import missing_package"', 100, 110, 1, 'python-work'),
+    bash('jq-call', 'jq . file.json', 120, 130, 0),
+  ];
+  assert.deepEqual(nativeCommandEvidence(ordered, project), [
+    { id: 'python-call', evidence: {
+      command: 'python -c "import missing_package"', output: 'python -c "import missing_package" output',
+      exit_code: 1, start: 100, end: 110, cwd: '/workspace/project/python-work', cwd_explicit: true,
+    } },
+    { id: 'jq-call', evidence: {
+      command: 'jq . file.json', output: 'jq . file.json output',
+      exit_code: 0, start: 120, end: 130, cwd: project, cwd_explicit: false,
+    } },
+  ]);
+  assert.deepEqual(completedToolEvents(ordered, project), [
+    { id: 'python-call', tool: 'bash', status: 'ok', completed: true, native_command: {
+      command: 'python -c "import missing_package"', output: 'python -c "import missing_package" output',
+      exit_code: 1, start: 100, end: 110, cwd: '/workspace/project/python-work', cwd_explicit: true,
+    } },
+    { id: 'jq-call', tool: 'bash', status: 'ok', completed: true, native_command: {
+      command: 'jq . file.json', output: 'jq . file.json output', exit_code: 0,
+      start: 120, end: 130, cwd: project, cwd_explicit: false,
+    } },
+  ]);
+
+  const overlapping = [ordered[0], bash('jq-call', 'jq . file.json', 105, 130, 0)];
+  assert.deepEqual(nativeCommandEvidence(overlapping, project), []);
+  assert.ok(completedToolEvents(overlapping, project)
+    .every((event) => !Object.hasOwn(event, 'native_command')));
+  const unordered = [ordered[1], ordered[0]];
+  assert.deepEqual(nativeCommandEvidence(unordered, project), []);
+
+  const duplicate = bash('duplicate', 'first', 100, 110, 0);
+  const conflict = structuredClone(duplicate);
+  conflict.content[0].state.output = 'different';
+  assert.deepEqual(nativeCommandEvidence([duplicate, conflict], project), []);
+  assert.equal(nativeCommandEvidence([duplicate, structuredClone(duplicate)], project)[0].evidence.command, 'first');
+});
+
+test('OpenCode shell parts use saved content, exit, and ran/completed metadata per stable id', () => {
+  const project = '/workspace/project';
+  const shellPart = (id, command, start, end, exit, content, workdir) => ({
+    type: 'assistant', content: [{
+      type: 'tool', id, name: 'shell', time: { created: start - 1, ran: start, completed: end },
+      state: {
+        status: 'completed', input: { command, ...(workdir ? { workdir } : {}) },
+        content: [{ type: 'text', text: content }], metadata: { exit },
+      },
+    }],
+  });
+  const python = shellPart('python-call', 'python3 -c "fail"', 100, 110, 1, 'synthetic diagnostic', 'python-work');
+  const irrelevant = { type: 'assistant', content: [{
+    type: 'tool', id: 'read-call', name: 'read', state: { status: 'completed', input: { filePath: 'evals/a.json' } },
+  }] };
+  const jq = shellPart('jq-call', 'jq . evals/a.json > outputs/a.json', 120, 130, 0, 'written');
+  const segment = [python, irrelevant, jq];
+  assert.deepEqual(completedToolEvents(segment, project), [
+    { id: 'python-call', tool: 'shell', status: 'ok', completed: true, native_command: {
+      command: 'python3 -c "fail"', output: 'synthetic diagnostic', exit_code: 1,
+      start: 100, end: 110, cwd: '/workspace/project/python-work', cwd_explicit: true,
+    } },
+    { id: 'read-call', tool: 'read', status: 'ok', completed: true },
+    { id: 'jq-call', tool: 'shell', status: 'ok', completed: true, native_command: {
+      command: 'jq . evals/a.json > outputs/a.json', output: 'written', exit_code: 0,
+      start: 120, end: 130, cwd: project, cwd_explicit: false,
+    } },
+  ]);
+
+  const overlap = [python, irrelevant, shellPart('jq-call', 'jq . evals/a.json > outputs/a.json', 105, 130, 0, 'written')];
+  assert.ok(completedToolEvents(overlap, project).every((event) => !Object.hasOwn(event, 'native_command')));
+  const missingToolID = structuredClone(irrelevant);
+  delete missingToolID.content[0].id;
+  assert.deepEqual(nativeCommandEvidence([python, missingToolID, jq], project), []);
+  assert.ok(completedToolEvents([python, missingToolID, jq], project)
+    .every((event) => !Object.hasOwn(event, 'native_command')));
+  const conflict = structuredClone(jq);
+  conflict.content[0].state.content[0].text = 'conflicting output';
+  assert.deepEqual(nativeCommandEvidence([python, conflict, jq], project), []);
+});
+
+test('tool evidence includes native calls persisted on the final assistant message', () => {
+  const project = '/workspace/project';
+  const finalMessage = {
+    type: 'assistant', id: 'final-message', time: { completed: 140 }, finish: 'stop',
+    content: [{
+      type: 'tool', id: 'final-jq-call', name: 'shell', time: { ran: 120, completed: 130 },
+      state: {
+        status: 'completed', input: { command: 'jq . input.json > output.json' },
+        content: [{ type: 'text', text: 'written' }], metadata: { exit: 0 },
+      },
+    }],
+  };
+  const selected = {
+    user: { type: 'user', id: 'user', text: 'write output' },
+    final: finalMessage,
+    segment: [{ type: 'user', id: 'user', text: 'write output' }],
+  };
+  assert.equal(selected.segment.includes(selected.final), false);
+  assert.deepEqual(completedToolEvents([...selected.segment, selected.final], project), [{
+    id: 'final-jq-call', tool: 'shell', status: 'ok', completed: true,
+    native_command: {
+      command: 'jq . input.json > output.json', output: 'written', exit_code: 0,
+      start: 120, end: 130, cwd: project, cwd_explicit: false,
+    },
+  }]);
+});
+
+test('OpenCode snapshot preflight respects the cursor set when attaching to an existing chat', () => {
+  const prior = { id: 'existing', type: 'user', text: 'already pending when the plugin attached' };
+  const attachedCursor = initialCursor([prior]);
+  assert.equal(pendingBeforeToolUse(turnsAfter([prior], attachedCursor).at(-1)), false);
+  const recent = { id: 'new', type: 'user', text: 'new work' };
+  for (const messages of [[prior], [prior, recent]]) {
+    const promptCursor = initialCursor(messages, false, recent.id);
+    assert.equal(promptCursor, 'existing');
+    assert.equal(pendingBeforeToolUse(turnsAfter([prior, recent], promptCursor).at(-1)), true);
+  }
 });
 
 test('reconciliation includes an interrupted unseen user before a later completed turn', () => {

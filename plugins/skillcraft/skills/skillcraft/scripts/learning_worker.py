@@ -21,8 +21,9 @@ from scripts.harness import model_ref
 from scripts.approved_binary import stage as stage_binary
 from scripts.learning import (AUTOMATION_APPROVAL_REQUIRED, CONFIG, INTERNAL, SECRET, _reject_out_of_project_fixtures, approval_still_current,
                               connection, dataset_snapshot, local_path, skill_source,
-                              prompt_key, require_model_approval, sanitize, wake)
+                              prompt_key, read_regular, require_model_approval, sanitize, wake)
 from scripts.learning_editable import DEFAULT_EDITABLE
+from scripts.learning_experience import holdout_resource_guard
 from scripts.runtime import require_model_consent, run_model
 from scripts.run_quality_eval import run_quality
 from scripts.inputs import input_specs, serial_inputs
@@ -309,8 +310,13 @@ def judge_revision(config, name, settings, options, original, candidate, output,
     verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths)
     harness, models = next(iter(options.items()))
     model = models.get('judge_model') or models['model']
+    protected = holdout_resource_guard(config)
+    owner_source = skill_source(config, settings) if 'source' in settings else original
 
     def review(payload):
+        if any(protected(owner_source / path, content.encode('utf-8'))
+               for path, file in payload['files'].items() for content in file.values()):
+            raise ValueError('Revision contains protected holdout material')
         if any(SECRET.search(content) for file in payload['files'].values() for content in file.values()):
             raise ValueError('Revision contains material that cannot be sent for independent review')
         instructions = REVIEW_INSTRUCTIONS
@@ -346,7 +352,7 @@ def verify_revision_receipt(config, settings, source, candidate, receipt, *, sch
                    policy_hash=config['fingerprint'])
 
 
-def selected_files(original, patterns, excluded, *, limits=None):
+def selected_files(original, patterns, excluded, *, limits=None, protected=None, owner_source=None):
     snippets = {}
     remaining = 64000
     for path in sorted(original.rglob('*')):
@@ -355,9 +361,16 @@ def selected_files(original, patterns, excluded, *, limits=None):
             continue
         try:
             editable_path(original, name, patterns, limits=limits)
-            if path.stat().st_size > remaining or path.stat().st_size > 32000:
+            owner_path = (owner_source or original) / name
+            if protected is not None and protected(owner_path, None):
                 continue
-            contents = path.read_text(encoding='utf-8')
+            document = read_regular(path, max_bytes=min(remaining, 32000))
+            if document is None:
+                continue
+            data, _ = document
+            if protected is not None and protected(owner_path, data):
+                continue
+            contents = data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
         except (ValueError, UnicodeDecodeError):
             continue
         snippets[name] = contents
@@ -365,7 +378,8 @@ def selected_files(original, patterns, excluded, *, limits=None):
     return snippets
 
 
-def apply_replacements(original, candidate, proposal, patterns, *, limits=None, allow_description=False):
+def apply_replacements(original, candidate, proposal, patterns, *, limits=None, allow_description=False,
+                       protected=None, owner_source=None):
     if not isinstance(proposal, dict) or not isinstance(proposal.get('changes'), list):
         raise ValueError('Expected a list of candidate file replacements')
     if len(proposal['changes']) > 8:
@@ -382,8 +396,14 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
         if name in seen or len(edit['content'].encode()) > 64000:
             raise ValueError('Duplicate or oversized file replacement')
         seen.add(name)
+        owner_path = (owner_source or original) / name
+        if protected is not None and protected(owner_path, edit['content'].encode('utf-8')):
+            raise ValueError('Replacement matches protected holdout material')
         mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
-        old = path.read_text(encoding='utf-8') if mode is not None else ''
+        old_data = path.read_bytes() if mode is not None else b''
+        if protected is not None and protected(owner_path, old_data):
+            raise ValueError('Replacement targets protected holdout material')
+        old = old_data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
         new = edit['content']
         old_lines, new_lines = old.splitlines(keepends=True), new.splitlines(keepends=True)
         line_count += sum((i2-i1)+(j2-j1) for tag, i1, i2, j1, j2 in
@@ -662,16 +682,24 @@ def complete_harness_settings(settings):
 
 def _scheduled_training_evidence(config, db, rows):
     """Keep approved holdouts out of revision notes as well as derived cases."""
-    if not rows or (config.get('automation') or {}).get('reflect') is not True:
+    if not rows:
         return rows
-    from scripts.learning_reflection import _holdout_cases, _without_holdout
+    from scripts.learning_reflection import _holdout_cases, _holdout_relation_turns, _relation_holdout_turn, _without_holdout
+
+    if (config.get('automation') or {}).get('reflect') is not True:
+        relation_turns = _holdout_relation_turns(db, config)
+        return [row for row in rows if not _relation_holdout_turn(row, relation_turns)]
 
     holdout = _holdout_cases(config, db)
     if not holdout:
         return rows
+    projected = ({**dict(row), 'excerpt': row['note'], 'details': '{}'} for row in rows)
+    eligible = {row['id'] for row in _without_holdout(db, projected, holdout, config=config)}
     eligible_turns = {}
-    projected = []
+    accepted = []
     for row in rows:
+        if row['id'] not in eligible:
+            continue
         turn = row['harness'], row['session'], row['turn']
         if turn not in eligible_turns:
             observations = db.execute(
@@ -679,9 +707,8 @@ def _scheduled_training_evidence(config, db, rows):
             ).fetchall()
             eligible_turns[turn] = len(_without_holdout(db, observations, holdout)) == len(observations)
         if eligible_turns[turn]:
-            projected.append({**dict(row), 'excerpt': row['note'], 'details': '{}'})
-    eligible = {row['id'] for row in _without_holdout(db, projected, holdout)}
-    return [row for row in rows if row['id'] in eligible]
+            accepted.append(row)
+    return accepted
 
 
 def _scheduled_session_inputs(config, db, name, version, rows):
@@ -693,10 +720,13 @@ def _scheduled_session_inputs(config, db, name, version, rows):
         "AND kind IN ('success','failure','correction') ORDER BY id",
         (name, version),
     ).fetchall()
-    if (config.get('automation') or {}).get('reflect') is True:
-        from scripts.learning_reflection import _holdout_cases, _without_holdout
+    from scripts.learning_reflection import _holdout_cases, _holdout_relation_turns, _relation_holdout_turn, _without_holdout
 
-        observed = _without_holdout(db, observed, _holdout_cases(config, db))
+    if (config.get('automation') or {}).get('reflect') is True:
+        observed = _without_holdout(db, observed, _holdout_cases(config, db), config=config)
+    else:
+        relation_turns = _holdout_relation_turns(db, config)
+        observed = [row for row in observed if not _relation_holdout_turn(row, relation_turns, json.loads(row['details']))]
     cases = [case for split in derived_cases(observed) for case in split]
     defects = {row['independent'] for row in rows
                if row['reproducible'] and row['kind'] in {'failure', 'correction'}}
@@ -924,7 +954,9 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         } for row in usable]
         training_checks = [{'id': row['id'], 'prompt': row['prompt'], 'checks': row.get('checks', [])}
                            for row in train] if scheduled else []
-        supplied_files = selected_files(original, patterns, excluded, limits=limits)
+        protected = holdout_resource_guard(config)
+        supplied_files = selected_files(original, patterns, excluded, limits=limits,
+                                        protected=protected, owner_source=source)
         prompt = (
             'Revise an Agent Skill from the file contents and evidence supplied below. '
             'Use only the supplied material. Do not call tools, read any files, or write to a workspace. '
@@ -1005,7 +1037,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             write_recovery_record(attempt / 'report.json', report)
         candidate = attempt / 'candidate' / name
         candidate.parent.mkdir()
-        patch = apply_replacements(original, candidate, proposed, patterns, limits=limits)
+        patch = apply_replacements(original, candidate, proposed, patterns, limits=limits,
+                                   protected=protected, owner_source=source)
         if patch is None:
             report['status'] = 'no_change'
             return report
@@ -1040,6 +1073,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                     if strict_ab:
                         ab_inputs = {
                             'train': train, 'holdout': holdout, 'fixture_base': attempt,
+                            'fixture_hashes': frozen_hashes,
                             'protected': protected_success_cases(db, name, version),
                             'before_model': lambda: verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes),
                         }
@@ -1606,17 +1640,23 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                                    reload_config=reload_config, update=update)
                 if (reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
-                    from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX, budget_available, ensure_schema
+                    from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
+                                                             budget_available, ensure_schema)
                     ensure_schema(db)
                     queued = db.execute(
-                        "SELECT id,status FROM after_turn_queue WHERE status IN ('running','pending') "
-                        "AND (? OR instr(witness,?)=1) "
+                        "SELECT id,status,witness,row_ids FROM after_turn_queue WHERE status IN ('running','pending') "
+                        "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) "
                         "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
-                        (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX),
+                        (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX),
                     ).fetchone()
                     if queued and (queued['status'] == 'running' or budget_available(db)):
                         report = run_batch(config, db, after_turn_id=queued['id'],
                                            reload_config=reload_config, update=update)
+                        if queued['witness'].startswith(EXPERIENCE_WITNESS_PREFIX):
+                            from scripts.learning_experience import enqueue
+
+                            enqueue(db, config, after_id=max(json.loads(queued['row_ids'])))
+                            db.commit()
             # Keep the existing Learning batch first in a normal worker pass.
             # An explicit reflection/retry owns the pass; periodic review waits
             # for a later ordinary completion turn instead of delaying it.
@@ -1649,12 +1689,13 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             ensure_schema(db)
             pending = pending or active_batch(db) is not None
         if report is not None and (config.get('automation') or {}).get('reflect') is True:
-            from scripts.learning_after_turn import REPEATED_WITNESS_PREFIX, budget_available, ensure_schema
+            from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
+                                                     budget_available, ensure_schema)
             from scripts.learning_batch import due
             ensure_schema(db)
             pending = pending or (budget_available(db) and db.execute(
-                "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1) LIMIT 1",
-                (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX)).fetchone() is not None)
+                "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
+                (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None)
             if config.get('activity_v1') is True:
                 pending = pending or due(db, config['automation'])
     if pending:

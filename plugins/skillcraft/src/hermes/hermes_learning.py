@@ -15,6 +15,7 @@ from threading import Lock
 SCRIPT = Path(__file__).resolve().parents[2] / 'skills/skillcraft/scripts/learning.py'
 LOCAL_SURFACES = {'cli', 'tui', 'desktop'}
 MAX_SESSIONS = 128
+MAX_SKILL_VIEW_HISTORY = 256
 RUNTIME_MODEL = re.compile(r'[A-Za-z0-9._:/#-]{1,160}\Z')
 LOG = logging.getLogger(__name__)
 
@@ -69,6 +70,225 @@ def prior_reply_uid(history, prompt):
     return None
 
 
+def _skill_view(value):
+    try:
+        view = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(view, dict) or view.get('success') is not True:
+        return None
+    return view
+
+
+def _unchanged_skill_view(view, name):
+    return (view.get('name') == name and view.get('file') == 'SKILL.md'
+            and view.get('status') == 'unchanged' and view.get('dedup') is True
+            and view.get('content_returned') is False)
+
+
+def _confirmed_skill_view(view, inventory):
+    try:
+        directory = Path(view.get('skill_dir') or '.')
+        content = view.get('content')
+        if not directory.is_absolute() or not isinstance(content, str):
+            return None
+        path = str((directory / 'SKILL.md').resolve())
+        entry = inventory.get(path)
+        if entry and sha256(content.encode()).hexdigest() == entry['content_hash']:
+            return entry
+    except (OSError, ValueError, TypeError, RuntimeError):
+        pass
+    return None
+
+
+def _native_call_id(value):
+    if (isinstance(value, str) and value.strip() and len(value) <= 256
+            and not value.startswith('unknown:')):
+        return value
+    return None
+
+
+def _native_terminal_is_local(task_id):
+    """Resolve the effective Hermes backend, including per-task overrides."""
+    try:
+        from tools.terminal_tool import _get_env_config, resolve_task_overrides
+        from terminal_backends.backends import task_env_type
+
+        config = _get_env_config()
+        overrides = resolve_task_overrides(task_id)
+        return task_env_type(config, overrides) == 'local'
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError):
+        return False
+
+
+def _native_terminal_command(args, result, status):
+    """Read exact terminal evidence from Hermes' live post_tool_call receipt."""
+    if not isinstance(args, dict):
+        return None
+    command = args.get('command')
+    workdir = args.get('workdir')
+    if (not isinstance(command, str) or not command.strip()
+            or not isinstance(workdir, str) or not Path(workdir).is_absolute()):
+        return None
+    if not isinstance(result, str):
+        return None
+    try:
+        envelope = json.loads(result)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    exit_code = envelope.get('exit_code')
+    output = envelope.get('output')
+    if (type(exit_code) is not int or not isinstance(output, str)
+            or envelope.get('error') is not None):
+        return None
+    # Hermes derives hook status from the native terminal result: exit code 0 is
+    # ok; nonzero is error. Keep this check aligned with tools/calls.py and
+    # agent/display.py rather than treating status='ok' as process success.
+    expected_status = 'ok' if exit_code == 0 else 'error'
+    if status != expected_status:
+        return None
+    return {
+        'command': command, 'output': output[:512], 'exit_code': exit_code,
+        'cwd': workdir,
+    }
+
+
+def _terminal_history_positions(history, user_message):
+    """Validate live terminal IDs and chronological positions from turn history."""
+    if not isinstance(history, list) or not history or not isinstance(user_message, str):
+        return {}, set(), True, {}
+    # History may validate identity and order, but never supplies command data.
+    users = [index for index, message in enumerate(history)
+             if isinstance(message, dict) and message.get('role') == 'user']
+    if not users:
+        return {}, set(), True, {}
+    turn_start = users[-1]
+    if history[turn_start].get('content') != user_message:
+        return {}, set(), True, {}
+    calls = {}
+    results = {}
+    ambiguous = set()
+    terminal_ids = set()
+    visible_results = {}
+    incomplete = False
+    for index in range(turn_start + 1, len(history)):
+        message = history[index]
+        if not isinstance(message, dict):
+            continue
+        if message.get('role') == 'assistant' and isinstance(message.get('tool_calls'), list):
+            for call in message['tool_calls']:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get('function')
+                tool_name = function.get('name') if isinstance(function, dict) else None
+                call_id = _native_call_id(call.get('id'))
+                if tool_name == 'terminal':
+                    if call_id:
+                        terminal_ids.add(call_id)
+                    else:
+                        incomplete = True
+                if not call_id:
+                    continue
+                if call_id in calls:
+                    ambiguous.add(call_id)
+                    if tool_name == 'terminal' or calls[call_id][0] == 'terminal':
+                        incomplete = True
+                calls[call_id] = (tool_name, index)
+        elif message.get('role') == 'tool':
+            tool_name = message.get('tool_name', message.get('name'))
+            call_id = _native_call_id(message.get('tool_call_id'))
+            if call_id:
+                visible_results[call_id] = tool_name
+            if tool_name == 'terminal':
+                if call_id:
+                    terminal_ids.add(call_id)
+                else:
+                    incomplete = True
+            if call_id:
+                if call_id in results:
+                    ambiguous.add(call_id)
+                    if tool_name == 'terminal' or results[call_id][0] == 'terminal':
+                        incomplete = True
+                results[call_id] = (tool_name, index)
+    positions = {}
+    for call_id, (tool_name, start) in calls.items():
+        result = results.get(call_id)
+        if call_id in ambiguous or tool_name != 'terminal' or result is None:
+            if tool_name == 'terminal' or (result and result[0] == 'terminal'):
+                incomplete = True
+            continue
+        result_tool, end = result
+        if result_tool != 'terminal' or end <= start:
+            incomplete = True
+            continue
+        positions[call_id] = (start, end)
+    return positions, terminal_ids, incomplete, visible_results
+
+
+def _view_receipt(requested, view, entry):
+    # Hermes' result includes SKILL.md and linked names. The snapshot binds the
+    # read to the exact versions of scripts and references as well.
+    payload = (requested, view, entry['path'], entry['snapshot_hash'])
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _prior_skill_views(history, inventory, receipts):
+    """Match still-visible full views to receipts from this enrolled session."""
+    if not isinstance(history, list):
+        return {}, set()
+    calls, results, result_ids, ambiguous = {}, {}, set(), set()
+    for message in history[-MAX_SKILL_VIEW_HISTORY:]:
+        if not isinstance(message, dict):
+            continue
+        if message.get('role') == 'assistant' and isinstance(message.get('tool_calls'), list):
+            for call in message['tool_calls']:
+                if not isinstance(call, dict) or not (call_id := _native_call_id(call.get('id'))):
+                    continue
+                if call_id in calls:
+                    ambiguous.add(call_id)
+                calls[call_id] = call.get('function')
+        if message.get('role') == 'tool' and (call_id := _native_call_id(message.get('tool_call_id'))):
+            if call_id in result_ids:
+                ambiguous.add(call_id)
+            result_ids.add(call_id)
+            if call_id in calls:
+                results[call_id] = message
+    prior_ids = set(calls) | result_ids
+    if not receipts:
+        return {}, prior_ids
+    confirmed = {}
+    for call_id, message in results.items():
+        function = calls[call_id]
+        if (not isinstance(function, dict) or function.get('name') != 'skill_view'
+                or message.get('tool_name', message.get('name', 'skill_view')) != 'skill_view'):
+            continue
+        try:
+            args = json.loads(function.get('arguments', '{}'))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(args, dict) or not isinstance(name := args.get('name'), str) or args.get('file_path'):
+            continue
+        view = _skill_view(message.get('content'))
+        resolved = view.get('name') if view else None
+        if call_id not in ambiguous and isinstance(resolved, str) and _unchanged_skill_view(view, resolved):
+            # A stub through another alias cannot create a receipt, but it does
+            # not replace the full result in the native cache either.
+            continue
+        confirmed.pop(name, None)
+        if not isinstance(resolved, str):
+            continue
+        # A newer full view of the same canonical name may have replaced the
+        # native cache entry, including a view made through a different alias.
+        confirmed = {alias: prior for alias, prior in confirmed.items() if prior[0] != resolved}
+        receipt = receipts.get(sha256(call_id.encode()).hexdigest())
+        if (call_id not in ambiguous and receipt and (entry := _confirmed_skill_view(view, inventory))
+                and _view_receipt(name, view, entry) == receipt):
+            confirmed[name] = (resolved, entry, call_id)
+    return confirmed, prior_ids
+
+
 def _trusted_owner_plugin(home):
     """The hook must come from the loaded profile-owned plugin, never a project copy."""
     try:
@@ -102,11 +322,16 @@ class Turn:
     project: Path
     inventory: dict
     auto_import: bool
+    user_message: str = None
     managed_defaults: bool = False
     model_missing: bool = False
     runtime_model: str = None
     runtime_model_conflict: bool = False
     loaded: dict = field(default_factory=dict)
+    prior_views: dict = field(default_factory=dict)
+    prior_ids: set = field(default_factory=set)
+    prior_call_hashes: set = field(default_factory=set)
+    verified_views: dict = field(default_factory=dict)
     tool_events: dict = field(default_factory=dict)
     model_steps: set = field(default_factory=set)
     finished: bool = False
@@ -160,6 +385,9 @@ class Learning:
                 options = []
                 command = 'native-inventory' if trusted_plugin else 'inventory'
                 args = (str(project), 'hermes', '--include-home') if trusted_plugin else (str(project),)
+                if any(isinstance(message, dict) and message.get('role') == 'tool'
+                       for message in (conversation_history or [])[-MAX_SKILL_VIEW_HISTORY:]):
+                    args += (f'--hermes-session={key[1]}',)
                 enrollment = run_learning(key[0], command, *args)
                 if not enrollment:
                     self.sessions.pop(key, None)
@@ -176,9 +404,14 @@ class Learning:
                 self.sessions.pop(key, None)
                 LOG.debug('Could not record the Hermes prompt in SkillCraft', exc_info=True)
                 return
-            self.sessions[key] = Turn(turn_id, project, {v['path']: v for v in enrollment['versions']},
-                                      enrollment.get('auto_import', False), managed_defaults=managed,
-                                      model_missing=(managed and 'hermes' not in enrollment.get('models', [])))
+            inventory = {version['path']: version for version in enrollment['versions']}
+            receipts = enrollment.get('skill_view_receipts', {})
+            prior_views, prior_ids = _prior_skill_views(conversation_history, inventory, receipts)
+            self.sessions[key] = Turn(turn_id, project, inventory, enrollment.get('auto_import', False),
+                                      user_message=user_message,
+                                      managed_defaults=managed,
+                                      model_missing=(managed and 'hermes' not in enrollment.get('models', [])),
+                                      prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts))
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
                 self.sessions.popitem(last=False)
@@ -189,47 +422,56 @@ class Learning:
         if not key:
             return
         tool = tool_name[:128] if isinstance(tool_name, str) and tool_name else 'tool'
-        native_id = kwargs.get('tool_call_id', kwargs.get('call_id'))
-        stable_id = (native_id if isinstance(native_id, str) and native_id.strip()
-                     and len(native_id) <= 256 else None)
+        stable_id = _native_call_id(kwargs.get('tool_call_id', kwargs.get('call_id')))
         event_id = stable_id or f'unknown:{tool}'
         allowed_statuses = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
-        outcome = status if isinstance(status, str) and status in allowed_statuses else 'unknown'
-        if stable_id is None:
-            outcome = 'unknown'
+        outcome = status if stable_id and isinstance(status, str) and status in allowed_statuses else 'unknown'
+        # This hook is delivered after the native call completes. A stable
+        # native ID is positive completion evidence even if a future
+        # terminal outcome is not recognized here.
+        event = {'id': event_id, 'tool': tool, 'status': outcome, 'completed': stable_id is not None}
+        native_command = (_native_terminal_command(args, result, status)
+                          if stable_id and tool_name == 'terminal'
+                          and _native_terminal_is_local(kwargs.get('task_id')) else None)
+        if native_command:
+            event['native_command'] = native_command
+        view = (_skill_view(result) if tool_name == 'skill_view' and status == 'ok'
+                and isinstance(args, dict) and not args.get('file_path') else None)
         with self.lock:
             turn = self.sessions.get(key)
-            if turn and turn.id == turn_id and not turn.finished:
-                # This hook is delivered after the native call completes. A stable
-                # native ID is positive completion evidence even if a future
-                # terminal outcome is not recognized here.
-                event = {'id': event_id, 'tool': tool, 'status': outcome, 'completed': stable_id is not None}
-                previous = turn.tool_events.get(event_id)
-                if previous and previous != event:
-                    turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
-                                                  'completed': bool(previous.get('completed') or event['completed'])}
-                else:
-                    turn.tool_events[event_id] = event
-        if tool_name != 'skill_view' or status != 'ok' or not isinstance(args, dict) or args.get('file_path'):
-            return
-        try:
-            view = json.loads(result) if isinstance(result, str) else result
-            if not isinstance(view, dict) or view.get('success') is not True:
+            if not turn or turn.id != turn_id or turn.finished:
                 return
-            directory = Path(view.get('skill_dir') or '.')
-            content = view.get('content')
-            if not directory.is_absolute() or not isinstance(content, str):
+            if (stable_id in turn.prior_ids
+                    or stable_id and sha256(stable_id.encode()).hexdigest() in turn.prior_call_hashes):
+                event.update(tool='tool', status='unknown')
+                turn.tool_events[event_id] = event
                 return
-            path = str((directory / 'SKILL.md').resolve())
-            digest = sha256(content.encode()).hexdigest()
-        except (OSError, ValueError, TypeError, RuntimeError):
-            return
-        with self.lock:
-            turn = self.sessions.get(key)
-            if turn and turn.id == turn_id and not turn.finished:
-                entry = turn.inventory.get(path)
-                if entry and digest == entry['content_hash']:
-                    turn.loaded[path] = entry
+            entry = source_id = None
+            if view:
+                name = args.get('name')
+                prior = turn.prior_views.get(name) if isinstance(name, str) else None
+                if prior and _unchanged_skill_view(view, prior[0]):
+                    if stable_id:
+                        _, entry, source_id = prior
+                        event['skill_view_stub'] = _view_receipt(name, view, entry)
+                elif view.get('status') != 'unchanged':
+                    resolved = view.get('name')
+                    turn.prior_views = {alias: saved for alias, saved in turn.prior_views.items()
+                                        if alias != name and saved[0] != resolved}
+                    entry = _confirmed_skill_view(view, turn.inventory)
+                    if stable_id and entry and isinstance(name, str) and isinstance(resolved, str):
+                        event['skill_view_receipt'] = _view_receipt(name, view, entry)
+            previous = turn.tool_events.get(event_id)
+            if previous and previous != event:
+                turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
+                                              'completed': bool(previous.get('completed') or event['completed'])}
+                turn.verified_views.pop(event_id, None)
+                return
+            turn.tool_events[event_id] = event
+            if entry and stable_id:
+                turn.verified_views[event_id] = (entry, source_id)
+            elif entry:
+                turn.loaded[entry['path']] = entry
 
     def model_finished(self, *, session_id=None, turn_id=None, api_request_id=None,
                        api_call_count=None, finish_reason=None, **kwargs):
@@ -274,11 +516,54 @@ class Learning:
                     except (OSError, RuntimeError, ValueError, KeyError):
                         LOG.warning('Could not enroll the Hermes runtime model for managed Learning', exc_info=True)
                 uid = last.get('message_uid')
+                loaded = dict(turn.loaded)
+                loaded.update((entry['path'], entry) for entry, source_id in turn.verified_views.values()
+                              if source_id not in turn.tool_events)
+                positions, terminal_ids, incomplete, visible_results = _terminal_history_positions(
+                    conversation_history, turn.user_message,
+                )
+                history_complete = (bool(terminal_ids) and not incomplete
+                                    and terminal_ids == set(positions))
+                if history_complete:
+                    history_complete = all(
+                        (event := turn.tool_events.get(event_id)) is not None
+                        and event.get('id') == event_id
+                        and event.get('tool') == 'terminal' and event.get('completed') is True
+                        and isinstance(event.get('native_command'), dict)
+                        for event_id in terminal_ids
+                    )
+                if history_complete:
+                    # Every visible result in this turn must have a matching
+                    # completed live hook receipt. A later unobserved write or
+                    # other operation can invalidate chronology for recovery.
+                    history_complete = all(
+                        (event := turn.tool_events.get(event_id)) is not None
+                        and event.get('id') == event_id
+                        and event.get('completed') is True
+                        and event.get('tool') == tool_name
+                        for event_id, tool_name in visible_results.items()
+                    )
+                if not history_complete:
+                    positions = {}
+                tool_events = []
+                for existing in turn.tool_events.values():
+                    event = dict(existing)
+                    # Raw command/output evidence lives only until this
+                    # publication attempt. Removing it from the in-memory
+                    # turn also makes a retry fail closed after any failure.
+                    command = existing.pop('native_command', None)
+                    position = positions.get(event.get('id'))
+                    if command is not None and position and event.get('tool') == 'terminal' \
+                            and event.get('completed') is True:
+                        event['native_command'] = {**command, 'start': position[0], 'end': position[1]}
+                    else:
+                        event.pop('native_command', None)
+                    tool_events.append(event)
                 turn.finished = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
-                                            loaded=turn.loaded.values(),
+                                            loaded=loaded.values(),
                                             uid=uid if isinstance(uid, str) and uid else None,
                                             model_steps=len(turn.model_steps),
-                                            tool_events=turn.tool_events.values(),
+                                            tool_events=tool_events,
                                             scope_root=turn.project if turn.managed_defaults else None)
             except (OSError, RuntimeError, ValueError, KeyError):
                 LOG.debug('Could not record the Hermes reply in SkillCraft', exc_info=True)

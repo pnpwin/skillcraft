@@ -478,6 +478,9 @@ observed at both hooks. Missing rollouts, unsupported records, partial reads,
 and changed files leave the turn unbound. OpenCode follows execution and inbox
 events, then verifies the skill body in persisted attachments or successful native skill tool
 results against the enrolled version observed at the start of the turn.
+During primary model resolution, OpenCode can verify earlier completed
+outputs and save the approved artifact baseline for the new tracked turn
+before the model's tools can write outputs.
 
 One reproducible defect can queue a revision. A/B imports use completed
 deterministic and independent judge grades. Automatic publication also needs
@@ -903,6 +906,143 @@ with the journal's native session and turn IDs. Without hooks, run
 `learning.py verify-artifact PROJECT --topic TOPIC --case CASE_ID` to record
 a local proof without a session or skill-version attribution. A verified A/B
 import can add version-bound evidence without session hooks.
+
+For a local snapshot with no journal write, add `--inspect before` or
+`--inspect after` to the standalone command. Use the same approved case for
+both phases. Each successful inspection reports the policy, dataset, input
+and output state hashes. Inspection accepts regular files up to 8 MiB each.
+The output state covers checked files, including
+missing files in the before phase. The after phase evaluates the checks and
+returns the verdict in `passed`. The process exit code reports command
+execution. Learning requires separate native attribution to learn from an
+inspection.
+
+For an ordinary task and an approved training case, set `"native_artifact": true`
+on the case. The project approval can cover up to eight such cases. Learning
+can select a case automatically when an eligible native terminal writes its
+declared outputs from its approved local inputs and no other case matches the
+output paths. Automatic selection recognizes a direct `jq FILTER INPUT > OUTPUT`
+or a direct `cp INPUT OUTPUT`. Use the enrolled project as the terminal working
+directory. A direct copy also needs the same input and output digest.
+
+A later direct `jq -e` check can preserve the write evidence when it uses a
+single-quoted filter, literal project paths, and no shell redirection or command
+chaining. The check may use one `--slurpfile` input. Learning still uses the
+approved check on the saved bytes to decide the outcome.
+
+To choose a case explicitly from a tool, run the matching `--inspect before`
+command, write the report, and run `--inspect after` as the final tool call.
+Use the Learning observer's absolute Python interpreter with `-I -B` and the
+absolute packaged `learning.py` path. A malformed explicit inspection blocks
+automatic selection for that turn.
+
+Learning independently grades the saved report. The approved input must stay
+the same, the checked outputs must change in content, and the turn must have an
+exclusive artifact window and unambiguous tool order. Evidence for Reflect
+contains the approved case, check results and native action summaries. A later
+repair and a second independently checked input can qualify for the ordinary
+Reflect queue.
+
+To compare all rows with an approved JSON input, declare its destination in
+`files` and add a `json_multiset_matches_input` check. `path` selects the output
+array. `input.file` names the fixture destination and `input.path` selects its
+array. An omitted path selects the entire JSON document. The check ignores row
+order and preserves duplicate counts. It reports counts and a verdict. The
+grader verifies the input bytes against the frozen digest before comparison.
+Reflect also excludes evidence that repeats the complete selected row
+multiset from an approved holdout. A copy with a different name, formatting
+or row order remains protected. Reflect derives missing row hashes from the
+approved dataset and fixture bytes, preserving existing approval records.
+Skill catalog context and editable files supplied to Reflect and the revision
+optimizers omit approved holdout paths, exact file copies, and JSON arrays
+that reproduce a complete nonempty protected row multiset. The same row
+projection used by the grader also recognizes report objects. Replacements
+and independent diff review reject matches in changed files before submitting
+them for review. Reflect checks both source and proposed skill instructions.
+For a linked skill, the catalog checks the owner's Learning approval before
+including its text. If that approval cannot be verified, the catalog includes
+only the skill name and its read-only status. Independent test execution
+continues to receive its approved inputs. Periodic Review
+and scheduled revisions exclude notes and derived cases from the affected
+turn, including scheduled revisions with Reflect disabled.
+
+```json
+{
+  "text": "The report preserves every source row",
+  "type": "json_multiset_matches_input",
+  "file": "report.json",
+  "path": ["rows"],
+  "input": {"file": "source.json", "path": ["records"]}
+}
+```
+
+When an approved manifest already lists the expected combinations as arrays,
+read that array directly. Set `row_fields` to the ordered report object keys
+that correspond to the columns in each manifest row. Use JSON strings or
+integers for the selected values. The check compares these values and their
+counts. Additional report fields can carry metadata. A missing selected field,
+invalid JSON, a duplicate JSON object key, or a changed combination fails the check.
+An automation holdout with this check also protects its selected rows before
+Reflect. When both automation splits declare this check, their complete row
+multisets must differ. Changes in file names, row order, or metadata cannot
+make identical schedules independent.
+
+```json
+{
+  "text": "The report covers the scheduled runs",
+  "type": "json_multiset_matches_input",
+  "file": "run-index.json",
+  "row_fields": ["case", "repeat", "arm"],
+  "input": {"file": "manifest.json", "path": ["schedule"]}
+}
+```
+
+Learning also looks for repeatable repairs in completed artifact tasks without
+a request to remember them. It pairs an actual failed check with a later pass
+on changed output for the same approved training input. A second verified input
+with the same check family can come from the same chat or another chat in the
+same scope. Retries and copies of the same input contribute one episode.
+When the failed checks all compare report rows with approved inputs, Learning
+compares the inputs behind those failed checks for independence. Changes to
+inputs behind checks that already passed do not create another episode for
+the same failed rows.
+Manual proofs and reported tool success alone do not form episodes. Native
+proofs grade and hash the same captured bytes. Older proofs that did not bind
+those operations cannot start a hypothesis. Native
+turns that register overlapping output paths in the same project cannot supply
+artifact proof. A later turn can use the paths after the registered turns
+finish. A lost terminal event can leave the affected paths blocked. A failed
+registration can block proof for the whole project until that turn finishes.
+The overlap check covers enrolled native turns in the shared project scope. Learning
+keeps imported Hermes evidence tied to its source profile when linking actions
+or pairing failures with repairs.
+
+Learning can also learn from two independent tool recoveries within successful
+report turns. It requires a completed native failure, a later successful
+command targeting the same approved JSON output, and a passing check of the
+captured artifact. The failed attempt and the direct alternate write must be
+the final two recorded tool completions. A supported developer-tools
+diagnostic is stored as a category with hashed event references. SkillCraft
+discards raw commands and output for this proof. Unordered, overlapping, and
+ambiguous actions do not qualify. The outcome of the report remains a pass.
+
+The configured Reflect optimizer uses one call to look for one testable
+procedure in the verified failures, repairs and observed actions, and checks
+the procedure against the existing skill. The draft must cite complete evidence
+from at least two independent inputs. For a tool recovery, one source
+observation links both commands and the passing check. The call uses the
+existing Reflect attempt limit. The worker checks current policy and excludes
+approved holdout material before sending evidence. A batch that already
+started the separate discovery stage resumes its existing two-stage path.
+An inferred rule can draft a private instruction change. Script and reference
+context is omitted for inferred rules. Reflect adds a scoped action before the
+existing skill body and preserves the original instructions. The draft must retain the
+hypothesis condition. If the reviewer omits that condition, Reflect records a
+lesson for review without staging the edit. Another verified independent input can
+start a new review after the previous cohort finishes. To check for improvement,
+compare the current and proposed skill on independent inputs, verify each
+required output with the same deterministic check, and check previously
+successful behavior for regressions. Discovery never changes `ab_before_apply`.
 
 When confirming a file result, optionally record a verifiable literal in a
 separate feedback line. Use an output filename and the expected text. SkillCraft

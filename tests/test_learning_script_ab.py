@@ -53,11 +53,12 @@ class StaticScriptABTests(unittest.TestCase):
             'server_version': 'test-runtime', 'background': False, 'plugins': [],
             'configuration_fingerprint': 'same-environment', 'controlled': True}}
 
-    def evaluate(self, *, before_model=None, cases=None, fixture_base=None):
+    def evaluate(self, *, before_model=None, cases=None, fixture_base=None, expected_fixture_hashes=None):
         return ab.evaluate_static_pair(
             {}, 'fixture', {'with_skill': self.active, 'previous_skill': self.previous},
             [self.case] if cases is None else cases, self.root / 'result', 'codex', {'model': 'test-model'},
             repeats=2, timeout=1, fixture_base=fixture_base or self.fixture_base, before_model=before_model,
+            expected_fixture_hashes=expected_fixture_hashes,
         )
 
     def test_workspace_relative_outputs_path_matches_existing_grade_check(self):
@@ -78,6 +79,37 @@ class StaticScriptABTests(unittest.TestCase):
             result = self.evaluate(cases=[case], fixture_base=fixture_root)
         self.assertTrue(result['complete'])
         self.assertEqual([True] * 4, [row['checks'][case['checks'][0]['text']] for row in result['runs']])
+
+    def test_fixture_relation_grades_static_arms_without_showing_the_check(self):
+        from hashlib import sha256
+
+        source = self.fixture_base / 'source.json'
+        source.write_text('{"items":["one","two","two"]}', encoding='utf-8')
+        case = {'id': 'relation', 'prompt': 'Copy every source record to report.json.',
+                'files': [{'source': str(source.resolve()), 'destination': 'source.json'}],
+                'expectations': ['Complete report'],
+                'checks': [{'text': 'Complete report', 'type': 'json_multiset_matches_input',
+                            'file': 'report.json', 'path': ['rows'],
+                            'input': {'file': 'source.json', 'path': ['items']}}]}
+
+        def artifact_run(prompt, output, model, **kwargs):
+            self.assertNotIn('json_multiset_matches_input', prompt)
+            result = self.fake_run(prompt, output, model, **kwargs)
+            (Path(output) / 'response.txt').write_text(json.dumps({'answer': '', 'artifacts': [
+                {'path': 'report.json', 'text': '{"rows":["two","one","two"]}'},
+            ]}), encoding='utf-8')
+            return result
+
+        expected = {'relation': {'source.json': sha256(source.read_bytes()).hexdigest()}}
+        with patch.object(ab, 'run_model', side_effect=artifact_run):
+            result = self.evaluate(cases=[case], expected_fixture_hashes=expected)
+        self.assertTrue(result['complete'])
+        self.assertEqual([True] * 4, [row['checks']['Complete report'] for row in result['runs']])
+        source.write_text('{"items":["other"]}', encoding='utf-8')
+        with patch.object(ab, 'run_model', side_effect=artifact_run) as model:
+            with self.assertRaisesRegex(ValueError, 'Approved fixture changed'):
+                self.evaluate(cases=[case], expected_fixture_hashes=expected)
+        model.assert_not_called()
 
     def test_outputs_root_alias_collisions_are_rejected(self):
         response = json.dumps({'answer': '', 'artifacts': [

@@ -123,7 +123,7 @@ def evaluate(config, name, current, previous, cases, evals, workspace, harness, 
 
 
 def evaluate_static(config, name, versions, cases, workspace, harness, models, *, repeats, timeout,
-                    fixture_base, before_model=None):
+                    fixture_base, before_model=None, expected_fixture_hashes=None):
     """Adapt the static script evaluator to the periodic review result contract."""
     from scripts.learning_script_ab import evaluate_static_pair
 
@@ -144,7 +144,7 @@ def evaluate_static(config, name, versions, cases, workspace, harness, models, *
     else:
         result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
                                       repeats=repeats, timeout=timeout, fixture_base=fixture_base,
-                                      before_model=before_model)
+                                      before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)
     report = Path(result.get('report') or (workspace / 'report.json'))
     if not report.is_file():
         report = workspace / 'report.json'

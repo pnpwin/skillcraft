@@ -10,7 +10,7 @@ import { parse } from 'yaml';
 import {
   completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
   inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
-  reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
+  pendingBeforeToolUse, reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
 const skillID = Skill.ID.make('skillcraft');
@@ -142,6 +142,15 @@ async function rememberStart({ session, messages }, state, event, readMessages) 
   }
 }
 
+function recordUser(project, sessionID, turn, scopeRoot) {
+  return observe(withScopeRoot({
+    project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
+    text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn, defer_feedback: true,
+    artifact_snapshot: pendingBeforeToolUse(turn),
+    diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
+  }, scopeRoot));
+}
+
 async function captureProjection(ctx, { session, messages }, state,
                                  { abandonedUserID, pendingOnly = false, scopeRoot } = {}) {
   const sessionID = session.id;
@@ -162,25 +171,28 @@ async function captureProjection(ctx, { session, messages }, state,
     if (!bound || !now) {
       diagnostic = 'No live skill inventory baseline was available for this OpenCode turn; captured without skill attribution.';
     } else if (turn.final) {
-      const catalog = await ctx.skill.list({ location: { directory: project } });
-      loaded = await verifiedSkills(turn.segment, catalog.data, stable);
-      diagnostic = loaded.length ? undefined : stable.length < now.length
-        ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
-        : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
+      try {
+        const catalog = await ctx.skill.list({ location: { directory: project } });
+        loaded = await verifiedSkills(turn.segment, catalog.data, stable);
+        diagnostic = loaded.length ? undefined : stable.length < now.length
+          ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
+          : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
+      } catch {
+        // Keep the turn pending until its skill exclusions can be checked.
+        return false;
+      }
     }
-    const userRecorded = await observe(withScopeRoot({
-      project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
-      text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn,
-      defer_feedback: true,
-      artifact_snapshot: !turn.final && completedToolEvents(turn.segment).length === 0,
-      diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
-    }, scopeRoot));
+    const userRecorded = await recordUser(project, sessionID, turn, scopeRoot);
     if (!userRecorded) return false;
     if (!turn.final) return true;
+    // The selected segment excludes the final assistant message for text and
+    // model-step semantics, but OpenCode can persist tool parts on that final
+    // message. Include it only in the complete tool timeline.
+    const toolEvents = completedToolEvents([...turn.segment, turn.final], project);
     const assistantRecorded = await observe(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
       text: messageText(turn.final), loaded, diagnostic,
-      tool_events: completedToolEvents(turn.segment),
+      tool_events: toolEvents,
       model_steps: completedModelSteps([...turn.segment, turn.final]),
     }, scopeRoot));
     if (assistantRecorded) state.baselines.delete(turn.user.id);
@@ -297,6 +309,26 @@ export default Plugin.define({
       const lateModel = modelsByTurn.get(turnKey);
       if (!hasModel && lateModel) await maybeBootstrap(sessionID, userID, lateModel);
     };
+    const promptRegistration = await ctx.session.hook('prompt', async (input) => {
+      const known = sessions.get(input.sessionID);
+      if (known && known.cursor !== input.messageID) return;
+      try {
+        const projection = await inspectSession(input.sessionID);
+        if (!projection) return;
+        const state = sessions.get(input.sessionID);
+        if (!state) {
+          // Anchor before this admitted prompt if the event stream is still catching up.
+          sessions.set(input.sessionID, sessionState(projection.messages, false, input.messageID));
+        } else if (state.cursor === input.messageID) {
+          const admitted = selectTurn(projection.messages);
+          if (admitted?.user.id === input.messageID && pendingBeforeToolUse(admitted)) {
+            state.cursor = initialCursor(projection.messages, false, input.messageID);
+          }
+        }
+      } catch {
+        // The event subscriber still handles prompts that the hook cannot inspect.
+      }
+    });
     const modelRegistration = await ctx.session.hook('experimental.model.resolve', async (input) => {
       if (input.kind !== 'primary' || !resolvedModelArgument(input.model)) return;
       const projection = await inspectSession(input.sessionID);
@@ -306,6 +338,26 @@ export default Plugin.define({
       const key = `${input.sessionID}\0${turn.user.id}`;
       modelsByTurn.set(key, input.model);
       await maybeBootstrap(input.sessionID, turn.user.id, input.model);
+      const state = sessions.get(input.sessionID);
+      const unrecorded = state ? turnsAfter(projection.messages, state.cursor) : [];
+      const pending = unrecorded.at(-1);
+      if (pending?.user.id !== turn.user.id || !pendingBeforeToolUse(pending)) return;
+      const project = projection.session.location.directory;
+      const scopeRoot = scopeRoots.get(resolve(project));
+      try {
+        await state.startInFlight;
+        if (unrecorded.some((item) => item.final)) {
+          // Verify earlier completed output before the next turn can overwrite it.
+          const start = projection.messages.findIndex((message) => message.id === pending.user.id);
+          await captureProjection(ctx, { ...projection, messages: projection.messages.slice(0, start) }, state, { scopeRoot });
+        }
+        if (!state.pendingSeen.has(`${pending.user.id}/pending`)) {
+          // A fast provider can write an artifact before the async start event is handled.
+          await recordUser(project, input.sessionID, pending, scopeRoot);
+        }
+      } catch {
+        // Learning observation failures must leave the native request available.
+      }
     });
     const reconcileAll = async () => {
       const listed = await listSessions(ctx);
@@ -360,7 +412,12 @@ export default Plugin.define({
           return;
         }
         if (phase === 'start') {
-          await rememberStart(projection, state, event, () => readMessages(sessionID));
+          state.startInFlight = rememberStart(projection, state, event, () => readMessages(sessionID));
+          try {
+            await state.startInFlight;
+          } finally {
+            delete state.startInFlight;
+          }
           const userID = confirmedNewUserTurn(projection.messages, state.cursor, event.data.inboxID);
           if (userID) {
             confirmedTurns.set(sessionID, userID);
@@ -390,6 +447,7 @@ export default Plugin.define({
     );
     return () => {
       abort.abort();
+      void promptRegistration.dispose();
       void modelRegistration.dispose();
       confirmedTurns.clear();
       modelsByTurn.clear();

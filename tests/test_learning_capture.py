@@ -262,6 +262,33 @@ class LearningCaptureTests(unittest.TestCase):
             self.assertIsNone(capture.completed_model_steps(str(transcript), 's', 't'))
             self.assertTrue(capture.aborted_turn(str(transcript), 's', 't'))
 
+    def test_codex_abort_without_thread_id_requires_matching_rollout_and_root_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'rollout.jsonl'
+            header = {'type': 'session_meta', 'payload': {'id': 'session'}}
+            event = {'type': 'turn_aborted', 'root_turn_id': 'turn', 'turn_id': 'turn', 'reason': 'interrupted'}
+
+            def write(first, payload, *, pad=False):
+                with transcript.open('w') as stream:
+                    stream.write(json.dumps(first) + '\n')
+                    if pad:
+                        for _ in range(9):
+                            stream.write(json.dumps({'type': 'padding', 'data': 'x' * 1024**2}) + '\n')
+                    stream.write(json.dumps({'type': 'event_msg', 'payload': payload}) + '\n')
+
+            write(header, event, pad=True)
+            self.assertTrue(capture.aborted_turn(str(transcript), 'session', 'turn'))
+            for first, override in (
+                ({'type': 'session_meta', 'payload': {'id': 'other'}}, {}),
+                ({'type': 'event_msg', 'payload': {'id': 'session'}}, {}),
+                (header, {'root_turn_id': 'other'}),
+                (header, {'thread_id': 'other'}),
+                (header, {'turn_id': 'other'}),
+            ):
+                with self.subTest(first=first, override=override):
+                    write(first, {**event, **override})
+                    self.assertFalse(capture.aborted_turn(str(transcript), 'session', 'turn'))
+
     def test_codex_tool_events_are_turn_scoped_minimal_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / 'rollout.jsonl'
@@ -284,14 +311,78 @@ class LearningCaptureTests(unittest.TestCase):
                 {'id': 'mcp-1', 'tool': 'mcp', 'status': 'error', 'completed': True},
             ])
 
+    def test_codex_native_command_requires_trustworthy_non_overlapping_completion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'rollout.jsonl'
+            def command(identity, start, duration, output='x'):
+                end = start + duration
+                timestamp = __import__('datetime').datetime.fromtimestamp(end / 1_000_000_000,
+                                                                          tz=__import__('datetime').timezone.utc)
+                return {'type': 'event_msg', 'timestamp': timestamp.isoformat().replace('+00:00', 'Z'),
+                        'payload': {'type': 'item_completed', 'thread_id': 's', 'turn_id': 't',
+                         'started_at_ms': start // 1_000_000,
+                         'item': {'type': 'CommandExecution', 'id': identity, 'status': 'completed',
+                          'command': ['/bin/zsh', '-lc', 'echo secret'], 'aggregated_output': output,
+                          'exit_code': 0, 'cwd': 'file:///tmp/project',
+                          'duration': {'secs': duration // 1_000_000_000,
+                                       'nanos': duration % 1_000_000_000}}}}
+            rows = [command('first', 1_797_000_000_000_000_000, 1_000_000_000, 'a' * 600),
+                    command('second', 1_797_000_001_000_000_000, 1_000_000_000, 'done')]
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            events = capture.completed_tool_events(str(transcript), 's', 't')
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0]['native_command'], {
+                'command': ['/bin/zsh', '-lc', 'echo secret'], 'output': 'a' * 512,
+                'exit_code': 0, 'start': 1_797_000_000_000_000_000,
+                'end': 1_797_000_001_000_000_000, 'cwd': '/tmp/project',
+                'cwd_explicit': True,
+            })
+            self.assertLessEqual(events[0]['native_command']['end'], events[1]['native_command']['start'])
+
+            def other(kind):
+                return {'type': 'event_msg', 'payload': {'type': 'item_completed',
+                        'thread_id': 's', 'turn_id': 't', 'item': {'type': kind, 'id': 'other'}}}
+
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in [*rows, other('AgentMessage')]))
+            self.assertEqual(capture.completed_tool_events(str(transcript), 's', 't'), events)
+            for unsafe in (
+                [command('first', 1_797_000_000_000_000_000, 2_000_000_000),
+                 command('second', 1_797_000_001_000_000_000, 1_000_000_000)],
+                [{**command('first', 1_797_000_000_000_000_000, 1_000_000_000), 'timestamp': None},
+                 command('second', 1_797_000_001_000_000_000, 1_000_000_000)],
+                [command('same', 1_797_000_000_000_000_000, 1_000_000_000),
+                 command('same', 1_797_000_001_000_000_000, 1_000_000_000)],
+                [*rows, other('FileChange')],
+                [*rows, other('FutureWriter')],
+            ):
+                transcript.write_text(''.join(json.dumps(row) + '\n' for row in unsafe))
+                self.assertTrue(all('native_command' not in event
+                                    for event in capture.completed_tool_events(str(transcript), 's', 't')))
+
+    def test_hook_merge_retains_native_command_only_for_compatible_identity(self):
+        native = {'command': ['echo safe'], 'output': 'ok', 'exit_code': 0,
+                  'start': 1, 'end': 2, 'cwd': '/tmp'}
+        previous = {'id': 'exec-1', 'tool': 'command', 'status': 'unknown',
+                    'completed': True, 'native_command': native}
+        compatible = {'id': 'exec-1', 'tool': 'Bash', 'status': 'ok', 'completed': True}
+        self.assertEqual(capture.merge_tool_event(previous, compatible)['native_command'], native)
+        conflict = {'id': 'other', 'tool': 'Bash', 'status': 'ok', 'completed': True}
+        self.assertNotIn('native_command', capture.merge_tool_event(previous, conflict))
+        conflicting_payload = {**compatible, 'native_command': {**native, 'exit_code': 1}}
+        self.assertNotIn('native_command', capture.merge_tool_event(previous, conflicting_payload))
+
     def test_codex_stop_observation_includes_tool_events(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory) / 'project'
             project.mkdir()
             rollout = project / 'rollout.jsonl'
-            rollout.write_text(json.dumps({'type': 'event_msg', 'payload': {
-                'type': 'item_completed', 'thread_id': 'session', 'turn_id': 'turn',
-                'item': {'type': 'CommandExecution', 'id': 'command-1', 'status': 'completed', 'exit_code': 0},
+            rollout.write_text(json.dumps({'type': 'event_msg', 'timestamp': '2026-12-09T14:00:01Z',
+             'payload': {'type': 'item_completed', 'thread_id': 'session', 'turn_id': 'turn',
+                'started_at_ms': 1796824800000,
+                'item': {'type': 'CommandExecution', 'id': 'command-1', 'status': 'completed',
+                         'command': ['echo transient'], 'aggregated_output': 'bounded result',
+                         'exit_code': 0, 'cwd': 'file:///tmp/project',
+                         'duration': {'secs': 1, 'nanos': 0}},
             }}) + '\n')
             env = {'PLUGIN_ROOT': str(CAPTURE.parents[1]), 'PLUGIN_DATA': str(Path(directory) / 'data')}
             with mock.patch.dict(capture.os.environ, env, clear=False), \
@@ -304,8 +395,41 @@ class LearningCaptureTests(unittest.TestCase):
                              'transcript_path': str(rollout), 'last_assistant_message': 'answer'})
             assistant = next(call.args[2] for call in observe.call_args_list if call.args[2]['role'] == 'assistant')
             self.assertEqual(assistant['tool_events'], [
-                {'id': 'command-1', 'tool': 'command', 'status': 'unknown', 'completed': True},
+                {'id': 'command-1', 'tool': 'command', 'status': 'unknown', 'completed': True,
+                 'native_command': {'command': ['echo transient'], 'output': 'bounded result',
+                                    'exit_code': 0, 'start': 1796824800000000000,
+                            'end': 1796824801000000000, 'cwd': '/tmp/project', 'cwd_explicit': True}},
             ])
+            state_files = list((Path(directory) / 'data/learning-capture').glob('*.json'))
+            self.assertTrue(state_files)
+            self.assertTrue(all('echo transient' not in path.read_text()
+                                and 'bounded result' not in path.read_text() for path in state_files))
+
+    def test_codex_hook_only_or_conflicting_completion_disables_native_evidence(self):
+        cases = (
+            [{'tool_name': 'apply_patch', 'tool_use_id': 'late', 'tool_response': {}}],
+            [{'tool_name': 'Bash', 'tool_use_id': 'command', 'tool_response': {'exit_code': 0}},
+             {'tool_name': 'Bash', 'tool_use_id': 'command', 'tool_response': {'exit_code': 1}}],
+        )
+        for hooks in cases:
+            with self.subTest(hooks=hooks), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                tool = {'id': 'command', 'tool': 'command', 'status': 'unknown', 'completed': True,
+                        'native_command': {'exit_code': 0}}
+                env = {'PLUGIN_ROOT': str(CAPTURE.parents[1]), 'PLUGIN_DATA': str(project / 'data')}
+                with mock.patch.dict(capture.os.environ, env, clear=False), \
+                        mock.patch.object(capture, 'enabled', return_value=True), \
+                        mock.patch.object(capture, 'inventory', return_value=[]), \
+                        mock.patch.object(capture, 'completed_tool_events', return_value=[tool]), \
+                        mock.patch.object(capture, 'observe', return_value=True) as observe:
+                    base = {'cwd': str(project), 'session_id': 's', 'turn_id': 't'}
+                    self.invoke({**base, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'prompt'})
+                    for hook in hooks:
+                        self.invoke({**base, **hook, 'hook_event_name': 'PostToolUse'})
+                    self.invoke({**base, 'hook_event_name': 'Stop', 'last_assistant_message': 'answer'})
+                events = observe.call_args.args[2]['tool_events']
+                self.assertIn('command', {event['id'] for event in events})
+                self.assertTrue(all('native_command' not in event for event in events))
 
     def test_aborted_codex_stop_does_not_send_an_assistant_completion(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -326,7 +450,10 @@ class LearningCaptureTests(unittest.TestCase):
                 self.invoke({**base, 'hook_event_name': 'UserPromptSubmit', 'turn_id': 'turn', 'prompt': 'prompt'})
                 self.invoke({**base, 'hook_event_name': 'Stop', 'turn_id': 'turn',
                              'transcript_path': str(rollout), 'last_assistant_message': 'partial'})
-            self.assertEqual([call.args[2]['role'] for call in observe.call_args_list], ['user'])
+            payloads = [call.args[2] for call in observe.call_args_list]
+            self.assertEqual([payload['role'] for payload in payloads], ['user', 'abandoned'])
+            self.assertEqual((payloads[1]['session'], payloads[1]['turn'], payloads[1]['text']),
+                             ('session', 'turn', ''))
 
 
 if __name__ == '__main__':
