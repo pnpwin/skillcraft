@@ -62,7 +62,7 @@ class LearningExperienceTests(unittest.TestCase):
         self.config = learning.config_for(self.project)
 
     def capture(self, case, session, helpers, *, prompt=None, repair_answer=None,
-                harness='codex', hermes_home=None):
+                harness='codex', hermes_home=None, observed_writer=True, complete_projection=True):
         row = self.cases[case]
         values = row['checks'][0]['value']
         for attempt, data in enumerate((values[:-1], values)):
@@ -72,9 +72,31 @@ class LearningExperienceTests(unittest.TestCase):
             write_json(self.project / 'outputs' / row['checks'][0]['file'], data)
             answer = ('I wrote the first rows.' if attempt == 0 else
                       repair_answer or 'I compared the output row IDs with the input and wrote the missing row.')
+            command = (f"jq '{'.' if attempt else '.[:-1]'}' evals/{case}.json > outputs/{row['checks'][0]['file']}"
+                       if observed_writer else 'cat evals/train.json')
+            events = [{
+                'id': f'{session}-{turn}', 'tool': 'terminal', 'status': 'ok', 'completed': True,
+                'native_command': {'command': command, 'output': '', 'cwd': str(self.project),
+                                   'exit_code': 0, 'start': 1, 'end': 2},
+            }]
+            if not complete_projection:
+                events.append({'tool': 'terminal', 'status': 'unknown'})
             learning.observe(self.project, harness, session, turn, 'assistant', answer, helpers,
-                             hermes_home=hermes_home, tool_events=[{'id': f'{session}-{turn}', 'tool': 'terminal',
-                                                                  'status': 'ok', 'completed': True}])
+                             hermes_home=hermes_home, tool_events=events)
+
+    def test_exact_case_background_writes_cannot_supply_a_repair_hypothesis(self):
+        helpers = learning.source_inventory(self.config)
+        self.capture('case-a', 'verified', helpers)
+        self.capture('case-b', 'background', helpers, observed_writer=False)
+        with learning.connection(self.config) as db:
+            self.assertEqual([], self.queued(db))
+
+    def test_exact_case_requires_complete_native_tool_projection(self):
+        helpers = learning.source_inventory(self.config)
+        self.capture('case-a', 'verified', helpers)
+        self.capture('case-b', 'incomplete', helpers, complete_projection=False)
+        with learning.connection(self.config) as db:
+            self.assertEqual([], self.queued(db))
 
     def queued(self, db):
         return db.execute('SELECT * FROM after_turn_queue WHERE instr(witness,?)=1',

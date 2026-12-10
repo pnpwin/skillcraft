@@ -721,6 +721,25 @@ def _observed_artifact_binding(proof):
     return 'inspection_event_hashes' in proof or 'artifact_write_event_hashes' in proof
 
 
+def _report_write_binding(config, verified, writes):
+    if not writes or not verified['artifacts'] or not verified['artifacts'].keys() <= writes.keys():
+        return None
+    approved_inputs = {Path(file['source']).relative_to(config['root']).as_posix()
+                       for file in verified['case'].get('files', []) if file['role'] != 'artifact'}
+    writer_ids = set()
+    input_hashes = {}
+    for path, digest in verified['artifacts'].items():
+        event_id, source, copy = writes[path]
+        if source not in approved_inputs:
+            return None
+        source_hash = verified['fixture_hashes'][source]
+        if copy and digest != source_hash:
+            return None
+        writer_ids.add(sha256(event_id.encode()).hexdigest())
+        input_hashes[path] = source_hash
+    return {'artifact_write_event_hashes': sorted(writer_ids), 'artifact_write_input_hashes': input_hashes}
+
+
 def _resolve_native_artifact(config, pending, tool_events):
     from scripts.learning_native_inspection import inspection_pair, report_writes
 
@@ -754,20 +773,9 @@ def _resolve_native_artifact(config, pending, tool_events):
             return None
         binding = {'inspection_event_hashes': [sha256(event_id.encode()).hexdigest() for event_id in pair['event_ids']]}
     else:
-        approved_inputs = {Path(file['source']).relative_to(config['root']).as_posix()
-                           for file in verified['case'].get('files', []) if file['role'] != 'artifact'}
-        writer_ids = set()
-        input_hashes = {}
-        for path in baseline['outputs']:
-            event_id, source, copy = writes[path]
-            if source not in approved_inputs:
-                return None
-            source_hash = verified['fixture_hashes'][source]
-            if copy and verified['artifacts'][path] != source_hash:
-                return None
-            writer_ids.add(sha256(event_id.encode()).hexdigest())
-            input_hashes[path] = source_hash
-        binding = {'artifact_write_event_hashes': sorted(writer_ids), 'artifact_write_input_hashes': input_hashes}
+        binding = _report_write_binding(config, verified, writes)
+        if binding is None:
+            return None
     before_outputs = baseline['outputs']
     if any(entry is not None and entry['sha256'] == verified['artifacts'].get(path)
            for path, entry in before_outputs.items()):
@@ -796,6 +804,7 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
     pending = db.execute('SELECT * FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
                          turn_key).fetchone() if live and baseline is None else None
     artifact_binding = None
+    resolved_case = False
     saved_inspection = None
     verified = None
     epoch = None
@@ -809,6 +818,7 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
             resolved = _resolve_native_artifact(config, pending, tool_events)
             if resolved:
                 baseline, verified, artifact_binding = resolved
+                resolved_case = True
         if (baseline is None or baseline['config_sha256'] != config['fingerprint']
                 or (case_id is not None and case_id != baseline['case_id'])):
             return None
@@ -820,6 +830,13 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
                                       inspection='after' if captured_inspection else None)
         if verified is None:
             return None
+        if live and allow_inspection and not resolved_case and all(
+            before is None or before['sha256'] != verified['artifacts'].get(path)
+            for path, before in json.loads(baseline['outputs']).items()
+        ):
+            from scripts.learning_native_inspection import report_writes
+
+            artifact_binding = _report_write_binding(config, verified, report_writes(tool_events, config['root']))
         exclusive = live
         snapshot_bound = live
         if not live:
@@ -863,7 +880,7 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
         if recorded_kind not in {'success', 'failure', 'correction'}:
             return None
         return {'inserted': False, 'kind': recorded_kind, 'case_id': verified['case_id'], 'proof': original}
-    if live and artifact_binding is not None:
+    if resolved_case:
         # A later manual recheck can use only this already attributed case.
         db.execute('INSERT OR IGNORE INTO artifact_turn_snapshots VALUES (?,?,?,?,?,?,?,?)',
                    (*turn_key, baseline['topic'], baseline['case_id'], baseline['dataset_sha256'],
@@ -890,9 +907,9 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
         proof.update(skill=skill, version=version)
     completed = db.execute('SELECT answer FROM observed_turns WHERE harness=? AND session=? AND turn=?',
                            (harness, session, turn)).fetchone()
-    details = {'proof': proof, 'prompt': verified['case']['prompt'] if artifact_binding else prompt,
+    details = {'proof': proof, 'prompt': verified['case']['prompt'] if resolved_case else prompt,
                'case': verified['case'],
-               'answer': completed['answer'] if completed and not artifact_binding else '',
+               'answer': completed['answer'] if completed and not resolved_case else '',
                'checks': verified['check_results'], 'fixtures': verified['fixture_hashes']}
     if len(verified['case'].get('checks', [])) == 1:
         details['check'] = verified['case']['checks'][0]

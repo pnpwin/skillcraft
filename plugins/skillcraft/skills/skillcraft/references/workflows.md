@@ -133,6 +133,11 @@ flowchart TD
     HISTORY_REPEAT["import-history --reflect-repeated"] --> HISTORY_PAIRS["Compare selected requests with their own final answers"]
     HISTORY_PAIRS --> HISTORY_LESSONS["Save supported lessons with paired citations"]
     HISTORY_LESSONS --> HISTORY_QUEUE
+    JOURNAL --> NATIVE_PROOF{"Approved native artifact check with an attributed write?"}
+    NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
+    REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]
+    EXPERIENCE --> REFLECT
+    REFLECT -->|Inferred hypothesis| EXPERIENCE_DRAFT["Keep the candidate private pending evidence of improved behavior"]
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
@@ -144,7 +149,7 @@ flowchart TD
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
-    REFLECT --> DRAFT["Stage a private draft or report a review decision"]
+    REFLECT -->|Other lessons| DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}

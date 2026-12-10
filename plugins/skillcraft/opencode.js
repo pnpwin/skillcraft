@@ -166,6 +166,8 @@ async function captureProjection(ctx, { session, messages }, state,
     const bound = baselineForTurn(state, turn.user.id, messages);
     const baselineByPath = new Map((bound || []).map((entry) => [entry.path, entry.snapshot_hash]));
     const stable = now ? now.filter((entry) => baselineByPath.get(entry.path) === entry.snapshot_hash) : [];
+    // OpenCode can persist tool parts on the final assistant message as well.
+    const nativeTimeline = turn.final ? [...turn.segment, turn.final] : turn.segment;
     let loaded = [];
     let diagnostic;
     if (!bound || !now) {
@@ -173,7 +175,7 @@ async function captureProjection(ctx, { session, messages }, state,
     } else if (turn.final) {
       try {
         const catalog = await ctx.skill.list({ location: { directory: project } });
-        loaded = await verifiedSkills(turn.segment, catalog.data, stable);
+        loaded = await verifiedSkills(nativeTimeline, catalog.data, stable);
         diagnostic = loaded.length ? undefined : stable.length < now.length
           ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
           : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
@@ -185,15 +187,12 @@ async function captureProjection(ctx, { session, messages }, state,
     const userRecorded = await recordUser(project, sessionID, turn, scopeRoot);
     if (!userRecorded) return false;
     if (!turn.final) return true;
-    // The selected segment excludes the final assistant message for text and
-    // model-step semantics, but OpenCode can persist tool parts on that final
-    // message. Include it only in the complete tool timeline.
-    const toolEvents = completedToolEvents([...turn.segment, turn.final], project);
+    const toolEvents = completedToolEvents(nativeTimeline, project);
     const assistantRecorded = await observe(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
       text: messageText(turn.final), loaded, diagnostic,
       tool_events: toolEvents,
-      model_steps: completedModelSteps([...turn.segment, turn.final]),
+      model_steps: completedModelSteps(nativeTimeline),
     }, scopeRoot));
     if (assistantRecorded) state.baselines.delete(turn.user.id);
     return assistantRecorded;

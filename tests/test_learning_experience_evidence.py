@@ -56,6 +56,7 @@ class ExperienceEvidenceTests(unittest.TestCase):
         details = {'proof': proof, 'case': case, 'checks': checks,
                    'answer': answer, 'prompt': case['prompt']}
         event_hash = proof['tool_event_hashes'][0]
+        proof['artifact_write_event_hashes'] = [event_hash]
         witness = json.dumps(['codex', session, turn, event_hash, 'tool'])
         self.db.execute('INSERT INTO observations(witness,harness,session,turn,kind,topic,skill,version,details,case_id,independent) '
                         'VALUES (?,?,?,?,?,?,?,?,?,?,?)',

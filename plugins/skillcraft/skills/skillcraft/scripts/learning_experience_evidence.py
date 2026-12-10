@@ -48,6 +48,10 @@ def _proof(row, details, config):
         return None
     if len(set(hashes)) != len(hashes):
         return None
+    writer_hashes = proof.get('artifact_write_event_hashes') or proof.get('inspection_event_hashes')
+    if (not isinstance(writer_hashes, list) or not writer_hashes
+            or any(not isinstance(value, str) or value not in hashes for value in writer_hashes)):
+        return None
     artifacts = proof['artifacts']
     if any(not isinstance(path, str) or not path or not isinstance(value, str)
            or not re.fullmatch(r'[0-9a-f]{64}', value) for path, value in artifacts.items()):

@@ -242,7 +242,8 @@ def _report_read(raw, root):
         return False
     program = PurePosixPath(argv[0]).name
     return (program in {'cat', 'head', 'ls', 'wc'}
-            and argv[0] in {program, f'/bin/{program}', f'/usr/bin/{program}'})
+            and argv[0] in {program, f'/bin/{program}', f'/usr/bin/{program}'}
+            and all(_literal_path(arg, root) for arg in argv[1:]))
 
 
 def report_writes(events, root):
