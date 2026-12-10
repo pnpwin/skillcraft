@@ -2,6 +2,7 @@
 """Collect SkillCraft evidence from trusted Codex hook events."""
 
 import fcntl
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 SUBPROCESS_TIMEOUT_SECONDS = 4
+INSPECTION_OUTPUT_LIMIT = 8192  # Keep in sync with learning_native_inspection.MAX_RECEIPT.
 
 
 def read_state(path):
@@ -228,6 +230,91 @@ def tool_state_path(state_path, turn):
     return state_path.with_name(f'{state_path.stem}.{key}.tools.json')
 
 
+def native_command_evidence(row, payload, item):
+    """Return bounded command evidence only when its completion interval is ordered."""
+    command = item.get('command')
+    output = item.get('aggregated_output')
+    exit_code = item.get('exit_code')
+    cwd = item.get('cwd')
+    duration = item.get('duration')
+    started_at_ms = payload.get('started_at_ms')
+    timestamp = row.get('timestamp')
+    status = item.get('status')
+    if (status not in {'completed', 'failed'} or type(exit_code) is not int
+            or status == 'failed' and exit_code == 0
+            or not isinstance(command, (str, list))
+            or isinstance(command, str) and len(command) > 8192
+            or isinstance(command, list) and (not command or not all(isinstance(part, str) for part in command)
+                                             or sum(map(len, command)) > 8192)
+            or not isinstance(output, str) or not isinstance(cwd, str)
+            or type(started_at_ms) is not int or not isinstance(timestamp, str)
+            or not isinstance(duration, dict)):
+        return None
+    seconds, nanos = duration.get('secs'), duration.get('nanos')
+    if (type(seconds) is not int or type(nanos) is not int or seconds < 0
+            or not 0 <= nanos < 1_000_000_000):
+        return None
+    duration_ns = seconds * 1_000_000_000 + nanos
+    if duration_ns <= 0:
+        return None
+    try:
+        completed_at = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+        if completed_at.tzinfo is None:
+            return None
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        delta = completed_at - epoch
+        end = ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
+        start = end - duration_ns
+        native_start_ms = start // 1_000_000
+        if start <= 0 or abs(native_start_ms - started_at_ms) > 1:
+            return None
+        if not cwd.startswith('/'):
+            parsed_cwd = urlsplit(cwd)
+            if (parsed_cwd.scheme != 'file' or parsed_cwd.netloc not in {'', 'localhost'}
+                    or not parsed_cwd.path.startswith('/') or parsed_cwd.query or parsed_cwd.fragment):
+                return None
+            cwd = unquote(parsed_cwd.path)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    parts = [command] if isinstance(command, str) else command
+    inspection = exit_code == 0 and any('verify-artifact' in part for part in parts)
+    limit = INSPECTION_OUTPUT_LIMIT if inspection else 512
+    return {
+        'command': command,
+        'output': output[:limit],
+        **({'output_truncated': len(output) > limit} if inspection else {}),
+        'exit_code': exit_code,
+        'start': start,
+        'end': end,
+        'cwd': cwd,
+        'cwd_explicit': True,
+    }
+
+
+def merge_tool_event(previous, incoming):
+    """Merge a hook status without retaining command evidence across conflicts."""
+    merged = dict(incoming)
+    prior_command = previous.get('native_command')
+    next_command = incoming.get('native_command')
+    command_tools = {'command', 'exec', 'bash', 'shell'}
+    compatible = (previous.get('id') == incoming.get('id')
+                  and isinstance(previous.get('tool'), str)
+                  and previous['tool'].lower() in command_tools
+                  and isinstance(incoming.get('tool'), str)
+                  and incoming['tool'].lower() in command_tools)
+    command = prior_command or next_command
+    if compatible and command and (not prior_command or not next_command or prior_command == next_command):
+        outcome = 'ok' if command['exit_code'] == 0 else 'error'
+        compatible = all(event.get('status') in {outcome, 'unknown'} for event in (previous, incoming))
+    else:
+        compatible = False
+    if compatible:
+        merged['native_command'] = command
+    else:
+        merged.pop('native_command', None)
+    return merged
+
+
 def post_tool_use(event, state_path, turn, state):
     if not state_path or state.get('pending_turn') != turn or event.get('agent_id') or event.get('agent_type'):
         return
@@ -248,8 +335,11 @@ def post_tool_use(event, state_path, turn, state):
         with lock_path.open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = read_state(path)
-            if read_state(state_path).get('pending_turn') == turn and len(data) < 128:
-                data.setdefault(identity, {'id': identity, 'tool': tool, 'status': status, 'completed': True})
+            if read_state(state_path).get('pending_turn') == turn and (identity in data or len(data) < 128):
+                sample = {'id': identity, 'tool': tool, 'status': status, 'completed': True}
+                previous = data.setdefault(identity, sample)
+                if isinstance(previous, dict) and (previous.get('tool'), previous.get('status')) != (tool, status):
+                    previous['native_conflict'] = True
                 write_state(path, data)
     except OSError:
         pass
@@ -286,6 +376,9 @@ def completed_tool_events(path, session, turn):
 
     statuses = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
     events = {}
+    command_intervals = {}
+    invalid_command_order = False
+    conversational_items = {'AgentMessage', 'UserMessage', 'Reasoning', 'Plan'}
     for line in lines:
         try:
             row = json.loads(line)
@@ -295,13 +388,19 @@ def completed_tool_events(path, session, turn):
                 continue
             item = payload.get('item')
             if not isinstance(item, dict):
+                invalid_command_order = True
                 continue
             item_type = item.get('type')
-            if item_type not in {'CommandExecution', 'McpToolCall', 'ToolCall', 'DynamicToolCall'}:
+            if not isinstance(item_type, str) or item_type not in {
+                'CommandExecution', 'McpToolCall', 'ToolCall', 'DynamicToolCall',
+            }:
+                # FileChange and new item types may hide a later write.
+                invalid_command_order |= not isinstance(item_type, str) or item_type not in conversational_items
                 continue
             tool = {'CommandExecution': 'command', 'McpToolCall': 'mcp'}.get(item_type, 'tool')
             event_id = item.get('id')
             if not isinstance(event_id, str) or not 0 < len(event_id) <= 256:
+                invalid_command_order = True
                 continue
             native_status = item.get('status')
             status_name = native_status if isinstance(native_status, str) else ''
@@ -319,13 +418,33 @@ def completed_tool_events(path, session, turn):
             if status == 'unknown' and type(item.get('exit_code')) is int and item['exit_code'] != 0:
                 status = 'error'
             event = {'id': event_id, 'tool': tool, 'status': status, 'completed': True}
+            if item_type == 'CommandExecution':
+                evidence = native_command_evidence(row, payload, item)
+                if evidence is None:
+                    invalid_command_order = True
+                else:
+                    event['native_command'] = evidence
+                    interval = (evidence['start'], evidence['end'])
+                    if event_id in command_intervals:
+                        invalid_command_order = True
+                    command_intervals[event_id] = interval
             previous = events.get(event_id)
             if previous and previous != event:
-                events[event_id] = {**event, 'tool': 'tool', 'status': 'unknown'}
+                conflict = {**event, 'tool': 'tool', 'status': 'unknown'}
+                conflict.pop('native_command', None)
+                events[event_id] = conflict
+                invalid_command_order = True
             else:
                 events[event_id] = event
         except (AttributeError, KeyError, TypeError, ValueError):
+            invalid_command_order = True
             continue
+    ordered_intervals = list(command_intervals.values())
+    if any(left[1] > right[0] for left, right in zip(ordered_intervals, ordered_intervals[1:])):
+        invalid_command_order = True
+    if invalid_command_order:
+        for event in events.values():
+            event.pop('native_command', None)
     return list(events.values())
 
 
@@ -384,6 +503,11 @@ def aborted_turn(path, session, turn):
         if not transcript.is_file():
             return False
         with transcript.open('rb') as stream:
+            try:
+                first = json.loads(stream.readline(65536))
+                header_matches = first.get('type') == 'session_meta' and first.get('payload', {}).get('id') == session
+            except (AttributeError, ValueError):
+                header_matches = False
             size = stream.seek(0, os.SEEK_END)
             if size > 8 * 1024 * 1024:
                 stream.seek(-8 * 1024 * 1024, os.SEEK_END)
@@ -397,8 +521,14 @@ def aborted_turn(path, session, turn):
         try:
             row = json.loads(line)
             payload = row.get('payload', {})
-            if (row.get('type') == 'event_msg' and payload.get('thread_id') == session
-                    and payload.get('turn_id') == turn and payload.get('type') == 'turn_aborted'):
+            if (row.get('type') != 'event_msg' or payload.get('turn_id') != turn
+                    or payload.get('type') != 'turn_aborted'):
+                continue
+            if payload.get('thread_id') == session:
+                return True
+            # Recent rollouts bind a root interrupt to the file's session
+            # header instead of repeating the thread ID on the event.
+            if 'thread_id' not in payload and header_matches and payload.get('root_turn_id') == turn:
                 return True
         except (AttributeError, TypeError, ValueError):
             continue
@@ -461,12 +591,16 @@ def main():
         return 0
     if event_name not in {'UserPromptSubmit', 'Stop'} or (automatic and not state_path):
         return 0
-    if automatic and event_name == 'Stop' and (state.get('pending_turn') != turn
-            or aborted_turn(event.get('transcript_path'), session, turn)):
+    if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         return 0
 
     python = python_executable(plugin_root)
     if not python:
+        return 0
+    if (event_name == 'Stop' and state.get('pending_turn') == turn
+            and aborted_turn(event.get('transcript_path'), session, turn)):
+        observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
+                                'turn': turn, 'role': 'abandoned', 'text': '', 'loaded': []})
         return 0
     if automatic:
         model = native_model(event.get('transcript_path'), session, turn)
@@ -489,7 +623,12 @@ def main():
             return 0
         # A newer prompt supersedes any unfinished turn; confirmation cannot
         # be attributed to an older completed answer across that gap.
-        target_turn = None if state.get('pending_turn') else state.get('last_assistant_turn')
+        pending = state.get('pending_turn')
+        target_turn = None if pending else state.get('last_assistant_turn')
+        if (isinstance(pending, str) and aborted_turn(event.get('transcript_path'), session, pending)
+                and not observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
+                                                 'turn': pending, 'role': 'abandoned', 'text': '', 'loaded': []})):
+            return 0
         accepted = observe(python, script, {
             'project': project,
             **({'scope_root': project} if automatic else {}),
@@ -520,8 +659,6 @@ def main():
         # duplicate Stops must not replace a newer pending turn or its target.
         if not isinstance(text, str) or not text or state.get('pending_turn') != turn:
             return 0
-        if aborted_turn(event.get('transcript_path'), session, turn):
-            return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         loaded = confirmed_reads(event.get('transcript_path'), session, turn, unchanged)
         tool_events = {}
@@ -529,9 +666,18 @@ def main():
         if automation_active:
             tool_events = {item['id']: item for item in completed_tool_events(event.get('transcript_path'), session, turn)}
             if state_path:
+                unordered = False
                 for identity, item in read_state(tool_state_path(state_path, turn)).items():
-                    if isinstance(item, dict) and (item.get('status') != 'unknown' or identity not in tool_events):
-                        tool_events[identity] = item
+                    if not isinstance(item, dict):
+                        continue
+                    unordered |= item.pop('native_conflict', False) is True
+                    if item.get('status') != 'unknown' or identity not in tool_events:
+                        previous = tool_events.get(identity)
+                        unordered |= previous is None
+                        tool_events[identity] = merge_tool_event(previous, item) if isinstance(previous, dict) else item
+                if unordered:
+                    for item in tool_events.values():
+                        item.pop('native_command', None)
         model_requests = state.get('completed_model_requests', {})
         model_requests = model_requests.get(turn, []) if isinstance(model_requests, dict) else []
         model_steps = len({item for item in model_requests if isinstance(item, str)}) if isinstance(model_requests, list) else 0

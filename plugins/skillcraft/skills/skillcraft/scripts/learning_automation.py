@@ -146,6 +146,7 @@ def parse_automation(raw):
 
 def automation_approval(config):
     from scripts.approved_binary import describe
+    from scripts.grade import FIXTURE_MULTISET_CHECK, check_input_name, check_snapshot, read_verified_check_file
 
     root = config['root']
     automation = config['automation']
@@ -156,16 +157,43 @@ def automation_approval(config):
             path = local_path(root, relative)
             contents, rows = dataset_snapshot(path)
             fixtures = {}
+            row_digests = set()
             for row in rows:
-                for entry in input_specs(row.get('files', []), root):
+                specs = input_specs(row.get('files', []), root)
+                for entry in specs:
                     source = Path(entry['source'])
                     if not source.resolve(strict=True).is_relative_to(root):
                         raise ValueError('Automation fixtures must be within the approved scope')
                     fixtures[source.relative_to(root).as_posix()] = digest(source)
+                checks = row.get('checks')
+                if isinstance(checks, list):
+                    by_name = {spec['destination']: spec for spec in specs if spec['role'] != 'artifact'}
+                    for check in checks:
+                        if not isinstance(check, dict) or check.get('type') != FIXTURE_MULTISET_CHECK or 'row_fields' not in check:
+                            continue
+                        name = check_input_name(check)
+                        if name not in by_name:
+                            raise ValueError('A projected check requires an approved non-artifact fixture')
+                        source = Path(by_name[name]['source'])
+                        data = read_verified_check_file(source, fixtures[source.relative_to(root).as_posix()])
+                        result = check_snapshot(check, None, inputs={name: data}, include_input_identity=True)
+                        row_digests.add(result['input_rows_sha256'])
             approved[split] = {'path': relative, 'sha256': sha256(contents).hexdigest(), 'fixtures': fixtures}
+            if row_digests:
+                approved[split]['input_rows_sha256'] = sorted(row_digests)
+            if split == 'train':
+                native_cases = [row['id'] for row in rows if row.get('native_artifact') is True]
+                if native_cases:
+                    approved[split]['native_artifacts'] = native_cases
     codex = automation['harnesses'].get('codex', {})
     result = {'cases': cases, 'binary': describe(codex['binary']) if 'binary' in codex else None}
     periodic = automation.get('periodic_review')
     if periodic is not None:
         result['periodic_review'] = periodic
     return result
+
+
+def projected_splits_overlap(approved):
+    train = (approved.get('train') or {}).get('input_rows_sha256', ())
+    holdout = (approved.get('holdout') or {}).get('input_rows_sha256', ())
+    return not set(holdout).isdisjoint(train)

@@ -69,6 +69,34 @@ class GraderContract(unittest.TestCase):
                 self.assertEqual(grade['status'], 'completed' if status == 'completed' else 'error')
                 self.assertEqual(grade['grader_contract']['version'], 2)
 
+    def test_grading_checks_original_fixture_digest_before_comparing_rows(self):
+        from hashlib import sha256
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            run, execution = base / 'evidence', base / 'workspace'
+            source = execution / 'inputs/source.json'
+            write_json(source, {'rows': ['source-canary', 'source-canary', 'other']})
+            digest = sha256(source.read_bytes()).hexdigest()
+            write_json(run / 'run.json', {'status': 'completed', 'execution_directory': str(execution),
+                                          'fixtures': {'source.json': digest}})
+            write_json(run / 'input-manifest.json', {'files': [{'destination': 'source.json', 'copied': str(source),
+                                                               'sha256': digest, 'role': 'fixture'}]})
+            write_json(run / 'outputs/report.json', {'rows': ['other', 'source-canary', 'source-canary']})
+            row = {'prompt': 'Copy every row', 'expectations': ['Complete report'],
+                   'checks': [{'text': 'Complete report', 'type': 'json_multiset_matches_input',
+                               'file': 'report.json', 'path': ['rows'],
+                               'input': {'file': 'source.json', 'path': ['rows']}}]}
+            write_json(run / 'messages.json', [])
+            grade = grade_run(run, row)
+            self.assertEqual(grade['status'], 'completed')
+            self.assertEqual(grade['summary']['passed'], 1)
+            self.assertNotIn('source-canary', grade['expectations'][0]['evidence'])
+            write_json(source, {'rows': ['other']})
+            repeat = grade_run(run, row, grading_dir=base / 'repeat')
+            self.assertEqual(repeat['status'], 'error')
+            self.assertEqual(repeat['failure_stage'], 'checks')
+
     def test_missing_extra_and_nonboolean_verdicts_rejected(self):
         for rows in [[], [{'text':'extra','passed':True,'evidence':'x'}], [{'text':'a','passed':'true','evidence':'x'}]]:
             with self.assertRaises(ValueError):

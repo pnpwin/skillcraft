@@ -43,6 +43,11 @@ class HermesLearningTest(unittest.TestCase):
             'plugins.skillcraft.src.hermes.hermes_learning._trusted_owner_plugin',
             side_effect=lambda home: Path(home).resolve() == self.home.resolve(),
         ))
+        self.native_terminal_gate = hermes_learning._native_terminal_is_local
+        self.enterContext(patch(
+            'plugins.skillcraft.src.hermes.hermes_learning._native_terminal_is_local',
+            return_value=True,
+        ))
         self.context = Mock()
         self.context.session_surface.return_value = 'cli'
         self.context.session_cwd.return_value = str(self.project)
@@ -89,7 +94,9 @@ class HermesLearningTest(unittest.TestCase):
         self.assertEqual(name, 'skillcraft')
         self.assertTrue(path.is_file())
         self.assertTrue((path.parent / 'references/learning.md').is_file())
-        self.assertEqual(set(self.hooks), {'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call'})
+        self.assertEqual(set(self.hooks), {
+            'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
+        })
         manifest = yaml.safe_load(Path(skillcraft.__file__).with_name('plugin.yaml').read_text())
         self.assertCountEqual(manifest['provides_hooks'], self.hooks)
         self.command('enable')
@@ -107,6 +114,350 @@ class HermesLearningTest(unittest.TestCase):
         self.assertEqual([tuple(row) for row in rows], [
             ('demo', tree_hash(self.source), 'success', 'hermes', 'session', 'minutes'),
         ])
+
+    def test_terminal_history_summarizes_matching_live_events_not_history_content(self):
+        self.command('enable')
+        prompt = 'Run the command and report the result.'
+        self.start('terminal-evidence', prompt)
+        history = [
+            {'role': 'user', 'content': prompt},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'terminal-1', 'function': {'name': 'terminal', 'arguments': '{}'}},
+                {'id': 'terminal-2', 'function': {'name': 'terminal', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'terminal-2', 'content': 'transformed'},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'terminal-1', 'content': 'transformed'},
+            {'role': 'assistant', 'content': 'Done.'},
+        ]
+        observed = []
+
+        def capture(home, verb, *args, payload=None, **kwargs):
+            if verb == 'observe':
+                observed.append(payload)
+            return {'inserted': True} if verb == 'observe' else {'scheduled': True}
+
+        self.emit('post_tool_call', 'terminal-evidence', tool_name='terminal',
+                  args={'command': 'printf evidence', 'workdir': str(self.project)},
+                  result=json.dumps({'output': 'x' * 700, 'exit_code': 0, 'error': None}),
+                  status='ok', tool_call_id='terminal-1')
+        self.emit('post_tool_call', 'terminal-evidence', tool_name='terminal',
+                  args={'command': 'exit 1', 'workdir': str(self.project)},
+                  result=json.dumps({'output': 'failed', 'exit_code': 1, 'error': None}),
+                  status='error', tool_call_id='terminal-2')
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.emit('post_llm_call', 'terminal-evidence', assistant_response='Done.',
+                      conversation_history=history)
+
+        events = {event['id']: event for event in observed[0]['tool_events']}
+        first = events['terminal-1']['native_command']
+        second = events['terminal-2']['native_command']
+        self.assertEqual(first, {
+            'command': 'printf evidence', 'output': 'x' * 512, 'exit_code': 0,
+            'start': 1, 'end': 3, 'cwd': str(self.project),
+        })
+        self.assertEqual(second, {
+            'command': 'exit 1', 'output': 'failed', 'exit_code': 1,
+            'start': 1, 'end': 2, 'cwd': str(self.project),
+        })
+        self.assertEqual(first['start'], second['start'], 'same assistant batch has no inferred order')
+        turn = self.hooks['post_llm_call'].__self__.sessions[(self.home.resolve(), 'same-session')]
+        self.assertTrue(all('native_command' not in event for event in turn.tool_events.values()))
+
+    def test_interrupted_turn_retires_its_window_before_the_next_prompt(self):
+        self.command('enable')
+        self.start('cancelled')
+        learner = self.hooks['on_session_end'].__self__
+        observations = []
+
+        def capture(home, verb, *args, payload=None, **kwargs):
+            if verb == 'observe':
+                observations.append((payload['turn'], payload['role']))
+                if payload['role'] == 'abandoned':
+                    if observations.count(('cancelled', 'abandoned')) == 1:
+                        raise RuntimeError('busy ledger')
+                    return {'inserted': False}
+            return original(home, verb, *args, payload=payload, **kwargs)
+
+        original = hermes_learning.run_learning
+        with patch.object(hermes_learning, 'run_learning', side_effect=capture):
+            self.emit('on_session_end', 'cancelled', interrupted=True)
+            self.assertEqual(learner.sessions[(self.home, 'same-session')].id, 'cancelled')
+            self.start('next')
+            self.emit('on_session_end', 'cancelled', interrupted=True)
+            self.assertEqual(learner.sessions[(self.home, 'same-session')].id, 'next')
+        self.assertEqual(observations, [('cancelled', 'abandoned'), ('cancelled', 'abandoned'), ('next', 'user')])
+
+    def test_failed_end_retires_only_the_matching_unfinished_turn(self):
+        self.command('enable')
+        self.start('active')
+        with patch.object(hermes_learning, 'run_learning', return_value={'inserted': False}) as observe:
+            self.emit('on_session_end', 'old', failed=True)
+            self.emit('on_session_end', 'active', completed=True)
+            observe.assert_not_called()
+            self.emit('on_session_end', 'active', failed=True)
+            self.emit('on_session_end', 'active', failed=True)
+        observe.assert_called_once()
+        self.assertEqual(observe.call_args.kwargs['payload']['role'], 'abandoned')
+
+    def test_native_terminal_keeps_complete_bounded_inspection_output(self):
+        args = {'command': 'python3 -I -B learning.py verify-artifact', 'workdir': str(self.project)}
+        for size, truncated in [(554, False), (8192, False), (8193, True)]:
+            result = json.dumps({'output': 'a' * size, 'exit_code': 0})
+            evidence = hermes_learning._native_terminal_command(args, result, 'ok')
+            self.assertEqual(evidence['output'], 'a' * min(size, 8192))
+            self.assertIs(evidence['output_truncated'], truncated)
+
+    def test_terminal_hook_requires_explicit_workdir_and_trustworthy_result(self):
+        output = json.dumps({'output': 'ok', 'exit_code': 0, 'error': None})
+        valid = {'command': 'echo ok', 'workdir': str(self.project)}
+        cases = {
+            'missing-workdir': ({'command': 'echo ok'}, output, 'ok'),
+            'fake-cwd': ({'command': 'echo ok', 'cwd': str(self.project)}, output, 'ok'),
+            'relative-workdir': ({'command': 'echo ok', 'workdir': 'elsewhere'}, output, 'ok'),
+            'nonstring-command': ({'command': ['echo', 'ok'], 'workdir': str(self.project)}, output, 'ok'),
+            'missing-exit': (valid, json.dumps({'output': 'ok', 'error': None}), 'ok'),
+            'boolean-exit': (valid, json.dumps({'output': 'ok', 'exit_code': True, 'error': None}), 'ok'),
+            'transport-error': (valid, json.dumps({'output': '', 'exit_code': 124,
+                                                   'error': 'timed out'}), 'error'),
+            'status-contradiction': (valid, output, 'error'),
+            'unknown-status': (valid, output, 'unknown'),
+            'nonzero-marked-ok': (valid, json.dumps({'output': 'failed', 'exit_code': 1,
+                                                      'error': None}), 'ok'),
+        }
+        for case, values in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(hermes_learning._native_terminal_command(*values))
+        evidence = hermes_learning._native_terminal_command(
+            valid, json.dumps({'output': 'failed', 'exit_code': 1, 'error': None}), 'error')
+        self.assertEqual(evidence, {
+            'command': 'echo ok', 'output': 'failed', 'exit_code': 1, 'cwd': str(self.project),
+        })
+
+    def test_native_terminal_gate_resolves_effective_backend_with_task_override(self):
+        terminal_tool = SimpleNamespace(
+            _get_env_config=lambda: {'env_type': 'local'},
+            resolve_task_overrides=lambda task_id: {'task_id': task_id},
+        )
+        backend_module = SimpleNamespace(task_env_type=lambda config, overrides:
+                                         'local' if overrides['task_id'] is None else 'ssh')
+        with patch.dict('sys.modules', {
+                'tools.terminal_tool': terminal_tool,
+                'terminal_backends.backends': backend_module,
+        }):
+            self.assertTrue(self.native_terminal_gate(None))
+            self.assertFalse(self.native_terminal_gate('remote-task'))
+
+    def test_terminal_history_only_validates_live_ids_and_order(self):
+        prompt = 'Run one command.'
+        call = {'role': 'assistant', 'tool_calls': [
+            {'id': 'stable', 'function': {'name': 'terminal', 'arguments': '{}'}},
+        ]}
+        good = {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'stable', 'content': 'changed result'}
+        duplicate_call = {'role': 'assistant', 'tool_calls': call['tool_calls']}
+        wrong_name = {**good, 'tool_name': 'read_file'}
+        final = {'role': 'assistant', 'content': 'Done.'}
+        self.assertEqual(hermes_learning._terminal_history_positions(
+            [{'role': 'user', 'content': prompt}, call, good, final], prompt),
+            ({'stable': (1, 2)}, {'stable'}, False, {'stable': 'terminal'}))
+        for history in (
+                [{'role': 'user', 'content': prompt}, call, duplicate_call, good, final],
+                [{'role': 'user', 'content': prompt}, good, call, final],
+                [{'role': 'user', 'content': prompt}, call, wrong_name, final],
+                [{'role': 'user', 'content': 'different prompt'}, call, good, final]):
+            with self.subTest(history=history[1:3]):
+                positions, _, _, _ = hermes_learning._terminal_history_positions(history, prompt)
+                self.assertEqual(positions, {})
+
+    def test_unmatched_nonterminal_result_suppresses_terminal_recovery(self):
+        self.command('enable')
+        prompt = 'Write this file and report the result.'
+        self.start('unmatched-write', prompt)
+        history = [
+            {'role': 'user', 'content': prompt},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'terminal-write', 'function': {'name': 'terminal', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'terminal-write', 'content': 'changed'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'later-write', 'function': {'name': 'write_file', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'write_file', 'tool_call_id': 'later-write', 'content': 'ok'},
+            {'role': 'assistant', 'content': 'Done.'},
+        ]
+        observed = []
+
+        def capture(home, verb, *args, payload=None, **kwargs):
+            if verb == 'observe':
+                observed.append(payload)
+            return {'inserted': True} if verb == 'observe' else {'scheduled': True}
+
+        self.emit('post_tool_call', 'unmatched-write', tool_name='terminal',
+                  args={'command': 'echo ok', 'workdir': str(self.project)},
+                  result=json.dumps({'output': 'ok', 'exit_code': 0, 'error': None}),
+                  status='ok', tool_call_id='terminal-write')
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.emit('post_llm_call', 'unmatched-write', assistant_response='Done.',
+                      conversation_history=history)
+        event = next(event for event in observed[0]['tool_events'] if event['id'] == 'terminal-write')
+        self.assertNotIn('native_command', event)
+        turn = self.hooks['post_llm_call'].__self__.sessions[(self.home.resolve(), 'same-session')]
+        self.assertNotIn('native_command', turn.tool_events['terminal-write'])
+
+    def test_terminal_history_cannot_backfill_missing_or_reused_live_event(self):
+        self.command('enable')
+        prompt = 'Run one command.'
+        observed = []
+
+        def capture(home, verb, *args, payload=None, **kwargs):
+            if verb == 'observe':
+                observed.append(payload)
+            return {'inserted': True} if verb == 'observe' else {'scheduled': True}
+
+        history = [
+            {'role': 'user', 'content': prompt},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'history-only', 'function': {'name': 'terminal', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'history-only',
+             'content': json.dumps({'output': 'history is untrusted', 'exit_code': 0})},
+            {'role': 'assistant', 'content': 'Done.'},
+        ]
+        self.start('history-only', prompt)
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.emit('post_llm_call', 'history-only', assistant_response='Done.', conversation_history=history)
+        self.assertEqual(observed[0]['tool_events'], [])
+
+        prior = [
+            {'role': 'user', 'content': 'Earlier request.'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'reused', 'function': {'name': 'read_file', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'read_file', 'tool_call_id': 'reused', 'content': 'old'},
+        ]
+        self.start('reused-id', prompt, conversation_history=prior)
+        current = [
+            *prior,
+            {'role': 'user', 'content': prompt},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'reused', 'function': {'name': 'terminal', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'reused', 'content': 'result'},
+            {'role': 'assistant', 'content': 'Done.'},
+        ]
+        self.emit('post_tool_call', 'reused-id', tool_name='terminal',
+                  args={'command': 'echo ok', 'workdir': str(self.project)},
+                  result=json.dumps({'output': 'ok', 'exit_code': 0, 'error': None}),
+                  status='ok', tool_call_id='reused')
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.emit('post_llm_call', 'reused-id', assistant_response='Done.', conversation_history=current)
+        reused = next(event for event in observed[1]['tool_events'] if event['id'] == 'reused')
+        self.assertNotIn('native_command', reused)
+
+        self.start('partial-hook', prompt)
+        partial_history = [
+            {'role': 'user', 'content': prompt},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'seen', 'function': {'name': 'terminal', 'arguments': '{}'}},
+                {'id': 'missing', 'function': {'name': 'terminal', 'arguments': '{}'}},
+            ]},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'seen', 'content': 'a'},
+            {'role': 'tool', 'tool_name': 'terminal', 'tool_call_id': 'missing', 'content': 'b'},
+            {'role': 'assistant', 'content': 'Done.'},
+        ]
+        self.emit('post_tool_call', 'partial-hook', tool_name='terminal',
+                  args={'command': 'echo ok', 'workdir': str(self.project)},
+                  result=json.dumps({'output': 'ok', 'exit_code': 0, 'error': None}),
+                  status='ok', tool_call_id='seen')
+        with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
+            self.emit('post_llm_call', 'partial-hook', assistant_response='Done.',
+                      conversation_history=partial_history)
+        seen = next(event for event in observed[2]['tool_events'] if event['id'] == 'seen')
+        self.assertNotIn('native_command', seen)
+
+    def test_unchanged_skill_view_after_resume_requires_matching_completed_full_view(self):
+        self.command('enable')
+        name = 'category/demo'
+        previous_call = {'role': 'assistant', 'tool_calls': [
+            {'id': 'full-view', 'function': {'name': 'skill_view', 'arguments': json.dumps({'name': name})}}
+        ]}
+        full = {'success': True, 'name': 'demo', 'skill_dir': str(self.source), 'content': self.content}
+        previous_result = {'role': 'tool', 'tool_name': 'skill_view', 'tool_call_id': 'full-view',
+                           'content': json.dumps(full)}
+        context = [previous_call, previous_result]
+        dedup = {'success': True, 'name': 'demo', 'file': 'SKILL.md', 'status': 'unchanged',
+                 'dedup': True, 'content_returned': False}
+        other_alias_call = {'role': 'assistant', 'tool_calls': [
+            {'id': 'alias-stub', 'function': {'name': 'skill_view', 'arguments': '{"name":"demo"}'}}
+        ]}
+        other_alias_result = {**previous_result, 'tool_call_id': 'alias-stub', 'content': json.dumps(dedup)}
+        alternate_history = context + [other_alias_call, other_alias_result]
+        version = tree_hash(self.source)
+        for session, history, payload in (
+                ('resumed', context, dedup),
+                ('alternating-aliases', alternate_history, dedup),
+                ('without-result', [previous_call], dedup),
+                ('without-invocation', [previous_result], dedup),
+                ('user-content', [previous_call, {**previous_result, 'role': 'user'}], dedup),
+                ('duplicate-id', [previous_call, previous_call, previous_result], dedup),
+                ('duplicate-result', [previous_result, previous_call, previous_result], dedup),
+                ('reused-past-id', context, dedup),
+                ('reused-compacted-id', context, dedup),
+                ('past-id-conflict-first', context, dedup),
+                ('past-id-conflict-last', context, dedup),
+                ('conflicting-live-full', context, full),
+                ('not-deduplicated', context, {**dedup, 'dedup': False}),
+                ('different-name', context, {**dedup, 'name': 'other'}),
+                ('forged-history', context, dedup),
+                ('conflicting-live-id', context, dedup),
+                ('resumed-automation', context, dedup),
+                ('changed-tree', context, dedup)):
+            with self.subTest(session=session):
+                if session == 'resumed-automation':
+                    policy = json.loads((self.project / learning.CONFIG).read_text())
+                    policy['automation'] = {'reflect': False, 'create': False, 'improve': False,
+                                            'auto_apply': False, 'ab_before_apply': False}
+                    write_json(self.project / learning.CONFIG, policy)
+                    self.command('enable')
+                if session != 'forged-history':
+                    adapter = hermes_learning.Learning(self.context, lambda: self.home)
+                    adapter.start(session_id=session, turn_id='original-turn', user_message='Make a report.')
+                    adapter.tool(session_id=session, turn_id='original-turn', tool_name='skill_view',
+                                 args={'name': name}, result=json.dumps(full), status='ok', tool_call_id='full-view')
+                    if session == 'reused-compacted-id':
+                        adapter.tool(session_id=session, turn_id='original-turn', tool_name='skill_view',
+                                     args={'name': name}, result=json.dumps(full), status='ok', tool_call_id='hidden-view')
+                    text = 'Report written.'
+                    adapter.finish(session_id=session, turn_id='original-turn', assistant_response=text,
+                                   conversation_history=[{'role': 'assistant', 'content': text}])
+                if session == 'changed-tree':
+                    (self.source / 'notes.md').write_text('New notes, same main VIEW.')
+                adapter = hermes_learning.Learning(self.context, lambda: self.home)
+                adapter.start(session_id=session, turn_id='resumed-turn', user_message='Repair the report.',
+                              conversation_history=history)
+                if session == 'past-id-conflict-first':
+                    adapter.tool(session_id=session, turn_id='resumed-turn', tool_name='read_file',
+                                 args={}, result='data', status='ok', tool_call_id='full-view')
+                reused_ids = {'reused-past-id': 'full-view', 'reused-compacted-id': 'hidden-view'}
+                call_id = reused_ids.get(session, 'deduplicated-view')
+                adapter.tool(session_id=session, turn_id='resumed-turn', tool_name='skill_view',
+                             args={'name': name}, result=json.dumps(payload), status='ok', tool_call_id=call_id)
+                if session == 'past-id-conflict-last':
+                    adapter.tool(session_id=session, turn_id='resumed-turn', tool_name='read_file',
+                                 args={}, result='data', status='ok', tool_call_id='full-view')
+                if session in {'conflicting-live-id', 'conflicting-live-full'}:
+                    adapter.tool(session_id=session, turn_id='resumed-turn', tool_name='skill_view',
+                                 args={'name': name}, result='denied', status='denied', tool_call_id='deduplicated-view')
+                text = 'Report repaired.'
+                adapter.finish(session_id=session, turn_id='resumed-turn', assistant_response=text,
+                               conversation_history=[{'role': 'assistant', 'content': text}])
+                with learning.connection(learning.config_for(self.project, hermes_home=self.home)) as db:
+                    row = db.execute("SELECT bindings FROM messages WHERE session=? AND turn='resumed-turn' "
+                                     "AND role='assistant'", (session,)).fetchone()
+                    if session == 'reused-past-id':
+                        cleared = db.execute('SELECT receipt FROM hermes_skill_views WHERE session=?', (session,))
+                        self.assertEqual([tuple(item) for item in cleared], [(None,)])
+                bound = session in {'resumed', 'alternating-aliases', 'resumed-automation'}
+                self.assertEqual(json.loads(row[0]), {'demo': version} if bound else {})
 
     def test_first_turn_enrolls_new_local_scope_before_inventory_without_unverified_model(self):
         (self.project / learning.CONFIG).unlink()

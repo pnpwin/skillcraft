@@ -1,8 +1,12 @@
 """Store bounded, completed-turn observations separately from version-bound evidence."""
+from contextlib import ExitStack
 from hashlib import sha256
 import json
+import os
 import re
+import sqlite3
 import stat
+import sys
 from pathlib import Path, PurePosixPath
 
 from scripts.learning import CASE_TAG, classify, prompt_key, sanitize
@@ -36,6 +40,11 @@ CREATE TABLE IF NOT EXISTS artifact_turn_snapshots (
     outputs TEXT NOT NULL, config_sha256 TEXT NOT NULL,
     PRIMARY KEY(harness, session, turn)
 );
+CREATE TABLE IF NOT EXISTS artifact_inspection_windows (
+    harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
+    config_sha256 TEXT NOT NULL, cases TEXT NOT NULL,
+    PRIMARY KEY(harness, session, turn)
+);
 """
 
 TOPIC_TAG = re.compile(r'\[skillcraft-topic:([a-z0-9]+(?:-[a-z0-9]+)*)\]', re.I)
@@ -57,6 +66,8 @@ TOOL_NAME = re.compile(r'^[a-zA-Z0-9_.:-]{1,96}$')
 OUTCOMES = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
 TERMINAL_OUTCOMES = OUTCOMES - {'unknown'}
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+MAX_INSPECTION_CASES = 8
+ARTIFACT_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
 
 
 def topic_for(prompt, feedback=''):
@@ -186,33 +197,53 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
     prompt = user['excerpt']
     db.execute('INSERT OR IGNORE INTO observed_turns VALUES (?,?,?,?,?)',
                (harness, session, turn, prompt, retained_text(answer)))
-    if not isinstance(tool_events, list):
-        return 0
     observed = []
     completed_calls = 0
-    for event in tool_events[:128]:
+    events = tool_events[:128] if isinstance(tool_events, list) else []
+    valid_events = []
+    for event in events:
         if not isinstance(event, dict):
             continue
-        event_id, tool, status = (event.get(field) for field in ('id', 'tool', 'status'))
+        event_id, tool = event.get('id'), event.get('tool')
         if (not isinstance(event_id, str) or not event_id or len(event_id) > 256
                 or not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool)):
             continue
+        valid_events.append(event)
+    # A missing or ambiguous tool event can hide a later write. Keep ordinary
+    # observations, but do not use partial event lists to infer a recovery.
+    complete_event_set = (isinstance(tool_events, list)
+                          and len(tool_events) == len(valid_events) == len({event['id'] for event in valid_events}))
+    observe_commands = (config is not None and complete_event_set
+                        and any('native_command' in event for event in valid_events)
+                        and db.execute(
+                            'SELECT 1 FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=? '
+                            'UNION ALL SELECT 1 FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                            (harness, session, turn, harness, session, turn),
+                        ).fetchone())
+    for event in valid_events:
+        event_id, tool, status = event['id'], event['tool'], event.get('status')
         if not isinstance(status, str) or status not in OUTCOMES:
             status = 'unknown'
         completed = (event.get('completed') is True if harness == 'hermes'
                      else event.get('completed', status in TERMINAL_OUTCOMES) is True)
         if harness == 'hermes' and event_id.startswith('unknown:'):
             completed = False
+        details = {'tool': tool, 'status': status, 'completed': completed}
+        if completed and observe_commands and status in {'ok', 'error', 'unknown'}:
+            from scripts.learning_tool_recovery import command_observation
+
+            if command := command_observation(event.get('native_command'), config['root']):
+                details['command_evidence'] = command
         inserted = write_observation(
             db, harness, session, turn, sha256(event_id.encode()).hexdigest(), 'tool',
-            topic_for(prompt), f'prompt:{prompt_key(prompt)}', bindings=bindings,
-            details={'tool': tool, 'status': status, 'completed': completed},
+            topic_for(prompt), f'prompt:{prompt_key(prompt)}', bindings=bindings, details=details,
         )
         if inserted and completed:
             completed_calls += 1
         observed.append(event)
-    if observed:
-        verify_artifact_turn(db, harness, session, turn, prompt, bindings, observed, config=config)
+    if config is not None:
+        verify_artifact_turn(db, harness, session, turn, prompt, bindings,
+                             observed if completed_calls else [], config=config, allow_inspection=complete_event_set)
     return completed_calls
 
 
@@ -239,8 +270,8 @@ def verify_saved_artifact(db, config, harness, session, turn, *, case_id=None):
     if not events:
         return {'verified': False, 'reason': 'completed_tool_event_not_found'}
     completion_proofs = [
-        json.loads(artifact['details']).get('proof') or {}
-        for artifact in db.execute("SELECT details FROM observations WHERE harness=? AND session=? AND turn=? "
+        {**json.loads(artifact['details'])['proof'], '_recorded_kind': artifact['kind']}
+        for artifact in db.execute("SELECT kind,details FROM observations WHERE harness=? AND session=? AND turn=? "
                                    "AND json_type(details, '$.proof')='object'", (harness, session, turn))
     ]
     result = verify_artifact_turn(db, harness, session, turn, row['prompt'], bindings, events,
@@ -252,17 +283,16 @@ def verify_saved_artifact(db, config, harness, session, turn, *, case_id=None):
             'case_id': result['case_id'], 'proof': result['proof']}
 
 
-def _case_for_prompt(config, prompt, case_id=None, topic=None, *, dataset_sha256=None):
-    """Return one exact owner-approved training case, never a holdout case."""
+def _approved_train_rows(config, topic=None, *, dataset_sha256=None, inspection=False):
     from scripts.learning import dataset_snapshot, local_path
 
     automation = config.get('automation') or {}
     approved = (config.get('automation_inputs') or {}).get('cases') or {}
-    tagged = case_id
-    if not tagged and isinstance(prompt, str):
-        tagged_match = CASE_TAG.search(prompt)
-        tagged = tagged_match.group(1) if tagged_match else None
-    matches = []
+    protected = set()
+    if inspection:
+        from scripts.learning_experience import protected_file_hashes
+
+        protected = protected_file_hashes(config)
     for case_topic, splits in automation.get('cases', {}).items():
         if topic is not None and case_topic != topic:
             continue
@@ -271,136 +301,273 @@ def _case_for_prompt(config, prompt, case_id=None, topic=None, *, dataset_sha256
         snapshot = approved.get(case_topic, {}).get('train')
         if not isinstance(snapshot, dict):
             continue
+        if not protected.isdisjoint([snapshot.get('sha256'), *snapshot.get('fixtures', {}).values()]):
+            continue
         if dataset_sha256 is not None and snapshot.get('sha256') != dataset_sha256:
             continue
         try:
             path = local_path(config['root'], splits['train'])
-            raw, rows = dataset_snapshot(path)
+            if inspection:
+                from scripts.utils import parse_evals
+
+                raw = _read_inspection_input(config['root'], path, snapshot.get('sha256'))
+                rows = parse_evals(json.loads(raw))
+            else:
+                raw, rows = dataset_snapshot(path)
         except (OSError, KeyError, TypeError, ValueError):
             continue
-        if sha256(raw).hexdigest() != snapshot.get('sha256'):
+        if not inspection and sha256(raw).hexdigest() != snapshot.get('sha256'):
             continue
         for row in rows:
-            if tagged and row['id'] != tagged:
-                continue
-            if not tagged and (not isinstance(prompt, str) or row['prompt'].strip() != prompt.strip()):
-                continue
-            matches.append((case_topic, snapshot, row))
+            yield case_topic, snapshot, row
+
+
+def _case_for_prompt(config, prompt, case_id=None, topic=None, *, dataset_sha256=None,
+                     inspection=False):
+    """Return one exact owner-approved training case, never a holdout case."""
+    tagged = case_id
+    if not tagged and isinstance(prompt, str):
+        tagged_match = CASE_TAG.search(prompt)
+        tagged = tagged_match.group(1) if tagged_match else None
+    matches = []
+    for match in _approved_train_rows(config, topic, dataset_sha256=dataset_sha256, inspection=inspection):
+        row = match[2]
+        if tagged and row['id'] != tagged:
+            continue
+        if not tagged and (not isinstance(prompt, str) or row['prompt'].strip() != prompt.strip()):
+            continue
+        matches.append(match)
     return matches[0] if len(matches) == 1 else None
 
 
-def _output_artifacts(root, checks):
-    """Hash only regular, non-symlink files explicitly named by deterministic checks."""
-    outputs = Path(root) / 'outputs'
-    if outputs.is_symlink() or not outputs.is_dir():
+def _open_artifact_directories(parts, descriptors, parent=None):
+    for part in parts:
+        parent = os.open(part, ARTIFACT_DIRECTORY_FLAGS, dir_fd=parent)
+        descriptors.callback(os.close, parent)
+    return parent
+
+
+def _capture_artifact_file(root_fd, relative, *, max_bytes=MAX_ARTIFACT_BYTES):
+    """Read a bounded file through pinned directory descriptors."""
+    if root_fd is None:
         return None
-    artifacts = {}
-    for check in checks:
+    file_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with ExitStack() as descriptors:
+        try:
+            parent = _open_artifact_directories(relative.parts[:-1], descriptors, root_fd)
+            fd = os.open(relative.name, file_flags, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or (max_bytes is not None and before.st_size > max_bytes)):
+                raise ValueError('Artifact must be a bounded, regular file')
+            contents = stream.read(before.st_size + 1 if max_bytes is None else max_bytes + 1)
+            after = os.fstat(fd)
+            current = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+        stable = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_nlink')
+        if ((max_bytes is not None and len(contents) > max_bytes) or len(contents) != after.st_size
+                or any(getattr(before, field) != getattr(after, field)
+                       or getattr(after, field) != getattr(current, field) for field in stable)):
+            raise ValueError('Artifact changed while reading')
+        return contents, {'sha256': sha256(contents).hexdigest(), 'mtime_ns': after.st_mtime_ns,
+                          'size': after.st_size}
+
+
+def _read_inspection_input(root, path, expected, *, max_bytes=MAX_ARTIFACT_BYTES):
+    if (not expected or not root.is_absolute() or '..' in root.parts
+            or not hasattr(os, 'O_NOFOLLOW') or os.open not in os.supports_dir_fd):
+        raise ValueError('Inspection needs a pinned input in the project')
+    relative = path.relative_to(root)
+    if not relative.parts or '..' in relative.parts:
+        raise ValueError('Inspection input has an invalid project path')
+    with ExitStack() as descriptors:
+        root_fd = _open_artifact_directories(root.parts, descriptors)
+        captured = _capture_artifact_file(root_fd, relative, max_bytes=max_bytes)
+    if captured is None or captured[1]['sha256'] != expected:
+        raise ValueError('Inspection input changed since approval')
+    return captured[0]
+
+
+def _capture_outputs(root, checks, *, evaluate=False, inputs=None):
+    """Capture each file once and optionally grade that exact snapshot."""
+    root = Path(root)
+    if (not root.is_absolute() or '..' in root.parts or not hasattr(os, 'O_NOFOLLOW')
+            or os.open not in os.supports_dir_fd):
+        return None
+    if evaluate:
+        from scripts.grade import check_snapshot
+
+    by_path = {}
+    for index, check in enumerate(checks):
         if not isinstance(check, dict) or not isinstance(check.get('file'), str):
             return None
         raw = check['file']
-        if not raw or '\\' in raw or '\0' in raw:
-            return None
         relative = PurePosixPath(raw)
-        if relative.is_absolute() or any(part in {'', '.', '..'} for part in raw.split('/')):
+        if ('\\' in raw or '\0' in raw or relative.is_absolute()
+                or any(part in {'', '.', '..'} for part in raw.split('/'))):
             return None
-        path = outputs
-        for part in relative.parts:
-            path = path / part
+        by_path.setdefault(relative, []).append((index, check))
+    signatures = {}
+    grades = [None] * len(checks) if evaluate else []
+    try:
+        with ExitStack() as descriptors:
+            root_fd = _open_artifact_directories(root.parts, descriptors)
             try:
-                mode = path.lstat().st_mode
-            except OSError:
-                return None
-            if stat.S_ISLNK(mode):
-                return None
-        if not stat.S_ISREG(mode):
-            return None
-        try:
-            with path.open('rb') as handle:
-                value = handle.read(MAX_ARTIFACT_BYTES + 1)
-            if len(value) > MAX_ARTIFACT_BYTES:
-                return None
-        except OSError:
-            return None
-        artifacts[relative.as_posix()] = sha256(value).hexdigest()
-    return artifacts or None
+                outputs_fd = _open_artifact_directories(('outputs',), descriptors, root_fd)
+            except FileNotFoundError:
+                outputs_fd = None
+            for path, group in by_path.items():
+                captured = _capture_artifact_file(outputs_fd, path)
+                if captured is None:
+                    if evaluate:
+                        return None
+                    signatures[path.as_posix()] = None
+                    continue
+                contents, signatures[path.as_posix()] = captured
+                if evaluate:
+                    for index, check in group:
+                        grades[index] = check_snapshot(check, contents, inputs=inputs, include_input_identity=True)
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return (signatures, grades) if signatures else None
 
 
 def _output_snapshot(root, checks):
     """Capture bounded output signatures, including files absent at prompt time."""
-    outputs = Path(root) / 'outputs'
-    if outputs.is_symlink():
-        return None
-    signatures = {}
-    for check in checks:
-        if not isinstance(check, dict) or not isinstance(check.get('file'), str):
-            return None
-        raw = check['file']
-        if not raw or '\\' in raw or '\0' in raw:
-            return None
-        relative = PurePosixPath(raw)
-        if relative.is_absolute() or any(part in {'', '.', '..'} for part in raw.split('/')):
-            return None
-        path = outputs
-        missing = False
-        for part in relative.parts:
-            path = path / part
-            try:
-                mode = path.lstat().st_mode
-            except FileNotFoundError:
-                missing = True
-                break
-            except OSError:
-                return None
-            if stat.S_ISLNK(mode):
-                return None
-        if missing:
-            signatures[relative.as_posix()] = None
-            continue
-        if not stat.S_ISREG(mode):
-            return None
-        try:
-            metadata = path.stat()
-            with path.open('rb') as handle:
-                content = handle.read(MAX_ARTIFACT_BYTES + 1)
-            if len(content) > MAX_ARTIFACT_BYTES or len(content) != metadata.st_size:
-                return None
-            content_hash = sha256(content).hexdigest()
-        except OSError:
-            return None
-        signatures[relative.as_posix()] = {'sha256': content_hash, 'mtime_ns': metadata.st_mtime_ns,
-                                           'size': metadata.st_size}
-    return signatures or None
+    snapshot = _capture_outputs(root, checks)
+    return snapshot[0] if snapshot else None
+
+
+def _artifact_turn_key(config, harness, session, turn):
+    # The Hermes profile journal identity separates profiles that may share session IDs.
+    identity = [str(config['state']), harness, session, turn]
+    return sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
+
+
+def close_artifact_turn(config, harness, session, turn):
+    """Retire the known turn while preserving overlap marks on its peers."""
+    from scripts.learning_artifact_windows import close_window, retire_uncertain_window, window_transaction
+
+    shared = _artifact_config(config)
+    if shared is None:
+        return True
+    key = _artifact_turn_key(config, harness, session, turn)
+    try:
+        with window_transaction(shared) as ledger:
+            if ledger is None:
+                return False
+            close_window(ledger, key)
+        retire_uncertain_window(shared, key)
+    except (OSError, sqlite3.Error, ValueError):
+        return False  # An unclosed window is safer than accepting ambiguous attribution.
+    return True
+
+
+def clear_artifact_inspection(db, harness, session, turn):
+    return db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                      (harness, session, turn)).rowcount
+
+
+def _approved_inspection_topics(config):
+    from scripts.learning_experience import protected_file_hashes
+
+    approved = (config.get('automation_inputs') or {}).get('cases') or {}
+    protected = protected_file_hashes(config)
+    enrolled = {topic: train['native_artifacts'] for topic, splits in approved.items()
+                if isinstance(train := splits.get('train'), dict) and train.get('native_artifacts')
+                and protected.isdisjoint([train['sha256'], *train.get('fixtures', {}).values()])}
+    return enrolled if sum(map(len, enrolled.values())) <= MAX_INSPECTION_CASES else {}
+
+
+def _enrolled_inspections(config):
+    return [match for topic, ids in _approved_inspection_topics(config).items()
+            for match in _approved_train_rows(config, topic, inspection=True)
+            if match[2].get('native_artifact') is True and match[2]['id'] in ids]
+
+
+def _inspection_baselines(config, matches):
+    baselines = []
+    for match in matches:
+        verified = _verify_case_match(config, match, inspection='before')
+        if verified is None:
+            return []
+        baselines.append({'topic': verified['topic'], 'case_id': verified['case_id'],
+                          'input_hash': verified['input_hash'], 'dataset_sha256': verified['dataset_sha256'],
+                          'outputs': verified['output_snapshot'], 'config_sha256': config['fingerprint']})
+    return baselines
 
 
 def save_artifact_snapshot(db, config, harness, session, turn, prompt):
-    """Remember checked output state before a native turn can create artifacts."""
+    """Remember checked output state in a shared, open native turn window."""
+    from scripts.learning_artifact_windows import (close_window, mark_uncertain_window, open_window,
+                                                    read_epoch, window_transaction)
+
+    key = _artifact_turn_key(config, harness, session, turn)
     config = _artifact_config(config)
     if config is None:
         return False
-    match = _case_for_prompt(config, prompt)
-    if not match:
+    declared = (config.get('automation_inputs') or {}).get('cases') or {}
+    supports_inspection = any((splits.get('train') or {}).get('native_artifacts') for splits in declared.values())
+    match = _case_for_prompt(config, prompt, inspection=supports_inspection)
+    tagged = CASE_TAG.search(prompt)
+    if match and match[2].get('native_artifact') is True and not tagged:
+        match = None
+    # An explicit case selection, even an invalid one, never falls back to native discovery.
+    inspections = _enrolled_inspections(config) if not match and not tagged else []
+    if not match and not inspections:
         return False
-    topic, snapshot, row = match
-    checks = row.get('checks')
-    if not isinstance(checks, list) or not checks:
-        return False
-    outputs = _output_snapshot(config['root'], checks)
-    if outputs is None:
-        return False
-    db.execute('INSERT OR IGNORE INTO artifact_turn_snapshots VALUES (?,?,?,?,?,?,?,?)',
-               (harness, session, turn, topic, row['id'], snapshot['sha256'],
-                json.dumps(outputs, sort_keys=True), config['fingerprint']))
-    return True
+    turn_key = (harness, session, turn)
+    try:
+        with window_transaction(config) as ledger:
+            if ledger is not None:
+                epoch = read_epoch(config)
+                if match:
+                    topic, snapshot, row = match
+                    checks = row.get('checks')
+                    if not isinstance(checks, list) or not checks:
+                        return False
+                    outputs = _output_snapshot(config['root'], checks)
+                else:
+                    baselines = _inspection_baselines(config, inspections)
+                    outputs = {path for baseline in baselines for path in baseline['outputs']}
+                if not outputs:
+                    mark_uncertain_window(config, key)
+                    return False
+                if not open_window(ledger, key, outputs, epoch=epoch):
+                    return False
+                if match:
+                    inserted = db.execute(
+                        'INSERT OR IGNORE INTO artifact_turn_snapshots VALUES (?,?,?,?,?,?,?,?)',
+                        (*turn_key, topic, row['id'], snapshot['sha256'],
+                         json.dumps(outputs, sort_keys=True), config['fingerprint']),
+                    ).rowcount
+                else:
+                    inserted = db.execute(
+                        'INSERT OR IGNORE INTO artifact_inspection_windows VALUES (?,?,?,?,?)',
+                        (*turn_key, config['fingerprint'], json.dumps(baselines, sort_keys=True)),
+                    ).rowcount
+                if not inserted:
+                    close_window(ledger, key)
+                return bool(inserted)
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    # A native turn can proceed after failed registration. Keep it visible to
+    # proofs from earlier and later windows until its exact completion arrives.
+    try:
+        mark_uncertain_window(config, key)
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def _fresh_output_snapshot(config, baseline, verified):
     before = json.loads(baseline['outputs'])
     after = _output_snapshot(config['root'], verified['case'].get('checks', []))
-    if not after or set(before) != set(after) or set(after) != set(verified['artifacts']):
+    if not after or set(before) != set(after) or after != verified['output_snapshot']:
         return False
-    return all(after[name] is not None and after[name]['sha256'] == verified['artifacts'][name]
-               and before[name] != after[name] for name in after)
+    return all(before[name] != after[name] for name in after)
 
 
 def _artifact_config(config):
@@ -417,23 +584,26 @@ def _artifact_config(config):
     return shared
 
 
-def _verified_case(config, prompt, case_id=None, topic=None, *, dataset_sha256=None):
-    """Check approved fixture provenance and deterministic output checks locally."""
-    from scripts.grade import check_one
-    from scripts.inputs import input_specs
-    from scripts.learning import sanitize
-
+def _verified_case(config, prompt, case_id=None, topic=None, *, dataset_sha256=None, inspection=None):
+    """Check approved fixture provenance and capture the deterministic check's outputs."""
     config = _artifact_config(config)
     if config is None:
         return None
-    match = _case_for_prompt(config, prompt, case_id, topic, dataset_sha256=dataset_sha256)
-    if not match:
-        return None
+    match = _case_for_prompt(config, prompt, case_id, topic, dataset_sha256=dataset_sha256,
+                             inspection=inspection is not None)
+    return _verify_case_match(config, match, inspection=inspection) if match else None
+
+
+def _verify_case_match(config, match, *, inspection=None):
+    from scripts.grade import check_input_name, check_snapshot, read_verified_check_file
+    from scripts.inputs import input_specs
+    from scripts.learning import sanitize
+
     topic, snapshot, row = match
     # The selected row came from an approved dataset hash. Check that row's
     # fixture bytes below without reopening the dataset or reading holdout material.
     checks = row.get('checks')
-    if not isinstance(checks, list) or not checks:
+    if not isinstance(checks, list) or not checks or any(not isinstance(check, dict) for check in checks):
         return None
     def contains_secret(value):
         if isinstance(value, str):
@@ -446,19 +616,40 @@ def _verified_case(config, prompt, case_id=None, topic=None, *, dataset_sha256=N
     if contains_secret({key: row.get(key) for key in ('prompt', 'expectations', 'checks', 'files')}):
         return None
     try:
-        specs = input_specs(row.get('files', []), config['root'])
+        files = row.get('files', [])
+        specs = input_specs(files, config['root'])
+        needs = set(filter(None, map(check_input_name, checks)))
         fixture_hashes = {}
-        for spec in specs:
+        inputs = {}
+        for item, spec in zip(files, specs):
             source = Path(spec['source'])
+            if inspection:
+                # Bind to the path declared in the approved row, before any
+                # live resolve can change which approved fixture it selects.
+                source = config['root'] / (item['source'] if isinstance(item, dict) else item)
+                spec['source'] = str(source)
             relative = source.relative_to(config['root']).as_posix()
             expected = snapshot.get('fixtures', {}).get(relative)
-            if not expected or sha256(source.read_bytes()).hexdigest() != expected:
+            approved_content = _read_inspection_input(config['root'], source, expected) if inspection else None
+            if spec['destination'] in needs:
+                if spec['role'] == 'artifact':
+                    return None
+                inputs[spec['destination']] = (
+                    approved_content if inspection else read_verified_check_file(source, expected)
+                )
+            elif not inspection and (not expected or sha256(source.read_bytes()).hexdigest() != expected):
                 return None
             fixture_hashes[relative] = expected
-        artifacts = _output_artifacts(config['root'], checks)
-        if not artifacts:
+        evaluate = inspection != 'before'
+        if not evaluate:
+            for check in checks:
+                # Exercise the check contract without reading a current output.
+                check_snapshot(check, b'', inputs=inputs)
+        captured = _capture_outputs(config['root'], checks, evaluate=evaluate, inputs=inputs)
+        if captured is None:
             return None
-        grades = [check_one(Path(config['root']) / 'outputs', check) for check in checks]
+        output_snapshot, grades = captured
+        artifacts = {path: entry['sha256'] for path, entry in output_snapshot.items() if entry is not None}
     except (OSError, ValueError, TypeError, KeyError):
         return None
     input_identity = {'topic': topic, 'case_id': row['id'], 'prompt': row['prompt'],
@@ -479,10 +670,27 @@ def _verified_case(config, prompt, case_id=None, topic=None, *, dataset_sha256=N
     session_fixture_hashes = {spec['destination']: fixture_hashes[
         Path(spec['source']).relative_to(config['root']).as_posix()] for spec in specs}
     return {'topic': topic, 'case_id': row['id'], 'input_hash': input_hash,
-            'artifacts': artifacts, 'passed': all(item['passed'] for item in grades),
+            'artifacts': artifacts, 'output_snapshot': output_snapshot,
+            'passed': all(item['passed'] for item in grades) if evaluate else None,
             'check_results': [{'text': item['text'], 'passed': item['passed']} for item in grades],
+            'input_rows_sha256': [item['input_rows_sha256'] for item in grades if 'input_rows_sha256' in item],
             'case': proof_case, 'fixture_hashes': fixture_hashes,
             'session_fixture_hashes': session_fixture_hashes, 'dataset_sha256': snapshot['sha256']}
+
+
+def inspect_standalone_artifact(config, topic, case_id, phase):
+    """Capture a local contract snapshot without assigning it to a turn."""
+    snapshot = _verified_case(config, None, case_id, topic, inspection=phase)
+    if snapshot is None:
+        return {'inspected': False, 'reason': 'approved_case_or_artifact_checks_not_verified'}
+    return {'inspected': True, 'phase': phase, 'topic': snapshot['topic'], 'case_id': snapshot['case_id'],
+            'config_sha256': config['fingerprint'], 'dataset_sha256': snapshot['dataset_sha256'],
+            'input_hash': snapshot['input_hash'], 'output_state_sha256': _output_state_hash(snapshot['output_snapshot']),
+            'passed': snapshot['passed']}
+
+
+def _output_state_hash(outputs):
+    return sha256(json.dumps(outputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def verify_standalone_artifact(db, config, topic, case_id):
@@ -511,31 +719,174 @@ def verify_standalone_artifact(db, config, topic, case_id):
             'case_id': case_id, 'passed': verified['passed'], 'proof': proof}
 
 
-def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
-                         config=None, case_id=None, event_ids_are_hashed=False, completion_proofs=None):
-    """Record deterministic artifact proof for a completed, tool-observed turn."""
-    if config is None or not tool_events or len(bindings) > 1:
+def _observed_artifact_binding(proof):
+    return 'inspection_event_hashes' in proof or 'artifact_write_event_hashes' in proof
+
+
+def _report_write_binding(config, verified, writes):
+    if not writes or not verified['artifacts'] or not verified['artifacts'].keys() <= writes.keys():
         return None
+    approved_inputs = {Path(file['source']).relative_to(config['root']).as_posix()
+                       for file in verified['case'].get('files', []) if file['role'] != 'artifact'}
+    writer_ids = set()
+    input_hashes = {}
+    for path, digest in verified['artifacts'].items():
+        event_id, source, copy = writes[path]
+        if source not in approved_inputs:
+            return None
+        source_hash = verified['fixture_hashes'][source]
+        if copy and digest != source_hash:
+            return None
+        writer_ids.add(sha256(event_id.encode()).hexdigest())
+        input_hashes[path] = source_hash
+    return {'artifact_write_event_hashes': sorted(writer_ids), 'artifact_write_input_hashes': input_hashes}
+
+
+def _resolve_native_artifact(config, pending, tool_events):
+    from scripts.learning_native_inspection import inspection_pair, report_writes
+
+    approved = _approved_inspection_topics(config)
+    candidates = [item for item in json.loads(pending['cases'])
+                  if item['case_id'] in approved.get(item['topic'], ())]
+    pair = inspection_pair(tool_events, config['root'], Path(__file__).with_name('learning.py'),
+                           interpreter=sys.executable)
+    if pair is not None:
+        before = pair['before']
+        keys = ('topic', 'case_id', 'input_hash', 'dataset_sha256', 'config_sha256')
+        matches = [item for item in candidates if all(item[key] == before[key] for key in keys)
+                   and set(item['outputs']).issubset(pair['written_artifacts'])
+                   and _output_state_hash(item['outputs']) == before['output_state_sha256']]
+    else:
+        writes = report_writes(tool_events, config['root'])
+        if not writes:
+            return None
+        matches = [item for item in candidates if set(item['outputs']).issubset(writes)]
+    if len(matches) != 1:
+        return None
+    baseline = matches[0]
+    verified = _verified_case(config, None, baseline['case_id'], baseline['topic'],
+                              dataset_sha256=baseline['dataset_sha256'], inspection='after')
+    if verified is None or verified['input_hash'] != baseline['input_hash']:
+        return None
+    if pair is not None:
+        after = pair['after']
+        if (verified['passed'] is not after['passed']
+                or _output_state_hash(verified['output_snapshot']) != after['output_state_sha256']):
+            return None
+        binding = {'inspection_event_hashes': [sha256(event_id.encode()).hexdigest() for event_id in pair['event_ids']]}
+    else:
+        binding = _report_write_binding(config, verified, writes)
+        if binding is None:
+            return None
+    before_outputs = baseline['outputs']
+    if any(entry is not None and entry['sha256'] == verified['artifacts'].get(path)
+           for path, entry in before_outputs.items()):
+        return None
+    baseline['outputs'] = json.dumps(before_outputs, sort_keys=True)
+    return baseline, verified, binding
+
+
+def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
+                         config=None, case_id=None, event_ids_are_hashed=False, completion_proofs=None,
+                         allow_inspection=False):
+    """Record deterministic artifact proof for a completed, tool-observed turn."""
+    from scripts.learning_artifact_windows import (close_window, proof_epoch_is_current, read_epoch,
+                                                    retire_uncertain_window, window_transaction)
+
+    if config is None:
+        return None
+    key = _artifact_turn_key(config, harness, session, turn)
     config = _artifact_config(config)
     if config is None:
         return None
+    turn_key = (harness, session, turn)
     baseline = db.execute('SELECT * FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
-                          (harness, session, turn)).fetchone()
-    if (baseline is None or baseline['config_sha256'] != config['fingerprint']
-            or (case_id is not None and case_id != baseline['case_id'])):
+                          turn_key).fetchone()
+    live = completion_proofs is None
+    pending = db.execute('SELECT * FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                         turn_key).fetchone() if live and baseline is None else None
+    artifact_binding = None
+    resolved_case = False
+    saved_inspection = None
+    verified = None
+    epoch = None
+    closed = False
+    try:
+        if (baseline is None and pending is None) or not tool_events or len(bindings) > 1:
+            return None
+        if live:
+            epoch = read_epoch(config)
+        if pending is not None and allow_inspection and pending['config_sha256'] == config['fingerprint']:
+            resolved = _resolve_native_artifact(config, pending, tool_events)
+            if resolved:
+                baseline, verified, artifact_binding = resolved
+                resolved_case = True
+        if (baseline is None or baseline['config_sha256'] != config['fingerprint']
+                or (case_id is not None and case_id != baseline['case_id'])):
+            return None
+        if verified is None:
+            # The retained prompt excerpt is metadata, not a way to select a case.
+            captured_inspection = any(map(_observed_artifact_binding, completion_proofs or ()))
+            verified = _verified_case(config, None, baseline['case_id'], baseline['topic'],
+                                      dataset_sha256=baseline['dataset_sha256'],
+                                      inspection='after' if captured_inspection else None)
+        if verified is None:
+            return None
+        if live and allow_inspection and not resolved_case and all(
+            before is None or before['sha256'] != verified['artifacts'].get(path)
+            for path, before in json.loads(baseline['outputs']).items()
+        ):
+            from scripts.learning_native_inspection import report_writes
+
+            artifact_binding = _report_write_binding(config, verified, report_writes(tool_events, config['root']))
+        exclusive = live
+        snapshot_bound = live
+        if not live:
+            matching = [proof for proof in completion_proofs
+                        if proof.get('input_hash') == verified['input_hash']
+                        and proof.get('artifacts') == verified['artifacts']]
+            if not matching:
+                return None
+            exclusive = any(proof.get('output_window') == 'exclusive' for proof in matching)
+            snapshot_bound = any(proof.get('snapshot_bound') is True
+                                 and proof.get('output_window') == 'exclusive' for proof in matching)
+            saved_inspection = next((proof for proof in matching if _observed_artifact_binding(proof)), None)
+        if not _fresh_output_snapshot(config, baseline, verified):
+            return None
+    except (OSError, sqlite3.Error, ValueError):
         return None
-    # Only the full, live prompt can bind a case. The retained excerpt is metadata.
-    verified = _verified_case(config, None, baseline['case_id'], baseline['topic'],
-                              dataset_sha256=baseline['dataset_sha256'])
-    if not verified:
-        return None
-    if completion_proofs is not None and not any(
-        proof.get('input_hash') == verified['input_hash'] and proof.get('artifacts') == verified['artifacts']
-        for proof in completion_proofs
-    ):
-        return None
-    if not _fresh_output_snapshot(config, baseline, verified):
-        return None
+    finally:
+        if live:
+            try:
+                if baseline is not None or pending is not None:
+                    # Keep the window open through the artifact reads, so a peer can
+                    # register a conflict without having to wait on that file I/O.
+                    with window_transaction(config) as ledger:
+                        if ledger is not None:
+                            closed = close_window(ledger, key, epoch=epoch)
+                retire_uncertain_window(config, key)
+            except (OSError, sqlite3.Error, ValueError):
+                closed = False
+            if pending is not None:
+                clear_artifact_inspection(db, *turn_key)
+    if live:
+        try:
+            if not closed or not proof_epoch_is_current(config, epoch):
+                return None
+        except (OSError, ValueError):
+            return None
+    if saved_inspection is not None:
+        # A recheck cannot move an old success past a later failure in the journal.
+        original = dict(saved_inspection)
+        recorded_kind = original.pop('_recorded_kind', None)
+        if recorded_kind not in {'success', 'failure', 'correction'}:
+            return None
+        return {'inserted': False, 'kind': recorded_kind, 'case_id': verified['case_id'], 'proof': original}
+    if resolved_case:
+        # A later manual recheck can use only this already attributed case.
+        db.execute('INSERT OR IGNORE INTO artifact_turn_snapshots VALUES (?,?,?,?,?,?,?,?)',
+                   (*turn_key, baseline['topic'], baseline['case_id'], baseline['dataset_sha256'],
+                    baseline['outputs'], baseline['config_sha256']))
     skill, version = next(iter(bindings.items())) if bindings else (None, None)
     independent = f"artifact:{verified['topic']}:{verified['case_id']}:{verified['input_hash']}"
     proof = {'provenance': 'native', 'case_id': verified['case_id'], 'input_hash': verified['input_hash'],
@@ -546,12 +897,21 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
              'session_fixture_hashes': verified['session_fixture_hashes'],
              'dataset_sha256': verified['dataset_sha256'],
              'config_sha256': config['fingerprint']}
+    if exclusive:
+        proof['output_window'] = 'exclusive'
+    if snapshot_bound:
+        proof['snapshot_bound'] = True
+    if artifact_binding is not None:
+        proof.update(artifact_binding)
+    if verified['input_rows_sha256']:
+        proof['input_rows_sha256'] = verified['input_rows_sha256']
     if skill is not None:
         proof.update(skill=skill, version=version)
     completed = db.execute('SELECT answer FROM observed_turns WHERE harness=? AND session=? AND turn=?',
                            (harness, session, turn)).fetchone()
-    details = {'proof': proof, 'prompt': prompt, 'case': verified['case'],
-               'answer': completed['answer'] if completed else '',
+    details = {'proof': proof, 'prompt': verified['case']['prompt'] if resolved_case else prompt,
+               'case': verified['case'],
+               'answer': completed['answer'] if completed and not resolved_case else '',
                'checks': verified['check_results'], 'fixtures': verified['fixture_hashes']}
     if len(verified['case'].get('checks', [])) == 1:
         details['check'] = verified['case']['checks'][0]
@@ -628,13 +988,21 @@ def save_standalone_rule(db, harness, session, turn):
         save_feedback(db, harness, session, turn, turn, row['prompt'], 'correction', reflect=True)
 
 
-def import_observations(db, source, session, config=None):
+def import_observations(db, source, session, config=None, *, source_profile=None):
     """Copy completed observations from an enrolled Hermes profile to its shared scope."""
     rows = source.execute("""
-        SELECT o.* FROM observations o
+        WITH native_artifact_turns AS (
+            SELECT DISTINCT session, turn FROM observations
+            WHERE harness='hermes' AND kind IN ('success','failure','correction')
+              AND (CASE WHEN json_valid(details)
+                   THEN json_extract(details,'$.proof.output_window') END)='exclusive'
+              AND (? IS NULL OR session=?)
+        )
+        SELECT o.*, n.turn IS NOT NULL AS scoped_artifact FROM observations o
         JOIN observed_turns t ON t.harness=o.harness AND t.session=o.session AND t.turn=o.turn
+        LEFT JOIN native_artifact_turns n ON n.session=o.session AND n.turn=o.turn
         WHERE o.harness='hermes' AND (? IS NULL OR o.session=?) ORDER BY o.id
-    """, (session, session))
+    """, (session, session, session, session))
     columns = ('witness', 'harness', 'session', 'turn', 'kind', 'topic', 'skill', 'version',
                'independent', 'excerpt', 'case_id', 'details')
     imported = 0
@@ -669,14 +1037,28 @@ def import_observations(db, source, session, config=None):
                     continue
             elif 'skill' in proof or 'version' in proof:
                 continue
+        values = dict(row)
+        if source_profile and row['scoped_artifact'] and (isinstance(proof, dict) or row['kind'] == 'tool'):
+            try:
+                witness = json.loads(row['witness'])
+            except (TypeError, ValueError):
+                continue
+            if (not isinstance(detail, dict) or not isinstance(witness, list) or len(witness) != 5
+                    or witness[:3] != ['hermes', row['session'], row['turn']] or witness[4] != row['kind']):
+                continue
+            # Preserve native IDs in the journal. Distinct authorized profiles
+            # can have the same native IDs and must retain distinct witnesses.
+            detail['hermes_profile'] = source_profile
+            values['details'] = json.dumps(detail, sort_keys=True)
+            values['witness'] = json.dumps([*witness, source_profile], separators=(',', ':'))
         inserted = db.execute(
             'INSERT OR IGNORE INTO observations(' + ','.join(columns) + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-            tuple(row[key] for key in columns),
+            tuple(values[key] for key in columns),
         ).rowcount
         imported += inserted
         if isinstance(proof, dict) and row['skill'] is not None:
             from scripts.learning import record
-            record(db, 'hermes-tool-check:' + row['witness'], row['skill'], row['version'],
+            record(db, 'hermes-tool-check:' + values['witness'], row['skill'], row['version'],
                    'tool_check', row['harness'], row['session'], row['turn'], row['independent'],
                    row['case_id'], row['kind'], f"Imported deterministic artifact check: {row['kind']}", True)
     return imported

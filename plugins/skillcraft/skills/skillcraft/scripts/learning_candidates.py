@@ -960,6 +960,9 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     static_script_review: bool = False, new_script_review: bool = False) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+    lesson = record.get("lesson")
+    if not manual and isinstance(lesson, dict) and lesson.get("experience_hypothesis") is True:
+        raise ValueError("review_required: inferred repair needs an independent behavior check")
     if static_script_review and (manual or basic_review is not None or not record.get("requires_manual_apply")
                                  or record["kind"] != "revision" or enrolled_source is None
                                  or revision_review is None or promotion_guard is None):

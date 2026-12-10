@@ -695,6 +695,9 @@ def connection(config):
             db.execute("""CREATE TABLE IF NOT EXISTS hermes_recovered_feedback (
                 session TEXT NOT NULL, turn TEXT NOT NULL, target TEXT NOT NULL,
                 final_uid TEXT NOT NULL, PRIMARY KEY (session, turn), UNIQUE (session, final_uid))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS hermes_skill_views (
+                session TEXT NOT NULL, call_hash TEXT NOT NULL, receipt TEXT,
+                PRIMARY KEY (session, call_hash))""")
         with db:
             yield db
 
@@ -1002,7 +1005,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             or scope_root is not None and str(config['root']) != scope_root):
         return False
     allowed = {'hermes'} if hermes_home is not None else {'codex', 'opencode'}
-    if harness not in allowed or role not in {'user', 'assistant'}:
+    if harness not in allowed or role not in {'user', 'assistant', 'abandoned'}:
         raise ValueError('Invalid message origin')
     if not all(isinstance(x, str) and x for x in (session, turn)) or not isinstance(text, str):
         raise ValueError('Messages need durable session and turn identities')
@@ -1010,6 +1013,15 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         raise ValueError('Invalid completed model step count')
     if type(artifact_snapshot) is not bool:
         raise ValueError('artifact_snapshot must be a boolean')
+    if role == 'abandoned':
+        from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
+
+        if config.get('automation') is not None and (config['state'] / 'journal.sqlite').exists():
+            with connection(config) as db:
+                clear_artifact_inspection(db, harness, session, turn)
+        if not close_artifact_turn(config, harness, session, turn):
+            raise OSError('Could not close the cancelled artifact window')
+        return False
     from scripts.learning_observations import (observation_kind, retained_text, save_artifact_snapshot,
                                                save_completed_turn, save_feedback)
 
@@ -1030,9 +1042,16 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             final_exists = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                                       key).fetchone()
             if not final_exists:
-                db.execute("DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'", key)
+                had_prompt = db.execute("DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
+                                        key).rowcount
                 db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
-                db.execute('DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?', key)
+                had_snapshot = db.execute('DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
+                                          key).rowcount
+                from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
+
+                had_inspection = clear_artifact_inspection(db, *key)
+                if had_prompt or had_snapshot or had_inspection:
+                    close_artifact_turn(config, *key)
         return False
     labels = binding(config, loaded)
     case_key = prompt_key(text) if role == 'user' else None
@@ -1071,11 +1090,20 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                            (harness, session, turn, target_turn, sanitize(text)))
             else:
                 record_feedback(db, harness, session, turn, target_turn, text)
+        if not inserted and role == 'assistant' and auto:
+            # A replay can release a window left open by a busy ledger. It cannot issue evidence.
+            from scripts.learning_observations import close_artifact_turn
+
+            close_artifact_turn(config, harness, session, turn)
         if inserted and role == 'assistant':
             paired = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
                                 (harness, session, turn)).fetchone() is not None
+            if paired and hermes_home is not None and harness == 'hermes':
+                _record_hermes_view_receipts(db, session, tool_events)
+            experience_enabled = (auto and paired and hermes_home is None
+                                  and config['automation'].get('reflect') is True)
             observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
-                                 if activity_enabled or hermes_activity_enabled else 0)
+                                 if activity_enabled or experience_enabled else 0)
             tool_calls_added = 0
             if auto:
                 tool_calls_added = save_completed_turn(db, harness, session, turn, text, labels, tool_events,
@@ -1124,6 +1152,13 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                     if queued:
                         from scripts.learning_after_turn import budget_available
                         after_turn_pending = budget_available(db)
+            if experience_enabled:
+                from scripts.learning_after_turn import budget_available
+                from scripts import learning_experience
+
+                learning_experience.enqueue(db, config, after_id=observation_start)
+                if learning_experience.pending(db):
+                    after_turn_pending |= budget_available(db)
             if model_steps and paired:
                 add_model_steps(db, harness, session, turn, model_steps,
                                 schedule=hermes_home is None and config.get('activity_v1') is None)
@@ -1401,7 +1436,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
                 from scripts.learning_batch import due
                 from scripts.learning_observations import import_observations
-                counts['observations'] = import_observations(db, hermes, completed_session, target)
+                source_profile = sha256(str(source['state']).encode()).hexdigest()
+                counts['observations'] = import_observations(db, hermes, completed_session, target,
+                                                            source_profile=source_profile)
                 if not activity_enabled:
                     checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
                 if activity_enabled:
@@ -1414,6 +1451,15 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     queued = enqueue_observations(db, imported_rows, allowed_hermes_turns=allowed_turns)
                     if queued:
                         from scripts.learning_after_turn import budget_available
+                        checkpoint |= budget_available(db)
+                if (automatic and source['automation'].get('reflect') is True
+                        and target['automation'].get('reflect') is True):
+                    from scripts.learning_after_turn import budget_available
+                    from scripts import learning_experience
+
+                    if counts['observations']:
+                        learning_experience.enqueue(db, target, after_id=new_observation_start)
+                    if learning_experience.pending(db):
                         checkpoint |= budget_available(db)
             for entry in rows:
                 try:
@@ -2073,7 +2119,7 @@ def candidate_config(project):
     return {'root': root, 'state': learning_state(root), 'scope': 'home' if root == Path.home().resolve() else 'project'}
 
 
-def verify_artifact(project, harness=None, session=None, turn=None, *, topic=None, case_id=None):
+def verify_artifact(project, harness=None, session=None, turn=None, *, topic=None, case_id=None, inspect=None):
     """Verify either a captured native turn or an explicit standalone approved case."""
     config = config_for(project)
     if not config or config.get('automation') is None or 'sessions' not in config['sources']:
@@ -2081,12 +2127,19 @@ def verify_artifact(project, harness=None, session=None, turn=None, *, topic=Non
     from scripts.learning_observations import verify_saved_artifact
     native = (harness, session, turn)
     if any(value is not None for value in native):
+        if inspect is not None:
+            raise ValueError('Artifact inspection requires the standalone form')
         if not all(value is not None for value in native) or harness not in HARNESSES or topic is not None:
             raise ValueError('Native verification requires harness, session and turn, without --topic')
         with connection(config) as db:
             return verify_saved_artifact(db, config, harness, session, turn, case_id=case_id)
     if not isinstance(topic, str) or not topic or not isinstance(case_id, str) or not case_id:
         raise ValueError('Standalone verification requires an approved --topic and --case')
+    if inspect is not None:
+        if inspect not in ('before', 'after'):
+            raise ValueError('Artifact inspection phase must be before or after')
+        from scripts.learning_observations import inspect_standalone_artifact
+        return inspect_standalone_artifact(config, topic, case_id, inspect)
     from scripts.learning_observations import verify_standalone_artifact
     with connection(config) as db:
         return verify_standalone_artifact(db, config, topic, case_id)
@@ -2127,7 +2180,8 @@ def staged_candidates(state, *, limit=20):
     return sorted(records, key=lambda item: item['created_at'] or 0, reverse=True)[:limit]
 
 
-def native_inventory(project, harness, model=None, *, include_home=False, codex_home=None, hermes_home=None):
+def native_inventory(project, harness, model=None, *, include_home=False, codex_home=None,
+                     hermes_home=None, hermes_session=None):
     from scripts.learning_defaults import enroll_native_scope
 
     root = enroll_native_scope(project, harness, model, codex_home=codex_home, hermes_home=hermes_home)
@@ -2146,7 +2200,48 @@ def native_inventory(project, harness, model=None, *, include_home=False, codex_
             'managed_defaults': config['managed_defaults'],
             'auto_import': config['auto_import'],
             'automation': bool(config['automation']),
-            'models': sorted(models)}
+            'models': sorted(models),
+            **_hermes_view_inventory(config, hermes_home, hermes_session)}
+
+
+def _record_hermes_view_receipts(db, session, events):
+    for event in events if isinstance(events, list) else ():
+        if not isinstance(event, dict) or event.get('completed') is not True:
+            continue
+        call_id = event.get('id')
+        if (not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 256
+                or call_id.startswith('unknown:')):
+            continue
+        call_hash = sha256(call_id.encode()).hexdigest()
+        receipt = event.get('skill_view_receipt')
+        if (event.get('tool') == 'skill_view' and event.get('status') == 'ok'
+                and isinstance(receipt, str) and re.fullmatch(r'[0-9a-f]{64}', receipt)):
+            db.execute(
+                'INSERT INTO hermes_skill_views(session,call_hash,receipt) VALUES (?,?,?) '
+                'ON CONFLICT(session,call_hash) DO UPDATE SET receipt=NULL',
+                (session, call_hash, receipt),
+            )
+        else:
+            db.execute('UPDATE hermes_skill_views SET receipt=NULL WHERE session=? AND call_hash=?',
+                       (session, call_hash))
+
+
+def _hermes_view_inventory(config, home, session):
+    if home is None or not session or len(session) > 256:
+        return {}
+    journal = config['state'] / 'journal.sqlite'
+    if journal.is_file():
+        try:
+            with closing(sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True, timeout=1)) as db:
+                rows = db.execute(
+                    'SELECT call_hash,receipt FROM hermes_skill_views WHERE session=? ORDER BY rowid DESC LIMIT 256',
+                    (session,),
+                )
+                return {'skill_view_receipts': dict(rows)}
+        except sqlite3.OperationalError:
+            # A fresh, old, or briefly unavailable journal has no reusable proof.
+            pass
+    return {}
 
 
 HISTORY_IMPORT_WARNING = (
@@ -2166,6 +2261,7 @@ def main(argv=None):
     activate.add_argument('--model')
     activate.add_argument('--include-home', action='store_true')
     activate.add_argument('--codex-home', type=Path, help=argparse.SUPPRESS)
+    activate.add_argument('--hermes-session', help=argparse.SUPPRESS)
     verify = sub.add_parser('verify-artifact', help='Recheck captured tool work against approved train checks')
     verify.add_argument('project', type=Path)
     verify.add_argument('harness', nargs='?', choices=HARNESSES)
@@ -2173,6 +2269,8 @@ def main(argv=None):
     verify.add_argument('turn', nargs='?')
     verify.add_argument('--topic', help='Approved automation.cases topic for standalone no-hooks verification')
     verify.add_argument('--case', dest='case_id', help='Require this exact approved case ID')
+    verify.add_argument('--inspect', choices=('before', 'after'),
+                        help='Capture a standalone contract snapshot without writing proof')
     sync = sub.add_parser('sync-hermes')
     sync.add_argument('project', type=Path)
     sync.add_argument('session')
@@ -2181,6 +2279,8 @@ def main(argv=None):
     for verb in ('enable', 'work', 'status', 'preview', 'rollback', 'inventory', 'repair-exchanges'):
         parser = sub.add_parser(verb)
         parser.add_argument('project', type=Path)
+        if verb == 'inventory':
+            parser.add_argument('--hermes-session', help=argparse.SUPPRESS)
         if verb == 'enable':
             parser.add_argument('--harness', choices=HARNESSES, help='Runner for a new automatic Learning policy')
             parser.add_argument('--model', help='Model for a new automatic Learning policy')
@@ -2273,11 +2373,13 @@ def main(argv=None):
         if args.command == 'native-inventory':
             print(json.dumps(native_inventory(args.project, args.harness, args.model,
                                               include_home=args.include_home, codex_home=args.codex_home,
-                                              hermes_home=home), ensure_ascii=False))
+                                              hermes_home=home, hermes_session=args.hermes_session),
+                             ensure_ascii=False))
             return 0
         if args.command == 'verify-artifact':
             print(json.dumps(verify_artifact(args.project, args.harness, args.session, args.turn,
-                                             topic=args.topic, case_id=args.case_id), ensure_ascii=False))
+                                             topic=args.topic, case_id=args.case_id, inspect=args.inspect),
+                             ensure_ascii=False))
             return 0
         if args.command == 'import-hermes':
             print(json.dumps(import_hermes(args.project, args.from_profile)))
@@ -2366,7 +2468,8 @@ def main(argv=None):
         if args.command == 'inventory':
             versions = source_inventory(config, hermes=home is not None)
             print(json.dumps({'root': str(config['root']), 'versions': versions,
-                              'auto_import': config['auto_import']} if home else versions,
+                              'auto_import': config['auto_import'],
+                              **_hermes_view_inventory(config, home, args.hermes_session)} if home else versions,
                              ensure_ascii=False))
         elif args.command == 'work':
             from scripts.learning_worker import work

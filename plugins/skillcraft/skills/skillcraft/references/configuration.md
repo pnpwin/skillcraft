@@ -169,7 +169,7 @@ Set these fields inside `automation`.
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
-| `cases` | `{}` | Map from new-skill topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. |
+| `cases` | `{}` | Map from topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. Set `"native_artifact": true` on an approved train case to let eligible native report writes or inspections select it without a case tag in the prompt. Up to eight cases can use this path. |
 
 Before A/B dispatch, every staged candidate passes the same deterministic
 preflight: standard skill format, a writable in-scope target with no name
@@ -434,7 +434,7 @@ for the full current option list.
 | `learning.py enable` | Project or home root | Linked-root preview/approval flags described above. For Hermes forwarding use `hermes skillcraft enable PROJECT --auto-import` after shared enrollment. |
 | `learning.py stage` | Project path and draft folder | Use `--source PATH` for an existing skill. |
 | `learning.py verify-now` | Project path, candidate ID, `--evals`, `--model` | Takes `--harness codex\|opencode\|hermes`, `--judge-model`, `--workspace`, `--repeats`, and `--timeout`. Returns A/B evidence. |
-| `learning.py verify-artifact` | Project path, then either harness, session and turn IDs or `--topic TOPIC --case CASE_ID` | Verifies local outputs against an approved train case. The standalone form stores proof without attributing it to a session or installed version. |
+| `learning.py verify-artifact` | Project path, then either harness, session and turn IDs or `--topic TOPIC --case CASE_ID [--inspect before\|after]` | Verifies local outputs against an approved train case. The standalone form stores proof without a session or installed version. With `--inspect`, it reports the local artifact state without writing proof. |
 | `learning.py apply` | Project path and candidate ID | Explicit owner publication. Undo with `rollback PROJECT --candidate ID`. |
 | `learning.py rollback` | Project path and either a numeric revision ID or `--candidate ID` | Revert a Learning revision or undo an applied staged candidate, including removal of a newly published skill if its snapshot still matches. |
 | `learning.py import-hermes` | Project path and `--from-profile` | Imports verified feedback from the specified Hermes profile into shared Learning. |

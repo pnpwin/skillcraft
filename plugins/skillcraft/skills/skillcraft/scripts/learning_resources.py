@@ -144,6 +144,7 @@ def _item_attempts(item, state, batch_id, db=None):
     operation, name = item['operation'], item['name']
     batch = state / 'batches' / str(batch_id)
     if operation == 'reflect':
+        yield from _attempts(batch / name / 'experience', state, 'experience-discovery', None)
         yield from _attempts(batch / name / 'reflector', state, 'reflection', None)
         # Reflection is stored under the topic slot. Evaluation of a draft
         # staged in this batch is stored under the resulting skill name.

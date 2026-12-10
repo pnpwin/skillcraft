@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { open, readFile, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const SKILLCRAFT_GIT_SOURCE = /^github:pnpwin\/skillcraft#(?:main|[0-9a-f]{40})::path:plugins\/skillcraft$/;
@@ -107,7 +107,95 @@ export function completedModelSteps(segment) {
   return ids.size;
 }
 
-export function completedToolEvents(segment) {
+export function nativeCommandEvidence(segment, project) {
+  if (typeof project !== 'string' || !isAbsolute(project)) return [];
+  const commands = new Map();
+  const toolNames = new Set(['bash', 'shell']);
+  for (const message of segment) {
+    if (message.type !== 'assistant' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== 'tool') continue;
+      // Without a stable ID the native call cannot be tied to the matching
+      // terminal tool event, and the complete tool set is ambiguous.
+      if (typeof part.id !== 'string' || !part.id || part.id.length > 256) return [];
+      const names = [part.name, part.tool].filter((name) => typeof name === 'string');
+      if (!names.some((name) => toolNames.has(name))) continue;
+      if (names.some((name) => !toolNames.has(name)) || new Set(names).size !== 1) return [];
+      const id = part.id;
+      const state = part.state;
+      const input = state?.input;
+      const metadata = state?.metadata;
+      const command = input?.command;
+      if (state?.status !== 'completed'
+          || !(typeof command === 'string' && command.length > 0)
+            && !(Array.isArray(command) && command.length > 0 && command.every((item) => typeof item === 'string'))
+          || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return [];
+      const exits = [metadata.exitCode, metadata.exit].filter((value) => value !== undefined);
+      if (exits.length === 0 || exits.some((value) => !Number.isSafeInteger(value))
+          || exits.some((value) => value !== exits[0])) return [];
+      const startValues = [part.time?.ran, part.time?.start, state.time?.start]
+        .filter((value) => value !== undefined);
+      const endValues = [part.time?.completed, part.time?.end, state.time?.end]
+        .filter((value) => value !== undefined);
+      if (!startValues.length || !endValues.length
+          || startValues.some((value) => !Number.isSafeInteger(value) || value !== startValues[0])
+          || endValues.some((value) => !Number.isSafeInteger(value) || value !== endValues[0])) return [];
+      const start = startValues[0];
+      const end = endValues[0];
+      if (end <= start) return [];
+      const outputParts = state.content;
+      const contentOutput = Array.isArray(outputParts) && outputParts.length > 0
+        && outputParts.every((item) => item?.type === 'text' && typeof item.text === 'string')
+        ? outputParts.map((item) => item.text).join('') : undefined;
+      const output = typeof state.output === 'string' ? state.output : contentOutput;
+      if (typeof output !== 'string'
+          || state.output !== undefined && contentOutput !== undefined && state.output !== contentOutput) return [];
+      const workdir = input.workdir ?? input.cwd;
+      if (input.workdir !== undefined && input.cwd !== undefined && input.workdir !== input.cwd) return [];
+      if (workdir !== undefined && (typeof workdir !== 'string' || !workdir.trim())) return [];
+      // Built-in shell defaults to the session's project directory when no workdir is saved.
+      const cwd = workdir === undefined ? project : resolve(project, workdir);
+      const cwd_explicit = workdir !== undefined;
+      const parts = Array.isArray(command) ? command : [command];
+      const inspection = exits[0] === 0 && parts.some((part) => part.includes('verify-artifact'));
+      const outputLimit = inspection ? 8192 : 512; // Match learning_native_inspection.MAX_RECEIPT.
+      let outputEnd = 0;
+      let outputChars = 0;
+      for (const character of output) {
+        if (outputChars === outputLimit) break;
+        outputChars += 1;
+        outputEnd += character.length;
+      }
+      const evidence = {
+        command,
+        output: output.slice(0, outputEnd),
+        ...(inspection ? { output_truncated: outputEnd < output.length || metadata.truncated === true } : {}),
+        exit_code: exits[0],
+        start,
+        end,
+        cwd,
+        cwd_explicit,
+      };
+      const prior = commands.get(id);
+      const signature = createHash('sha256')
+        .update(JSON.stringify({ command, exit_code: exits[0], start, end, cwd, cwd_explicit, callID: part.callID }))
+        .update('\0')
+        .update(output)
+        .digest('hex');
+      if (prior !== undefined && prior.signature !== signature) return [];
+      commands.set(id, { signature, evidence });
+    }
+  }
+  const ordered = [...commands.entries()];
+  for (let index = 1; index < ordered.length; index += 1) {
+    const previous = ordered[index - 1][1].evidence;
+    const current = ordered[index][1].evidence;
+    if (previous.end > current.start) return [];
+  }
+  return ordered.map(([id, result]) => ({ id, evidence: result.evidence }));
+}
+
+export function completedToolEvents(segment, project) {
   const events = new Map();
   for (const message of segment) {
     if (message.type !== 'assistant' || !Array.isArray(message.content)) continue;
@@ -115,7 +203,8 @@ export function completedToolEvents(segment) {
       if (part?.type !== 'tool') continue;
       const id = part.id;
       if (typeof id !== 'string' || !id || id.length > 256) continue;
-      const tool = typeof part.name === 'string' && part.name ? part.name : 'tool';
+      const tool = typeof part.name === 'string' && part.name ? part.name
+        : typeof part.tool === 'string' && part.tool ? part.tool : 'tool';
       const state = part.state?.status;
       const completed = state === 'completed' || state === 'error';
       const status = state === 'completed' ? 'ok'
@@ -129,7 +218,21 @@ export function completedToolEvents(segment) {
       }
     }
   }
+  const resultByID = new Map(nativeCommandEvidence(segment, project).map((result) => [result.id, result.evidence]));
+  for (const event of events.values()) {
+    if (['bash', 'shell'].includes(event.tool) && event.completed && resultByID.has(event.id)) {
+      event.native_command = resultByID.get(event.id);
+    }
+  }
   return [...events.values()];
+}
+
+export function pendingBeforeToolUse(turn) {
+  if (!turn || turn.final) return false;
+  const start = turn.segment.findIndex((message) => message.id === turn.user.id);
+  return start !== -1 && !turn.segment.slice(start + 1).some((message) =>
+    message.type === 'assistant' && Array.isArray(message.content)
+      && message.content.some((part) => part?.type === 'tool'));
 }
 
 export function selectTurn(messages) {
@@ -235,6 +338,11 @@ export async function inventoryBeforeCompletion(inventory, readMessages, { userI
 
 export async function reconcileProjection(messages, state, capture) {
   for (const turn of turnsAfter(messages, state.cursor)) {
+    if (state.abandoned?.get(turn.user.id)) {
+      state.cursor = turn.user.id;
+      state.pendingSeen.delete(`${turn.user.id}/pending`);
+      continue;
+    }
     const key = `${turn.user.id}/${turn.final?.id ?? 'pending'}`;
     if (turn.final && state.completed.has(key)) continue;
     if (!turn.final && state.pendingSeen.has(key)) continue;

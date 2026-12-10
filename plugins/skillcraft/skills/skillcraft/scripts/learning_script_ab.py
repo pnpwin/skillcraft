@@ -5,10 +5,11 @@ requests. It never installs or executes a skill, fixture, preparation step, or
 model-produced artifact.
 """
 import json
+from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 
-from scripts.grade import check_one
+from scripts.grade import FIXTURE_MULTISET_CHECK, check_input_name, check_snapshot, validate_check_inputs
 from scripts.inputs import input_spec
 from scripts.runtime import run_model, require_model_consent
 from scripts.utils import digest, parse_json_response, safe_id, tree_hash, write_json
@@ -100,8 +101,8 @@ def _frozen_fixture(case, fixture_base):
         total += len(text.encode('utf-8'))
         if total > MAX_FIXTURE_TOTAL:
             raise ValueError('Case fixtures exceed the total text limit')
-        files.append({'path': spec['destination'], 'text': text, 'sha256': digest(source),
-                      'source': str(source)})
+        files.append({'path': spec['destination'], 'text': text, 'sha256': sha256(text.encode('utf-8')).hexdigest(),
+                      'source': str(source), 'role': spec['role']})
     return files
 
 
@@ -115,9 +116,9 @@ def _checks(case):
     texts = [row.get('text') for row in checks if isinstance(row, dict)]
     if len(texts) != len(checks) or len(set(texts)) != len(texts) or set(texts) != set(expectations):
         raise ValueError(f"Case {case.get('id', '?')} has unscored or mismatched expectations")
-    # Validate check types before any model request; check_one remains the scorer.
-    if any(row.get('type') not in {'exists', 'contains', 'equals', 'json_equals', 'json_multiset_equals'}
-           for row in checks):
+    # Validate check types before any model request.
+    if any(row.get('type') not in {'exists', 'contains', 'equals', 'json_equals', 'json_multiset_equals',
+                                  FIXTURE_MULTISET_CHECK} for row in checks):
         raise ValueError(f"Case {case.get('id', '?')} uses an unsupported deterministic check")
     return checks
 
@@ -139,7 +140,7 @@ def _parse_artifacts(response, root):
             or not isinstance(value['answer'], str) or not isinstance(value['artifacts'], list)):
         raise ValueError('Model response must contain only an answer and artifacts list')
     root = Path(root).resolve()
-    seen = set()
+    captured = {}
     for artifact in value['artifacts']:
         if not isinstance(artifact, dict) or set(artifact) != {'path', 'text'} or not isinstance(artifact['text'], str):
             raise ValueError('Every artifact must contain only a path and UTF-8 text')
@@ -151,9 +152,8 @@ def _parse_artifacts(response, root):
             relative = relative.removeprefix('outputs/')
         if relative == '_response.txt':
             raise ValueError('The reserved _response.txt artifact path cannot be overridden')
-        if relative in seen:
+        if relative in captured:
             raise ValueError('Model returned colliding artifact paths after outputs-root normalization')
-        seen.add(relative)
         raw = artifact['text'].encode('utf-8')
         if len(raw) > MAX_ARTIFACT_FILE or b'\0' in raw:
             raise ValueError('Artifact is binary or exceeds the text limit')
@@ -162,10 +162,13 @@ def _parse_artifacts(response, root):
             raise ValueError('Artifact path escapes output root')
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
+        captured[relative] = raw
     answer = value['answer'].encode('utf-8')
     if len(answer) > MAX_ARTIFACT_FILE or b'\0' in answer:
         raise ValueError('Answer is binary or exceeds the text limit')
     (root / '_response.txt').write_bytes(answer)
+    captured['_response.txt'] = answer
+    return captured
 
 
 def _tool_free_receipt(output, result):
@@ -224,7 +227,7 @@ def _arm_prompt(case, skill_files, fixture_files):
 
 
 def evaluate_static_pair(config, name, versions, cases, output, harness, models, *, repeats, timeout,
-                         fixture_base, before_model=None):
+                         fixture_base, before_model=None, expected_fixture_hashes=None):
     """Evaluate each supplied skill snapshot through independent text-only calls.
 
     ``versions`` is insertion-ordered and must contain ``with_skill`` plus at
@@ -254,7 +257,20 @@ def evaluate_static_pair(config, name, versions, cases, output, harness, models,
             skill_content[label] = _snapshot_skill(root)
     validated = {case['id']: _checks(case) for case in cases}
     fixtures = {case['id']: _frozen_fixture(case, fixture_base) for case in cases}
+    check_inputs = {}
+    for case_id, checks in validated.items():
+        names = set(filter(None, map(check_input_name, checks)))
+        inputs = {row['path']: row['text'].encode('utf-8') for row in fixtures[case_id]
+                  if row['path'] in names and row['role'] != 'artifact'}
+        if names != inputs.keys():
+            raise ValueError('Static A/B check refers to an unavailable approved input fixture')
+        validate_check_inputs(checks, inputs)
+        check_inputs[case_id] = inputs
     fixture_hashes = {case_id: {row['path']: row['sha256'] for row in rows} for case_id, rows in fixtures.items()}
+    if expected_fixture_hashes is not None and fixture_hashes != expected_fixture_hashes:
+        raise ValueError('Approved fixture changed before static A/B')
+    if expected_fixture_hashes is None and any(check_inputs.values()):
+        raise ValueError('Static A/B needs approved fixture hashes for input-relative checks')
     output = Path(output)
     if output.is_symlink():
         raise ValueError('Static A/B output cannot be a symlink')
@@ -309,10 +325,11 @@ def evaluate_static_pair(config, name, versions, cases, output, harness, models,
                             response = _read_text(response_path, MAX_RESPONSE, 'Model response')
                             artifacts_root = run_dir / 'parsed-artifacts'
                             artifacts_root.mkdir(mode=0o700)
-                            _parse_artifacts(response, artifacts_root)
-                            row['response_hash'] = digest(response_path)
+                            artifacts = _parse_artifacts(response, artifacts_root)
+                            row['response_hash'] = sha256(response.encode('utf-8')).hexdigest()
                             for check in checks:
-                                score = check_one(artifacts_root, check)
+                                contents = artifacts.get(_safe_artifact_path(check['file']))
+                                score = check_snapshot(check, contents, inputs=check_inputs[case_id])
                                 row.setdefault('checks', {})[check['text']] = bool(score['passed'])
                                 if label == 'with_skill':
                                     for other_baseline in outcomes[case_id]:

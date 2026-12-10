@@ -85,3 +85,4 @@ def register(ctx):
     ctx.register_hook('post_tool_call', learning.tool)
     ctx.register_hook('post_api_request', learning.model_finished)
     ctx.register_hook('post_llm_call', learning.finish)
+    ctx.register_hook('on_session_end', learning.end)

@@ -10,7 +10,7 @@ import { parse } from 'yaml';
 import {
   completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
   inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
-  reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
+  pendingBeforeToolUse, reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
 const skillID = Skill.ID.make('skillcraft');
@@ -59,6 +59,8 @@ function sessionState(messages, includePending = false, inboxID) {
     cursor: initialCursor(messages, includePending, inboxID),
     completed: new Set(),
     pendingSeen: new Set(),
+    abandoned: new Map(),
+    userWrites: new Map(),
     baselines: new Map(),
     pendingBaseline: null,
   };
@@ -142,46 +144,72 @@ async function rememberStart({ session, messages }, state, event, readMessages) 
   }
 }
 
+function recordUser(project, sessionID, turn, scopeRoot, state) {
+  const userID = turn.user.id;
+  if (state.abandoned.has(userID)) return false;
+  if (state.userWrites.has(userID)) return state.userWrites.get(userID);
+  const write = observe(withScopeRoot({
+    project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
+    text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn, defer_feedback: true,
+    artifact_snapshot: pendingBeforeToolUse(turn),
+    diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
+  }, scopeRoot)).finally(() => state.userWrites.delete(userID));
+  state.userWrites.set(userID, write);
+  return write;
+}
+
+async function closeAbandonments(project, sessionID, scopeRoot, state) {
+  for (const [turn, closed] of state.abandoned) {
+    if (closed) continue;
+    await state.userWrites.get(turn);
+    if (!await observe(withScopeRoot({
+      project, harness: 'opencode', session: sessionID, turn, role: 'abandoned', text: '', loaded: [],
+    }, scopeRoot))) return false;
+    state.abandoned.set(turn, true);
+    state.baselines.delete(turn);
+  }
+  return true;
+}
+
 async function captureProjection(ctx, { session, messages }, state,
-                                 { abandonedUserID, pendingOnly = false, scopeRoot } = {}) {
+                                 { pendingOnly = false, scopeRoot } = {}) {
   const sessionID = session.id;
   const project = session.location.directory;
+  if (!await closeAbandonments(project, sessionID, scopeRoot, state)) return;
   const now = await inventory(project);
   if (!now) return;
   await reconcileProjection(messages, state, async (turn) => {
     if (pendingOnly && turn.final) return false;
-    if (turn.user.id === abandonedUserID) {
-      state.baselines.delete(turn.user.id);
-      return true;
-    }
     const bound = baselineForTurn(state, turn.user.id, messages);
     const baselineByPath = new Map((bound || []).map((entry) => [entry.path, entry.snapshot_hash]));
     const stable = now ? now.filter((entry) => baselineByPath.get(entry.path) === entry.snapshot_hash) : [];
+    // OpenCode can persist tool parts on the final assistant message as well.
+    const nativeTimeline = turn.final ? [...turn.segment, turn.final] : turn.segment;
     let loaded = [];
     let diagnostic;
     if (!bound || !now) {
       diagnostic = 'No live skill inventory baseline was available for this OpenCode turn; captured without skill attribution.';
     } else if (turn.final) {
-      const catalog = await ctx.skill.list({ location: { directory: project } });
-      loaded = await verifiedSkills(turn.segment, catalog.data, stable);
-      diagnostic = loaded.length ? undefined : stable.length < now.length
-        ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
-        : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
+      try {
+        const catalog = await ctx.skill.list({ location: { directory: project } });
+        loaded = await verifiedSkills(nativeTimeline, catalog.data, stable);
+        diagnostic = loaded.length ? undefined : stable.length < now.length
+          ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
+          : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
+      } catch {
+        // Keep the turn pending until its skill exclusions can be checked.
+        return false;
+      }
     }
-    const userRecorded = await observe(withScopeRoot({
-      project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
-      text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn,
-      defer_feedback: true,
-      artifact_snapshot: !turn.final && completedToolEvents(turn.segment).length === 0,
-      diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
-    }, scopeRoot));
+    const userRecorded = await recordUser(project, sessionID, turn, scopeRoot, state);
     if (!userRecorded) return false;
     if (!turn.final) return true;
+    const toolEvents = completedToolEvents(nativeTimeline, project);
     const assistantRecorded = await observe(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
       text: messageText(turn.final), loaded, diagnostic,
-      tool_events: completedToolEvents(turn.segment),
-      model_steps: completedModelSteps([...turn.segment, turn.final]),
+      tool_events: toolEvents,
+      model_steps: completedModelSteps(nativeTimeline),
     }, scopeRoot));
     if (assistantRecorded) state.baselines.delete(turn.user.id);
     return assistantRecorded;
@@ -297,6 +325,26 @@ export default Plugin.define({
       const lateModel = modelsByTurn.get(turnKey);
       if (!hasModel && lateModel) await maybeBootstrap(sessionID, userID, lateModel);
     };
+    const promptRegistration = await ctx.session.hook('prompt', async (input) => {
+      const known = sessions.get(input.sessionID);
+      if (known && known.cursor !== input.messageID) return;
+      try {
+        const projection = await inspectSession(input.sessionID);
+        if (!projection) return;
+        const state = sessions.get(input.sessionID);
+        if (!state) {
+          // Anchor before this admitted prompt if the event stream is still catching up.
+          sessions.set(input.sessionID, sessionState(projection.messages, false, input.messageID));
+        } else if (state.cursor === input.messageID) {
+          const admitted = selectTurn(projection.messages);
+          if (admitted?.user.id === input.messageID && pendingBeforeToolUse(admitted)) {
+            state.cursor = initialCursor(projection.messages, false, input.messageID);
+          }
+        }
+      } catch {
+        // The event subscriber still handles prompts that the hook cannot inspect.
+      }
+    });
     const modelRegistration = await ctx.session.hook('experimental.model.resolve', async (input) => {
       if (input.kind !== 'primary' || !resolvedModelArgument(input.model)) return;
       const projection = await inspectSession(input.sessionID);
@@ -306,6 +354,28 @@ export default Plugin.define({
       const key = `${input.sessionID}\0${turn.user.id}`;
       modelsByTurn.set(key, input.model);
       await maybeBootstrap(input.sessionID, turn.user.id, input.model);
+      const state = sessions.get(input.sessionID);
+      const unrecorded = state ? turnsAfter(projection.messages, state.cursor) : [];
+      const pending = unrecorded.at(-1);
+      if (pending?.user.id !== turn.user.id || !pendingBeforeToolUse(pending)) return;
+      const project = projection.session.location.directory;
+      const scopeRoot = scopeRoots.get(resolve(project));
+      try {
+        await state.startInFlight;
+        if (unrecorded.some((item) => item.final)) {
+          // Verify earlier completed output before the next turn can overwrite it.
+          const start = projection.messages.findIndex((message) => message.id === pending.user.id);
+          await captureProjection(ctx, { ...projection, messages: projection.messages.slice(0, start) }, state, { scopeRoot });
+        }
+        if (!state.pendingSeen.has(`${pending.user.id}/pending`)) {
+          // A fast provider can write an artifact before the async start event is handled.
+          if (await closeAbandonments(project, input.sessionID, scopeRoot, state)) {
+            await recordUser(project, input.sessionID, pending, scopeRoot, state);
+          }
+        }
+      } catch {
+        // Learning observation failures must leave the native request available.
+      }
     });
     const reconcileAll = async () => {
       const listed = await listSessions(ctx);
@@ -339,17 +409,16 @@ export default Plugin.define({
           sessions.set(sessionID, state);
         }
         if (phase === 'abandon') {
-          // An explicit failed/interrupted terminal event closes the latest
-          // user turn without recording an assistant completion for it.
-          const current = projection.messages.findLast((message) => message.type === 'user');
+          // A persisted final answer or an older, already reconciled turn
+          // cannot be abandoned by a late terminal event.
+          const confirmed = confirmedTurns.get(sessionID);
+          const pending = turnsAfter(projection.messages, state.cursor).filter((turn) => !turn.final);
+          const current = confirmed ? pending.find((turn) => turn.user.id === confirmed) : pending.at(-1);
           if (current) {
-            const confirmed = confirmedTurns.get(sessionID);
+            if (!state.abandoned.has(current.user.id)) state.abandoned.set(current.user.id, false);
             await captureProjection(ctx, projection, state, {
-              abandonedUserID: current.id,
               scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
             });
-            state.cursor = current.id;
-            state.pendingSeen.add(`${current.id}/pending`);
             confirmedTurns.delete(sessionID);
             if (confirmed) {
               const turnKey = `${sessionID}\0${confirmed}`;
@@ -360,7 +429,12 @@ export default Plugin.define({
           return;
         }
         if (phase === 'start') {
-          await rememberStart(projection, state, event, () => readMessages(sessionID));
+          state.startInFlight = rememberStart(projection, state, event, () => readMessages(sessionID));
+          try {
+            await state.startInFlight;
+          } finally {
+            delete state.startInFlight;
+          }
           const userID = confirmedNewUserTurn(projection.messages, state.cursor, event.data.inboxID);
           if (userID) {
             confirmedTurns.set(sessionID, userID);
@@ -390,6 +464,7 @@ export default Plugin.define({
     );
     return () => {
       abort.abort();
+      void promptRegistration.dispose();
       void modelRegistration.dispose();
       confirmedTurns.clear();
       modelsByTurn.clear();
