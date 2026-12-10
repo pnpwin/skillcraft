@@ -1,4 +1,5 @@
 from contextlib import closing
+import fcntl
 import importlib.util
 import io
 import json
@@ -103,18 +104,21 @@ class LearningCaptureTests(unittest.TestCase):
                 'PLUGIN_DATA': str(profile / 'plugins/data/skillcraft'),
             }
             event = {'cwd': str(project), 'session_id': 'session', 'turn_id': 'turn'}
-            events = (
-                {**event, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'Fixture question'},
-                {**event, 'hook_event_name': 'Stop', 'last_assistant_message': 'Fixture answer'},
-            )
-            for callback in events:
+            def invoke_installed(callback):
                 subprocess.run([str(python), str(plugin / 'hooks/learning_capture.py')],
                                cwd=project, env=env, input=json.dumps(callback), text=True,
                                check=True, capture_output=True, timeout=10)
+
+            invoke_installed({**event, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'Fixture question'})
             state = home / '.local/share/skillcraft/learning'
             enrolled = [json.loads(marker.read_text())['root'] for marker in state.glob('*/defaults-v1.json')]
             self.assertCountEqual(enrolled, [str(project), str(home)])
             journal, = state.glob('*/journal.sqlite')
+            # This test checks capture. Keep a scheduled worker out of the
+            # disposable journal so cleanup cannot race a detached process.
+            with (journal.parent / 'worker.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                invoke_installed({**event, 'hook_event_name': 'Stop', 'last_assistant_message': 'Fixture answer'})
             with closing(sqlite3.connect(journal)) as database:
                 rows = database.execute('SELECT turn, role FROM messages ORDER BY seq').fetchall()
             self.assertEqual(rows, [('turn', 'user'), ('turn', 'assistant')])
