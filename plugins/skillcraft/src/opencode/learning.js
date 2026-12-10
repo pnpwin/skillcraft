@@ -338,6 +338,11 @@ export async function inventoryBeforeCompletion(inventory, readMessages, { userI
 
 export async function reconcileProjection(messages, state, capture) {
   for (const turn of turnsAfter(messages, state.cursor)) {
+    if (state.abandoned?.get(turn.user.id)) {
+      state.cursor = turn.user.id;
+      state.pendingSeen.delete(`${turn.user.id}/pending`);
+      continue;
+    }
     const key = `${turn.user.id}/${turn.final?.id ?? 'pending'}`;
     if (turn.final && state.completed.has(key)) continue;
     if (!turn.final && state.pendingSeen.has(key)) continue;

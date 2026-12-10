@@ -452,15 +452,17 @@ def close_artifact_turn(config, harness, session, turn):
 
     shared = _artifact_config(config)
     if shared is None:
-        return
+        return True
     key = _artifact_turn_key(config, harness, session, turn)
     try:
         with window_transaction(shared) as ledger:
-            if ledger is not None:
-                close_window(ledger, key)
+            if ledger is None:
+                return False
+            close_window(ledger, key)
         retire_uncertain_window(shared, key)
     except (OSError, sqlite3.Error, ValueError):
-        pass  # An unclosed window is safer than accepting ambiguous attribution.
+        return False  # An unclosed window is safer than accepting ambiguous attribution.
+    return True
 
 
 def clear_artifact_inspection(db, harness, session, turn):

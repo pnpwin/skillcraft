@@ -1019,7 +1019,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         if (config['state'] / 'journal.sqlite').exists():
             with connection(config) as db:
                 clear_artifact_inspection(db, harness, session, turn)
-        close_artifact_turn(config, harness, session, turn)
+        if not close_artifact_turn(config, harness, session, turn):
+            raise OSError('Could not close the cancelled artifact window')
         return False
     from scripts.learning_observations import (observation_kind, retained_text, save_artifact_snapshot,
                                                save_completed_turn, save_feedback)

@@ -59,6 +59,8 @@ function sessionState(messages, includePending = false, inboxID) {
     cursor: initialCursor(messages, includePending, inboxID),
     completed: new Set(),
     pendingSeen: new Set(),
+    abandoned: new Map(),
+    userWrites: new Map(),
     baselines: new Map(),
     pendingBaseline: null,
   };
@@ -142,27 +144,42 @@ async function rememberStart({ session, messages }, state, event, readMessages) 
   }
 }
 
-function recordUser(project, sessionID, turn, scopeRoot) {
-  return observe(withScopeRoot({
+function recordUser(project, sessionID, turn, scopeRoot, state) {
+  const userID = turn.user.id;
+  if (state.abandoned.has(userID)) return false;
+  if (state.userWrites.has(userID)) return state.userWrites.get(userID);
+  const write = observe(withScopeRoot({
     project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
     text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn, defer_feedback: true,
     artifact_snapshot: pendingBeforeToolUse(turn),
     diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
-  }, scopeRoot));
+  }, scopeRoot)).finally(() => state.userWrites.delete(userID));
+  state.userWrites.set(userID, write);
+  return write;
+}
+
+async function closeAbandonments(project, sessionID, scopeRoot, state) {
+  for (const [turn, closed] of state.abandoned) {
+    if (closed) continue;
+    await state.userWrites.get(turn);
+    if (!await observe(withScopeRoot({
+      project, harness: 'opencode', session: sessionID, turn, role: 'abandoned', text: '', loaded: [],
+    }, scopeRoot))) return false;
+    state.abandoned.set(turn, true);
+    state.baselines.delete(turn);
+  }
+  return true;
 }
 
 async function captureProjection(ctx, { session, messages }, state,
-                                 { abandonedUserID, pendingOnly = false, scopeRoot } = {}) {
+                                 { pendingOnly = false, scopeRoot } = {}) {
   const sessionID = session.id;
   const project = session.location.directory;
+  if (!await closeAbandonments(project, sessionID, scopeRoot, state)) return;
   const now = await inventory(project);
   if (!now) return;
   await reconcileProjection(messages, state, async (turn) => {
     if (pendingOnly && turn.final) return false;
-    if (turn.user.id === abandonedUserID) {
-      state.baselines.delete(turn.user.id);
-      return true;
-    }
     const bound = baselineForTurn(state, turn.user.id, messages);
     const baselineByPath = new Map((bound || []).map((entry) => [entry.path, entry.snapshot_hash]));
     const stable = now ? now.filter((entry) => baselineByPath.get(entry.path) === entry.snapshot_hash) : [];
@@ -184,7 +201,7 @@ async function captureProjection(ctx, { session, messages }, state,
         return false;
       }
     }
-    const userRecorded = await recordUser(project, sessionID, turn, scopeRoot);
+    const userRecorded = await recordUser(project, sessionID, turn, scopeRoot, state);
     if (!userRecorded) return false;
     if (!turn.final) return true;
     const toolEvents = completedToolEvents(nativeTimeline, project);
@@ -352,7 +369,9 @@ export default Plugin.define({
         }
         if (!state.pendingSeen.has(`${pending.user.id}/pending`)) {
           // A fast provider can write an artifact before the async start event is handled.
-          await recordUser(project, input.sessionID, pending, scopeRoot);
+          if (await closeAbandonments(project, input.sessionID, scopeRoot, state)) {
+            await recordUser(project, input.sessionID, pending, scopeRoot, state);
+          }
         }
       } catch {
         // Learning observation failures must leave the native request available.
@@ -390,17 +409,16 @@ export default Plugin.define({
           sessions.set(sessionID, state);
         }
         if (phase === 'abandon') {
-          // An explicit failed/interrupted terminal event closes the latest
-          // user turn without recording an assistant completion for it.
-          const current = projection.messages.findLast((message) => message.type === 'user');
+          // A persisted final answer or an older, already reconciled turn
+          // cannot be abandoned by a late terminal event.
+          const confirmed = confirmedTurns.get(sessionID);
+          const pending = turnsAfter(projection.messages, state.cursor).filter((turn) => !turn.final);
+          const current = confirmed ? pending.find((turn) => turn.user.id === confirmed) : pending.at(-1);
           if (current) {
-            const confirmed = confirmedTurns.get(sessionID);
+            if (!state.abandoned.has(current.user.id)) state.abandoned.set(current.user.id, false);
             await captureProjection(ctx, projection, state, {
-              abandonedUserID: current.id,
               scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
             });
-            state.cursor = current.id;
-            state.pendingSeen.add(`${current.id}/pending`);
             confirmedTurns.delete(sessionID);
             if (confirmed) {
               const turnKey = `${sessionID}\0${confirmed}`;

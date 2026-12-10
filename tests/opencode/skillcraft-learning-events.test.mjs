@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, homeLearningModel, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint } from '../../plugins/skillcraft/src/opencode/learning.js';
+import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, homeLearningModel, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint, reconcileProjection } from '../../plugins/skillcraft/src/opencode/learning.js';
 
 test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary capture', async () => {
   const adapter = await readFile(new URL('../../plugins/skillcraft/opencode.js', import.meta.url), 'utf8');
@@ -17,6 +17,28 @@ test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary captu
   assert.match(adapter, /'inventory', project/);
   assert.match(adapter, /scope_root: scopeRoot/);
   assert.doesNotMatch(adapter, /--include-home/);
+});
+
+test('skips an already captured cancelled turn and reconciles the following completed turn', async () => {
+  const messages = [
+    { type: 'user', id: 'cancelled' },
+    { type: 'user', id: 'next' },
+    { type: 'assistant', id: 'answer', time: { completed: 1 }, finish: 'stop', content: [] },
+  ];
+  const state = {
+    cursor: undefined,
+    pendingSeen: new Set(['cancelled/pending']),
+    completed: new Set(),
+    abandoned: new Map([['cancelled', true]]),
+  };
+  const observed = [];
+  await reconcileProjection(messages, state, async (turn) => {
+    observed.push(turn.user.id);
+    return true;
+  });
+  assert.deepEqual(observed, ['next']);
+  assert.equal(state.pendingSeen.size, 0);
+  assert.equal(state.cursor, 'next');
 });
 
 test('validates the private same-process service registration before contacting OpenCode', async (t) => {

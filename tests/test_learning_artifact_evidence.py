@@ -133,13 +133,20 @@ class ArtifactEvidenceTests(unittest.TestCase):
         self.assertTrue(learning.verify_artifact(self.project, 'opencode', 'writer', 'b')['verified'])
 
     def test_confirmed_abandonment_releases_only_the_cancelled_window(self):
-        self.begin_artifact_turn('codex', 'cancelled', 'a')
-        self.assertFalse(learning.observe(self.project, 'codex', 'cancelled', 'a', 'abandoned', '', []))
-        self.begin_artifact_turn('opencode', 'writer', 'b')
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        self.begin_artifact_turn('opencode', 'cancelled', 'a')
+        with patch('scripts.learning_artifact_windows.window_transaction', return_value=nullcontext(None)):
+            with self.assertRaisesRegex(OSError, 'Could not close the cancelled artifact window'):
+                learning.observe(self.project, 'opencode', 'cancelled', 'a', 'abandoned', '', [])
+        for _ in range(2):
+            self.assertFalse(learning.observe(self.project, 'opencode', 'cancelled', 'a', 'abandoned', '', []))
+        self.begin_artifact_turn('codex', 'writer', 'b')
         self.write_summary()
-        self.complete_artifact_turn('opencode', 'writer', 'b')
-        self.assertTrue(learning.verify_artifact(self.project, 'opencode', 'writer', 'b')['verified'])
-        self.assertFalse(learning.verify_artifact(self.project, 'codex', 'cancelled', 'a')['verified'])
+        self.complete_artifact_turn('codex', 'writer', 'b')
+        self.assertTrue(learning.verify_artifact(self.project, 'codex', 'writer', 'b')['verified'])
+        self.assertFalse(learning.verify_artifact(self.project, 'opencode', 'cancelled', 'a')['verified'])
 
     def test_overlapping_different_paths_keep_both_proofs(self):
         train = self.project / 'evals/train.json'
