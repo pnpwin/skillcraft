@@ -450,14 +450,16 @@ class HermesLearningTest(unittest.TestCase):
             self.assertEqual(environment['PYTHONPATH'], str(hermes_learning.SCRIPT.parent.parent))
             self.assertEqual(environment['PYTHONSAFEPATH'], '1')
             self.assertNotIn('PYTHONHOME', call.kwargs['env'])
-        # Exercise the same module import from an unrelated cwd with the actual
-        # sanitized environment inherited by a model-runner subprocess.
+        # Exercise the profile parsing used by a real runner subprocess.
+        (self.home / 'config.yaml').write_text('agent:\n  reasoning_effort: low\n')
         result = subprocess.run([str(bare / 'bin/python'), '-B', '-c',
-                                 'import scripts.hermes_runner; print(scripts.hermes_runner.__file__)'],
+                                 'import json; import scripts.hermes_runner as runner; '
+                                 'print(json.dumps([runner.__file__, runner.trigger_profile_settings()]))'],
                                 cwd=self.project, env=environment, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(Path(result.stdout.strip()),
-                         hermes_learning.SCRIPT.parent / 'hermes_runner.py')
+        source, settings = json.loads(result.stdout)
+        self.assertEqual(Path(source), hermes_learning.SCRIPT.parent / 'hermes_runner.py')
+        self.assertEqual(settings, {'catalog': {}, 'model': {'reasoning_effort': 'low'}})
 
     def test_hermes_normalized_skill_read_preserves_raw_version(self):
         self.markdown.write_bytes(b'\xef\xbb\xbf' + self.content.replace('\n', '\r\n').encode())
