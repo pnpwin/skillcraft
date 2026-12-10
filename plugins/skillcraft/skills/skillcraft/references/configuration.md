@@ -9,24 +9,26 @@ The [workflow diagrams](workflows.md) show where key options change execution.
 ## Choose an operating mode
 
 For authoring, use the registered skill in a fresh local session. Resolve
-resources relative to its installed `SKILL.md`. For evaluation, prepare a Python
-environment outside the skill directory and choose an authorized runner. For
-Learning, enroll a project or home scope separately. Choose a per-skill
-checkpoint workflow or a [scheduled batch](#scheduled-automation). Each uses
-its own `auto_apply` setting.
+resources relative to its installed `SKILL.md`. For evaluation, choose an
+authorized runner. Native plugins activate the built-in Learning policy for
+eligible scopes. Use explicit enrollment for a standalone installation or an
+authored Learning policy. Choose a per-skill checkpoint workflow or a
+[scheduled batch](#scheduled-automation) when configuring that policy.
 
 Set `SKILLCRAFT` to the absolute directory containing the loaded `SKILL.md`.
 For a standalone copy, run `export SKILLCRAFT="$PWD/.agents/skills/skillcraft"`
-from its project root. Install dependencies when you need the runner or Learning.
+from its project root. The Git plugin includes a Python dependency fallback.
+Use these commands for an optional Python environment or the standalone
+OpenCode runner.
 
 ```sh
 export SKILLCRAFT_VENV="${SKILLCRAFT_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv}"
 python3 -m venv "$SKILLCRAFT_VENV"
 "$SKILLCRAFT_VENV/bin/python" -m pip install -r "$SKILLCRAFT/requirements.txt"
-npm --prefix "$SKILLCRAFT/scripts/opencode-runner" ci  # OpenCode runner
+npm --prefix "$SKILLCRAFT/scripts/opencode-runner" ci  # standalone OpenCode runner
 ```
 
-Use the SkillCraft virtualenv's Python for the supplied scripts. Give each
+Use the virtual environment's Python if you created one. Give each
 experiment a new workspace outside deployable resources, for example
 `<project>/.agents/skillcraft-workspaces/<skill-id>/iteration-NNN/`.
 
@@ -52,6 +54,13 @@ session and evaluation sources, `create`, `improve`, `reflect`, `auto_apply`,
 and periodic evidence review. Built-in `ab_before_apply` is `false`. Existing
 authored configurations use their own defaults and keep their recorded approvals.
 Inspect the effective policy through `learning.py status PROJECT`.
+
+The local OpenCode service can also activate Home after a confirmed project
+turn with a model. SkillCraft checks the private same-process service
+registration, the active official Git package and its skill path in the Home
+catalog, and the model returned for the Home Location. Home keeps a separate
+policy and journal. If the check cannot confirm Home from the project, an
+ordinary turn in the Home Location can activate it directly.
 
 User-wide preferences go in `~/.config/skillcraft/learning-defaults.json`.
 `enabled: false` suspends Learning. `exclude` lists exact skill IDs and adds
