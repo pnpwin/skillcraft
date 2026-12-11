@@ -165,20 +165,21 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, exact owner-authored text additions keep their fast path, and eligible script revisions use static validation and independent diff review. The built-in periodic review checks evidence and can queue eligible corrections without running A/B. Explicit periodic audits and protected text cases retain their evaluation requirements. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases; it checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. Eligible script changes still need static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
 | `cases` | `{}` | Map from topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. Set `"native_artifact": true` on an approved train case to let eligible native report writes or inspections select it without a case tag in the prompt. Up to eight cases can use this path. |
 
-In an explicitly enrolled scope, set `"experience_auto_apply": true` next to
+The separate verified-repair path uses `"experience_auto_apply": true` next to
 `"evals"` in the approved holdout document of a topic to allow automatic
 publication of text hypotheses for its same-named skill. Enable `reflect`,
 `auto_apply` and the applicable `create` or `improve` operation. The targeted
 evaluation requires a reproducible gain on the independent holdout, preserves
 protected checks, and checks natural selection and the native catalog.
-It runs even with `ab_before_apply: false`. For an exact owner resolution of a
-journal conflict, see [hypothesis publication](learning.md#discovering-hypotheses-from-verified-repairs).
+This path requires a reproducible gain on the independent holdout even when
+`ab_before_apply: false`; it is separate from ordinary background Reflect
+lessons, which do not use pre-approved topic train/holdout cases.
 
 Before A/B dispatch, every staged candidate passes the same deterministic
 preflight: standard skill format, a writable in-scope target with no name

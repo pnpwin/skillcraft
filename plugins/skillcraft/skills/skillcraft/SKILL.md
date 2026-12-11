@@ -121,12 +121,17 @@ SkillCraft publications on a separate schedule. Audit mode reports results;
 improve mode can prepare eligible revisions under the configured evaluation and
 publication gates. It is independent of `ab_before_apply`.
 
-An enrolled Reflect policy can draft one newly confirmed lesson after a
-completed turn. The due batch takes precedence and ranks accumulated evidence
+With `ab_before_apply: false`, background Reflect reviews completed tasks from
+the journal without pre-approved topic train/holdout cases. It checks existing
+coverage, skips one-off observations, duplicates, and unresolved lessons with
+reasons, and clarifies or creates lessons supported by two successes on
+different inputs, a correction with its outcome, or a persistent owner
+correction. Sources and versions are retained. Benefit remains unmeasured until
+a later independent A/B. When `reflect`, the applicable `create` or `improve`,
+and `auto_apply` are enabled, lessons use the shared apply path without separate
+topic approval. The due batch takes precedence and ranks accumulated evidence
 and staged candidates. Every draft gets checks for format, scope, collisions,
-and hashes. With `ab_before_apply: false`, an eligible explicit owner rule can
-publish as a text-only addition when `auto_apply` is enabled. Other candidates
-stay available for review with no automatic A/B. With `ab_before_apply: true`
+and hashes. With `ab_before_apply: true`
 or an omitted flag in an authored policy, early drafts wait for the due batch
 and its approved independent cases and native selection checks. After automatic
 publication, the worker verifies the native path and hash and rolls back a

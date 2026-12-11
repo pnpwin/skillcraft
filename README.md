@@ -269,9 +269,16 @@ the curator's eligibility rules. Review those rules in `status` before archiving
 
 Reflect searches the used skill and the enrolled catalog before creating a new
 skill. Preflight checks format, scope, collisions, and hashes. With
-`ab_before_apply: false`, the worker can publish an eligible text-only rule when
-`auto_apply` is enabled. Other candidates stay in preview and automatic A/B is
-skipped. A protected case can require an explicit `verify-now`. With
+`ab_before_apply: false`, background Reflect reviews completed tasks from the
+journal without pre-approved topic train/holdout cases. It checks existing
+coverage and skips one-off observations, duplicates, and unresolved lessons
+with reasons. It may clarify or create lessons supported by two successes on
+different inputs, a correction with its outcome, or a persistent owner
+correction. With `reflect`, the applicable `create` or `improve`, and
+`auto_apply` enabled, eligible lessons use the shared apply path without
+separate topic approval. Sources and versions are retained. Benefit is not
+measured until a later independent A/B. A protected case can require an explicit
+`verify-now`. With
 `ab_before_apply: true` or an omitted field in an authored policy, early drafts
 wait for scheduled A/B. The due batch prioritizes reproducible cases and ready
 independent holdouts and checks the same snapshot with native selection probes.

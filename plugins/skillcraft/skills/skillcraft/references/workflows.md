@@ -137,7 +137,7 @@ flowchart TD
     NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
     REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]
     EXPERIENCE --> REFLECT
-    REFLECT -->|Inferred hypothesis| EXPERIENCE_DRAFT{"Owner opted in for this topic and text skill?"}
+    REFLECT -->|Verified-repair hypothesis| EXPERIENCE_DRAFT{"experience_auto_apply enabled for this topic and skill?"}
     EXPERIENCE_DRAFT -->|No| PREVIEW
     EXPERIENCE_DRAFT -->|Yes| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
     EXPERIENCE_CHECK -->|Pass with current authority and evidence| EXISTING
@@ -153,23 +153,27 @@ flowchart TD
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
-    REFLECT -->|Other lessons| DRAFT["Stage a private draft or report a review decision"]
+    REFLECT -->|Ordinary lesson| LESSON{"Two successes on different inputs, correction with outcome, or persistent owner correction?"}
+    LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
+    LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
+    COVERAGE --> DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
-    MODE -->|Yes| QUALIFY{"Verbatim owner rule, additive revision, and no protected cases?"}
+    MODE -->|Yes| QUALIFY{"Lesson evidence, editable scope, and no blocking exception?"}
     MODE -->|No| FOCUSED{"Focused review?"}
     FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
     FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
     QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Learning policy, script syntax, template bytes, and independent package review pass?"}
     BUNDLE -->|Yes| CHECKS
     BUNDLE -->|No| PREVIEW
-    QUALIFY -->|Yes, text| CHECKS["Check cited confirmation and precise teaching details"]
+    QUALIFY -->|Yes, text| CHECKS["Check lesson evidence and precise teaching details"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
     CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW
     RELATED -->|Yes| PREVIEW2
     RELATED -->|No, exact owner text| RECHECK["Recheck approved policy and current hashes"]
+    RELATED -->|No, inferred task procedure| PRESERVE
     INDEP --> AB["Run A/B and selection checks on the same frozen snapshot"]
     AB -->|Pass and auto_apply true| EXISTING{"Revises an existing skill?"}
     AB -->|Fail or auto_apply false| PREVIEW
@@ -225,8 +229,17 @@ skills are observational for ordinary per-skill revisions until approved
 datasets, fixtures, complete harness settings, and current approval are present.
 Scheduled creation can use approved deterministic cases and save a draft before
 an independent holdout exists. The automatic enrollment preset sets
-`ab_before_apply: false`. Confirmed reflection lessons can use the
-deterministic-check publication path shown above. Ordinary drafts remain
+`ab_before_apply: false`. Ordinary background Reflect reviews completed
+journal tasks without pre-approved topic train/holdout cases. It checks
+existing coverage, skips one-off observations, duplicates, and unresolved
+lessons with reasons, and clarifies or creates lessons supported by two
+successes on different inputs, a correction with its outcome, or a persistent
+owner correction. With the applicable automation and `auto_apply` enabled,
+eligible lessons use the shared apply path without separate topic approval.
+Sources and versions are retained; benefit remains unmeasured until a later
+independent A/B. Verified-repair hypotheses retain the separate
+`experience_auto_apply` approval and require reproducible independent holdout
+gain, protected-case checks, and natural-selection checks. Ordinary drafts remain
 available for explicit verification with zero automatic A/B calls. A focused
 review in strict mode keeps a
 draft for scheduled or explicit evaluation. Revisions with existing protected

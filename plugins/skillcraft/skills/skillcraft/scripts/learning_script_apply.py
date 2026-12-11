@@ -333,7 +333,8 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
                                     protected=holdout_resource_guard(latest))
             receipt = judge_revision(latest, name, approved_settings, harnesses, original, staged,
                                      attempt / 'review', scheduled=False, supplied_paths=inputs,
-                                     evidence=review_evidence, text_only=True)
+                                     evidence=review_evidence, text_only=True,
+                                     task_lesson=bool((record.get('lesson') or {}).get('task_evidence')))
         verify_revision_receipt(latest, approved_settings, original, staged, receipt, scheduled=False)
         return receipt
 

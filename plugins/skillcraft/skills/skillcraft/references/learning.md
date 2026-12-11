@@ -43,7 +43,8 @@ the parameters, renders the bytes, and compares them with the staged files.
 Run the Python templates under `python3 -I` with input on stdin and output on stdout.
 
 When a built-in template cannot implement the lesson, Reflect may propose a
-custom Python or shell script. The active project or home Learning policy
+custom Python or shell script. A new skill with scripts requires a complete
+durable owner instruction. The active project or home Learning policy
 authorizes publication when `create`, `reflect`, and `auto_apply` are true
 and `ab_before_apply` is false. These settings are built in after native
 activation. `defaults.editable`, scope exclusions, and approved policy changes
@@ -721,7 +722,25 @@ check fails, SkillCraft records a preview with the reason and makes zero
 evaluation calls. This preflight applies in both strict A/B mode and the
 no-A/B mode.
 
-With `ab_before_apply: false` and `auto_apply: true`, SkillCraft can publish a
+With `ab_before_apply: false`, scheduled Reflect also considers ordinary completed
+tasks from the enrolled journal. It groups related requests within and across
+sessions, even for topics without configured cases. The model cites distinct
+inputs and outcomes for two independent successes, or a failure followed by a
+successful fix. A retry or continuation counts once. One-off requests, existing
+guidance and unresolved attempts get a reason for skipping. An earlier skipped
+example can support a new similar task. The scheduler uses complete request and
+answer excerpts only. It skips records at the 700-character retention limit
+because a missing ending could change the reported outcome. Examples already
+considered do not trigger another review on their own.
+
+With `auto_apply` and the relevant `create` or `improve` permission, a task
+lesson can create a text skill or refine an existing skill after independent
+review of the exact change. Existing script revisions use static review without
+execution. The journal links the source turns and versions. `model_inference`
+identifies an inferred lesson. `benefit: unmeasured` means that a later A/B
+on independent tasks is needed to tell whether behavior improved.
+
+For explicit teaching with `ab_before_apply: false` and `auto_apply: true`, SkillCraft can publish a
 text-only draft rendered directly from the owner's complete quoted instruction,
 including its restrictions. Incomplete excerpts and instructions mixed with
 ambiguous requests about the current chat reply stay in preview. For a
@@ -729,8 +748,8 @@ revision, it can append one explicit addition, such as “Also include the
 date”, to the exact version used in the cited chat. Instructions that remove,
 replace, or limit existing behavior, and ambiguous revisions, stay in preview.
 The candidate is compared with the same deterministic rendering
-before writing. A verified outcome without an explicit instruction, a free-form
-model proposal, or a requested replacement stays in preview. Revisions with
+before writing. A free-form proposal based on this teaching alone stays in
+preview when it differs from the authorized rendering. Revisions with
 protected behavior cases require A/B. A pending related correction or an
 unresolved contradiction holds publication. When
 `auto_apply` is false, reflection can prepare a draft but cannot publish it.

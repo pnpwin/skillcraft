@@ -1178,6 +1178,11 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
         no_ab = automation.get('ab_before_apply') is False
         reflection_occupants = [] if no_ab else [item for item in candidates if not item.get('skip_reason')]
         reflected = unprocessed(plan(db, config, reflection_occupants))
+        if no_ab and not reflection_only and (automation.get('create') or automation.get('improve')):
+            from scripts import learning_tasks
+
+            # Explicit feedback and recovery of pending writes take precedence.
+            reflected.extend(unprocessed(learning_tasks.plan(db, config)))
         if reflect_topic is not None:
             lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
             reflected = [item for item in reflected if (
