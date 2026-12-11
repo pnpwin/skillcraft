@@ -564,6 +564,82 @@ class LearningHistoryTests(unittest.TestCase):
         rows, _ = history_observations([session(('turn-ru', russian, 'Запомнил.'))])
         self.assertFalse(rows[0]['details']['historical_context'])
 
+    def test_coordinated_archived_directives_keep_common_scope_and_queue_once(self):
+        examples = (
+            'Remember: For future sessions, always preserve source dates and verify row counts.',
+            'Remember: For future sessions, always preserve source dates and verify `counts`.',
+            'Remember: For future sessions, always preserve source dates and report errors.',
+            'Remember: For future sessions, when exporting, always preserve source dates and verify row counts.',
+            'Запомни: Для будущих сессий, всегда сохраняй время инцидента и указывай владельца.',
+            'Запомни: Для будущих сессий, всегда сохраняй время инцидента и сообщай владельцу.',
+        )
+        for text in examples:
+            with self.subTest(text=text), closing(sqlite3.connect(':memory:')) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(JOURNAL_SCHEMA)
+                db.executescript(OBSERVATION_SCHEMA)
+                data = [session(('unrelated', 'Look up internal inventory figures.', 'Internal figures.'),
+                                ('teaching', text, 'I will remember.'))]
+                rows, _ = history_observations(data)
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual(row['turn'], 'teaching')
+                self.assertEqual(row['details']['prompt'], text)
+                self.assertEqual(row['details']['answer'], '')
+                self.assertFalse(row['details']['historical_context'])
+                inserted, queued = _store_observations(db, rows)
+                self.assertEqual((inserted, len(queued)), (1, 1))
+                saved = db.execute('SELECT * FROM observations').fetchone()
+                self.assertEqual(saved['kind'], 'correction')
+                self.assertEqual(_evidence(saved)['kind'], 'user_rule')
+                self.assertEqual(_store_observations(db, rows), (0, queued))
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 1)
+
+    def test_separately_scoped_archived_directive_stays_review_only(self):
+        examples = (
+            'Remember: For future sessions, always preserve source dates and for migrations, verify row counts.',
+            'Remember: For future sessions, always preserve source dates and for migrations verify row counts.',
+            'Remember: For future sessions, always preserve source dates and when exporting verify row counts.',
+            'Remember: For future sessions, always preserve source dates and verify row counts when exporting.',
+            'Remember: For future sessions, always preserve source dates and verify row counts while exporting.',
+            'Remember: For future sessions, always preserve source dates and verify row counts after exporting.',
+            'Remember: For future sessions, always preserve source dates if reporting and include row counts.',
+            'Remember: For future sessions, always preserve source dates and include row counts only in internal reports.',
+            'Remember: For future sessions, always preserve source dates and include row counts in dry runs.',
+            'Remember: For future sessions, always preserve source dates and include row counts on migration days.',
+            'Remember: For future sessions, always preserve source dates and include row counts on Mondays.',
+            'Remember: For future sessions, always preserve source dates and include row counts in production.',
+            'Remember: For future sessions, always preserve source dates and include row counts as long as the input is complete.',
+            'Remember: For future sessions, always preserve source dates and please verify row counts when exporting.',
+            'Remember: For future sessions, when exporting always remove source dates, always also include owner labels and preserve row counts.',
+            'Remember: For future sessions, when exporting delete drafts, always also include owner labels and preserve row counts.',
+            'Remember: For future sessions, when exporting purge source dates, always also include owner labels and preserve row counts.',
+            'Запомни: Для будущих сессий, всегда сохраняй время инцидента, а при миграции, указывай владельца.',
+        )
+        for text in examples:
+            with self.subTest(text=text):
+                rows, _ = history_observations([session(('teaching', text, 'Understood.'))])
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0]['details']['historical_context'])
+                rows[0]['details']['historical_context'] = False
+                self.assertEqual(_evidence(evidence_row(rows[0]))['kind'], 'historical_context')
+
+    def test_one_archived_directive_can_have_objects_exceptions_and_literals(self):
+        examples = (
+            'Remember: For future sessions, always preserve dates and owners except in drafts.',
+            'Remember: For future sessions, include the author and always the actual approver when one exists.',
+            'Remember: For future sessions, always include authors and always owners.',
+            'Remember: For future sessions, always show the application behavior and use cases in the design doc.',
+            'Remember: For future sessions, always use the phrase "write and verify outputs" in examples.',
+            'Запомни: Для будущих сессий, всегда сохраняй название «Проверяй и записывай отчёты».',
+            'Запомни: Для будущих сессий, всегда включай авторов и всегда владельцев.',
+        )
+        for text in examples:
+            with self.subTest(text=text):
+                rows, _ = history_observations([session(('teaching', text, 'Understood.'))])
+                self.assertEqual(len(rows), 1)
+                self.assertFalse(rows[0]['details']['historical_context'])
+
     def test_unselected_task_and_assistant_recommendation_are_not_rules(self):
         data = [session(('task', 'Make an action list for this meeting.',
                          'For future meetings, always preserve the owner label.'),
@@ -583,6 +659,9 @@ class LearningHistoryTests(unittest.TestCase):
             'Remember: Always preserve the owner label in meeting action lists.',
             'Remember: For future sessions, always use Spanish until we finish chatting.',
             'Remember: For future sessions, always use Spanish for this particular task only.',
+            'Remember: For future sessions, always preserve source dates and include owners in the present session.',
+            'Remember: For future sessions, always preserve source dates and include owners in our session.',
+            'Remember: For future sessions, always preserve source dates and include owners in the ongoing session.',
             'Remember: For future sessions, always use Spanish for the next fifteen minutes.',
             'Remember: For future sessions, always use Spanish for a week.',
             'Remember: For future chats, always use Spanish for one reply only.',

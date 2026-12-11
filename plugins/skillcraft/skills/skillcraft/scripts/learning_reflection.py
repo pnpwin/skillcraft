@@ -40,10 +40,11 @@ _INTERACTION = r'(?:reply|chat|turn|session|conversation|thread|message|request|
 _INTERACTION_RU = (r'(?:ответ\w*|чат\w*|ход\w*|сообщени\w*|сесси\w*|сеанс\w*|диалог\w*|'
                    r'бесед\w*|разговор\w*|запрос\w*|задач\w*|прогон\w*)')
 _TEMPORARY_TEACHING = re.compile(
-    rf'\b(?:(?:this|(?:the )?current)\s+(?:(?:one|particular|specific)\s+)?{_INTERACTION}'
+    rf'\b(?:(?:this|(?:the )?(?:current|present|ongoing))\s+(?:(?:one|particular|specific)\s+)?{_INTERACTION}'
     rf'|(?:for|just)\s+(?:one|a single)\s+{_INTERACTION}'
     rf'|(?:rest|remainder|duration|end)\s+of\s+(?:the|our|my|this)\s+{_INTERACTION}'
     rf'|(?:only|just)\s+(?:in|for|during)\s+(?:the|our|my)\s+{_INTERACTION}'
+    rf'|(?:in|for|during|throughout)\s+(?:our|my)\s+{_INTERACTION}'
     r'|(?:for|over|during)\s+(?:(?:the|our|my)\s+)?(?:next|coming|first|last)\s+\w+'
     r'|for\s+(?:(?:just|only)\s+)?[\w-]+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)'
     rf'|(?:эт\w+|данн\w+|текущ\w+)\s+{_INTERACTION_RU}'
@@ -64,6 +65,33 @@ _ACK_WORDS = frozenset('ok okay yes it this that result output right correct cor
 _REPO_PATH = re.compile(r'(?<![\w:/.-])(?:\.{1,2}/)?(?:[\w.-]+/)+[\w.-]+(?![\w./-])')
 _QUOTED_LITERAL = re.compile(r'`([^`\n]{1,160})`|"([^"\n]{1,160})"|'
                              r"'([^'\n]{1,160})'|“([^”\n]{1,160})”|‘([^’\n]{1,160})’")
+_ARCHIVE_LITERAL = re.compile(_QUOTED_LITERAL.pattern + r'|«[^»\n]{1,160}»')
+_ARCHIVE_JOIN = r'\b(?:and|then|but|и|затем|но|а)\s+'
+_ARCHIVE_ACTION = (
+    r'(?:(?:please|пожалуйста),?\s+)?'
+    r'(?:(?:always|never|also|must|do not|всегда|никогда|также|отдельно)\s+)?'
+    r'(?:add|append|include|exclude|keep|preserve|retain|write|check|verify|validate|use(?!\s+cases?\b)|'
+    r'state|report|record|redact|cite|sort|document|review|remove|omit|format|update|edit|'
+    r'сохраняй|указывай|оставляй|включай|исключай|проверяй|добавляй|используй|'
+    r'сортируй|скрывай|сообщай|пиши)(?:те)?\b')
+_ARCHIVE_CONDITION = (
+    r'\b(?:if|unless|when|whenever|while|before|after|during|for|except|once|provided\s+that|as\s+long\s+as|'
+    r'only\s+(?:in|on|with)|если|когда|при|для|кроме|до|после|во\s+время|в\s+случае|'
+    r'только\s+(?:в|во|на|при))\s+')
+_ARCHIVE_COMMON_CONDITION = re.compile(rf'^(?:{_ARCHIVE_CONDITION}|(?:in|on|в|во|на)\s+)[^,.!?;\n]+,\s*', re.I)
+_ARCHIVE_INSTRUCTION_IN_CONDITION = re.compile(
+    r'\b(?:always|never|must|should|then|please|remove|delete|erase|purge|omit|replace|drop|exclude|'
+    r'всегда|никогда|затем|обязательно|удали\w*|убери\w*|замени\w*|исключи\w*)\b', re.I)
+_ARCHIVE_LATER_CONDITION = re.compile(
+    _ARCHIVE_CONDITION
+    + r'|\b(?:on|во|на)\s+'
+    + r'|\b(?:in|в)\s+(?!(?:utc|utf-8|csv|tsv|json|yaml|toml|xml|markdown|plain text|'
+    + r'english|russian|spanish|русск\w*|английск\w*|испанск\w*)\b)', re.I)
+_ARCHIVE_COORDINATION = re.compile(_ARCHIVE_JOIN + _ARCHIVE_ACTION, re.I)
+# Keep a separately introduced scope or an ambiguous clause condition private.
+_ARCHIVE_SCOPE_SWITCH = re.compile(
+    _ARCHIVE_JOIN + rf'(?:{_ARCHIVE_CONDITION}\S'
+    rf'|(?:in|on|в|во|на)\s+[^,.!?;\n]+?(?:,|\s+{_ARCHIVE_ACTION}))', re.I)
 _LITERAL_CUE = re.compile(r'\b(?:exact(?:ly)?|verbatim|literal(?:ly)?|must|mandatory|required|'
                           r'preserve|keep|retain|use)\b|'
                           r'(?:точно|дословно|буквально|обязательно|должн\w*|сохран\w*|'
@@ -144,20 +172,35 @@ def standalone_rule(text):
                 and '?' not in rule.splitlines()[0])
 
 
-def historical_rule(text):
-    """Treat only explicit durable teaching as evidence of owner authorization."""
+def historical_teaching_kind(text):
+    """Classify exact durable owner teaching for import or private review."""
     prefix = _TEACH_PREFIX.match(text)
     if not prefix:
-        return False
+        return None
     rule = text[prefix.end():]
     scope = _ARCHIVE_SCOPE.match(rule)
     if not scope:
-        return False
+        return None
     instruction = rule[scope.end():]
-    return bool(len(rule.split()) >= 5 and _DURABLE_RULE.search(instruction)
-                and len(instruction.splitlines()) == 1 and not _HEDGE.search(instruction) and '?' not in instruction
-                and not re.search(r'[;]|[.!?]\s+\S', instruction)
-                and not _TEMPORARY_TEACHING.search(instruction) and not _WITHHELD_TEACHING.search(instruction))
+    if not (len(rule.split()) >= 5 and _DURABLE_RULE.search(instruction)
+            and len(instruction.splitlines()) == 1 and not _HEDGE.search(instruction) and '?' not in instruction
+            and not re.search(r'[;]|[.!?]\s+\S', instruction)
+            and not _TEMPORARY_TEACHING.search(instruction) and not _WITHHELD_TEACHING.search(instruction)):
+        return None
+    unquoted = _ARCHIVE_LITERAL.sub(' literal ', instruction)
+    common = _ARCHIVE_COMMON_CONDITION.match(unquoted)
+    if common and _ARCHIVE_INSTRUCTION_IN_CONDITION.search(common[0]):
+        return 'historical_context'
+    remaining = unquoted[common.end():] if common else unquoted
+    if (_ARCHIVE_SCOPE_SWITCH.search(unquoted)
+            or (_ARCHIVE_COORDINATION.search(remaining) and _ARCHIVE_LATER_CONDITION.search(remaining))):
+        return 'historical_context'
+    return 'correction'
+
+
+def historical_rule(text):
+    """Treat only eligible durable teaching as evidence of owner authorization."""
+    return historical_teaching_kind(text) == 'correction'
 
 
 def _historical_context(row, detail):

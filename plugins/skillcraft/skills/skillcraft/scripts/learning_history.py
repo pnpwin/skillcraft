@@ -19,7 +19,8 @@ from scripts.learning_after_turn import enqueue_observations
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
 from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
-                                         _lesson_review_only_historical_ids, historical_rule, holdout_identities)
+                                         _lesson_review_only_historical_ids, historical_rule,
+                                         historical_teaching_kind, holdout_identities)
 from scripts.utils import safe_id
 from scripts.yaml_dependency import yaml
 
@@ -1395,11 +1396,11 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
             if not selected or turn_id in selected:
                 found.add(turn_id)
                 inspected += 1
-                rule = bool(excerpt and excerpt == raw and historical_rule(excerpt))
-                if excerpt and (rule or selected):
+                teaching = historical_teaching_kind(excerpt) if excerpt and excerpt == raw else None
+                if excerpt and (teaching or selected):
                     # A standalone rule needs only its teaching turn. For selected
                     # context, keep the preceding exchange as dialogue, not proof.
-                    anchor = turn if rule else (previous or turn)
+                    anchor = turn if teaching else (previous or turn)
                     prompt = excerpt if anchor is turn else _excerpt(anchor['user'])
                     key = prompt_key(prompt)
                     if not key and anchor is not turn:
@@ -1408,10 +1409,10 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                     if not key:
                         previous = turn
                         continue
-                    answer = '' if rule else anchor['assistant']
+                    answer = '' if teaching else anchor['assistant']
                     source = (anchor['user'], raw, answer)
                     control_fields = source + (turn['assistant'],)
-                    if rule and previous is not None:
+                    if teaching and previous is not None:
                         control_fields += (previous['user'], previous['assistant'])
                     bindings = _history_bindings(db, session['session'], (anchor['id'], turn_id)) if excluded else None
                     if ((excluded and (not bindings or set(excluded).intersection(bindings)))
@@ -1429,7 +1430,7 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                                     'review_turn': turn_id, 'history_import': True,
                                     'history_prompt_keys': source_keys,
                                     'history_holdout': kept_holdout, 'history_bindings': bindings,
-                                    'historical_context': not rule},
+                                    'historical_context': teaching != 'correction'},
                     })
             previous = turn
     if selected - found:

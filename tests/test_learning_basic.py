@@ -146,7 +146,7 @@ class BasicPublicationTests(unittest.TestCase):
                     'List each action.\n')
         markdown.write_text(original, encoding='utf-8')
         config = self.enroll(self.project)
-        instruction = 'For future sessions, always also preserve source dates.'
+        instruction = 'For future sessions, always also preserve source dates and include owner labels.'
         owner_input = 'Remember: ' + instruction
         turn_ids = ('native-1', 'native-2')
         version = tree_hash(skill)
