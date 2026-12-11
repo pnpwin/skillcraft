@@ -105,11 +105,21 @@ def receipt(config, candidate, harnesses, db):
 
 def recover_interrupted(config, *, approved=True):
     """Undo an interrupted tree swap when its original policy no longer permits it."""
-    from scripts.learning import staged_candidates
+    from scripts.learning import config_for, staged_candidates
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import load_candidate, rollback_candidate
     from scripts.learning_reflection import _candidate_already_written
     from scripts.utils import read_json
+
+    if approved and pending_recovery(config):
+        try:
+            current_config = config_for(config['root'], trusted_internal=True)
+        except (OSError, ValueError):
+            current_config = None
+        if current_config and current_config['root'] == config['root']:
+            config = current_config
+        else:
+            approved = False
 
     recovered = []
     for candidate in staged_candidates(config['state'], limit=None):
@@ -143,12 +153,41 @@ def recover_interrupted(config, *, approved=True):
     return recovered
 
 
+def recovery_scope(project):
+    """Find the owning journal without requiring a valid or approved policy."""
+    from scripts.learning import has_project_boundary, learning_state, read_learning_config
+    from scripts.learning_defaults import RECORD, native_root
+
+    path = Path(project).resolve()
+    home = Path.home().resolve()
+    native = native_root(path) if path.is_dir() else path
+    for root in (path, *path.parents):
+        if root == home and (has_project_boundary(path, home)
+                             or (native != home and (learning_state(native) / RECORD).is_file())):
+            break
+        state = learning_state(root)
+        try:
+            snapshot = read_learning_config(root)
+        except (OSError, ValueError):
+            return {'root': root, 'state': state}
+        # A previous enrollment identifies the authored scope even if its
+        # policy was deleted or the invocation is below a native marker.
+        if snapshot is not None or (state / 'enabled').is_file():
+            return {'root': root, 'state': state}
+    return {'root': native, 'state': learning_state(native)}
+
+
+def pending_recovery(scope):
+    from scripts.learning import staged_candidates
+
+    return any(item['status'] == 'applying' and (item.get('lesson') or {}).get('experience_hypothesis') is True
+               for item in staged_candidates(scope['state'], limit=None))
+
+
 def wake_recovery(project):
     """Schedule rollback for an interrupted exact snapshot even after revocation."""
-    from scripts.learning import learning_state, staged_candidates, wake
+    from scripts.learning import wake
 
-    root = Path(project).resolve()
-    state = learning_state(root)
-    if any(item['status'] == 'applying' and (item.get('lesson') or {}).get('experience_hypothesis') is True
-           for item in staged_candidates(state, limit=None)):
-        wake({'root': root, 'state': state})
+    scope = recovery_scope(project)
+    if pending_recovery(scope):
+        wake(scope)

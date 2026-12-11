@@ -1590,16 +1590,16 @@ def scheduled_candidate(config, db, name, settings, rows, batch_id):
     return scheduled_revision(config, db, name, settings, rows, batch_id)
 
 
-def recover_revoked_scope(project, lock_fd=None):
-    from scripts.learning import learning_state
-    from scripts.learning_experience_publish import recover_interrupted
+def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
+    from scripts.learning_experience_publish import pending_recovery, recover_interrupted, recovery_scope
 
-    root = project.resolve()
-    scope = {'root': root, 'state': learning_state(root)}
-    if not scope['state'].is_dir():
+    scope = recovery_scope(project)
+    if scope['root'] == current_root or (lock_fd is not None and scope['root'] != project.resolve()):
+        return []
+    if not pending_recovery(scope):
         return []
     with project_lock(scope, lock_fd):
-        return recover_interrupted(scope, approved=False)
+        return recover_interrupted(scope)
 
 
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False):

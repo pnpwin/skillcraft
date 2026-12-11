@@ -2465,14 +2465,17 @@ def main(argv=None):
         if args.command in {'stage', 'verify-now', 'apply'} or (args.command == 'rollback' and args.candidate):
             print(json.dumps(candidate_action(args, config or candidate_config(args.project)), ensure_ascii=False))
             return 0
-        if not config:
-            if home is None and args.command == 'work':
-                from scripts.learning_worker import recover_revoked_scope
+        if home is None and args.command == 'work':
+            from scripts.learning_worker import recover_revoked_scope
 
-                recovered = recover_revoked_scope(args.project, args.lock_fd)
-                if recovered:
-                    print(json.dumps({'status': 'approval_changed', 'rolled_back': recovered}))
-                    return 0
+            recovered = recover_revoked_scope(args.project, args.lock_fd, current_root=config['root'] if config else None)
+            if recovered:
+                print(json.dumps({'status': 'approval_changed', 'rolled_back': recovered}))
+                return 0
+            if args.lock_fd is not None and config and config['root'] != args.project.resolve():
+                # The wake command holds only the originally scheduled scope's lock.
+                return 0
+        if not config:
             if hermes_approvals is not None:
                 print(json.dumps({'approvals': hermes_approvals}, ensure_ascii=False))
                 return 0

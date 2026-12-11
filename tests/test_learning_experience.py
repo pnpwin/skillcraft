@@ -758,9 +758,8 @@ class LearningExperienceTests(unittest.TestCase):
             self.assertFalse(any(item['operation'] == 'reflect-verify' for item in plan(db, self.config, [])))
         self.assertFalse(self.config['automation']['ab_before_apply'])
 
-    def test_revocation_rolls_back_a_new_experience_skill_after_interrupted_rename(self):
+    def interrupt_experience_rename(self):
         from scripts import learning_candidates
-        from scripts.learning_experience_publish import recover_interrupted
 
         self.approve_experience()
         name = 'new-report'
@@ -801,19 +800,69 @@ class LearningExperienceTests(unittest.TestCase):
                 apply_candidate(candidate_id=candidate_id, state_dir=state, project_root=self.project,
                                 experience_review=lambda _record: None, harness='codex', catalog_probe=self.fail)
         self.assertTrue(target.is_dir())
+        return state, target, record_path
+
+    def test_revocation_rolls_back_a_new_experience_skill_after_interrupted_rename(self):
+        from scripts.learning_experience_publish import recover_interrupted
+
+        state, target, record_path = self.interrupt_experience_rename()
+        nested = self.project / 'reports' / 'daily'
+        nested.mkdir(parents=True)
         (self.project / learning.CONFIG).write_text('{invalid json')
         with self.assertRaises(ValueError):
-            learning.observe(self.project, 'codex', 'test-session', 'test-turn', 'assistant', '', [])
+            learning.observe(nested, 'codex', 'test-session', 'test-turn', 'assistant', '', [])
         self.wake.assert_called_once_with({'root': self.project, 'state': state})
         self.wake.reset_mock()
         with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
-            self.assertNotEqual(learning.main(['inventory', str(self.project)]), 0)
+            self.assertNotEqual(learning.main(['inventory', str(nested)]), 0)
         self.wake.assert_called_once_with({'root': self.project, 'state': state})
         with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
-            self.assertNotEqual(learning.main(['work', str(self.project)]), 0)
+            self.assertNotEqual(learning.main(['work', str(nested)]), 0)
         self.assertFalse(target.exists())
         self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
         self.assertEqual([], recover_interrupted({'root': self.project, 'state': state}, approved=False))
+
+    def test_recovery_rolls_back_after_policy_removal_exposes_home_policy(self):
+        _, target, record_path = self.interrupt_experience_rename()
+        write_json(self.home / learning.CONFIG, {
+            'schema_version': 1, 'enabled': True, 'scope': 'home', 'selection': 'all',
+        })
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        nested = self.project / 'reports'
+        nested.mkdir()
+        (self.project / learning.CONFIG).unlink()
+        self.assertEqual(self.home, learning.config_for(nested)['root'])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['work', str(nested)]), 0)
+        self.assertFalse(target.exists())
+        self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
+
+    def test_recovery_scope_prefers_the_managed_workspace_to_home(self):
+        from scripts.learning_defaults import enroll_native_scope
+        from scripts.learning_experience_publish import recovery_scope
+
+        write_json(self.home / learning.CONFIG, {'schema_version': 1, 'enabled': True, 'scope': 'home'})
+        workspace = self.home / 'managed'
+        workspace.mkdir()
+        self.assertEqual(workspace, enroll_native_scope(workspace, 'codex'))
+        self.assertEqual(workspace, learning.config_for(workspace)['root'])
+        self.assertEqual({'root': workspace, 'state': learning.learning_state(workspace)}, recovery_scope(workspace))
+
+    def test_child_worker_does_not_use_its_lock_for_parent_recovery(self):
+        from scripts.learning_defaults import enroll_native_scope
+        from scripts.learning_worker import recover_revoked_scope
+
+        _, target, _ = self.interrupt_experience_rename()
+        (self.project / learning.CONFIG).unlink()
+        workspace = self.project / 'managed'
+        workspace.mkdir()
+        (workspace / '.git').mkdir()
+        enroll_native_scope(workspace, 'codex')
+        config = learning.config_for(workspace)
+        with (config['state'] / 'worker.lock').open('a') as lock:
+            self.assertEqual([], recover_revoked_scope(workspace, lock.fileno(), current_root=config['root']))
+        self.assertTrue(target.exists())
 
     def test_experience_revision_uses_the_opted_in_topic_holdout(self):
         self.approve_experience()
