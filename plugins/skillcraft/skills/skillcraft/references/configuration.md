@@ -171,6 +171,15 @@ Set these fields inside `automation`.
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
 | `cases` | `{}` | Map from topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. Set `"native_artifact": true` on an approved train case to let eligible native report writes or inspections select it without a case tag in the prompt. Up to eight cases can use this path. |
 
+In an explicitly enrolled scope, set `"experience_auto_apply": true` next to
+`"evals"` in the approved holdout document of a topic to allow automatic
+publication of text hypotheses for its same-named skill. Enable `reflect`,
+`auto_apply` and the applicable `create` or `improve` operation. The targeted
+evaluation requires a reproducible gain on the independent holdout, preserves
+protected checks, and checks natural selection and the native catalog.
+It runs even with `ab_before_apply: false`. For an exact owner resolution of a
+journal conflict, see [hypothesis publication](learning.md#discovering-hypotheses-from-verified-repairs).
+
 Before A/B dispatch, every staged candidate passes the same deterministic
 preflight: standard skill format, a writable in-scope target with no name
 collision, an intact staged snapshot, and a current version/source hash. A
@@ -443,7 +452,7 @@ for the full current option list.
 | `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history. |
 | `learning.py repair-exchanges` | Enrolled project path | Archives verified exchange copies from previous releases outside the native skill catalog. Reports unverified matches. |
 | `learning.py work` | Project path | Checks the due time in scheduled mode. In the checkpoint workflow, `--retry-blocked` queues validation of a saved proposal. |
-| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path. Strict policies retain the draft for A/B. `status` lists topics. |
+| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |
 | `learning.py pin`, `unpin` | Project path and exact skill ID | `pin` also takes `--source PATH` for a discovered local skill. |
 | `learning.py archive` | Project path, exact skill ID and `--source PATH` | Explicitly archive an unpinned SkillCraft-created package already applied in an eligible local skill root. |

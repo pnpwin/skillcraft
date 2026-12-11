@@ -183,7 +183,8 @@ def approved_catalog_probe(config, harnesses, skill_name):
 
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
-                     promotion_guard=None, origin=None, review_evidence=(), new_script_review=False):
+                     promotion_guard=None, origin=None, review_evidence=(), new_script_review=False,
+                     experience_db=None):
     from scripts.learning import config_for
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
@@ -212,6 +213,27 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     approval = {'basic_review': basic_review} if basic_review is not None else {}
     approval['origin'] = origin or (
         'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
+    if (candidate.get('lesson') or {}).get('experience_hypothesis') is True:
+        from scripts.learning_experience_publish import receipt
+
+        if experience_db is None:
+            raise ValueError('Experience publication requires the current evidence journal')
+
+        @contextmanager
+        def lock_experience_evidence():
+            experience_db.commit()
+            experience_db.execute('BEGIN IMMEDIATE')
+            try:
+                yield
+            except BaseException:
+                experience_db.rollback()
+                raise
+            else:
+                experience_db.commit()
+
+        promotion_guard = lock_experience_evidence
+        approval['experience_review'] = lambda record: receipt(config, record, harnesses, experience_db)
+        approval['origin'] = 'reflect'
     skill_name = candidate['name'] if origin == 'periodic' or candidate.get('lesson') else None
 
     def review_revision(source, snapshot, record, receipt):
@@ -382,13 +404,31 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     collision_roots = skill_roots(config)
     if existing_candidate is not None:
         status = existing_candidate.get('status')
+        experience = (existing_candidate.get('lesson') or {}).get('experience_hypothesis') is True
+        if experience:
+            from scripts.learning_experience_publish import allowed
+
+            if not allowed(config, topic, name, kind=existing_candidate['kind']):
+                return {'status': 'awaiting_review', 'candidate': existing_candidate,
+                        'reason': 'Experience publication has no current topic approval'}
         if staged_id and status in {'applying', 'applied_verified'}:
             evidence = existing_candidate.get('verification') or {}
             workspace = Path(evidence.get('workspace', '')).parent
             if workspace.is_relative_to(Path(config['state']) / 'batches'):
                 attempt = workspace
         if status == 'applying':
-            applied = publish_creation(config, existing_candidate, harnesses, collision_roots)
+            try:
+                applied = publish_creation(config, existing_candidate, harnesses, collision_roots,
+                                           **({'experience_db': db} if experience else {}))
+            except (OSError, ValueError):
+                if experience:
+                    from scripts.learning_candidates import rollback_candidate
+                    from scripts.learning_reflection import _candidate_already_written
+
+                    current, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                    if current['status'] == 'applying' and _candidate_already_written(config, current):
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                raise
             finish_creation_recovery(applied)
             return {'status': 'applied', 'candidate': applied, 'recovered': True}
         if status == 'applied_verified':
@@ -396,6 +436,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
             return {'status': 'applied', 'candidate': existing_candidate, 'recovered': True}
         if status in {'rolled_back', 'applied_manual', 'applied_manual_unverified'}:
             return {'status': status, 'candidate': existing_candidate}
+    else:
+        experience = False
     # Exact local/catalog collisions are checked before spending a model call.
     if not staged_id and name in config.get("skills", {}):
         return {"status": "blocked", "reason": "A skill with this name is already enrolled"}
@@ -554,7 +596,10 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     if any(_file_hash(path) != expected for path, (_, expected) in frozen_expected.items()):
         return {"status": "blocked", "reason": "Frozen evaluation fixture changed during drafting"}
     evals = attempt / "evals.json"
-    write_json(evals, {"evals": all_cases})
+    # Experience claims need independent evidence. The training cases informed
+    # the draft. Carry forward only the ones with an existing regression check.
+    quality_cases = [case for case in all_cases if case.get("protect")] if experience else all_cases
+    write_json(evals, {"evals": quality_cases})
     collisions = collision_roots
     if existing_candidate is not None:
         candidate = existing_candidate
@@ -571,7 +616,7 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                   collision_roots=collisions, target=Path(candidate['target_path']))
         except (OSError, ValueError) as error:
             return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
-    if (config.get('automation') or {}).get('ab_before_apply') is False:
+    if (config.get('automation') or {}).get('ab_before_apply') is False and not experience:
         return {'status': 'awaiting_checks', 'candidate': candidate, 'ab': 'skipped',
                 'reason': 'Automatic A/B is disabled. The staged draft is available for manual verification.'}
     if not splits["holdout"]:
@@ -585,7 +630,7 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
         eval_model = models.get("model")
         if not isinstance(eval_model, str) or not eval_model:
             return {"status": "blocked", "candidate": candidate, "reason": "A validation model is missing"}
-        verification = resume_verified_creation(candidate, attempt, all_cases, eval_harness, eval_model, settings, models)
+        verification = resume_verified_creation(candidate, attempt, quality_cases, eval_harness, eval_model, settings, models)
         if verification is None:
             require_model_consent()
             with approved_runner(config, eval_harness, models, skill_name=name if staged_id else None):
@@ -594,6 +639,7 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                     model=eval_model, harness=eval_harness, repeats=settings.get("repeats", 3),
                     workspace=attempt / f"verification-{eval_harness}-{time.time_ns()}",
                     timeout=settings.get("timeout", 180), judge_model=models.get("judge_model"),
+                    **({"workers": min(3, len(quality_cases) * 2)} if experience else {}),
                 )
         candidate_record = verification.get("candidate", {})
         quality_evidence = (candidate_record.get("verification") or {}).get("quality_evidence", {})
@@ -642,6 +688,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
         write_recovery_record(attempt / "publication-intent.json", {
             "schema_version": 1, "candidate_id": candidate["id"],
             "candidate_hash": candidate["candidate_hash"],
+            **({"source_hash": candidate["source_hash"], "experience_policy": config["fingerprint"],
+                "experience_approval": config["automation_inputs"]} if experience else {}),
             "passed_ab": bool(verification_results) and all(
                 item.get("trusted_pass") is True for item in verification_results),
             "trigger_validation": triggers["trigger_validation"],
@@ -654,7 +702,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                 for case in all_cases if case.get("protect")
             ],
         })
-        applied = publish_creation(config, candidate, harnesses, collision_roots)
+        applied = publish_creation(config, candidate, harnesses, collision_roots,
+                                   **({'experience_db': db} if experience else {}))
         finish_creation_recovery(applied)
         result["applied"] = applied
         result["status"] = "applied"

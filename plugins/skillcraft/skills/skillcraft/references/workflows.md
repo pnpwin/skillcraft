@@ -137,7 +137,11 @@ flowchart TD
     NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
     REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]
     EXPERIENCE --> REFLECT
-    REFLECT -->|Inferred hypothesis| EXPERIENCE_DRAFT["Keep the candidate private pending evidence of improved behavior"]
+    REFLECT -->|Inferred hypothesis| EXPERIENCE_DRAFT{"Owner opted in for this topic and text skill?"}
+    EXPERIENCE_DRAFT -->|No| PREVIEW
+    EXPERIENCE_DRAFT -->|Yes| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
+    EXPERIENCE_CHECK -->|Pass with current authority and evidence| EXISTING
+    EXPERIENCE_CHECK -->|Fail| PREVIEW
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
@@ -292,6 +296,7 @@ flowchart LR
     B -->|No eligible work| EMPTY["Record empty scan with zero model calls"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
+    ST -->|Owner-approved experience hypothesis| H
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST
     ST -->|Scheduled candidate or verify-now| PF{"Common preflight passes?"}
     GEN -->|Revision changes scripts| SCRIPT{"Approved static script publication?"}

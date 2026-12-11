@@ -222,6 +222,16 @@ class InspectionPairTests(TestCase):
         events[1]['native_command']['command'] = 'cat outputs/report.json'
         self.assertIsNone(inspection_pair(events, ROOT, LAUNCHER))
 
+    def test_inspection_requires_an_attributed_final_write_after_other_tools(self):
+        before, writer, after = fixture()
+        completed_mcp = {'id': 'mcp-1', 'tool': 'mcp', 'status': 'ok', 'completed': True}
+        native_read = {'id': 'read-1', 'tool': 'read', 'status': 'ok', 'completed': True}
+        self.assertIsNotNone(inspection_pair([before, completed_mcp, writer, after], ROOT, LAUNCHER))
+        self.assertIsNone(inspection_pair([before, writer, completed_mcp, after], ROOT, LAUNCHER))
+        self.assertIsNotNone(inspection_pair([before, writer, native_read, after], ROOT, LAUNCHER))
+        unclassified = event('other-shell', 6, 7, 'printf done')
+        self.assertIsNone(inspection_pair([before, writer, unclassified, after], ROOT, LAUNCHER))
+
     def test_after_failure_remains_a_receipt_for_caller_to_reject(self):
         events = fixture()
         events[-1]['native_command']['output'] = json.dumps({**receipt('after'), 'passed': False})

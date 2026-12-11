@@ -1000,7 +1000,20 @@ def add_model_steps(db, harness, session, turn, steps, *, schedule):
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
             model_steps=0, defer_feedback=False, tool_events=None, artifact_snapshot=True, scope_root=None):
-    config = config_for(project, hermes_home=hermes_home)
+    recover_on_completion = (role == 'assistant' and hermes_home is None and harness in {'codex', 'opencode'}
+                             and (scope_root is None or str(Path(project).resolve()) == scope_root))
+    try:
+        config = config_for(project, hermes_home=hermes_home)
+    except (OSError, ValueError):
+        if recover_on_completion:
+            from scripts.learning_experience_publish import wake_recovery
+
+            wake_recovery(project)
+        raise
+    if recover_on_completion and (not config or config.get('automation_needs_approval')):
+        from scripts.learning_experience_publish import wake_recovery
+
+        wake_recovery(project)
     if (not config or 'sessions' not in config['sources']
             or scope_root is not None and str(config['root']) != scope_root):
         return False
@@ -2371,6 +2384,10 @@ def main(argv=None):
                 print(json.dumps({'inserted': inserted}))
             return 0
         if args.command == 'native-inventory':
+            if home is None:
+                from scripts.learning_experience_publish import wake_recovery
+
+                wake_recovery(args.project)
             print(json.dumps(native_inventory(args.project, args.harness, args.model,
                                               include_home=args.include_home, codex_home=args.codex_home,
                                               hermes_home=home, hermes_session=args.hermes_session),
@@ -2431,12 +2448,33 @@ def main(argv=None):
             return 0
         hermes_approvals = (hermes_approval_status(args.project, home)
                             if home is not None and args.command == 'status' else None)
-        config = config_for(args.project, hermes_home=home)
+        if home is None and args.command == 'inventory':
+            from scripts.learning_experience_publish import wake_recovery
+
+            wake_recovery(args.project)
+        try:
+            config = config_for(args.project, hermes_home=home)
+        except (OSError, ValueError):
+            if home is None and args.command == 'work':
+                from scripts.learning_worker import recover_revoked_scope
+
+                recover_revoked_scope(args.project, args.lock_fd)
+            raise
         if args.command == 'rollback' and (args.revision is None) == (args.candidate is None):
             raise ValueError('Choose a numeric revision or --candidate ID')
         if args.command in {'stage', 'verify-now', 'apply'} or (args.command == 'rollback' and args.candidate):
             print(json.dumps(candidate_action(args, config or candidate_config(args.project)), ensure_ascii=False))
             return 0
+        if home is None and args.command == 'work':
+            from scripts.learning_worker import recover_revoked_scope
+
+            recovered = recover_revoked_scope(args.project, args.lock_fd, current_root=config['root'] if config else None)
+            if recovered:
+                print(json.dumps({'status': 'approval_changed', 'rolled_back': recovered}))
+                return 0
+            if args.lock_fd is not None and config and config['root'] != args.project.resolve():
+                # The wake command holds only the originally scheduled scope's lock.
+                return 0
         if not config:
             if hermes_approvals is not None:
                 print(json.dumps({'approvals': hermes_approvals}, ensure_ascii=False))

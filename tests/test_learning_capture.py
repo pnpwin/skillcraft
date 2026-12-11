@@ -311,6 +311,27 @@ class LearningCaptureTests(unittest.TestCase):
                 {'id': 'mcp-1', 'tool': 'mcp', 'status': 'error', 'completed': True},
             ])
 
+    def test_codex_projects_explicit_mcp_completion_without_guessing_from_shell_exit(self):
+        def item(identity, status, **fields):
+            return {'type': 'event_msg', 'payload': {'type': 'item_completed', 'thread_id': 's',
+                    'turn_id': 't', 'item': {'type': 'McpToolCall', 'id': identity,
+                                             'status': status, **fields}}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'rollout.jsonl'
+            rows = [
+                item('ok', 'completed', result={'content': []}),
+                item('tool-error', 'completed', result={'content': [], 'isError': True}),
+                item('incomplete', 'completed'),
+                item('empty', 'completed', result={}),
+                item('wrong-error-type', 'completed', result={'content': [], 'isError': 'true'}),
+                item('contradictory', 'completed', result={'content': []}, error={'message': 'failed'}),
+            ]
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            observed = capture.completed_tool_events(str(transcript), 's', 't')
+            self.assertEqual(['ok', 'error', 'unknown', 'unknown', 'unknown', 'unknown'],
+                             [event['status'] for event in observed])
+
     def test_codex_native_command_requires_trustworthy_non_overlapping_completion(self):
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / 'rollout.jsonl'

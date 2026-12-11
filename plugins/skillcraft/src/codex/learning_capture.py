@@ -405,7 +405,13 @@ def completed_tool_events(path, session, turn):
             native_status = item.get('status')
             status_name = native_status if isinstance(native_status, str) else ''
             status = status_name if status_name in statuses else 'unknown'
-            if status == 'unknown' and status_name in {'failed', 'failure'}:
+            if (item_type == 'McpToolCall' and status_name == 'completed' and item.get('error') is None
+                    and isinstance(result := item.get('result'), dict) and isinstance(result.get('content'), list)
+                    and type(result.get('isError', False)) is bool):
+                # Codex uses an explicit terminal status for an MCP response.
+                # The event still invalidates attribution if a write precedes it.
+                status = 'error' if result.get('isError') is True else 'ok'
+            elif status == 'unknown' and status_name in {'failed', 'failure'}:
                 status = 'error'
             elif status == 'unknown' and status_name in {'timed_out', 'timeout'}:
                 status = 'timeout'
@@ -581,6 +587,10 @@ def main():
     if automatic and isinstance(state.get('learning_root'), str):
         project = state['learning_root']
     if not automatic and not enabled(project, automation=event_name == 'PostToolUse'):
+        if event_name == 'Stop' and (python := python_executable(plugin_root)):
+            # Inventory starts rollback-only recovery if the approval was revoked
+            # after an automatic tree swap. It will still reject normal capture.
+            inventory(python, script, project)
         return 0
     if event_name == 'PostToolUse':
         post_tool_use(event, state_path, turn, state)

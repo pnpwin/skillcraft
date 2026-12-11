@@ -1,6 +1,7 @@
 import io
 from hashlib import sha256
 import json
+import shutil
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -697,6 +698,206 @@ class LearningExperienceTests(unittest.TestCase):
             _draft(self.config, 'report-rows', None, proposal,
                    'lesson-test-scope', lesson, [], hypothesis_scope=scope)
         self.assertEqual(self.original, (self.skill / 'SKILL.md').read_text())
+
+    def approve_experience(self):
+        holdout = self.project / 'evals/holdout.json'
+        document = json.loads(holdout.read_bytes())
+        document['experience_auto_apply'] = True
+        write_json(holdout, document)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.config = learning.config_for(self.project)
+
+    def test_unbound_experience_reaches_behavior_checks_only_under_current_topic_approval(self):
+        from scripts.learning_experience_publish import allowed
+        from scripts.learning_reflection import plan
+
+        # A new skill starts with no native skill binding in either task.
+        shutil.rmtree(self.skill)
+        self.cases['holdout']['files'].pop()
+        write_json(self.project / 'evals/holdout.json', {'evals': [self.cases['holdout']]})
+        self.approve_experience()
+        self.assertTrue(allowed(self.config, 'report-rows', 'report-rows', kind='new'))
+        self.assertFalse(allowed(self.config, 'report-rows', 'other-skill', kind='new'))
+        self.capture('case-a', 'first', [])
+        self.capture('case-b', 'second', [])
+        with learning.connection(self.config) as db:
+            queued, = self.queued(db)
+            ids = json.loads(queued['row_ids'])
+
+            def infer(_prompt, attempt, _model, **_options):
+                attempt.mkdir(parents=True)
+                write_json(attempt / 'response.txt', {
+                    'rule': 'Verify the saved report with the input table.',
+                    'applies_when': 'the report comes from an approved source table',
+                    'source_ids': ids, 'decision': 'draft', 'reason': 'Both reports were repaired.',
+                    'name': 'report-rows', 'skill_md': '', 'old_text': '', 'new_text': '',
+                })
+                return {'status': 'completed'}
+
+            self.defer_scheduled_batch(db)
+            with (patch('scripts.runtime.run_model', side_effect=infer),
+                  patch('scripts.learning_batch.create_candidate', return_value={'status': 'blocked',
+                         'reason': 'candidate_has_no_reproducible_deterministic_gain'}) as verify):
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            status = report['items'][0]['result']
+            self.assertEqual('blocked', status['status'])
+            self.assertEqual('candidate_has_no_reproducible_deterministic_gain', status['candidate'].get('reason'), status)
+            verify.assert_called_once()
+            candidate_id = status['candidate']['candidate_id']
+            verification, = [item for item in plan(db, self.config, []) if item['operation'] == 'reflect-verify']
+            self.assertEqual(ids, [item['id'] for item in verification['rows']])
+            self.assertEqual('no_evidence', run_batch(
+                self.config, db, after_turn_id=queued['id'], update=self.fail)['status'])
+            self.assertFalse(self.skill.exists())
+            with self.assertRaisesRegex(ValueError, 'independent behavior check'):
+                apply_candidate(candidate_id=candidate_id, state_dir=self.config['state'], project_root=self.project)
+            holdout = self.project / 'evals/holdout.json'
+            holdout.write_bytes(holdout.read_bytes() + b'\n')
+            self.assertFalse(allowed(self.config, 'report-rows', 'report-rows', kind='new'))
+            self.assertFalse(any(item['operation'] == 'reflect-verify' for item in plan(db, self.config, [])))
+        self.assertFalse(self.config['automation']['ab_before_apply'])
+
+    def interrupt_experience_rename(self):
+        from scripts import learning_candidates
+
+        self.approve_experience()
+        name = 'new-report'
+        lesson = {'experience_hypothesis': True, 'topic': name}
+        content = self.project / name
+        content.mkdir()
+        (content / 'SKILL.md').write_text(self.original.replace('name: report-rows', f'name: {name}'))
+        candidate = stage_candidate(content_path=content, state_dir=self.config['state'],
+                                    project_root=self.project, name=name, kind='new', lesson=lesson)
+        candidate_id = candidate['id']
+        state = self.config['state']
+        work = state / 'batches' / '1' / name / 'verification-test'
+        work.mkdir(parents=True)
+        report = work / 'benchmark.json'
+        write_json(report, {})
+        record_path = state / 'candidates' / candidate_id / 'candidate.json'
+        record = json.loads(record_path.read_bytes())
+        record['verification'] = {
+            'workspace': str(work), 'report': str(report), 'report_hash': sha256(report.read_bytes()).hexdigest(),
+            'trusted_pass': True, 'candidate_hash': record['candidate_hash'], 'source_hash': None,
+        }
+        write_json(record_path, record)
+        intent = {'experience_policy': self.config['fingerprint'], 'candidate_id': candidate_id,
+                  'candidate_hash': record['candidate_hash']}
+        write_json(work.parent / 'publication-intent.json', intent)
+        target = Path(record['target_path'])
+        rename = learning_candidates._rename_noreplace
+
+        class WorkerStopped(BaseException):
+            pass
+
+        def stop_after_rename(staged, destination):
+            rename(staged, destination)
+            raise WorkerStopped
+
+        with patch.object(learning_candidates, '_rename_noreplace', side_effect=stop_after_rename):
+            with self.assertRaises(WorkerStopped):
+                apply_candidate(candidate_id=candidate_id, state_dir=state, project_root=self.project,
+                                experience_review=lambda _record: None, harness='codex', catalog_probe=self.fail)
+        self.assertTrue(target.is_dir())
+        return state, target, record_path
+
+    def test_revocation_rolls_back_a_new_experience_skill_after_interrupted_rename(self):
+        from scripts.learning_experience_publish import recover_interrupted
+
+        state, target, record_path = self.interrupt_experience_rename()
+        nested = self.project / 'reports' / 'daily'
+        nested.mkdir(parents=True)
+        (self.project / learning.CONFIG).write_text('{invalid json')
+        with self.assertRaises(ValueError):
+            learning.observe(nested, 'codex', 'test-session', 'test-turn', 'assistant', '', [])
+        self.wake.assert_called_once_with({'root': self.project, 'state': state})
+        self.wake.reset_mock()
+        with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
+            self.assertNotEqual(learning.main(['inventory', str(nested)]), 0)
+        self.wake.assert_called_once_with({'root': self.project, 'state': state})
+        with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
+            self.assertNotEqual(learning.main(['work', str(nested)]), 0)
+        self.assertFalse(target.exists())
+        self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
+        self.assertEqual([], recover_interrupted({'root': self.project, 'state': state}, approved=False))
+
+    def test_recovery_rolls_back_after_policy_removal_exposes_home_policy(self):
+        _, target, record_path = self.interrupt_experience_rename()
+        write_json(self.home / learning.CONFIG, {
+            'schema_version': 1, 'enabled': True, 'scope': 'home', 'selection': 'all',
+        })
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        nested = self.project / 'reports'
+        nested.mkdir()
+        (self.project / learning.CONFIG).unlink()
+        self.assertEqual(self.home, learning.config_for(nested)['root'])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['work', str(nested)]), 0)
+        self.assertFalse(target.exists())
+        self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
+
+    def test_recovery_searches_past_a_nearer_disabled_policy(self):
+        state, target, record_path = self.interrupt_experience_rename()
+        write_json(self.project / learning.CONFIG, {'schema_version': 1, 'enabled': False})
+        child = self.project / 'child'
+        write_json(child / learning.CONFIG, {'schema_version': 1, 'enabled': False})
+        nested = child / 'reports'
+        nested.mkdir()
+        self.assertIsNone(learning.config_for(nested))
+        with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
+            self.assertNotEqual(learning.main(['inventory', str(nested)]), 0)
+        self.wake.assert_called_once_with({'root': self.project, 'state': state})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['work', str(nested)]), 0)
+        self.assertFalse(target.exists())
+        self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
+
+    def test_child_worker_does_not_use_its_lock_for_parent_recovery(self):
+        from scripts.learning_defaults import enroll_native_scope
+        from scripts.learning_worker import recover_revoked_scope
+
+        _, target, _ = self.interrupt_experience_rename()
+        (self.project / learning.CONFIG).unlink()
+        workspace = self.project / 'managed'
+        workspace.mkdir()
+        (workspace / '.git').mkdir()
+        enroll_native_scope(workspace, 'codex')
+        config = learning.config_for(workspace)
+        with (config['state'] / 'worker.lock').open('a') as lock:
+            self.assertEqual([], recover_revoked_scope(workspace, lock.fileno(), current_root=config['root']))
+        self.assertTrue(target.exists())
+
+    def test_experience_revision_uses_the_opted_in_topic_holdout(self):
+        self.approve_experience()
+        settings = self.config['skills']['report-rows']
+        settings.update(train='evals/other-train.json', holdout='evals/other-holdout.json')
+        record = {'source_path': str(self.skill), 'lesson': {'experience_hypothesis': True}}
+        approved, fixture_root = approved_cases(self.config, 'report-rows', record)
+        self.assertEqual('evals/holdout.json', approved['holdout']['path'])
+        self.assertEqual(self.project, fixture_root)
+
+    def test_owner_resolution_applies_only_to_the_exact_conflict_and_only_for_experience(self):
+        from scripts.learning_reflection import SCHEMA, _persist, _publication_conflict
+
+        conflict = {'topic': 'report-rows', 'targets': [], 'contradiction': True, 'rule': 'Drop duplicates.'}
+        lesson = {'topic': 'report-rows', 'name': 'report-rows'}
+        with learning.connection(self.config) as db:
+            db.execute(SCHEMA)
+            _persist(db, 'exact-conflict', 'report-rows', [], conflict)
+            raw = db.execute("SELECT lesson FROM learning_lessons WHERE id='exact-conflict'").fetchone()[0]
+            self.assertIsNotNone(_publication_conflict(db, self.config, lesson, experience=True))
+        holdout = self.project / 'evals/holdout.json'
+        data = json.loads(holdout.read_bytes())
+        data['experience_resolved_conflicts'] = {sha256(raw.encode()).hexdigest(): 'Preserve both occurrences.'}
+        write_json(holdout, data)
+        self.approve_experience()
+        with learning.connection(self.config) as db:
+            self.assertIsNone(_publication_conflict(db, self.config, lesson, experience=True))
+            self.assertIsNotNone(_publication_conflict(db, self.config, lesson))
+            _persist(db, 'other-conflict', 'report-rows', [], {**conflict, 'rule': 'Ignore matching rows.'})
+            self.assertIsNotNone(_publication_conflict(db, self.config, lesson, experience=True))
 
     def test_scoped_draft_preserves_crlf_and_requires_body_edit_access(self):
         from scripts.utils import tree_hash

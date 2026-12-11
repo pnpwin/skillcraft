@@ -940,7 +940,8 @@ To choose a case explicitly from a tool, run the matching `--inspect before`
 command, write the report, and run `--inspect after` as the final tool call.
 Use the Learning observer's absolute Python interpreter with `-I -B` and the
 absolute packaged `learning.py` path. A malformed explicit inspection blocks
-automatic selection for that turn.
+automatic selection for that turn. A later unclassified tool call clears
+earlier write attribution, including between the write and the after inspection.
 
 Learning independently grades the saved report. The approved input must stay
 the same, the checked outputs must change in content, and the turn must have an
@@ -949,13 +950,29 @@ contains the approved case, check results and native action summaries. A later
 repair and a second independently checked input can qualify for the ordinary
 Reflect queue.
 
+### Discovering hypotheses from verified repairs
+
 With Reflect and creation or improvement enabled, Learning can infer a lesson
 without an explicit user correction. It groups two independently checked
 repair episodes for the same topic and check contract. Repeating the same
 input in a new session still counts once. A tagged case also needs a confirmed
 native writer for hypothesis discovery. A changed timestamp alone contributes
-no evidence. The inferred candidate remains private pending evidence that it
-improves behavior. This works with `ab_before_apply: false`.
+no evidence. The candidate stays private by default. To allow automatic
+publication for a single topic and its same-named skill, set
+`"experience_auto_apply": true` next to `"evals"` in the owner-approved
+`automation.cases.<topic>.holdout` document and run the usual `enable` to
+approve the changed bytes. Also enable `auto_apply` and the applicable
+`create` or `improve` operation. The worker tests the exact candidate on the
+approved independent input, requires a reproducible gain and passing protected
+checks, then confirms the publication in the native catalog. This targeted
+evaluation uses model calls even when the general `ab_before_apply` flag is
+`false`.
+
+An owner can settle a specific contradictory interpretation in the topic's
+approved holdout document. Under `experience_resolved_conflicts`, map the
+SHA-256 of the exact stored lesson JSON to the owner's written decision.
+Reapprove the changed document. The original conflict remains in the journal
+and unrelated or later conflicts still need review.
 
 The local adapters and their journal run under the current user account.
 Artifact evidence links the events reported by those adapters to checked files.
@@ -1056,7 +1073,9 @@ observation links both commands and the passing check. The call uses the
 existing Reflect attempt limit. The worker checks current policy and excludes
 approved holdout material before sending evidence. A batch that already
 started the separate discovery stage resumes its existing two-stage path.
-An inferred rule can draft a private instruction change. Script and reference
+An inferred rule can draft a private instruction change. A topic that opts in
+can also draft a new text-only skill when no existing skill covers the task.
+Script and reference
 context is omitted for inferred rules. Reflect adds a scoped action before the
 existing skill body and preserves the original instructions. The draft must retain the
 hypothesis condition. If the reviewer omits that condition, Reflect records a
