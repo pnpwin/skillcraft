@@ -1591,15 +1591,15 @@ def scheduled_candidate(config, db, name, settings, rows, batch_id):
 
 
 def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
-    from scripts.learning_experience_publish import pending_recovery, recover_interrupted, recovery_scope
+    from scripts.learning_experience_publish import recover_interrupted, recovery_scopes
 
-    scope = recovery_scope(project)
-    if scope['root'] == current_root or (lock_fd is not None and scope['root'] != project.resolve()):
+    if lock_fd is not None and current_root == project.resolve():
         return []
-    if not pending_recovery(scope):
-        return []
-    with project_lock(scope, lock_fd):
-        return recover_interrupted(scope)
+    recovered = []
+    for scope in recovery_scopes(project, only_project=lock_fd is not None):
+        with project_lock(scope, lock_fd):
+            recovered.extend(recover_interrupted(scope))
+    return recovered
 
 
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False):

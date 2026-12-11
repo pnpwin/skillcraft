@@ -153,28 +153,22 @@ def recover_interrupted(config, *, approved=True):
     return recovered
 
 
-def recovery_scope(project):
-    """Find the owning journal without requiring a valid or approved policy."""
-    from scripts.learning import has_project_boundary, learning_state, read_learning_config
-    from scripts.learning_defaults import RECORD, native_root
+def recovery_scopes(project, *, only_project=False):
+    """Find interrupted publications in the invocation scope and its ancestors."""
+    from scripts.learning import has_project_boundary, learning_state
 
     path = Path(project).resolve()
     home = Path.home().resolve()
-    native = native_root(path) if path.is_dir() else path
-    for root in (path, *path.parents):
-        if root == home and (has_project_boundary(path, home)
-                             or (native != home and (learning_state(native) / RECORD).is_file())):
+    roots = (path,) if only_project else (path, *path.parents)
+    for root in roots:
+        if root == home and has_project_boundary(path, home):
             break
         state = learning_state(root)
-        try:
-            snapshot = read_learning_config(root)
-        except (OSError, ValueError):
-            return {'root': root, 'state': state}
-        # A previous enrollment identifies the authored scope even if its
-        # policy was deleted or the invocation is below a native marker.
-        if snapshot is not None or (state / 'enabled').is_file():
-            return {'root': root, 'state': state}
-    return {'root': native, 'state': learning_state(native)}
+        scope = {'root': root, 'state': state}
+        if not state.is_symlink() and pending_recovery(scope):
+            yield scope
+        if root == home:
+            break
 
 
 def pending_recovery(scope):
@@ -188,6 +182,5 @@ def wake_recovery(project):
     """Schedule rollback for an interrupted exact snapshot even after revocation."""
     from scripts.learning import wake
 
-    scope = recovery_scope(project)
-    if pending_recovery(scope):
+    for scope in recovery_scopes(project):
         wake(scope)

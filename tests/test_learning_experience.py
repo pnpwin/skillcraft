@@ -838,16 +838,21 @@ class LearningExperienceTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
 
-    def test_recovery_scope_prefers_the_managed_workspace_to_home(self):
-        from scripts.learning_defaults import enroll_native_scope
-        from scripts.learning_experience_publish import recovery_scope
-
-        write_json(self.home / learning.CONFIG, {'schema_version': 1, 'enabled': True, 'scope': 'home'})
-        workspace = self.home / 'managed'
-        workspace.mkdir()
-        self.assertEqual(workspace, enroll_native_scope(workspace, 'codex'))
-        self.assertEqual(workspace, learning.config_for(workspace)['root'])
-        self.assertEqual({'root': workspace, 'state': learning.learning_state(workspace)}, recovery_scope(workspace))
+    def test_recovery_searches_past_a_nearer_disabled_policy(self):
+        state, target, record_path = self.interrupt_experience_rename()
+        write_json(self.project / learning.CONFIG, {'schema_version': 1, 'enabled': False})
+        child = self.project / 'child'
+        write_json(child / learning.CONFIG, {'schema_version': 1, 'enabled': False})
+        nested = child / 'reports'
+        nested.mkdir()
+        self.assertIsNone(learning.config_for(nested))
+        with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
+            self.assertNotEqual(learning.main(['inventory', str(nested)]), 0)
+        self.wake.assert_called_once_with({'root': self.project, 'state': state})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['work', str(nested)]), 0)
+        self.assertFalse(target.exists())
+        self.assertEqual('rolled_back', json.loads(record_path.read_bytes())['status'])
 
     def test_child_worker_does_not_use_its_lock_for_parent_recovery(self):
         from scripts.learning_defaults import enroll_native_scope
