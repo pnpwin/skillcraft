@@ -400,8 +400,14 @@ Without turn selection, it imports only explicit durable owner teaching using
 the teaching turn alone. State the future-session scope explicitly, for example
 “Remember: For future sessions, always preserve the owner in action lists.”
 The Russian form is “Запомни: Для будущих сессий, всегда сохраняй владельца в
-списке задач.” A selected contextual turn can produce a private draft
-for review. Reflect holds that draft before automatic verification and publication.
+списке задач.” Several directives can use one opening future-session scope.
+For example, “Remember: For future sessions, write reports in Russian and
+include timestamps in UTC.” With `ab_before_apply: false`, the text publication
+check compares the candidate with the full owner instruction, including the
+common scope and all directives. An existing skill still requires an additive
+change bound to its enrolled version. A separate scope or condition introduced
+by a later directive routes the teaching turn to private review. A selected
+contextual turn can also produce a private draft.
 A historical assistant reply supplies context and cannot prove that a tool or
 script worked.
 

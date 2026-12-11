@@ -1211,11 +1211,14 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertEqual('awaiting_review', evaluated['status'])
 
     def test_archived_rule_is_rechecked_before_automatic_publication_and_retry(self):
+        from scripts.learning_basic import review
         from scripts.learning_history import _store_observations, history_observations
 
         self.config.update(fingerprint='policy-1', automation_inputs={})
         self.config['automation'].update(ab_before_apply=False, auto_apply=True)
-        text = 'Remember: For future sessions, always preserve the owner label in meeting action lists.'
+        instruction = ('For future sessions, when preparing meeting action lists, '
+                       'always preserve the owner label and include source dates.')
+        text = 'Remember: ' + instruction
         source = {'session': 'session-1', 'turns': [{'id': 'teaching', 'user': text, 'assistant': 'Understood.'}]}
         imported, _ = history_observations([source], ['teaching'])
         self.assertEqual(1, _store_observations(self.db, imported)[0])
@@ -1223,8 +1226,17 @@ class LearningReflectionTests(unittest.TestCase):
         row = self.db.execute('SELECT * FROM observations').fetchone()
         result = self.reflect_with_model(row, self.proposal(row), [])
         self.assertEqual('awaiting_checks', result['status'])
-        candidate, _ = load_candidate(state_dir=self.state, candidate_id=result['candidate_id'])
+        candidate, snapshot = load_candidate(state_dir=self.state, candidate_id=result['candidate_id'])
         target = Path(candidate['target_path'])
+        content = (snapshot / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn(instruction, content)
+        lesson = json.loads(self.db.execute('SELECT lesson FROM learning_lessons').fetchone()[0])
+        lesson['lesson_id'] = result['lesson_id']
+        incomplete = self.root / 'incomplete'
+        incomplete.mkdir()
+        (incomplete / 'SKILL.md').write_text(content.replace(' and include source dates', ''), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'deterministic rendering'):
+            review(self.config, self.db, [row], lesson, candidate, incomplete)
 
         def catalog(path, *, harness):
             return {'path': str(path), 'hash': tree_hash(path), 'harness': harness, 'enabled': True}
@@ -1270,6 +1282,7 @@ class LearningReflectionTests(unittest.TestCase):
             self.assertEqual('applied_checked', published['status'], published)
             self.assertEqual('skipped', published['ab'])
             self.assertEqual(candidate['candidate_hash'], tree_hash(target))
+            self.assertIn(instruction, (target / 'SKILL.md').read_text(encoding='utf-8'))
             self.assertEqual(5, read.call_count)
 
     def test_scheduled_batch_recovers_applying_candidate_with_related_correction(self):

@@ -7,7 +7,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from scripts.learning import SECRET
-from scripts.learning_reflection import _ARCHIVE_SCOPE, _DURABLE_RULE, _evidence, basic_evidence, historical_rule
+from scripts.learning_reflection import (_ARCHIVE_SCOPE, _DURABLE_RULE, _TEACH_PREFIX, _evidence,
+                                         basic_evidence, historical_rule)
 from scripts.utils import digest, parse_frontmatter, tree_hash
 
 
@@ -22,6 +23,9 @@ _CHAT_REPLY = re.compile(
 _ADDITION = re.compile(
     r'^(?:always\s+)?(?:also|additionally)[, ]+(?:add|append|include|keep|preserve|retain)\b|'
     r'^(?:всегда\s+)?(?:также|дополнительно)[, ]+(?:добав\w*|включ\w*|сохран\w*|остав\w*)\b', re.I)
+_ARCHIVE_ADDITIVE_JOIN = re.compile(
+    r'\b(?:and\s+(?:always\s+)?(?=(?:add|append|include|keep|preserve|retain)\b)'
+    r'|и\s+(?:всегда\s+)?(?=(?:добавляй|включай|сохраняй|оставляй)(?:те)?\b))', re.I)
 _REPLACEMENT = re.compile(
     r"\b(?:and|or|but|then|never|not|no|only|remove|omit|exclude|drop|replace|instead|overwrite|without|"
     r"rather than|in place of|in lieu of|stop|unless|don't|change|substitute|"
@@ -36,15 +40,18 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None, script_
     """Render only a verbatim owner instruction. Model suggestions remain private."""
     source_ids = set(lesson['source_ids'])
     evidence = {row['id']: _evidence(row) for row in rows}
-    cited = [item for row_id, item in evidence.items() if row_id in source_ids]
-    if not cited or any(e is None or e['kind'] != 'user_rule' for e in cited):
+    cited = [(row, evidence[row['id']]) for row in rows if row['id'] in source_ids]
+    if not cited or any(e is None or e['kind'] != 'user_rule' for _, e in cited):
         raise ValueError('Publication without A/B requires a verbatim owner instruction')
-    cited_feedback = {item['feedback'] for item in cited}
+    cited_feedback = {item['feedback'] for _, item in cited}
     if any(item and item['kind'] == 'user_rule' and item['feedback'] not in cited_feedback
            for item in evidence.values()):
         raise ValueError('Uncited owner corrections in the same lesson require review before publication')
     rule = None
-    for e in cited:
+    for row, e in cited:
+        detail = json.loads(row['details'])
+        archived = detail.get('history_import') is True or lesson.get('repeated_lesson_id')
+        scoped = archived and historical_rule(e['feedback'])
         feedback = _TEACHING_PREFIX.sub('', e['feedback']).strip()
         # A standalone ACK request belongs to this chat. Keep all other
         # sentences together so later conditions cannot disappear.
@@ -64,13 +71,21 @@ def owner_bound_text(rows, lesson, name, *, original=None, version=None, script_
         if original is not None:
             exact_source = e['skill'] == name and e['version'] == version
             additive_text = instruction
-            if (lesson.get('repeated_lesson_id') and historical_rule(e['feedback'])
-                    and (scope := _ARCHIVE_SCOPE.match(instruction))):
+            if scoped:
                 # Check the action after the required future-session scope.
                 # Keep the entire owner instruction in the published text.
-                additive_text = instruction[scope.end():]
+                additive_text = _TEACH_PREFIX.sub('', instruction, count=1)
+                scope = _ARCHIVE_SCOPE.match(additive_text)
+                if scope is None:
+                    raise ValueError('The archived addition lost its common future-session scope')
+                additive_text = additive_text[scope.end():]
             addition = _ADDITION.match(additive_text)
-            if not exact_source or not addition or _REPLACEMENT.search(additive_text[addition.end():]):
+            if not exact_source or not addition:
+                raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
+            remainder = additive_text[addition.end():]
+            if scoped:
+                remainder = _ARCHIVE_ADDITIVE_JOIN.sub(' ', remainder)
+            if _REPLACEMENT.search(remainder):
                 raise ValueError('Publication without A/B requires an additive rule bound to this exact skill version')
         if rule is not None and rule != instruction:
             raise ValueError('Conflicting owner instructions require review')

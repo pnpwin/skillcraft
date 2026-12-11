@@ -81,6 +81,13 @@ separately on positive and close negative requests. Include a clean no-skill
 baseline and, for a revision, the previous version. Inspect artifacts, grading
 evidence, incomplete pairs and model usage before interpreting scores.
 
+For a one-off check after publication, evaluate the exact published skill
+snapshot on fresh tasks outside the training evidence, including when
+`ab_before_apply: false`. Use the same tasks to measure outcomes and check
+protected behavior against the relevant baselines. Confirm improvement only
+when the results show a gain and protected behavior still passes. Report the
+measured result. Mark improvement as unverified when evidence is incomplete.
+
 For two versions of an instruction file, use [prompt A/B](references/prompt-ab-evaluation.md).
 
 Choose the harness and profile using the [configuration reference](references/configuration.md).
