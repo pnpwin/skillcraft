@@ -957,11 +957,14 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     allowed_tests: list[list[str]] | None = None,
                     revision_review: Callable | None = None,
                     origin: str | None = None, enrolled_source: Path | None = None,
-                    static_script_review: bool = False, new_script_review: bool = False) -> dict:
+                    static_script_review: bool = False, new_script_review: bool = False,
+                    experience_review: Callable | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     lesson = record.get("lesson")
-    if not manual and isinstance(lesson, dict) and lesson.get("experience_hypothesis") is True:
+    experience = not manual and isinstance(lesson, dict) and lesson.get("experience_hypothesis") is True
+    if experience and (experience_review is None or basic_review is not None
+                       or static_script_review or new_script_review):
         raise ValueError("review_required: inferred repair needs an independent behavior check")
     if static_script_review and (manual or basic_review is not None or not record.get("requires_manual_apply")
                                  or record["kind"] != "revision" or enrolled_source is None
@@ -989,6 +992,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     verified = (verification.get("trusted_pass") is True and
                 verification.get("candidate_hash") == record.get("candidate_hash") and
                 verification.get("source_hash") == record.get("source_hash") and report_hash_matches)
+    if experience and not verified:
+        raise ValueError("review_required: inferred repair needs a verified behavior result")
     if not (verified or manual or static_script_review) and basic_review is None:
         raise ValueError("candidate_verification_required: use verify-now or explicit manual apply")
     if not manual and (catalog_probe is None or not harness):
@@ -1007,6 +1012,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if current.get("record_revision", 0) != record_revision:
             raise ValueError("candidate_state_conflict: state changed before apply")
         record = current
+        if experience:
+            experience_review(record)
         if basic_review is not None:
             record["basic_checks"] = basic_review(record, candidate)
         if new_script_review:
@@ -1047,11 +1054,16 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 
             check(project_root, state_dir, record)
 
-        if needs_review or check_archive_consent:
+        def recheck_consent():
+            if experience:
+                experience_review(record)
+            require_current_archive_consent()
+
+        if needs_review or check_archive_consent or experience:
             def before_write(live, staged):
                 if needs_review:
                     revision_review(live, staged, record, record["revision_review"])
-                require_current_archive_consent()
+                recheck_consent()
 
         if static_script_review and record.get("code_verification") != "static_review":
             raise ValueError("static_review_required: interrupted script publication has no review")
@@ -1104,7 +1116,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         record["promotion"] = pending
                         record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
                         record_revision = record["record_revision"]
-                    require_current_archive_consent()
+                    recheck_consent()
                     _rename_noreplace(staged, target)
                 promotion = {**pending, "pending": False, "after_modes": learning_promotion.tree_modes(target)}
             else:
@@ -1131,7 +1143,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
                 record_revision = record["record_revision"]
                 try:
-                    require_current_archive_consent()
+                    recheck_consent()
                     _rename_noreplace(staged, target)
                 except Exception:
                     if staged.exists() or not target.exists():
@@ -1229,6 +1241,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         "applied_manual" if record["catalog"].get("verified") else
                         "applied_manual_unverified")
     try:
+        if experience:
+            experience_review(record)
         learning_publications.record_publication(
             Path(state_dir), record,
             origin=origin or ("manual" if manual else "scheduled"),
@@ -1273,15 +1287,25 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
         state = Path(state_dir).absolute() / "promotion" / candidate_id
         if promotion.get("pending"):
             recovery_path = state / "promotion-record.json"
-            if (record["kind"] != "revision" or record.get("status") != "applying"
-                    or recovery_path.is_symlink() or not recovery_path.is_file()):
+            if record.get("status") != "applying":
                 raise ValueError("candidate_not_applied")
-            recovered = _read_json(recovery_path)
-            if (recovered.get("before_hash") != record.get("source_hash")
-                    or recovered.get("after_hash") != record.get("candidate_hash")
-                    or not learning_promotion.recover_exchange(target, recovered, state)):
-                raise ValueError("candidate_not_applied")
-            promotion = {**recovered, "pending": False}
+            if record["kind"] == "new":
+                staged = Path(promotion.get("stage_path", ""))
+                if (promotion.get("created") is not True or promotion.get("after_hash") != record["candidate_hash"]
+                        or not learning_promotion._valid_exchange_path(target, staged, state, "candidate")
+                        or staged.is_symlink() or staged.exists()
+                        or not learning_promotion._matches_tree(target, record["candidate_hash"], record["candidate_modes"])):
+                    raise ValueError("candidate_not_applied")
+                promotion = {**promotion, "pending": False, "after_modes": record["candidate_modes"]}
+            else:
+                if recovery_path.is_symlink() or not recovery_path.is_file():
+                    raise ValueError("candidate_not_applied")
+                recovered = _read_json(recovery_path)
+                if (recovered.get("before_hash") != record.get("source_hash")
+                        or recovered.get("after_hash") != record.get("candidate_hash")
+                        or not learning_promotion.recover_exchange(target, recovered, state)):
+                    raise ValueError("candidate_not_applied")
+                promotion = {**recovered, "pending": False}
             record["promotion"] = promotion
         if promotion.get("created"):
             state.mkdir(parents=True, exist_ok=True)

@@ -1590,9 +1590,25 @@ def scheduled_candidate(config, db, name, settings, rows, batch_id):
     return scheduled_revision(config, db, name, settings, rows, batch_id)
 
 
+def recover_revoked_scope(project, lock_fd=None):
+    from scripts.learning import learning_state
+    from scripts.learning_experience_publish import recover_interrupted
+
+    root = project.resolve()
+    scope = {'root': root, 'state': learning_state(root)}
+    if not scope['state'].is_dir():
+        return []
+    with project_lock(scope, lock_fd):
+        return recover_interrupted(scope, approved=False)
+
+
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False):
+    from scripts.learning_experience_publish import recover_interrupted
+
     if config.get('automation_needs_approval'):
-        return AUTOMATION_APPROVAL_REQUIRED.copy()
+        with project_lock(config, lock_fd):
+            recovered = recover_interrupted(config, approved=False)
+        return {**AUTOMATION_APPROVAL_REQUIRED, **({'rolled_back': recovered} if recovered else {})}
     if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
         raise ValueError('Early review needs an approved reflection policy')
     if config.get('scope') == 'project' and not periodic_review_now and not retry_blocked:
@@ -1604,6 +1620,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(config, lock_fd), connection(config) as db:
+            recover_interrupted(config)
             periodic_policy = (config.get('automation') or {}).get('periodic_review')
             if periodic_review_now and periodic_policy is None:
                 raise ValueError('Periodic review is not enabled for this project')
