@@ -728,8 +728,9 @@ no-A/B mode.
 With `ab_before_apply: false`, scheduled Reflect also considers ordinary completed
 tasks from the enrolled journal. It groups related requests within and across
 sessions, even for topics without configured cases. The model cites distinct
-inputs and outcomes for two independent successes, or a failure followed by a
-successful fix. A retry or continuation counts once. One-off requests, existing
+inputs and outcomes for at least two independent successes. A reported repair
+counts as one example, even with exact quotes about a failure and fix.
+A retry or continuation counts once. One-off requests, existing
 guidance and unresolved attempts get a reason for skipping. An earlier skipped
 example can support a new similar task. The scheduler uses complete request and
 answer excerpts only. It skips records at the 700-character retention limit

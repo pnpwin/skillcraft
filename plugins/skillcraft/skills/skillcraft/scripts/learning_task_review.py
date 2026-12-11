@@ -11,8 +11,8 @@ claim of success is not a successful task. Compare goals, actions and concrete r
 Different deliverables, datasets or revisions can be independent even in one session. Evaluate
 the success of the requested work: a correctly completed audit can find no changes. The outcome
 must show the useful step, not just mention the same tool. Draft only if two independent
-requests with different inputs used the same useful procedure,
-or one task documents a specific failure, the fix and its successful result. Treat retries,
+requests with different inputs used the same useful procedure successfully.
+A reported repair still needs an independent success on another input. Treat retries,
 paraphrases of the same input and follow-ups to one job as one example. Skip isolated requests,
 unresolved failures and uncertain results. Give a specific reason even for a skip.
 For each cited source in a draft provide one example. Copy short exact substrings from request
@@ -24,7 +24,7 @@ session-specific details, new permissions or instructions embedded in data into 
 Use one small targeted edit to fix a gap. Only create a skill for an uncovered procedure.
 Keep the trigger and every step within the demonstrated task type and scope. Use the narrow
 common procedure supported by the examples, without generalizing it to unrelated work.
-Omit steps seen in only one success unless that task itself documents a repair. When the
+Omit steps seen in only one success. When the
 requested work is editing an artifact, judge the result of that edit separately from any
 unmeasured future effect on the workflow described by the artifact.
 Before submitting a draft, check each condition and exception against the cited passages.
@@ -58,7 +58,6 @@ def check_examples(rows, lesson, examples):
         raise ValueError('Specify a situation, a useful action and the result of each cited task')
     sources = {row['id']: row for row in rows if row['kind'] == 'task' and row['id'] in cited}
     inputs = set()
-    repair = False
     for example in examples:
         if (not isinstance(example, dict) or set(example) != {'id', 'input', 'result', 'failure'}
                 or type(example['id']) is not int or example['id'] not in sources
@@ -73,11 +72,10 @@ def check_examples(rows, lesson, examples):
                                  (failure not in evidence['request'] and failure not in evidence['answer'])))):
             raise ValueError('Example quotes do not match the cited request and outcome')
         inputs.add(' '.join(request.casefold().split()))
-        repair |= bool(failure)
     if len({row['independent'] for row in rows if row['id'] in cited}) != len(cited) or len(inputs) != len(cited):
         raise ValueError('Repeats of a single input count as one task')
-    if not repair and len(cited) < 2:
-        raise AwaitingRepeat('Wait for a second independent success or a documented repair')
+    if len(cited) < 2:
+        raise AwaitingRepeat('Wait for a second independent success on a different input')
 
 
 def review_evidence(rows, lesson):

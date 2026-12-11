@@ -125,8 +125,8 @@ With `ab_before_apply: false`, background Reflect reviews completed tasks from
 the journal without pre-approved topic train/holdout cases. It checks existing
 coverage, skips one-off observations, duplicates, and unresolved lessons with
 reasons, and clarifies or creates lessons supported by two successes on
-different inputs, a correction with its outcome, or a persistent owner
-correction. Sources and versions are retained. Benefit remains unmeasured until
+different inputs. A reported repair counts as one example. Verified repairs
+and persistent owner corrections follow their existing paths. Sources and versions are retained. Benefit remains unmeasured until
 a later independent A/B. When `reflect`, the applicable `create` or `improve`,
 and `auto_apply` are enabled, eligible lessons use the shared apply path without
 separate topic approval. Only SKILL.md edits can publish automatically from

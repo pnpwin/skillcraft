@@ -153,7 +153,7 @@ flowchart TD
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
-    REFLECT -->|Ordinary lesson| LESSON{"Two successes on different inputs, correction with outcome, or persistent owner correction?"}
+    REFLECT -->|Ordinary lesson| LESSON{"Two independent task successes on different inputs or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
     COVERAGE -->|Script or reference inferred from ordinary tasks| TASK_RESOURCE["Keep private for explicit owner apply"]

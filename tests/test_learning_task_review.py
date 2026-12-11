@@ -27,7 +27,7 @@ class TaskReviewTests(unittest.TestCase):
                                       'ab_before_apply': False, 'harnesses': {'codex': {'model': 'offline-test-model'}}}}
         self.calls = []
         self.decision = 'draft'
-        self.only_last = False
+        self.last_two = False
         self.script_path = None
         self.reference_path = None
         self.verdict = 'approve'
@@ -65,7 +65,7 @@ class TaskReviewTests(unittest.TestCase):
         evidence, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
         examples = []
         turns = evidence['turns']
-        for task in (turns[-1:] if self.only_last else turns):
+        for task in (turns[-2:] if self.last_two else turns):
             label = task['request'].split(': ')[-1].rstrip('.')
             examples.append({'id': task['id'], 'input': label, 'result': 'The report matched the ledger.',
                              'failure': 'missed a transfer' if 'missed' in task['answer'] else ''})
@@ -133,10 +133,34 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(self.batch(10)['items'], [])
         self.assertEqual(len(self.calls), 3)
 
-    def test_one_repair_revises_exact_skill_and_keeps_comment(self):
+    def test_reported_repair_waits_for_an_independent_success(self):
         self.enable(existing=True)
         before = tree_hash(self.skill)
         self.capture('north', repair=True)
+        self.batch()
+        self.assertEqual(self.calls, ['reflect'])
+        self.assertEqual(self.lesson()['status'], 'nothing_to_save')
+        self.assertIn('second independent success', self.lesson()['reason'])
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertEqual(self.batch(10)['items'], [])
+        self.capture('south')
+        self.batch(20)
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'review', 'catalog'])
+        self.assertNotEqual(tree_hash(self.skill), before)
+
+    def test_failure_quote_alone_cannot_bypass_the_second_input(self):
+        row = {'kind': 'task', 'id': 5, 'skill': None, 'version': None, 'independent': 'input',
+               'details': json.dumps({'prompt': 'Read the wrong report', 'answer': 'I summarized it.'})}
+        lesson = {'reason': 'Report defect', 'rule': 'Sum all rows', 'applies_when': 'Totals', 'source_ids': [5]}
+        with self.assertRaises(learning_task_review.AwaitingRepeat):
+            learning_task_review.check_examples([row], lesson, [
+                {'id': 5, 'input': 'report', 'failure': 'wrong report', 'result': 'summarized'}])
+
+    def test_corroborated_repair_revises_exact_skill_and_keeps_comment(self):
+        self.enable(existing=True)
+        before = tree_hash(self.skill)
+        self.capture('north', repair=True)
+        self.capture('south')
         report = self.batch()
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'], report)
         self.assertEqual(self.lesson()['before_version'], before)
@@ -194,6 +218,7 @@ class TaskReviewTests(unittest.TestCase):
         helper.parent.mkdir()
         helper.write_text('VALUE = "initial"\n')
         self.capture('north', repair=True)
+        self.capture('south')
         self.batch()
         self.assertEqual(self.lesson()['verification_status'], 'applied_checked',
                          self.lesson().get('verification_reason'))
@@ -203,16 +228,18 @@ class TaskReviewTests(unittest.TestCase):
         self.enable()
         self.capture('north')
         self.capture('south', repair=True)
-        self.only_last = True
+        self.capture('central')
+        self.last_two = True
         self.batch()
-        self.assertEqual(len(self.lesson()['sources']), 1)
-        self.assertEqual(len(self.lesson()['considered_task_ids']), 2)
+        self.assertEqual(len(self.lesson()['sources']), 2)
+        self.assertEqual(len(self.lesson()['considered_task_ids']), 3)
         self.assertEqual(self.batch(10)['items'], [])
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
 
     def interrupt_revision(self):
         self.enable(existing=True)
         self.capture('north', repair=True)
+        self.capture('south')
         with patch('scripts.learning_candidates.verify_catalog', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.batch()

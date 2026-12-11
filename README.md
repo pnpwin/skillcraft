@@ -273,8 +273,8 @@ skill. Preflight checks format, scope, collisions, and hashes. With
 journal without pre-approved topic train/holdout cases. It checks existing
 coverage and skips one-off observations, duplicates, and unresolved lessons
 with reasons. It may clarify or create lessons supported by two successes on
-different inputs, a correction with its outcome, or a persistent owner
-correction. With `reflect`, the applicable `create` or `improve`, and
+different inputs. A reported repair counts as one example. Verified repairs
+and persistent owner corrections follow their existing paths. With `reflect`, the applicable `create` or `improve`, and
 `auto_apply` enabled, eligible lessons use the shared apply path without
 separate topic approval. Only SKILL.md edits can publish automatically
 from ordinary tasks. Script and reference drafts require explicit owner apply.
