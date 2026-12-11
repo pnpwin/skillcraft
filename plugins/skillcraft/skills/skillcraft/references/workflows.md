@@ -156,7 +156,7 @@ flowchart TD
     REFLECT -->|Ordinary lesson| LESSON{"Two successes on different inputs, correction with outcome, or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
-    COVERAGE -->|Script inferred from ordinary tasks| TASK_SCRIPT["Keep private for explicit owner apply"]
+    COVERAGE -->|Script or reference inferred from ordinary tasks| TASK_RESOURCE["Keep private for explicit owner apply"]
     COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]

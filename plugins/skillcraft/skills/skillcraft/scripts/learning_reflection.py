@@ -2209,7 +2209,9 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     learning_task_review.validate(db, config, rows, lesson, candidate)
                 except ValueError:
                     if candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
-                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                        # Restore the exact enrolled revision even when the policy changed after the swap.
+                        source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source)
                     raise
         experience = (lesson.get('experience_hypothesis') is True
                       or candidate_lesson.get('experience_hypothesis') is True)
@@ -2262,20 +2264,21 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                                    enrolled_source=enrolled_source)
             raise
         script_paths = _candidate_script_paths(candidate, snapshot)
+        reference_paths = _candidate_reference_paths(candidate, snapshot)
         if task_review and candidate['status'] != 'applied_checked':
-            from scripts.learning_script_apply import require_script_authority
+            from scripts.learning_script_apply import require_resource_authority
 
             # Once swapped, the live tree and snapshot match. Retain the
             # original decision's paths for interrupted publications.
             try:
-                require_script_authority(lesson, script_paths or lesson.get('script_changes')
-                                         or candidate_lesson.get('script_changes'))
+                saved_changes = any(record.get(field) for record in (lesson, candidate_lesson)
+                                    for field in ('script_changes', 'reference_changes'))
+                require_resource_authority(lesson, script_paths or reference_paths or saved_changes)
             except ValueError:
                 if pending_write:
                     rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
                                        enrolled_source=Path(candidate['source_path']))
                 raise
-        reference_paths = _candidate_reference_paths(candidate, snapshot)
         reference_candidate = bool(reference_paths or lesson.get('reference_changes'))
         script_candidate = (candidate['kind'] == 'revision'
                             and bool(script_paths or lesson.get('script_changes') or reference_candidate))

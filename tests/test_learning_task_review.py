@@ -29,6 +29,7 @@ class TaskReviewTests(unittest.TestCase):
         self.decision = 'draft'
         self.only_last = False
         self.script_path = None
+        self.reference_path = None
         self.verdict = 'approve'
         self.enterContext(patch('scripts.runtime.run_model', side_effect=self.propose))
         self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.judge))
@@ -81,6 +82,9 @@ class TaskReviewTests(unittest.TestCase):
             if self.script_path:
                 proposal.update(old_text='', new_text='', script_changes=[
                     {'path': self.script_path, 'content': 'VALUE = "latest"\n'}])
+            if self.reference_path:
+                proposal.update(old_text='', new_text='', reference_changes=[
+                    {'path': self.reference_path, 'content': self.step + '\n'}])
         output.mkdir(parents=True)
         write_json(output / 'response.txt', proposal)
         return {'status': 'completed'}
@@ -164,6 +168,26 @@ class TaskReviewTests(unittest.TestCase):
     def test_inferred_new_script_stays_private(self):
         self.check_script_draft('scripts/account.py')
 
+    def test_inferred_reference_revision_stays_private(self):
+        self.reference_path = 'references/owners.md'
+        self.old += ' Read [owner rules](references/owners.md) before selecting an owner.'
+        self.enable(existing=True)
+        reference = self.skill / self.reference_path
+        reference.parent.mkdir()
+        reference.write_text('Inspect transfers.\n')
+        before = tree_hash(self.skill)
+        self.capture('west')
+        self.capture('east')
+        self.batch()
+        lesson = self.lesson()
+        self.assertEqual(lesson['verification_status'], 'needs_review', lesson.get('verification_reason'))
+        self.assertIn('explicit owner apply', lesson['verification_reason'])
+        self.assertEqual(lesson['reference_changes'], [self.reference_path])
+        self.assertEqual(learning.staged_candidates(self.config['state'])[0]['status'], 'staged')
+        self.assertEqual(self.calls, ['reflect'])
+        self.assertEqual(self.batch(10)['items'], [])
+        self.assertEqual(tree_hash(self.skill), before)
+
     def test_text_only_revision_of_skill_with_scripts_is_still_eligible(self):
         self.enable(existing=True)
         helper = self.skill / 'scripts/owners.py'
@@ -214,6 +238,37 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(result['status'], 'needs_review', result)
         self.assertEqual(self.calls, ['reflect', 'review'])
         self.assertEqual((self.skill / 'SKILL.md').read_text(), self.document(self.old) + '<!-- keep -->\n')
+
+    def test_interrupted_reference_outside_default_roots_rolls_back_after_revocation(self):
+        self.skill = self.project / 'enrolled/report-owners'
+        del self.policy['selection']
+        self.policy['automation']['create'] = False
+        self.policy['skills'] = {'report-owners': {'source': 'enrolled/report-owners',
+                                                   'editable': ['SKILL.md', 'references/*.md']}}
+        self.reference_path = 'references/owners.md'
+        self.old += ' Read [owner rules](references/owners.md) before selecting an owner.'
+        self.enable(existing=True)
+        reference = self.skill / self.reference_path
+        reference.parent.mkdir()
+        reference.write_text('Inspect transfers.\n')
+        before = tree_hash(self.skill)
+        self.capture('west')
+        self.capture('east')
+        # Simulate an interrupted publication from before the resource restriction.
+        with (patch('scripts.learning_script_apply.require_resource_authority'),
+              patch('scripts.learning_candidates.verify_catalog', side_effect=KeyboardInterrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.batch()
+        self.assertIn(self.step, reference.read_text())
+        self.policy['automation']['auto_apply'] = False
+        write_json(self.project / learning.CONFIG, self.policy)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        config = learning.config_for(self.project)
+        pending, = learning_reflection.plan(self.db, config, [])
+        result = learning_reflection.evaluate(config, self.db, pending['topic'], {}, pending['rows'], 'next')
+        self.assertEqual(result['status'], 'needs_review', result)
+        self.assertEqual(tree_hash(self.skill), before)
 
     def test_recovery_rejects_modified_receipt_and_restores_original(self):
         self.interrupt_revision()

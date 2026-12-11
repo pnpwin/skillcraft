@@ -519,9 +519,9 @@ Scheduled revisions, Periodic Review in `improve` mode, and Reflect can
 add or update files under `scripts/` within an enrolled skill's approved
 `editable` patterns. With `improve: true` and `auto_apply: true`, they
 use the same automatic publication path under the current Learning approval.
-Script changes inferred solely from ordinary completed tasks stay in private
-drafts, including when a draft also changes a reference. An owner must
-explicitly apply the draft before its scripts can enter the active skill.
+A draft inferred from ordinary completed tasks that changes a script or
+reference stays private until explicit owner apply. This also applies if
+the same draft edits SKILL.md.
 An explicit per-skill `auto_apply: false`
 keeps its candidates in review.
 
@@ -738,9 +738,9 @@ considered do not trigger another review on their own.
 
 With `auto_apply` and the relevant `create` or `improve` permission, a task
 lesson can create a text skill or refine an existing skill after independent
-review of the exact change. Task evidence alone cannot authorize an executable
-change. Reflect can propose a script in a private draft for explicit owner
-apply. The journal links the source turns and versions. `model_inference`
+review of the exact change. This automatic path only writes SKILL.md.
+Reflect can propose scripts or references in a private draft for explicit
+owner apply. The journal links the source turns and versions. `model_inference`
 identifies an inferred lesson. `benefit: unmeasured` means that a later A/B
 on independent tasks is needed to tell whether behavior improved.
 

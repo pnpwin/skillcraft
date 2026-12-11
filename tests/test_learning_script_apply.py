@@ -96,6 +96,23 @@ class ScriptApplyTests(unittest.TestCase):
             self.apply(candidate, origin='scheduled', expect_review=False)
         self.assertEqual(tree_hash(self.source), candidate['source_hash'])
 
+    def test_static_publisher_checks_task_origin_against_actual_reference_diff(self):
+        self.definition['skills'][self.name]['editable'].append('references/*.md')
+        self.enable_policy()
+        for root in (self.source, self.draft):
+            (root / 'SKILL.md').write_text(self.skill + 'Read [rules](references/rules.md) first.\n')
+            (root / 'references').mkdir()
+        (self.draft / 'scripts/fixture.py').write_text(self.original)
+        (self.source / 'references/rules.md').write_text('Read the ledger.\n')
+        (self.draft / 'references/rules.md').write_text('Read the latest ledger.\n')
+        candidate = learning_candidates.stage_candidate(
+            content_path=self.draft, state_dir=self.config['state'], project_root=self.project, name=self.name,
+            kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
+            lesson={'task_evidence': [{'id': 42}], 'reference_changes': []})
+        with self.assertRaisesRegex(ValueError, 'explicit owner apply'):
+            self.apply(candidate, origin='scheduled', expect_review=False)
+        self.assertEqual(tree_hash(self.source), candidate['source_hash'])
+
     def test_publishes_new_and_changed_scripts_without_running_either(self):
         candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new'),
                                   'extra.py': 'VALUE = "extra"\n'})
