@@ -276,7 +276,8 @@ with reasons. It may clarify or create lessons supported by two successes on
 different inputs, a correction with its outcome, or a persistent owner
 correction. With `reflect`, the applicable `create` or `improve`, and
 `auto_apply` enabled, eligible lessons use the shared apply path without
-separate topic approval. Sources and versions are retained. Benefit is not
+separate topic approval. Script changes inferred from ordinary tasks stay
+private until explicit owner apply. Sources and versions are retained. Benefit is not
 measured until a later independent A/B. A protected case can require an explicit
 `verify-now`. With
 `ab_before_apply: true` or an omitted field in an authored policy, early drafts

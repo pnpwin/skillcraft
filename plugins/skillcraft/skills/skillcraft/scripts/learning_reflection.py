@@ -892,11 +892,14 @@ def _candidate_script_paths(candidate, snapshot):
                     if path.is_file()} if (source / 'scripts').is_dir() else {}
     snapshot_files = {path.relative_to(snapshot).as_posix(): path for path in (snapshot / 'scripts').rglob('*')
                       if path.is_file()} if (snapshot / 'scripts').is_dir() else {}
+    # Staging removes write bits from the private copy. Compare the modes
+    # recorded for deployment so an untouched helper stays out of the diff.
+    modes = candidate.get('candidate_modes_map') or {}
     changed = []
     for relative in sorted(source_files.keys() | snapshot_files.keys()):
         left, right = source_files.get(relative), snapshot_files.get(relative)
         if (left is None or right is None or digest(left) != digest(right)
-                or (left.stat().st_mode & 0o777) != (right.stat().st_mode & 0o777)):
+                or (left.stat().st_mode & 0o777) != modes.get(relative, right.stat().st_mode & 0o777)):
             changed.append(relative)
     return changed
 
@@ -2259,6 +2262,19 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                                    enrolled_source=enrolled_source)
             raise
         script_paths = _candidate_script_paths(candidate, snapshot)
+        if task_review and candidate['status'] != 'applied_checked':
+            from scripts.learning_script_apply import require_script_authority
+
+            # Once swapped, the live tree and snapshot match. Retain the
+            # original decision's paths for interrupted publications.
+            try:
+                require_script_authority(lesson, script_paths or lesson.get('script_changes')
+                                         or candidate_lesson.get('script_changes'))
+            except ValueError:
+                if pending_write:
+                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                       enrolled_source=Path(candidate['source_path']))
+                raise
         reference_paths = _candidate_reference_paths(candidate, snapshot)
         reference_candidate = bool(reference_paths or lesson.get('reference_changes'))
         script_candidate = (candidate['kind'] == 'revision'

@@ -30,6 +30,8 @@ unmeasured future effect on the workflow described by the artifact.
 Before submitting a draft, check each condition and exception against the cited passages.
 Carry over every applicable qualifier, including the timing and scope of required actions.
 Omit unsupported exceptions rather than inferring a broader permission.
+Script changes inferred from these tasks can only be saved as private drafts for explicit
+owner application. Do not put an executable change or instructions to run it in prose.
 """
 
 

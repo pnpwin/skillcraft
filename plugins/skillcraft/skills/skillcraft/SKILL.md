@@ -128,9 +128,10 @@ reasons, and clarifies or creates lessons supported by two successes on
 different inputs, a correction with its outcome, or a persistent owner
 correction. Sources and versions are retained. Benefit remains unmeasured until
 a later independent A/B. When `reflect`, the applicable `create` or `improve`,
-and `auto_apply` are enabled, lessons use the shared apply path without separate
-topic approval. The due batch takes precedence and ranks accumulated evidence
-and staged candidates. Every draft gets checks for format, scope, collisions,
+and `auto_apply` are enabled, eligible lessons use the shared apply path without
+separate topic approval. Script changes inferred from ordinary tasks stay
+private until explicit owner apply. The due batch takes precedence and ranks
+accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`
 or an omitted flag in an authored policy, early drafts wait for the due batch
 and its approved independent cases and native selection checks. After automatic

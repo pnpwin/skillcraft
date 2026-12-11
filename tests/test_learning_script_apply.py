@@ -86,6 +86,16 @@ class ScriptApplyTests(unittest.TestCase):
             judge.assert_not_called()
         return record
 
+    def test_static_publisher_checks_task_origin_against_actual_script_diff(self):
+        (self.draft / 'scripts/fixture.py').write_text(self.original.replace('old', 'new'))
+        candidate = learning_candidates.stage_candidate(
+            content_path=self.draft, state_dir=self.config['state'], project_root=self.project, name=self.name,
+            kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
+            lesson={'task_evidence': [{'id': 42}], 'script_changes': []})
+        with self.assertRaisesRegex(ValueError, 'explicit owner apply'):
+            self.apply(candidate, origin='scheduled', expect_review=False)
+        self.assertEqual(tree_hash(self.source), candidate['source_hash'])
+
     def test_publishes_new_and_changed_scripts_without_running_either(self):
         candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new'),
                                   'extra.py': 'VALUE = "extra"\n'})

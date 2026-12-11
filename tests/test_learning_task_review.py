@@ -28,6 +28,7 @@ class TaskReviewTests(unittest.TestCase):
         self.calls = []
         self.decision = 'draft'
         self.only_last = False
+        self.script_path = None
         self.verdict = 'approve'
         self.enterContext(patch('scripts.runtime.run_model', side_effect=self.propose))
         self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.judge))
@@ -77,6 +78,9 @@ class TaskReviewTests(unittest.TestCase):
         if existing:
             proposal['matches'] = ['report-owners']
             self.assertIn(self.old, prompt)
+            if self.script_path:
+                proposal.update(old_text='', new_text='', script_changes=[
+                    {'path': self.script_path, 'content': 'VALUE = "latest"\n'}])
         output.mkdir(parents=True)
         write_json(output / 'response.txt', proposal)
         return {'status': 'completed'}
@@ -134,6 +138,42 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(self.lesson()['before_version'], before)
         self.assertEqual((self.skill / 'SKILL.md').read_text(),
                          self.document(self.old + ' ' + self.step) + '<!-- keep -->\n')
+
+    def check_script_draft(self, relative):
+        self.script_path = relative
+        self.enable(existing=True)
+        (self.skill / 'scripts').mkdir()
+        (self.skill / 'scripts/owners.py').write_text('VALUE = "initial"\n')
+        before = tree_hash(self.skill)
+        self.capture('west')
+        self.capture('east')
+        self.batch()
+        lesson = self.lesson()
+        self.assertEqual(lesson['verification_status'], 'needs_review', lesson.get('verification_reason'))
+        self.assertIn('explicit', lesson['verification_reason'])
+        self.assertEqual(lesson['script_changes'], [relative])
+        self.assertEqual(learning.staged_candidates(self.config['state'])[0]['status'], 'staged')
+        self.assertEqual(self.calls, ['reflect'])
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertEqual(self.batch(10)['items'], [])
+        self.assertEqual(tree_hash(self.skill), before)
+
+    def test_inferred_script_revision_stays_private(self):
+        self.check_script_draft('scripts/owners.py')
+
+    def test_inferred_new_script_stays_private(self):
+        self.check_script_draft('scripts/account.py')
+
+    def test_text_only_revision_of_skill_with_scripts_is_still_eligible(self):
+        self.enable(existing=True)
+        helper = self.skill / 'scripts/owners.py'
+        helper.parent.mkdir()
+        helper.write_text('VALUE = "initial"\n')
+        self.capture('north', repair=True)
+        self.batch()
+        self.assertEqual(self.lesson()['verification_status'], 'applied_checked',
+                         self.lesson().get('verification_reason'))
+        self.assertEqual(helper.read_text(), 'VALUE = "initial"\n')
 
     def test_partial_citation_does_not_schedule_a_second_pass_without_fresh_evidence(self):
         self.enable()

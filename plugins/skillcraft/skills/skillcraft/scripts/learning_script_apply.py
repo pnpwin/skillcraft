@@ -13,6 +13,12 @@ from scripts.learning_promotion import _changed_files, tree_modes, write_recover
 from scripts.utils import digest, tree_hash
 
 
+def require_script_authority(lesson, script_changes):
+    """Task observations can justify a draft, never an executable write."""
+    if script_changes and 'task_evidence' in (lesson or {}):
+        raise ValueError('Script changes inferred from ordinary tasks require explicit owner apply')
+
+
 def _static_checks(source, snapshot, record, settings):
     from scripts.learning_candidates import _mode_map
     from scripts.learning_worker import SCHEDULED_DRAFT_EDITABLE, editable_path
@@ -25,6 +31,7 @@ def _static_checks(source, snapshot, record, settings):
         raise ValueError('Static review snapshots differ from the staged revision')
     changes = _changed_files(source, snapshot)
     script_changes = [path for path in changes if path.startswith('scripts/')]
+    require_script_authority(record.get('lesson'), script_changes)
     reference_changes = [path for path in changes if path.startswith('references/')]
     other_changes = [path for path in changes if path not in script_changes and path not in reference_changes
                      and path != 'SKILL.md']
