@@ -280,7 +280,14 @@ def inspection_pair(events, root, launcher, *, interpreter):
         return None
     probes = []
     middle_intervals = []
-    for index, event, command, parts in commands:
+    commands_by_index = {index: (command, parts) for index, _, command, parts in commands}
+    for index, event in enumerate(events):
+        terminal = commands_by_index.get(index)
+        if terminal is None:
+            if event['tool'].lower() not in {'read', 'read_file'}:
+                middle_intervals.clear()
+            continue
+        command, parts = terminal
         raw = command['command']
         start, end = command['start'], command['end']
         if invocation := _invocation(raw, root, launcher, interpreter):
@@ -294,6 +301,8 @@ def inspection_pair(events, root, launcher, *, interpreter):
             return None  # Unsupported inspection spelling or composition leaves the pair ambiguous.
         elif probes and _successful_scoped_command(event, command, root) and (output := _written_artifact(raw)):
             middle_intervals.append((start, end, output))
+        elif not _report_read(raw, root):
+            middle_intervals.clear()
 
     if len(probes) != 2:
         return None

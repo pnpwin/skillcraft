@@ -940,7 +940,8 @@ To choose a case explicitly from a tool, run the matching `--inspect before`
 command, write the report, and run `--inspect after` as the final tool call.
 Use the Learning observer's absolute Python interpreter with `-I -B` and the
 absolute packaged `learning.py` path. A malformed explicit inspection blocks
-automatic selection for that turn.
+automatic selection for that turn. A later unclassified tool call clears
+earlier write attribution, including between the write and the after inspection.
 
 Learning independently grades the saved report. The approved input must stay
 the same, the checked outputs must change in content, and the turn must have an
