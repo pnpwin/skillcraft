@@ -1,4 +1,5 @@
 """Ground a proposed procedure in completed work. This does not measure its benefit."""
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import tempfile
@@ -97,7 +98,14 @@ def review_evidence(rows, lesson):
 def validate(db, config, rows, lesson, candidate):
     """Recheck the journal, decision and exact snapshots before automatic publication."""
     from scripts import learning_tasks
+    from scripts.learning import config_for
 
+    # Only the owner's shared enrollment can authorize model-inferred instructions.
+    # Reload it on every check, including the final callback and interrupted swaps.
+    current = config_for(config['root'], trusted_internal=True)
+    if (not config.get('task_text_approved') or not current or not current.get('task_text_approved')
+            or current['fingerprint'] != config['fingerprint'] or current['root'] != config['root']):
+        raise ValueError('Inferred task text requires explicit owner approval via enable --allow-task-text')
     staged = candidate.get('lesson') or {}
     keys = ('lesson_id', 'source_ids', 'task_policy', 'task_evidence', 'rule', 'reason', 'applies_when')
     if (not lesson.get('task_evidence') or any(lesson.get(key) != staged.get(key) for key in keys)
@@ -134,6 +142,7 @@ def _original_snapshot(config, candidate):
 
 def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard):
     """Require independent approval of the exact text diff, even for a new skill."""
+    from scripts.learning import enrollment_lock
     from scripts.learning_basic import _new_skill_settings, check_text_snapshot
     from scripts.learning_batch import publish_creation
     from scripts.learning_candidates import _candidate_dir
@@ -181,6 +190,14 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
             verify_revision_receipt(config, settings, source, staged, checks['review'], scheduled=False)
             return checks
 
+        @contextmanager
+        def lock_approval():
+            # Match enable's lock order. Re-read the grant in verify while
+            # holding the enrollment lock until the tree swap completes.
+            db.commit()
+            with enrollment_lock(config['root']), (promotion_guard() if promotion_guard else nullcontext()):
+                yield
+
         published = publish_creation(config, candidate, harnesses, collision_roots(config),
-                                     basic_review=verify, promotion_guard=promotion_guard, origin='reflect')
+                                     basic_review=verify, promotion_guard=lock_approval, origin='reflect')
     return {'status': published['status'], 'ab': 'skipped', 'candidate': published}

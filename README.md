@@ -274,11 +274,15 @@ journal without pre-approved topic train/holdout cases. It checks existing
 coverage and skips one-off observations, duplicates, and unresolved lessons
 with reasons. It may clarify or create lessons supported by two successes on
 different inputs. A reported repair counts as one example. Verified repairs
-and persistent owner corrections follow their existing paths. With `reflect`, the applicable `create` or `improve`, and
-`auto_apply` enabled, eligible lessons use the shared apply path without
-separate topic approval. Only SKILL.md edits can publish automatically
-from ordinary tasks. Script and reference drafts require explicit owner apply.
-Sources and versions are retained. Benefit is not
+and persistent owner corrections follow their existing paths.
+
+By default, lessons inferred from ordinary tasks stay private. An owner may
+use `learning.py enable PATH --allow-task-text` to approve automatic SKILL.md
+edits for the scope with `reflect`, `auto_apply` and the relevant `create`
+or `improve` permission. Task answers can contain misleading instructions.
+Model review cannot prove task success. Run shared `enable PATH` without
+the flag to revoke. Script and reference drafts inferred from ordinary tasks
+still require explicit owner apply. Sources and versions are retained. Benefit is not
 measured until a later independent A/B. A protected case can require an explicit
 `verify-now`. With
 `ab_before_apply: true` or an omitted field in an authored policy, early drafts

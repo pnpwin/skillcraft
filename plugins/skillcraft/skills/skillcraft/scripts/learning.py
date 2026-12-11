@@ -406,6 +406,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         approval = None
         automation_inputs = None
         activity_v1 = None
+        task_text_approved = False
         auto_import = False
         if managed:
             from scripts.learning_automation import automation_approval, parse_automation
@@ -422,6 +423,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 return None
             if marker is None:
                 return None
+            task_text_approved = hermes_home is None and marker.get('task_text_v1') == authored_hash
             approval = marker.get('validation')
             automation_inputs = marker.get('automation')
             activity_v1 = True if marker.get('activity_v1') is True else None
@@ -472,7 +474,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 'authored_fingerprint': authored_hash if not managed else None,
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
                 'automation': automation, 'automation_inputs': automation_inputs,
-                'activity_v1': activity_v1, 'managed_defaults': managed,
+                'activity_v1': activity_v1, 'managed_defaults': managed, 'task_text_approved': task_text_approved,
                 'automation_needs_approval': needs_automation_approval,
                 'excluded_skills': excluded, 'excluded_sources': excluded_sources}
     return None
@@ -536,9 +538,14 @@ def _reject_out_of_project_fixtures(items, base, root):
             raise ValueError(f'Fixture source must be inside the approved project: {resolved}')
 
 
-def approval_record(config):
+def approval_record(config, *, allow_task_text=False):
     record = {'config_sha256': config['fingerprint'], 'validation': approval_inputs(config),
               'editable_defaults': EDITABLE_DEFAULTS_APPROVAL_VERSION}
+    if allow_task_text:
+        policy = config.get('automation') or {}
+        if not (policy.get('reflect') and policy.get('auto_apply') and policy.get('ab_before_apply') is False):
+            raise ValueError('--allow-task-text requires reflect and auto_apply with ab_before_apply false')
+        record['task_text_v1'] = config['fingerprint']
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
@@ -1765,7 +1772,7 @@ def write_enrollment(changes, verify):
             temporary.unlink(missing_ok=True)
 
 
-def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
+def enroll_automatic_policy(project, harness, model, *, hermes_home=None, allow_task_text=False):
     from scripts.learning_automation import automatic_policy, parse_automation
 
     root = project.resolve(strict=True)
@@ -1789,7 +1796,7 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
         'fingerprint': sha256(contents).hexdigest(), 'automation': parse_automation(raw),
         'skills': selected_skills(root, raw, scope, 'all', hermes_home=hermes_home),
     }
-    approval = (json.dumps(approval_record(config), ensure_ascii=False) + '\n').encode()
+    approval = (json.dumps(approval_record(config, allow_task_text=allow_task_text), ensure_ascii=False) + '\n').encode()
 
     def verify():
         if read_learning_config(root) is not None:
@@ -1890,6 +1897,9 @@ def hermes_approval_status(project, hermes_home):
 
 
 def enable_learning(args, home):
+    allow_task_text = getattr(args, 'allow_task_text', False)
+    if allow_task_text and (home is not None or args.preview_linked_roots):
+        raise ValueError('Approve inferred text through shared Learning enable, outside profile and preview modes')
     harness, model = getattr(args, 'harness', None), getattr(args, 'model', None)
     refresh_profile = getattr(args, 'refresh_profile', False)
     if refresh_profile and (harness or model):
@@ -1898,7 +1908,7 @@ def enable_learning(args, home):
         if (not (harness and model) or (home is not None or args.auto_import) and harness != 'hermes'
                 or args.preview_linked_roots or args.approve_linked_root or args.linked_roots_preview_sha256):
             raise ValueError('Use enable PATH --harness HARNESS --model MODEL to enroll a new policy')
-        return enroll_automatic_policy(args.project, harness, model, hermes_home=home)
+        return enroll_automatic_policy(args.project, harness, model, hermes_home=home, allow_task_text=allow_task_text)
     config = config_for(args.project, enrolling=True, hermes_home=home)
     if not config:
         raise ValueError('Project learning is not enabled')
@@ -1979,6 +1989,10 @@ def enable_learning(args, home):
                 return digest if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) else None
 
             prior_shared = prior_digest(shared_original)
+            # Profile maintenance can retain an existing grant for the same
+            # shared policy. It cannot grant it or carry it to a new policy.
+            current = matching_marker(shared_original, config['fingerprint']) or {}
+            allow_task_text = current.get('task_text_v1') == config['fingerprint']
             try:
                 prior_profile = json.loads(profile_original[0]) if profile_original else None
             except (ValueError, TypeError):
@@ -2017,7 +2031,7 @@ def enable_learning(args, home):
 
         marker = config['state'] / 'enabled'
         if home is None or refresh_profile:
-            approval = approval_record(shared_config if refresh_profile else config)
+            approval = approval_record(shared_config if refresh_profile else config, allow_task_text=allow_task_text)
             if refresh_profile:
                 changes.append((shared_path, shared_original,
                                 (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
@@ -2297,6 +2311,10 @@ def main(argv=None):
         if verb == 'enable':
             parser.add_argument('--harness', choices=HARNESSES, help='Runner for a new automatic Learning policy')
             parser.add_argument('--model', help='Model for a new automatic Learning policy')
+            parser.add_argument('--allow-task-text', action='store_true',
+                                help='Authorize automatic SKILL.md writes from model-inferred task lessons in this '
+                                     'scope. Task answers may contain false or misleading instructions. '
+                                     'No native proof of task success is required. Omit to revoke on shared enable.')
             parser.add_argument('--refresh-profile', action='store_true', help=argparse.SUPPRESS)
             parser.add_argument('--auto-import', action='store_true',
                                 help='Forward completed experience from this enrolled Hermes profile')
@@ -2534,6 +2552,7 @@ def main(argv=None):
                     'scope': config['scope'],
                     'selection': config['selection'],
                     'skills': sorted(config['skills']),
+                    **({'task_text_approved': config['task_text_approved']} if home is None else {}),
                     'messages': db.execute('SELECT COUNT(*) FROM messages').fetchone()[0],
                     'model_steps': db.execute('SELECT COALESCE(SUM(steps),0) FROM model_steps').fetchone()[0],
                     **({'auto_import': config['auto_import']} if home is not None else {}),

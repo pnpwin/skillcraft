@@ -157,6 +157,9 @@ flowchart TD
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
     COVERAGE -->|Script or reference inferred from ordinary tasks| TASK_RESOURCE["Keep private for explicit owner apply"]
+    COVERAGE -->|SKILL.md inferred from ordinary tasks| TASK_TEXT{"Owner authorized inferred task text for this policy?"}
+    TASK_TEXT -->|No| TASK_RESOURCE
+    TASK_TEXT -->|Yes| DRAFT
     COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]

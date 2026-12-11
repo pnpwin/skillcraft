@@ -126,12 +126,14 @@ the journal without pre-approved topic train/holdout cases. It checks existing
 coverage, skips one-off observations, duplicates, and unresolved lessons with
 reasons, and clarifies or creates lessons supported by two successes on
 different inputs. A reported repair counts as one example. Verified repairs
-and persistent owner corrections follow their existing paths. Sources and versions are retained. Benefit remains unmeasured until
-a later independent A/B. When `reflect`, the applicable `create` or `improve`,
-and `auto_apply` are enabled, eligible lessons use the shared apply path without
-separate topic approval. Only SKILL.md edits can publish automatically from
-ordinary tasks. Script and reference drafts from these tasks require explicit
-owner apply. The due batch takes precedence and ranks
+and persistent owner corrections follow their existing paths. Sources and
+versions are retained. Benefit remains unmeasured until a later independent A/B.
+Keep ordinary task drafts private unless the owner explicitly approved
+`enable PATH --allow-task-text` for this policy. Explain that model-inferred
+instructions can be wrong or misleading before enabling it. This permits only
+SKILL.md writes with `reflect`, `auto_apply` and the applicable `create` or
+`improve` permission. Scripts and references inferred from these tasks still
+require explicit owner apply. The due batch takes precedence and ranks
 accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`
 or an omitted flag in an authored policy, early drafts wait for the due batch

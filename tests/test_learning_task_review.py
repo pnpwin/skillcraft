@@ -35,13 +35,14 @@ class TaskReviewTests(unittest.TestCase):
         self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.judge))
         self.enterContext(patch('scripts.learning_candidates.native_catalog_probe', return_value=self.catalog))
 
-    def enable(self, *, existing=False):
+    def enable(self, *, existing=False, allow=True):
         if existing:
             self.skill.mkdir(parents=True)
             (self.skill / 'SKILL.md').write_text(self.document(self.old) + '<!-- keep -->\n')
         write_json(self.project / learning.CONFIG, self.policy)
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+            args = ['enable', str(self.project)] + (['--allow-task-text'] if allow else [])
+            self.assertEqual(learning.main(args), 0)
         self.config = learning.config_for(self.project)
         self.db = self.enterContext(learning.connection(self.config))
 
@@ -117,6 +118,61 @@ class TaskReviewTests(unittest.TestCase):
     def lesson(self):
         row, = self.db.execute('SELECT lesson FROM learning_lessons').fetchall()
         return json.loads(row[0])
+
+    def test_ordinary_enrollment_keeps_inferred_text_private_even_after_two_successes(self):
+        self.enable(allow=False)
+        self.capture('west')
+        self.capture('east')
+        self.batch()
+        self.assertEqual(self.calls, ['reflect'])
+        self.assertIn('--allow-task-text', self.lesson()['verification_reason'])
+        self.assertEqual(learning.staged_candidates(self.config['state'])[0]['status'], 'staged')
+        self.assertFalse(self.skill.exists())
+        self.assertEqual(self.batch(10)['items'], [])
+
+    def test_revoking_task_permission_during_review_stops_the_write(self):
+        self.enable(existing=True)
+        before = tree_hash(self.skill)
+        self.capture('west')
+        self.capture('east')
+
+        def revoke(*args, **kwargs):
+            result = self.judge(*args, **kwargs)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+            return result
+
+        with patch('scripts.learning_worker.run_model', side_effect=revoke):
+            self.batch()
+        self.assertEqual(self.calls, ['reflect', 'review'])
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertIn('--allow-task-text', self.lesson()['verification_reason'])
+
+    def test_task_text_holds_enrollment_lock_through_the_catalog_swap(self):
+        import fcntl
+        import os
+        from scripts import learning_candidates
+
+        self.enable()
+        self.capture('west')
+        self.capture('east')
+        rename = learning_candidates._rename_noreplace
+        checked = []
+
+        def observe_swap(staged, target):
+            fd = os.open(self.project / learning.CONFIG.parent, os.O_RDONLY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                checked.append(target)
+            finally:
+                os.close(fd)
+            rename(staged, target)
+
+        with patch.object(learning_candidates, '_rename_noreplace', side_effect=observe_swap):
+            self.batch()
+        self.assertEqual(checked, [self.skill])
+        self.assertEqual(tree_hash(self.skill), self.lesson()['applied_version'])
 
     def test_two_successes_in_one_session_publish_once_without_cases(self):
         self.enable()

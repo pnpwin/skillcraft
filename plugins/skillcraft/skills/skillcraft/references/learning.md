@@ -737,9 +737,17 @@ answer excerpts only. It skips records at the 700-character retention limit
 because a missing ending could change the reported outcome. Examples already
 considered do not trigger another review on their own.
 
-With `auto_apply` and the relevant `create` or `improve` permission, a task
-lesson can create a text skill or refine an existing skill after independent
-review of the exact change. This automatic path only writes SKILL.md.
+Ordinary task lessons stay in private drafts by default. To authorize automatic
+SKILL.md creation and revision for one scope, the owner can run
+`learning.py enable PATH --allow-task-text` with `reflect`, `auto_apply`,
+`ab_before_apply: false` and the applicable `create` or `improve` permission.
+This authorizes model inference without native proof of task success. A
+misleading answer could become a persistent instruction. A separate review
+of the exact change can use the same model and cannot eliminate this risk.
+Shared `enable PATH` without the flag revokes the permission. Check
+`task_text_approved` in shared `status`. Native enrollment and Hermes profile
+collection cannot grant it. No per-topic approval is required. Previously
+reviewed private drafts stay private when the owner enables this option.
 Reflect can propose scripts or references in a private draft for explicit
 owner apply. The journal links the source turns and versions. `model_inference`
 identifies an inferred lesson. `benefit: unmeasured` means that a later A/B
