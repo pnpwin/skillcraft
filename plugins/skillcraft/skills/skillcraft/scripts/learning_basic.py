@@ -117,10 +117,7 @@ def _has_scripts(record):
 
 def review(config, db, rows, lesson, record, candidate, *, creation_review=None):
     """Check the stored candidate and bind the result to the approved policy."""
-    from scripts.learning_candidates import _mode_map
-    from scripts.learning_observations import protected_session_cases
     from scripts.learning_reflection import _candidate_already_written
-    from scripts.learning_worker import protected_success_cases, source_identity
 
     identity = {
         'policy_hash': config['fingerprint'], 'candidate_hash': record['candidate_hash'],
@@ -134,6 +131,33 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
         if previous.get('status') != 'passed' or any(previous.get(key) != value for key, value in identity.items()):
             raise ValueError('Interrupted publication has no matching basic review')
         return previous
+    text, original = check_text_snapshot(config, db, record, candidate, allow_bundle=bool(creation_review))
+    new_scripts = record['kind'] == 'new' and _has_scripts(record)
+    staged_lesson = (record.get('lesson') or {}) if new_scripts else {}
+    template_paths = _check_bundle(candidate, record, creation_review[0]) if new_scripts else ()
+    expected, proof = owner_bound_text(rows, lesson, record['name'], original=original,
+                                      version=record['source_hash'], script_paths=staged_lesson.get('script_changes', ()),
+                                      template_paths=template_paths)
+    if text != expected:
+        raise ValueError('The snapshot is not the deterministic rendering of the owner instruction')
+    if creation_review is not None:
+        settings, receipt, baseline = creation_review
+        from scripts.learning_worker import verify_revision_receipt
+
+        verify_revision_receipt(config, settings, baseline, candidate, receipt, scheduled=False)
+        identity['creation_review'] = receipt
+        if new_scripts:
+            identity['script_bundle_sha256'] = tree_hash(candidate / 'scripts')
+            identity['code_verification'] = 'static_review'
+    return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
+
+
+def check_text_snapshot(config, db, record, candidate, *, allow_bundle=False):
+    """Verify policy-independent constraints shared by both text publication routes."""
+    from scripts.learning_candidates import _mode_map
+    from scripts.learning_observations import protected_session_cases
+    from scripts.learning_worker import protected_success_cases, source_identity
+
     if record['status'] == 'verification_failed':
         raise ValueError('The candidate has a failed evaluation that must be resolved before publication')
 
@@ -144,7 +168,7 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
     original = None
     new_scripts = record['kind'] == 'new' and _has_scripts(record)
     if record['kind'] == 'new':
-        if not (creation_review and new_scripts) and set(modes) != {'.', 'SKILL.md'}:
+        if not (allow_bundle and new_scripts) and set(modes) != {'.', 'SKILL.md'}:
             raise ValueError('New reflected skills may contain only SKILL.md')
     else:
         name, version = record['name'], record['source_hash']
@@ -164,23 +188,7 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
                 raise ValueError('A reflected revision may change only SKILL.md')
         if protected_success_cases(db, name, version) or protected_session_cases(db, name, version):
             raise ValueError('Protected behavior checks require an A/B run before this revision can publish')
-    staged_lesson = (record.get('lesson') or {}) if new_scripts else {}
-    template_paths = _check_bundle(candidate, record, creation_review[0]) if new_scripts else ()
-    expected, proof = owner_bound_text(rows, lesson, record['name'], original=original,
-                                      version=record['source_hash'], script_paths=staged_lesson.get('script_changes', ()),
-                                      template_paths=template_paths)
-    if text != expected:
-        raise ValueError('The snapshot is not the deterministic rendering of the owner instruction')
-    if creation_review is not None:
-        settings, receipt, baseline = creation_review
-        from scripts.learning_worker import verify_revision_receipt
-
-        verify_revision_receipt(config, settings, baseline, candidate, receipt, scheduled=False)
-        identity['creation_review'] = receipt
-        if new_scripts:
-            identity['script_bundle_sha256'] = tree_hash(candidate / 'scripts')
-            identity['code_verification'] = 'static_review'
-    return {**identity, 'status': 'passed', 'ab': 'skipped', 'evidence': proof}
+    return text, original
 
 
 def _check_bundle(snapshot, record, settings):

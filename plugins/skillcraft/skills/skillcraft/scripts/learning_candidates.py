@@ -1262,13 +1262,15 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     return record
 
 
-def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None) -> dict:
+def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
+                       expected_revision: int | None = None) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     revision = record.get("record_revision", 0)
     with _candidate_lock(Path(state_dir).absolute()):
         current = _read_json(_candidate_dir(state_dir, candidate_id) / "candidate.json")
-        if current.get("record_revision", 0) != revision:
+        if (current.get("record_revision", 0) != revision
+                or (expected_revision is not None and revision != expected_revision)):
             raise ValueError("candidate_state_conflict: state changed before rollback")
         record = current
         promotion = record.get("promotion")

@@ -201,7 +201,8 @@ def _qualify_ab(config, name, source, snapshot, record, directory, harnesses, in
     return comparisons
 
 
-def publish_script_draft(config, candidate, settings, *, origin, promotion_guard=None, review_evidence=(), ab_inputs=None):
+def publish_script_draft(config, candidate, settings, *, origin, promotion_guard=None, review_evidence=(),
+                         ab_inputs=None, task_context=None):
     """Apply one exact revision using the existing Learning approval and catalog gate."""
     from scripts.learning import approval_still_current, config_for, require_model_approval
     from scripts.compliance import require_standard, runner_hash
@@ -213,15 +214,24 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
 
     record, snapshot = load_candidate(candidate_id=candidate['id'], state_dir=config['state'])
     name = record['name']
+    from_task = 'task_evidence' in (record.get('lesson') or {})
+    if from_task and (origin != 'reflect' or task_context is None or promotion_guard is None):
+        raise ValueError('Task resources require verified native results from Reflect')
     if record['kind'] != 'revision' or not record.get('requires_manual_apply'):
         raise ValueError('Automatic script publication requires a staged revision with script changes')
     require_standard(snapshot)
     source = Path(record['source_path'])
 
-    def checked_policy():
+    def checked_policy(revision=None):
         current = config_for(config['root'], trusted_internal=True)
         if not current or current['fingerprint'] != config['fingerprint']:
             raise ValueError('Owner configuration changed before script publication')
+        if from_task:
+            from scripts.learning_task_review import validate
+
+            db, rows, lesson = task_context
+            # During apply use the revision reloaded under the candidate lock.
+            validate(db, current, rows, lesson, record if revision is None else revision)
         policy = current.get('automation') or {}
         if not (policy.get('improve') and policy.get('auto_apply')):
             raise ValueError('Automatic script publication requires improve and auto_apply')
@@ -316,7 +326,7 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     check_ab_receipt(record)
 
     def review(original, staged, revision, receipt):
-        latest, approved_settings = checked_policy()
+        latest, approved_settings = checked_policy(revision)
         check_ab_receipt(revision)
         if requires_ab and revision['script_ab']['source_modes'] != tree_modes(original):
             raise ValueError('Source permissions differ from the text-only script A/B baseline')
@@ -333,13 +343,20 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
                                     protected=holdout_resource_guard(latest))
             receipt = judge_revision(latest, name, approved_settings, harnesses, original, staged,
                                      attempt / 'review', scheduled=False, supplied_paths=inputs,
-                                     evidence=review_evidence, text_only=True)
+                                     evidence=review_evidence, text_only=True,
+                                     task_lesson=bool((record.get('lesson') or {}).get('task_evidence')))
         verify_revision_receipt(latest, approved_settings, original, staged, receipt, scheduled=False)
         return receipt
 
     @contextmanager
     def guard():
-        with (promotion_guard() if promotion_guard is not None else nullcontext()):
+        if from_task:
+            from scripts.learning_task_review import publication_lock
+
+            lock = publication_lock(config, task_context[0], promotion_guard)
+        else:
+            lock = promotion_guard() if promotion_guard is not None else nullcontext()
+        with lock:
             checked_policy()
             check_inputs = (ab_inputs or {}).get('before_model')
             if requires_ab and check_inputs is not None:

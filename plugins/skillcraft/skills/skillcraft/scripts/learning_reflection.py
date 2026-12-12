@@ -140,6 +140,16 @@ def _evidence(row):
         answer = ''
     if _historical_context(row, detail):
         authority = 'historical_context'
+    elif row['kind'] == 'task':
+        from scripts.learning_history import _excerpt
+
+        result = detail.get('native_result')
+        return {'id': row['id'], 'kind': 'verified_result' if result else 'model_inference',
+                'verified_expectations': result['checks'] if result else [],
+                'request': _excerpt(detail['prompt'], limit=1200),
+                'answer': _excerpt(answer, limit=1800), 'feedback': '',
+                'tools': detail.get('tools', {}), 'skill': row['skill'],
+                'version': row['version'], 'ambiguous_use': False}
     elif isinstance(proof, dict) and proof.get('provenance') == 'native':
         authority = 'verified_result'
     elif detail.get('review_turn') and row['excerpt'].strip():
@@ -531,7 +541,11 @@ def plan(db, config, existing):
         "SELECT * FROM observations WHERE kind IN ('success','failure','correction','historical_context') "
         "AND topic <> '' ORDER BY id"
     ).fetchall()
-    rows = [row for row in source_rows if row['kind'] != 'failure']
+    # A checked turn materialized for task comparison must not also
+    # produce a second proposal through the ordinary feedback queue.
+    from scripts.learning_tasks import reserved_results
+    reserved = reserved_results(db) if automation.get('ab_before_apply') is False else set()
+    rows = [row for row in source_rows if row['kind'] != 'failure' and row['id'] not in reserved]
     lessons = db.execute('SELECT * FROM learning_lessons ORDER BY rowid').fetchall()
     from scripts.learning import staged_candidates
 
@@ -600,7 +614,11 @@ def plan(db, config, existing):
         approved = (config.get('automation_inputs') or {}).get('cases', {}).get(name)
         per_skill = (config.get('approval') or {}).get(name, {}).get('datasets', {})
         has_eval_pair = bool(approved or {'train', 'holdout'} <= per_skill.keys())
-        if not automation.get(operation) or (not has_eval_pair and not cheap_autogate):
+        # A swapped tree still needs reconciliation after a policy change.
+        # evaluate will roll back an invalidated task intent before any write.
+        recovering_task = (draft['status'] == 'applying' and outcome.get('task_evidence')
+                           and _candidate_already_written(config, draft))
+        if not recovering_task and (not automation.get(operation) or (not has_eval_pair and not cheap_autogate)):
             continue
         if draft['status'] in {'applied_verified', 'applied_checked'}:
             pending = _pending_publication(config, draft['id'])
@@ -622,6 +640,10 @@ def plan(db, config, existing):
             # A fresh or unresolved correction gets reviewed before publishing a related draft.
             continue
         ids = json.loads(lesson['source_rows'])
+        if outcome.get('task_evidence'):
+            for task in db.execute("SELECT * FROM observations WHERE kind='task' AND id IN "
+                                   "(SELECT value FROM json_each(?))", (lesson['source_rows'],)):
+                row_index[task['id']] = task
         planned.append({'operation': 'reflect-verify', 'name': name, 'topic': lesson['id'], 'source_table': 'observations',
                         'rows': [row_index[row_id] for row_id in ids if row_id in row_index]})
     planned.extend({'operation': 'reflect', 'name': sha256(f'{POLICY}:{topic}'.encode()).hexdigest()[:20],
@@ -876,11 +898,14 @@ def _candidate_script_paths(candidate, snapshot):
                     if path.is_file()} if (source / 'scripts').is_dir() else {}
     snapshot_files = {path.relative_to(snapshot).as_posix(): path for path in (snapshot / 'scripts').rglob('*')
                       if path.is_file()} if (snapshot / 'scripts').is_dir() else {}
+    # Staging removes write bits from the private copy. Compare the modes
+    # recorded for deployment so an untouched helper stays out of the diff.
+    modes = candidate.get('candidate_modes_map') or {}
     changed = []
     for relative in sorted(source_files.keys() | snapshot_files.keys()):
         left, right = source_files.get(relative), snapshot_files.get(relative)
         if (left is None or right is None or digest(left) != digest(right)
-                or (left.stat().st_mode & 0o777) != (right.stat().st_mode & 0o777)):
+                or (left.stat().st_mode & 0o777) != modes.get(relative, right.stat().st_mode & 0o777)):
             changed.append(relative)
     return changed
 
@@ -918,7 +943,8 @@ def _candidate_has_reference_changes(candidate, snapshot):
     return bool(_candidate_reference_paths(candidate, snapshot))
 
 
-def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False):
+def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False,
+             tasks=False):
     from scripts.learning import config_for, read_regular, sanitize, skill_source
     from scripts.learning_history import _excerpt
     from scripts.learning_selection import _scope_candidates
@@ -948,6 +974,11 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             continue
     catalog, targets = {}, {}
     words = set(re.findall(r'[^\W\d_]{3,}', ' '.join(item['request'] for item in evidence).casefold()))
+    mentioned_skills = set()
+    if tasks:
+        for item in evidence:
+            mentioned_skills.update(re.findall(r'[a-z0-9]+(?:-[a-z0-9]+)*',
+                                               (item['request'] + ' ' + item['answer']).casefold()))
     excerpts = 0
     for name in sorted(choices, key=lambda name: (name not in bound, name)):
         if len(catalog) == MAX_CATALOG:
@@ -1012,23 +1043,26 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                 continue
             description = _excerpt(raw_description, limit=350) if protect_text else sanitize(raw_description)[:350]
             related = words & set(re.findall(r'[^\W\d_]{3,}', (name + ' ' + description).casefold()))
-            include_body = name in bound or (name in selected and len(related) >= 2 and excerpts < MAX_TURNS)
-            if repeated_lesson and include_body:
+            # Unbound tasks can name a skill directly, including across languages.
+            named = name in mentioned_skills
+            include_body = name in bound or (name in selected and (named or len(related) >= 2)
+                                             and excerpts < MAX_TURNS)
+            if (tasks or repeated_lesson) and include_body:
                 include_body = selected.get(name, (None,))[0] == source and len(choices[name]) == 1
                 if include_body and name in bound:
                     try:
                         include_body = tree_hash(source) == bound[name]
                     except (OSError, ValueError):
                         include_body = False
-            excerpt_limit = 12_000 if repeated_lesson else 1000
+            excerpt_limit = 12_000 if tasks or repeated_lesson else 1000
             clean_body = ''
             if include_body:
-                clean_body = _excerpt(body, limit=excerpt_limit + 1) if repeated_lesson else sanitize(body)
+                clean_body = _excerpt(body, limit=excerpt_limit + 1) if tasks or repeated_lesson else sanitize(body)
             if protect_text and (protect_text(description) or protect_text(clean_body)):
                 descriptions.append({'description': '', 'excerpt': ''})
                 continue
             description_entry = {'description': description, 'excerpt': clean_body[:excerpt_limit]}
-            if repeated_lesson:
+            if tasks or repeated_lesson:
                 description_entry['complete'] = bool(clean_body) and len(clean_body) <= excerpt_limit
             descriptions.append(description_entry)
             excerpts += bool(include_body)
@@ -1335,6 +1369,24 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         repeated = {key: sanitize(saved[key])[:700] for key in ('rule', 'applies_when')}
 
     count = len(rows)
+    tasks = any(row['kind'] == 'task' for row in rows)
+    if tasks:
+        from scripts import learning_tasks, learning_task_review
+
+        if early_witness or config['automation'].get('ab_before_apply') is not False:
+            return {'status': 'needs_review', 'reason': 'Task evidence requires scheduled Reflect without A/B'}
+        # On batch retry the active skill may already be the candidate. Let
+        # evaluate revalidate the original evidence against its saved backup.
+        identity = sha256(json.dumps(sorted(_key(row) for row in rows)).encode()).hexdigest()
+        db.execute(SCHEMA)
+        pending = db.execute('SELECT candidate_id FROM learning_lessons WHERE id=? AND candidate_id IS NOT NULL',
+                             (identity,)).fetchone()
+        if pending:
+            return {'status': 'already_reflected', 'lesson_id': identity, 'candidate_id': pending['candidate_id']}
+        try:
+            learning_tasks.validate(db, config, rows)
+        except ValueError as error:
+            return {'status': 'needs_review', 'reason': sanitize(str(error))[:350]}
     excluded = set(config.get('excluded_skills', ()))
     try:
         holdout = _holdout_cases(config, db)
@@ -1428,7 +1480,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 _excerpt(value, limit=160) for value in item['verified_expectations']
             ]
     try:
-        linked = None if experience else _linked_patch(config, rows, evidence, bound, identity)
+        linked = None if experience or tasks else _linked_patch(config, rows, evidence, bound, identity)
     except (OSError, ValueError) as error:
         return {'status': 'needs_review', 'reason': sanitize(str(error))[:350]}
     if linked:
@@ -1439,8 +1491,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout before reading skill context'}
-    catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience else {}
+    catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience or tasks else {}
     catalog, targets, truncated = _catalog(config, bound, evidence, repeated_lesson=repeated or hypothesis,
+                                           tasks=tasks,
                                            only_bound=combined_experience and not new_experience, protected=protected,
                                            **catalog_checks)
     if combined_experience and not new_experience and not targets:
@@ -1450,12 +1503,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         return {'status': 'needs_review', 'reason': 'The complete current skill instructions were unavailable to compare'}
     # Previously distilled rules are relevant context for detecting contradictions.
     prior = []
-    prior_rows = () if experience else db.execute(
+    prior_rows = () if experience or tasks else db.execute(
         'SELECT rowid, * FROM learning_lessons WHERE topic=? ORDER BY rowid DESC LIMIT 4', (topic,),
     )
     for row in prior_rows:
         entry = json.loads(row['lesson'])
-        if entry.get('rule') and entry.get('experience_hypothesis') is not True:
+        if entry.get('rule') and entry.get('experience_hypothesis') is not True and not entry.get('task_evidence'):
             try:
                 # The earlier archive authorization does not carry over to a
                 # separate proposal that cannot verify its original owner turn.
@@ -1482,13 +1535,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     catalog_is_empty = not catalog and not bound and not truncated
     attempt = config['state'] / 'batches' / str(attempt_batch_id) / slot / 'reflector'
     material = {'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior}
+    if tasks:
+        sessions = {}
+        for item, task in zip(evidence, rows, strict=True):
+            key = task['harness'], task['session']
+            item['session_number'] = sessions.setdefault(key, len(sessions) + 1)
     if repeated is not None:
         material['repeated_lesson'] = repeated
     if hypothesis is not None and not combined_experience:
         material['repair_hypothesis'] = {key: hypothesis[key] for key in ('rule', 'applies_when', 'episodes')}
     if combined_experience:
         material = {'episodes': hypothesis['episodes'], 'catalog': material['catalog']}
-    if experience and _contains_holdout_text(material, catalog_checks['protect_text']):
+    if (experience or tasks) and _contains_holdout_text(material, catalog_checks['protect_text']):
         return {'status': 'needs_review', 'reason': 'Reflected material overlaps an approved holdout'}
     prompt = (
         'Extract at most one durable lesson for a reusable Agent Skill from the JSON evidence below. '
@@ -1594,7 +1652,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             target = targets.get(skill_name)
             script_files = _editable_script_context(config, skill_name, target, protected=protected)
             reference_files = _editable_reference_context(config, skill_name, target, protected=protected)
-    new_scripts = (not experience and not skill_name and config['automation']['create']
+    new_scripts = (not tasks and not experience and not skill_name and config['automation']['create']
                    and config['automation'].get('ab_before_apply') is False)
     if script_files:
         prompt += (
@@ -1686,7 +1744,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     else:
         prompt += ('\nIn "matches", list only existing skill names copied verbatim from "catalog". '
                    'Use "matches": [] if none covers the task.')
-    if not combined_experience and config['automation'].get('ab_before_apply') is False:
+    if tasks:
+        prompt += learning_task_review.TASK_INSTRUCTIONS
+        output_schema = learning_task_review.with_examples(output_schema)
+    elif not combined_experience and config['automation'].get('ab_before_apply') is False:
         prompt += ('\nWhen the user gives a durable instruction, copy the complete directive and all its '
                    'conditions in their feedback verbatim into "rule", without the correction or remember prefix. '
                    'Leave meta-instructions about replying to this chat out of the rule.')
@@ -1724,7 +1785,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                             'reason': 'This affirmed lesson already used its after-turn model attempt'}
             run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
                            'output_schema': output_schema}
-            if script_files or new_scripts or reference_files or historical_context or seed:
+            if tasks or script_files or new_scripts or reference_files or historical_context or seed:
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
         if early_witness and run.get('status') == 'preflight_error':
@@ -1744,6 +1805,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         # An empty catalog has no possible match. A model response cannot
         # change that routing decision, even if it supplies the legacy field.
         proposal['matches'] = []
+    examples = proposal.pop('examples', None) if tasks and isinstance(proposal, dict) else None
     allowed_proposals = {frozenset(FIELDS)}
     if script_files or new_scripts:
         allowed_proposals.add(frozenset((*FIELDS, 'script_changes')))
@@ -1856,14 +1918,32 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     for item in origins if item]
     if home_origins:
         lesson['home_origins'] = home_origins
-    incomplete_coverage = seed is not None and matches and not any(
+    if tasks:
+        lesson['considered_task_ids'] = [row['id'] for row in rows]
+    if tasks and proposal['decision'] == 'draft':
+        try:
+            if bound and set(proposal['matches']) != set(bound):
+                raise ValueError('The cited skill differs from the one used in these tasks')
+            learning_task_review.check_examples(rows, lesson, examples)
+            lesson['task_evidence'] = examples
+            lesson['task_results'] = {str(idx): source_details[idx]['native_result']['proof_hash']
+                                      for idx in cited if source_details[idx].get('native_result')}
+            lesson['task_policy'] = config['fingerprint']
+        except learning_task_review.AwaitingRepeat as error:
+            proposal['decision'] = 'skip'
+            lesson['reason'] = str(error)
+        except ValueError as error:
+            citation_error = str(error)
+    incomplete_coverage = (tasks or seed is not None) and matches and not any(
         entry.get('complete') for target_name in matches for entry in catalog.get(target_name, {}).get('skills', []))
     candidate = None
     if citation_error:
         status = 'needs_review'
         lesson['reason'] = citation_error
-    elif proposal['decision'] == 'skip' and not incomplete_coverage:
+    elif proposal['decision'] == 'skip' and (tasks or not incomplete_coverage):
         status = 'nothing_to_save'
+        if tasks and not lesson['reason'].strip():
+            lesson['reason'] = 'No reusable procedure identified in the supplied completed tasks'
     elif proposal['decision'] == 'conflict' or len(matches) > 1:
         status = 'needs_review'
         lesson['contradiction'] = proposal['decision'] == 'conflict'
@@ -1922,9 +2002,20 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         status = 'needs_review'
     else:
         candidate_id = 'lesson-' + identity[:24]
+        checked_tasks = (tasks and len(cited) >= 2 and
+                         set(lesson.get('task_results', {})) == {str(idx) for idx in cited})
+
+        def private_prediction(item):
+            previous = item.get('lesson') or {}
+            return (checked_tasks and item['status'] == 'staged' and previous.get('task_evidence')
+                    and previous.get('task_results') == {} and not item['verification'].get('trusted_pass'))
+
         in_progress = next((item for item in staged_candidates(config['state'], limit=None)
                             if item['name'] == name and item['id'] != candidate_id
                             and item['status'] in {'staged', 'verified', 'applying'}
+                            # Keep the unverified draft intact. The checked proposal
+                            # has its own evidence, candidate and publication review.
+                            and not private_prediction(item)
                             # A private prediction is useful alongside an ordinary
                             # draft, provided neither is writing the active skill.
                             and (item['status'] == 'applying'
@@ -1945,7 +2036,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         else:
             require_model_consent()
             try:
-                if hypothesis is not None:
+                if hypothesis is not None or tasks:
                     rows = [row for row in rows if row['id'] in cited]
                 if script_changes:
                     lesson['script_changes'] = [item['path'] for item in script_changes]
@@ -1960,6 +2051,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             except (OSError, ValueError) as error:
                 status = 'needs_review'
                 lesson['reason'] = sanitize(str(error))[:350]
+    if tasks and candidate:
+        lesson['before_version'] = candidate['source_hash']
+        lesson['candidate_version'] = candidate['candidate_hash']
     result = {**lesson, 'name': name, 'status': status, 'candidate_id': candidate['id'] if candidate else None}
     _persist(db, identity, topic, rows, result, result['candidate_id'])
     return result
@@ -2133,6 +2227,18 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     try:
         candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
         candidate_lesson = candidate.get('lesson') if isinstance(candidate.get('lesson'), dict) else {}
+        task_review = 'task_evidence' in lesson or 'task_evidence' in candidate_lesson
+        if task_review:
+            from scripts import learning_task_review
+
+            try:
+                learning_task_review.validate(db, config, rows, lesson, candidate)
+            except ValueError:
+                if candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
+                    # Restore the exact enrolled revision even when the policy changed after the swap.
+                    source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
+                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source)
+                raise
         experience = (lesson.get('experience_hypothesis') is True
                       or candidate_lesson.get('experience_hypothesis') is True)
         if experience and (lesson.get('experience_hypothesis') is not True
@@ -2226,7 +2332,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if from_home_route and config['automation'].get('ab_before_apply') is not False:
+        if task_review and candidate['status'] == 'applied_checked':
+            # Only the lesson journal is pending. Do not enter either apply path again.
+            result.update(status='applied_checked', ab='skipped', candidate=candidate)
+        elif from_home_route and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review',
                           reason='The home policy requires A/B for this cross-scope lesson')
         elif reference_candidate and config['automation'].get('ab_before_apply') is not False:
@@ -2246,6 +2355,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
                 try:
+                    if task_review:
+                        learning_task_review.validate(db, config, rows, lesson, candidate)
                     validate_routes(config, rows, check_version=not pending_write)
                     conflict = _publication_conflict(db, config, lesson)
                     if conflict:
@@ -2261,6 +2372,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 strict_ab = config['automation'].get('ab_before_apply') is not False
                 intent = _candidate_dir(config['state'], candidate_id) / 'reflect-protected-cases.json'
                 evidence = [row['excerpt'] for row in rows if row['id'] in lesson['source_ids']]
+                if task_review:
+                    evidence = learning_task_review.review_evidence(rows, lesson)
                 if (strict_ab and not candidate.get('script_ab')
                         and candidate['status'] not in {'applying', 'applied_checked'}):
                     from scripts.learning_periodic_evaluation import review_inputs
@@ -2309,11 +2422,15 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     publication = publish_script_draft(
                         config, candidate, skill or {}, origin='reflect',
                         promotion_guard=publication_guard, review_evidence=evidence,
+                        **({'task_context': (db, rows, lesson)} if task_review else {}),
                     )
                 if strict_ab:
                     _carry_script_protected_cases(db, intent, candidate, publication)
                 result.update(publication)
             except (OSError, ValueError, RuntimeError) as error:
+                if task_review and pending_write and _candidate_already_written(config, candidate):
+                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                       enrolled_source=Path(candidate['source_path']))
                 result.update(status='needs_review', reason=sanitize(str(error))[:350])
         elif experience:
             settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
@@ -2324,8 +2441,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         elif config['automation'].get('ab_before_apply') is False:
             from scripts.learning_basic import publish
 
-            if _candidate_already_written(config, candidate):
-                result.update(publish(config, db, rows, lesson, candidate))
+            if already_written and not task_review:
+                publication_guard = None
             else:
                 from contextlib import contextmanager
 
@@ -2348,8 +2465,16 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     else:
                         db.commit()
 
-                result.update(publish(config, db, rows, lesson, candidate,
-                                      promotion_guard=publication_guard))
+            if task_review:
+                try:
+                    result.update(learning_task_review.publish_text(
+                        config, db, rows, lesson, candidate, snapshot, publication_guard))
+                except (OSError, ValueError, RuntimeError) as error:
+                    if pending_write and _candidate_already_written(config, candidate):
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                    result.update(status='needs_review', reason=sanitize(str(error))[:350])
+            else:
+                result.update(publish(config, db, rows, lesson, candidate, promotion_guard=publication_guard))
         else:
             settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
             result.update(create_candidate(config, db, candidate['name'], settings, rows, batch_id,
@@ -2364,6 +2489,9 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         lesson['ab'] = result['ab']
     if result['status'] in {'applied', 'applied_checked'}:
         lesson['applied_version'] = candidate['candidate_hash']
+        lesson['before_version'] = candidate['source_hash']
+        if result['status'] == 'applied_checked' and config['automation'].get('ab_before_apply') is False:
+            lesson['benefit'] = 'unmeasured'
     db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
                (json.dumps(lesson, ensure_ascii=False), lesson_id))
     return result
