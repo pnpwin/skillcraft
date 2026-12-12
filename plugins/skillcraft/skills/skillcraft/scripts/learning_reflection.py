@@ -2002,9 +2002,20 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         status = 'needs_review'
     else:
         candidate_id = 'lesson-' + identity[:24]
+        checked_tasks = (tasks and len(cited) >= 2 and
+                         set(lesson.get('task_results', {})) == {str(idx) for idx in cited})
+
+        def private_prediction(item):
+            previous = item.get('lesson') or {}
+            return (checked_tasks and item['status'] == 'staged' and previous.get('task_evidence')
+                    and previous.get('task_results') == {} and not item['verification'].get('trusted_pass'))
+
         in_progress = next((item for item in staged_candidates(config['state'], limit=None)
                             if item['name'] == name and item['id'] != candidate_id
                             and item['status'] in {'staged', 'verified', 'applying'}
+                            # Keep the unverified draft intact. The checked proposal
+                            # has its own evidence, candidate and publication review.
+                            and not private_prediction(item)
                             # A private prediction is useful alongside an ordinary
                             # draft, provided neither is writing the active skill.
                             and (item['status'] == 'applying'

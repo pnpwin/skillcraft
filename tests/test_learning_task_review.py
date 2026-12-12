@@ -141,6 +141,47 @@ class TaskReviewTests(unittest.TestCase):
         row, = self.db.execute('SELECT lesson FROM learning_lessons').fetchall()
         return json.loads(row[0])
 
+    def check_later_checked_proposal(self, *, existing):
+        self.enable(existing=existing)
+        self.native = False
+        self.capture('red')
+        self.capture('blue')
+        self.batch()
+        draft, = learning.staged_candidates(self.config['state'])
+        self.assertEqual(draft['status'], 'staged')
+        self.assertEqual(draft['lesson']['task_results'], {})
+        private = self.config['state'] / 'candidates' / draft['id']
+        original = tree_hash(private)
+        self.native = True
+        self.capture('west')
+        self.capture('east')
+        report = self.batch(10)
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'review', 'catalog'], report['items'])
+        self.assertEqual(tree_hash(private), original)
+        published, = [r for r in learning.staged_candidates(self.config['state']) if r['id'] != draft['id']]
+        self.assertEqual(published['status'], 'applied_checked')
+        self.assertEqual(len(published['lesson']['task_results']), 2)
+        self.assertEqual(tree_hash(self.skill), published['candidate_hash'])
+        self.assertEqual(self.batch(20)['items'], [])
+
+    def test_private_draft_does_not_block_checked_creation(self):
+        self.check_later_checked_proposal(existing=False)
+
+    def test_private_draft_does_not_block_checked_revision(self):
+        self.check_later_checked_proposal(existing=True)
+
+    def test_private_draft_still_blocks_a_second_unverified_proposal(self):
+        self.enable(native=False)
+        self.capture('red')
+        self.capture('blue')
+        self.batch()
+        self.capture('west')
+        self.capture('east')
+        self.batch(10)
+        self.assertEqual(self.calls, ['reflect', 'reflect'])
+        self.assertEqual(len(learning.staged_candidates(self.config['state'])), 1)
+        self.assertFalse(self.skill.exists())
+
     def test_two_self_reports_without_native_checks_stay_private(self):
         self.enable(native=False)
         self.capture('west')
