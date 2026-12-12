@@ -616,6 +616,68 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(self.lesson()['verification_status'], 'needs_review')
         self.assertEqual(tree_hash(self.skill), before)
 
+    def resume_revoked_batch(self):
+        self.policy['automation']['auto_apply'] = False
+        write_json(self.project / learning.CONFIG, self.policy)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        with patch('scripts.learning_candidates.apply_candidate', side_effect=AssertionError('unexpected apply')):
+            report = self.batch()
+        self.assertEqual(self.batch()['status'], 'not_due')
+        self.assertEqual(report['items'][0]['result']['status'], 'approval_changed')
+        return report['items'][0]['result']
+
+    def test_batch_revocation_restores_pending_reference_before_next_interval(self):
+        before = self.interrupt_reference()
+        result = self.resume_revoked_batch()
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertEqual(result['recovery'], 'rolled_back')
+        self.assertEqual(self.lesson()['verification_status'], 'rolled_back')
+        self.assertEqual(self.calls, ['reflect', 'review'])
+
+    def test_batch_revocation_recovers_separate_verification_item(self):
+        before = self.prepare_native_resource('scripts/owners.py')
+        with patch.object(learning_reflection, 'evaluate', return_value={'status': 'awaiting_review'}):
+            self.batch()
+        with patch('scripts.learning_candidates.verify_catalog', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.batch(10)
+        pending, = self.db.execute("SELECT operation FROM learning_batch_items WHERE status='running'").fetchone()
+        self.assertEqual(pending, 'reflect-verify')
+        self.assertNotEqual(tree_hash(self.skill), before)
+        result = self.resume_revoked_batch()
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertEqual(result['recovery'], 'rolled_back')
+        self.assertEqual(self.calls, ['reflect', 'review'])
+
+    def test_batch_revocation_removes_unverified_new_skill(self):
+        self.enable()
+        self.capture('west')
+        self.capture('east')
+        with patch('scripts.learning_candidates.verify_catalog', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.batch()
+        self.assertTrue(self.skill.is_dir())
+        self.resume_revoked_batch()
+        self.assertFalse(self.skill.exists())
+        self.assertEqual(self.calls, ['reflect', 'review'])
+
+    def test_batch_revocation_leaves_completed_publication_alone(self):
+        self.interrupt_checked_resource('scripts/owners.py')
+        published = tree_hash(self.skill)
+        self.resume_revoked_batch()
+        self.assertEqual(tree_hash(self.skill), published)
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
+
+    def test_batch_revocation_keeps_later_owner_changes(self):
+        self.interrupt_reference()
+        (self.skill / self.reference_path).write_text('Later user edit.\n')
+        updated = tree_hash(self.skill)
+        result = self.resume_revoked_batch()
+        self.assertEqual(tree_hash(self.skill), updated)
+        self.assertEqual(result['recovery'], 'needs_review')
+        self.assertEqual(self.calls, ['reflect', 'review'])
+
     def test_interrupted_reference_outside_default_roots_rolls_back_after_revocation(self):
         before = self.interrupt_reference()
         self.policy['automation']['auto_apply'] = False

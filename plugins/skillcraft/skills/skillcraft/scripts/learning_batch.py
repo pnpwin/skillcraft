@@ -1412,6 +1412,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 require_approval()
             except PermissionError:
                 result = {"status": "approval_changed", "reason": "Item is outside the current automation approval"}
+                if operation in {"reflect", "reflect-verify"} and _table_exists(db, "learning_lessons"):
+                    from scripts.learning_task_review import recover_revoked_item
+
+                    recovery = recover_revoked_item(config, db, item_row)
+                    if recovery:
+                        result["recovery"] = recovery
                 db.execute(
                     "UPDATE learning_batch_items SET status='done',result=?,error=NULL,updated_at=? WHERE id=?",
                     (_json(result), _stamp(), item_row["id"]),

@@ -162,6 +162,47 @@ def validate(db, config, rows, lesson, candidate):
         raise ValueError('The cited native checks no longer support this task lesson')
 
 
+def recover_revoked_item(config, db, item):
+    """Undo an unverified swap even when the expired batch may no longer run."""
+    from scripts.learning_candidates import load_candidate, rollback_candidate
+    from scripts.learning_reflection import _candidate_already_written
+
+    # A verification item names the saved lesson. The original reflect item
+    # instead names its topic and includes all considered rows, even unused ones.
+    verify = item['operation'] == 'reflect-verify'
+    field = 'id' if verify else 'topic'
+    for row in db.execute(f'SELECT id, lesson, candidate_id FROM learning_lessons WHERE {field}=? '
+                          'AND candidate_id IS NOT NULL', (item['topic'],)):
+        lesson = json.loads(row['lesson'])
+        if not lesson.get('task_evidence'):
+            continue
+        if not verify and (lesson.get('reflection_batch') != item['batch_id']
+                           or sorted(lesson.get('considered_task_ids', ())) != sorted(json.loads(item['row_ids']))):
+            continue
+        try:
+            candidate, _ = load_candidate(candidate_id=row['candidate_id'], state_dir=config['state'])
+            if candidate['status'] not in {'applying', 'rolling_back'}:
+                return None
+            if (candidate['project_root'] != str(config['root'])
+                    or candidate['lesson']['lesson_id'] != row['id']
+                    or candidate['candidate_hash'] != lesson['candidate_version']
+                    or candidate['source_hash'] != lesson['before_version']):
+                return 'needs_review'
+            if candidate['status'] == 'applying' and not _candidate_already_written(config, candidate):
+                return 'needs_review'
+            source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
+            restored = rollback_candidate(candidate_id=row['candidate_id'], state_dir=config['state'],
+                                          enrolled_source=source, expected_revision=candidate['record_revision'])
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            return 'needs_review'
+        lesson.update(verification_status=restored['status'], verification_batch=item['batch_id'],
+                      verification_reason='Approval changed before the catalog check completed')
+        db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
+                   (json.dumps(lesson, ensure_ascii=False), row['id']))
+        return restored['status']
+    return None
+
+
 def _original_snapshot(config, candidate):
     """After a tree swap the live directory is no longer the reviewed original."""
     from scripts.learning_promotion import _matches_tree
