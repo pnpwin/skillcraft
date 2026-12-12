@@ -102,6 +102,9 @@ def validate(db, config, rows, lesson, candidate):
     from scripts import learning_tasks
     from scripts.learning import config_for
 
+    # A resumed batch may still point at an explicitly reverted publication.
+    if candidate['status'] in {'rolling_back', 'rolled_back'}:
+        raise ValueError('This task publication is being or has been rolled back and cannot be replayed')
     # Reload enrollment before review, at the final write and on recovery.
     current = config_for(config['root'], trusted_internal=True)
     if (not current or current['fingerprint'] != config['fingerprint'] or current['root'] != config['root']
@@ -119,10 +122,24 @@ def validate(db, config, rows, lesson, candidate):
             or not rows or set(lesson['source_ids']) != {row['id'] for row in rows}):
         raise ValueError('Task lesson, evidence, policy or snapshot changed before publication')
     original = None
-    if candidate['kind'] == 'revision' and candidate['status'] == 'applying':
+    if candidate['status'] in {'applying', 'applied_checked'}:
         from scripts.learning_reflection import _candidate_already_written
+        from scripts.learning_promotion import _matches_tree
 
-        if _candidate_already_written(current, candidate):
+        # A crash can leave a completed catalog check ahead of the lesson journal.
+        # Only reconcile the active, checked tree. Never replay a superseded edit.
+        if candidate['status'] == 'applied_checked':
+            published = candidate.get('publication') or {}
+            catalog = candidate.get('catalog') or {}
+            target = Path(candidate['target_path'])
+            if (published.get('active') is not True or published.get('after_hash') != candidate['candidate_hash']
+                    or catalog.get('verified') is not True or catalog.get('loaded_hash') != candidate['candidate_hash']
+                    or target.is_symlink() or not target.is_dir()
+                    or catalog.get('target_path') != str(target.resolve(strict=True))
+                    or not candidate.get('candidate_modes')
+                    or not _matches_tree(target, candidate['candidate_hash'], candidate['candidate_modes'])):
+                raise ValueError('The checked task publication no longer matches the active skill')
+        if candidate['kind'] == 'revision' and _candidate_already_written(current, candidate):
             _original_snapshot(current, candidate)
             original = (candidate['name'], candidate['source_hash'])
     learning_tasks.validate(db, current, rows, original=original)
@@ -147,7 +164,8 @@ def validate(db, config, rows, lesson, candidate):
 
 def _original_snapshot(config, candidate):
     """After a tree swap the live directory is no longer the reviewed original."""
-    from scripts.utils import read_json, tree_hash
+    from scripts.learning_promotion import _matches_tree
+    from scripts.utils import read_json
 
     state = config['state'] / 'promotion' / candidate['id']
     promotion = candidate.get('promotion') or {}
@@ -159,7 +177,8 @@ def _original_snapshot(config, candidate):
     backup = Path(promotion.get('backup') or '')
     snapshots = state / 'snapshots'
     if (state.is_symlink() or snapshots.is_symlink() or backup.is_symlink() or not backup.is_dir()
-            or backup.resolve().parent != snapshots.resolve() or tree_hash(backup) != candidate['source_hash']):
+            or backup.resolve().parent != snapshots.resolve() or not promotion.get('before_modes')
+            or not _matches_tree(backup, candidate['source_hash'], promotion['before_modes'])):
         raise ValueError('Interrupted task publication has no matching original snapshot')
     return backup
 

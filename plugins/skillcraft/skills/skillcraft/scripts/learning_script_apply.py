@@ -222,7 +222,7 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     require_standard(snapshot)
     source = Path(record['source_path'])
 
-    def checked_policy():
+    def checked_policy(revision=None):
         current = config_for(config['root'], trusted_internal=True)
         if not current or current['fingerprint'] != config['fingerprint']:
             raise ValueError('Owner configuration changed before script publication')
@@ -230,7 +230,8 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
             from scripts.learning_task_review import validate
 
             db, rows, lesson = task_context
-            validate(db, current, rows, lesson, record)
+            # During apply use the revision reloaded under the candidate lock.
+            validate(db, current, rows, lesson, record if revision is None else revision)
         policy = current.get('automation') or {}
         if not (policy.get('improve') and policy.get('auto_apply')):
             raise ValueError('Automatic script publication requires improve and auto_apply')
@@ -325,7 +326,7 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     check_ab_receipt(record)
 
     def review(original, staged, revision, receipt):
-        latest, approved_settings = checked_policy()
+        latest, approved_settings = checked_policy(revision)
         check_ab_receipt(revision)
         if requires_ab and revision['script_ab']['source_modes'] != tree_modes(original):
             raise ValueError('Source permissions differ from the text-only script A/B baseline')

@@ -298,7 +298,7 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(self.batch(10)['items'], [])
         self.assertEqual(tree_hash(self.skill), before)
 
-    def check_native_resource(self, path):
+    def prepare_native_resource(self, path):
         if path.startswith('scripts/'):
             self.script_path = path
         else:
@@ -315,6 +315,10 @@ class TaskReviewTests(unittest.TestCase):
         before = tree_hash(self.skill)
         self.capture('west')
         self.capture('east')
+        return before
+
+    def check_native_resource(self, path):
+        before = self.prepare_native_resource(path)
         report = self.batch()
         lesson = self.lesson()
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'], report)
@@ -323,6 +327,119 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(lesson['applied_version'], tree_hash(self.skill))
         self.assertIn(self.step if self.reference_path else 'latest', (self.skill / path).read_text())
         self.assertEqual(self.batch(10)['items'], [])
+
+    def interrupt_checked_resource(self, path, *, existing=True):
+        from scripts import learning_script_apply, learning_task_review
+
+        if path == 'SKILL.md':
+            self.enable(existing=existing)
+            before = tree_hash(self.skill) if existing else None
+            self.capture('west')
+            self.capture('east')
+            module, function = learning_task_review, 'publish_text'
+        else:
+            before = self.prepare_native_resource(path)
+            module, function = learning_script_apply, 'publish_script_draft'
+        publish = getattr(module, function)
+
+        def stop_after_catalog(*args, **kwargs):
+            result = publish(*args, **kwargs)
+            self.assertEqual(result['status'], 'applied_checked')
+            raise KeyboardInterrupt
+
+        with patch.object(module, function, side_effect=stop_after_catalog):
+            with self.assertRaises(KeyboardInterrupt):
+                self.batch()
+        self.assertNotIn('applied_version', self.lesson())
+        self.assertNotEqual(tree_hash(self.skill), before)
+        return before
+
+    def check_completed_recovery(self, path):
+        before = self.interrupt_checked_resource(path)
+        published = tree_hash(self.skill)
+        report = self.batch()
+        lesson = self.lesson()
+        self.assertEqual(lesson['verification_status'], 'applied_checked', lesson.get('verification_reason'))
+        self.assertEqual(lesson['before_version'], before)
+        self.assertEqual(lesson['applied_version'], published)
+        self.assertEqual(tree_hash(self.skill), published)
+        self.assertEqual(lesson['benefit'], 'unmeasured')
+        self.assertEqual(self.batch(10)['items'], [])
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'], report)
+
+    def test_reconcile_checked_text_before_lesson_commit(self):
+        self.check_completed_recovery('SKILL.md')
+
+    def test_reconcile_checked_script_before_lesson_commit(self):
+        self.check_completed_recovery('scripts/owners.py')
+
+    def test_reconcile_checked_reference_before_lesson_commit(self):
+        self.check_completed_recovery('references/owners.md')
+
+    def test_reconcile_checked_text_keeps_file_mode_change(self):
+        self.check_mode_change('SKILL.md')
+
+    def test_reconcile_checked_resource_preserves_a_later_mode_change(self):
+        self.check_mode_change('scripts/owners.py')
+
+    def test_reconcile_checked_resource_requires_original_snapshot_modes(self):
+        self.check_mode_change('scripts/owners.py', backup=True)
+
+    def check_mode_change(self, relative, *, backup=False):
+        self.interrupt_checked_resource(relative)
+        path = self.skill / relative
+        if backup:
+            path, = (self.config['state'] / 'promotion').glob('*/snapshots/before-*/' + relative)
+        path.chmod((path.stat().st_mode & 0o777) ^ 0o100)
+        changed = path.stat().st_mode
+        self.batch()
+        self.assertEqual(path.stat().st_mode, changed)
+        self.assertEqual(self.lesson()['verification_status'], 'needs_review')
+        self.assertNotIn('applied_version', self.lesson())
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
+
+    def test_resume_does_not_recreate_skill_during_an_interrupted_rollback(self):
+        from scripts import learning_candidates
+
+        self.interrupt_checked_resource('SKILL.md', existing=False)
+        candidate_id, = self.db.execute('SELECT candidate_id FROM learning_lessons').fetchone()
+        rename = learning_candidates._rename_noreplace
+
+        def stop_after_removal(*args):
+            rename(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(learning_candidates, '_rename_noreplace', side_effect=stop_after_removal):
+            with self.assertRaises(KeyboardInterrupt):
+                learning_candidates.rollback_candidate(candidate_id=candidate_id, state_dir=self.config['state'])
+        self.assertFalse(self.skill.exists())
+        self.batch()
+        self.assertFalse(self.skill.exists())
+        self.assertIn('rolled back', self.lesson()['verification_reason'])
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
+
+    def test_resume_respects_rollback_between_catalog_check_and_lesson_commit(self):
+        from scripts.learning_candidates import rollback_candidate
+
+        before = self.interrupt_checked_resource('scripts/owners.py')
+        candidate_id, = self.db.execute('SELECT candidate_id FROM learning_lessons').fetchone()
+        rollback_candidate(candidate_id=candidate_id, state_dir=self.config['state'], enrolled_source=self.skill)
+        self.assertEqual(tree_hash(self.skill), before)
+        self.batch()
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertIn('rolled back', self.lesson()['verification_reason'])
+        self.assertNotIn('applied_version', self.lesson())
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
+
+    def test_reconcile_checked_resource_preserves_a_later_user_change(self):
+        self.interrupt_checked_resource('scripts/owners.py')
+        (self.skill / 'scripts/owners.py').write_text('# subsequent owner change\n')
+        updated = tree_hash(self.skill)
+        self.batch()
+        self.assertEqual(tree_hash(self.skill), updated)
+        self.assertEqual(self.lesson()['verification_status'], 'needs_review')
+        self.assertNotIn('applied_version', self.lesson())
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
 
     def test_script_swap_holds_the_same_enrollment_lock_as_text(self):
         import fcntl
@@ -456,6 +573,23 @@ class TaskReviewTests(unittest.TestCase):
                 self.batch()
         self.assertIn(self.step, reference.read_text())
         return before
+
+    def test_resume_respects_a_rollback_just_before_resource_apply(self):
+        from scripts import learning_candidates
+
+        before = self.interrupt_reference()
+        apply = learning_candidates.apply_candidate
+
+        def rollback_first(**kwargs):
+            learning_candidates.rollback_candidate(candidate_id=kwargs['candidate_id'],
+                                                   state_dir=kwargs['state_dir'], enrolled_source=self.skill)
+            return apply(**kwargs)
+
+        with patch.object(learning_candidates, 'apply_candidate', side_effect=rollback_first) as publication:
+            self.batch()
+        publication.assert_called_once()
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertNotIn('applied_version', self.lesson())
 
     def test_interrupted_reference_finishes_verification_on_the_next_batch(self):
         self.interrupt_reference()

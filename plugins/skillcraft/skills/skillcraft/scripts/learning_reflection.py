@@ -2220,15 +2220,14 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         if task_review:
             from scripts import learning_task_review
 
-            if candidate['status'] != 'applied_checked':
-                try:
-                    learning_task_review.validate(db, config, rows, lesson, candidate)
-                except ValueError:
-                    if candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
-                        # Restore the exact enrolled revision even when the policy changed after the swap.
-                        source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
-                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source)
-                    raise
+            try:
+                learning_task_review.validate(db, config, rows, lesson, candidate)
+            except ValueError:
+                if candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
+                    # Restore the exact enrolled revision even when the policy changed after the swap.
+                    source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
+                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source)
+                raise
         experience = (lesson.get('experience_hypothesis') is True
                       or candidate_lesson.get('experience_hypothesis') is True)
         if experience and (lesson.get('experience_hypothesis') is not True
@@ -2322,7 +2321,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     except (OSError, KeyError, TypeError, ValueError) as error:
         result.update(status='needs_review', reason=sanitize(str(error))[:350])
     else:
-        if from_home_route and config['automation'].get('ab_before_apply') is not False:
+        if task_review and candidate['status'] == 'applied_checked':
+            # Only the lesson journal is pending. Do not enter either apply path again.
+            result.update(status='applied_checked', ab='skipped', candidate=candidate)
+        elif from_home_route and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review',
                           reason='The home policy requires A/B for this cross-scope lesson')
         elif reference_candidate and config['automation'].get('ab_before_apply') is not False:
