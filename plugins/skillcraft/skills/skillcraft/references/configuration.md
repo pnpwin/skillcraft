@@ -165,7 +165,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. Only SKILL.md changes from ordinary tasks can publish automatically, after explicit owner enrollment with `--allow-task-text`. Script and reference changes from those tasks require explicit owner apply. Other eligible script revisions retain static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. Inferred task lessons need matching native artifact checks on independent inputs before automatic publication, including script and reference revisions. Other eligible script revisions retain static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -320,13 +320,11 @@ forwarding completed feedback to the shared journal. See [Local Hermes chats](le
 `--linked-roots-preview-sha256 DIGEST`. Preview mode and approval mode are
 mutually exclusive.
 
-The shared `enable PATH --allow-task-text` option authorizes automatic
-SKILL.md writes from model-inferred task lessons for the approved scope.
-Use it only with explicit owner consent. Model review can miss incorrect
-instructions in task answers. The flag is off by default and requires
-`reflect`, `auto_apply` and `ab_before_apply: false`. Check shared `status`
-for `task_text_approved`. Re-enabling the shared policy without this flag
-revokes the grant. It cannot be set by a project file or a profile hook.
+Inferred task lessons use the existing shared policy. No additional enrollment
+is needed. SkillCraft checks the active training data, native result receipts,
+distinct input data, skill version and tool events at publication. Without
+matching checks in `automation.cases`, ordinary task proposals stay private.
+Explicit teaching keeps its own publication rules.
 
 For a new scope, `learning.py enable PATH --harness HARNESS --model MODEL`
 creates the automatic Learning policy. `HARNESS` is `codex`, `opencode`, or

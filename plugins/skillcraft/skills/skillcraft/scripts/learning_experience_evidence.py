@@ -1,8 +1,10 @@
 """Deterministic grouping of independently repeated, natively verified experiences."""
+from collections import Counter
 from hashlib import sha256
 from pathlib import PurePosixPath
 import json
 import re
+import sqlite3
 
 
 MAX_OBSERVATIONS = 5000
@@ -256,18 +258,11 @@ def _tool_recovery(item):
     }
 
 
-def episodes(db, config, *, source_ids=()):
-    """Return bounded, model-safe episodes grouped by (topic, skill, version).
-
-    Each item links a failed observation to a passing one, or joins ordered
-    native commands to an independently checked passing artifact. Holdout removal belongs immediately
-    upstream: callers must filter source observations with the current reflection
-    holdout policy before exposing episode summaries to a model.
-    """
+def _native_items(db, config, source_ids=()):
     if (not isinstance(config, dict) or config.get('automation_needs_approval') is True
             or not isinstance(config.get('fingerprint'), str)
             or config.get('automation') is None):
-        return {}
+        return []
     from scripts.learning_experience import protected_file_hashes, protected_row_hashes
 
     protected = protected_file_hashes(config)
@@ -279,7 +274,7 @@ def episodes(db, config, *, source_ids=()):
                       if isinstance(value, dict) and isinstance(value.get('train'), dict)
                       and value['train'].get('sha256')]
     if not allowed_topics:
-        return {}
+        return []
     placeholders = ','.join('?' for _ in allowed_topics)
     rows = db.execute(
         f"SELECT * FROM observations WHERE kind IN ('failure','correction','success') "
@@ -307,7 +302,7 @@ def episodes(db, config, *, source_ids=()):
             except (OSError, KeyError, TypeError, ValueError):
                 # Keep the observation for diagnosis, but do not queue an
                 # episode while its protected inputs cannot be checked.
-                return {}
+                return []
         if (proof['dataset_sha256'] in protected
                 or not protected.isdisjoint(proof['session_fixture_hashes'].values())
                 or (relation_rows and not protected_rows.isdisjoint(relation_rows))
@@ -327,16 +322,29 @@ def episodes(db, config, *, source_ids=()):
             continue
         candidates.append({'row': row, 'details': details, 'proof': proof, 'case': case,
                            'checks': checks, 'identity': identity, 'family': family, 'profile': profile, 'actions': actions})
+    return candidates
 
+
+def episodes(db, config, *, source_ids=()):
+    """Return bounded, model-safe episodes grouped by (topic, skill, version).
+
+    Each item links a failed observation to a passing one, or joins ordered
+    native commands to an independently checked passing artifact. Holdout removal belongs immediately
+    upstream: callers must filter source observations with the current reflection
+    holdout policy before exposing episode summaries to a model.
+    """
+    return _episodes_from_items(_native_items(db, config, source_ids))
+
+
+def _episodes_from_items(candidates):
     grouped = {}
-    candidates.reverse()  # SQLite supplied newest first; process captures in order.
     pending = {}
     emitted_inputs = set()
     emitted_groups = set()
     claimed_events = set()
     tool_groups = set()
     claimed_tool_events = set()
-    for item in candidates:
+    for item in reversed(candidates):  # SQLite supplied newest first.
         row = item['row']
         key = (row['topic'], row['skill'], row['version'])
         if row['kind'] == 'failure' and not all(check['passed'] for check in item['checks']):
@@ -392,3 +400,138 @@ def episodes(db, config, *, source_ids=()):
             'family': failure['family'], 'summary': summary,
         })
     return grouped
+
+
+def _task_turn(row):
+    return row['harness'], row['session'], row['turn']
+
+
+def _task_input(item):
+    row = item['row']
+    return row['topic'], row['skill'], row['version'], item['identity']
+
+
+def _successful_native_item(item):
+    from scripts.harness import HARNESSES
+
+    row, proof = item['row'], item['proof']
+    if (row['harness'] not in HARNESSES or row['kind'] not in {'success', 'correction'}
+            or not all(check['passed'] for check in item['checks'])):
+        return False
+    if item['details'].get('history_import') or item['details'].get('historical_context'):
+        return False
+    for action in item['actions']:
+        command = action.get('command_evidence')
+        if (action.get('completed') is not True or action.get('status') not in ('ok', 'unknown')
+                or action.get('history_import')
+                or (command is not None and (not isinstance(command, dict) or command.get('outcome') != 'completed'))):
+            return False
+    # Reconstruct the native receipt identity. Manual checks cannot mint a
+    # completion receipt, and Hermes witnesses include the enrolled profile.
+    identity = {key: value for key, value in proof.items() if key not in {'dataset_sha256', 'config_sha256'}}
+    receipt = sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    witness = [*_task_turn(row), f"{receipt}:{row['kind']}", row['kind']]
+    if item['profile']:
+        witness.append(item['profile'])
+    return json.loads(row['witness']) == witness
+
+
+def _approved_task_case(item, approved, root):
+    from scripts.inputs import input_specs
+
+    snapshot, case = approved
+    proof, stored = item['proof'], item['case']
+    fields = ('id', 'prompt', 'expectations', 'checks')
+    if any(stored.get(field) != case.get(field) for field in fields):
+        return False
+    if ([check['text'] for check in item['checks']] != [check['text'] for check in case['checks']]
+            or set(proof['artifacts']) != {check['file'] for check in case['checks']}):
+        return False
+    specs = input_specs(case.get('files', []), root)
+    files = [{field: spec[field] for field in ('source', 'destination', 'role')} for spec in specs]
+    if files != stored.get('files'):
+        return False
+    fixtures = {spec['destination']: snapshot['fixtures'].get(PurePosixPath(spec['source']).relative_to(root).as_posix())
+                for spec in specs}
+    if fixtures != proof['session_fixture_hashes']:
+        return False
+    inspections = proof.get('inspection_event_hashes')
+    writers = proof.get('artifact_write_event_hashes')
+    if writers:
+        writer_inputs = proof.get('artifact_write_input_hashes')
+        approved_inputs = {fixtures[spec['destination']] for spec in specs if spec['role'] != 'artifact'}
+        if (inspections is not None or len(writers) != len(set(writers)) or not isinstance(writer_inputs, dict)
+                or writer_inputs.keys() != proof['artifacts'].keys()
+                or any(digest not in approved_inputs for digest in writer_inputs.values())):
+            return False
+    elif len(inspections) != 2 or len(set(inspections)) != 2:
+        return False
+    identity = {'topic': item['row']['topic'], 'case_id': case['id'], 'prompt': case['prompt'],
+                'expectations': case.get('expectations', []), 'checks': case['checks'],
+                'fixtures': [{'destination': spec['destination'], 'role': spec['role'],
+                              'sha256': fixtures[spec['destination']]} for spec in specs]}
+    return _digest(identity) == proof['input_hash']
+
+
+def task_successes(db, config, *, original=None):
+    """Return the earliest unambiguous checked task per independent input and skill version."""
+    from scripts.learning import approval_still_current, selected_version
+    from scripts.learning_automation import automation_approval
+    from scripts.learning_experience import holdout_resource_guard
+    from scripts.learning_observations import _approved_train_rows
+    from scripts.learning_reflection import _holdout_cases, _without_holdout
+
+    if (not isinstance(config, dict) or (config.get('automation') or {}).get('reflect') is not True
+            or ('sources' in config and 'sessions' not in config['sources'])):
+        return {}
+    try:
+        items = _native_items(db, config)
+        if not items or automation_approval(config) != config.get('automation_inputs'):
+            return {}
+        if (approval := config.get('approval')) and not approval_still_current(config, approval):
+            return {}
+        holdout = _holdout_cases(config, db)
+        protected = holdout_resource_guard(config)
+        eligible_ids = {row['id'] for row in _without_holdout(
+            db, [item['row'] for item in items], holdout, include_case_material=True, config=config,
+        )}
+        approved = {}
+        for topic, snapshot, case in _approved_train_rows(config, inspection=True):
+            key = topic, case['id']
+            approved[key] = None if key in approved else (snapshot, case)
+    except (OSError, sqlite3.Error, KeyError, RuntimeError, TypeError, ValueError):
+        return {}
+
+    episodes = _episodes_from_items(items)
+    repaired = {episode.get('repair_id', episode.get('source_id'))
+                for group in episodes.values() for episode in group}
+    covered_inputs = {_task_input(item) for item in items if item['row']['id'] in repaired}
+    turn_counts = Counter(_task_turn(item['row']) for item in items)
+    successes, seen_inputs = {}, set()
+    # Recovery has already verified the live candidate and its saved pre-swap tree.
+    versions = {original[0]: original[1]} if original else {}
+    for item in reversed(items):
+        row = item['row']
+        turn, input_key = _task_turn(row), _task_input(item)
+        case = approved.get((row['topic'], row['case_id']))
+        if (turn_counts[turn] != 1 or input_key in covered_inputs or input_key in seen_inputs
+                or row['id'] not in eligible_ids or case is None):
+            continue
+        try:
+            if (not _successful_native_item(item) or not _approved_task_case(item, case, config['root'])
+                    or (row['skill'] and selected_version(config, row['skill'], versions) != row['version'])
+                    or any(protected(None, check['text'].encode()) for check in item['checks'])):
+                continue
+        except (OSError, KeyError, RuntimeError, TypeError, ValueError):
+            continue
+        checks = [_safe(check['text'], 160) for check in item['checks']]
+        if not all(checks):
+            continue
+        seen_inputs.add(input_key)
+        successes[turn] = {
+            'id': row['id'], 'input': item['identity'], 'family': item['family'],
+            'topic': row['topic'], 'skill': row['skill'], 'version': row['version'],
+            'proof_hash': _digest([item['proof'], item['checks'], item['profile']]),
+            'events': sorted(item['proof']['tool_event_hashes']), 'checks': checks,
+        }
+    return successes

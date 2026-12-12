@@ -128,12 +128,12 @@ reasons, and clarifies or creates lessons supported by two successes on
 different inputs. A reported repair counts as one example. Verified repairs
 and persistent owner corrections follow their existing paths. Sources and
 versions are retained. Benefit remains unmeasured until a later independent A/B.
-Keep ordinary task drafts private unless the owner explicitly approved
-`enable PATH --allow-task-text` for this policy. Explain that model-inferred
-instructions can be wrong or misleading before enabling it. This permits only
-SKILL.md writes with `reflect`, `auto_apply` and the applicable `create` or
-`improve` permission. Scripts and references inferred from these tasks still
-require explicit owner apply. The due batch takes precedence and ranks
+For ordinary tasks, require two independently verified results from native
+artifact checks before automatic publication. A tool exit or a model claim
+alone leaves a private draft. With `reflect`, `auto_apply` and the applicable
+`create` or `improve` permission, eligible lessons can create a text skill
+or revise SKILL.md, references or scripts. Keep the existing static checks
+and separate diff review. The due batch takes precedence and ranks
 accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`
 or an omitted flag in an authored policy, early drafts wait for the due batch

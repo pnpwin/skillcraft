@@ -42,11 +42,15 @@ def _turn_key(row):
     return tuple(row[field] for field in _TURN_FIELDS)
 
 
-def _blocked_turns(db, tables):
+def _blocked_turns(db, tables, successes):
+    # A verified result can supply the native outcome for its own completed
+    # turn. Other evidence (including later corrections) still takes priority.
     blocked = set()
-    for row in db.execute("SELECT harness,session,turn,details FROM observations "
+    for row in db.execute("SELECT id,harness,session,turn,details FROM observations "
                           "WHERE kind IN ('success','failure','correction','historical_context',"
                           "'historical_repeated_source')"):
+        if successes.get(_turn_key(row), {}).get('id') == row['id']:
+            continue
         blocked.add(_turn_key(row))
         details = json.loads(row['details'])
         if isinstance(details, dict) and isinstance(details.get('review_turn'), str):
@@ -59,18 +63,23 @@ def _blocked_turns(db, tables):
     if 'home_skill_reads' in tables:
         blocked.update(map(tuple, db.execute('SELECT harness,session,turn FROM home_skill_reads')))
     if 'evidence' in tables:
-        blocked.update(map(tuple, db.execute("SELECT harness,session,turn FROM evidence "
-                                             "WHERE kind IN ('success','failure','correction')")))
+        for row in db.execute("SELECT harness,session,turn,origin,kind FROM evidence "
+                              "WHERE kind IN ('success','failure','correction')"):
+            if not (row['origin'] == 'tool_check' and row['kind'] != 'failure' and _turn_key(row) in successes):
+                blocked.add(_turn_key(row))
     return blocked
 
 
-def _entries(db, config):
+def _entries(db, config, *, original=None):
     if 'sources' in config and 'sessions' not in config['sources']:
         return []
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {'observed_turns', 'messages', 'observations'} <= tables:
         return []
-    blocked = _blocked_turns(db, tables)
+    from scripts.learning_experience_evidence import task_successes
+
+    successes = task_successes(db, config, original=original)
+    blocked = _blocked_turns(db, tables, successes)
     rows = db.execute("""
         SELECT t.*, u.case_key, u.excerpt AS user_excerpt, a.excerpt AS assistant_excerpt, a.bindings
         FROM observed_turns t
@@ -103,16 +112,23 @@ def _entries(db, config):
                        for name, version in bindings.items())):
             continue
         skill, version = next(iter(bindings.items()), (None, None))
-        topic = skill or topic_for(prompt) or f'conversation-{key[:16]}'
+        proof = successes.get(_turn_key(row))
+        if proof and (proof['skill'], proof['version']) != (skill, version):
+            continue
+        topic = proof['topic'] if proof else skill or topic_for(prompt) or f'conversation-{key[:16]}'
         if topic in excluded:
             continue
         details = {'prompt': retained_text(prompt), 'answer': retained_text(answer)}
         if any(_protected_copy(protected, text) for text in {prompt, answer, *details.values()}):
             continue
+        independent = f'prompt:{key}'
+        if proof:
+            details['native_result'] = proof
+            independent = 'native:' + proof['input']
         case = CASE_TAG.search(prompt)
         entries.append(dict(zip(_TURN_FIELDS, _turn_key(row))) | {
             'witness': json.dumps([*_turn_key(row), EVENT, 'task']), 'kind': 'task', 'topic': topic,
-            'skill': skill, 'version': version, 'independent': f'prompt:{key}', 'excerpt': '',
+            'skill': skill, 'version': version, 'independent': independent, 'excerpt': '',
             'case_id': case[1] if case else None,
             'details': json.dumps(details, ensure_ascii=False),
         })
@@ -153,6 +169,8 @@ def _match_strength(first, other):
     candidate, other_topic, other_lead, other_request, other_answer = other
     if (anchor['skill'], anchor['version']) != (candidate['skill'], candidate['version']):
         return 0
+    if anchor.get('family') or candidate.get('family'):
+        return 4 if anchor.get('family') == candidate.get('family') and anchor['topic'] == candidate['topic'] else 0
     if topic and topic == other_topic:
         return 3
     overlap = lead & other_lead
@@ -174,6 +192,7 @@ def _groups(entries, reviewed, limit):
         details = json.loads(entry['details'])
         prompt = details['prompt']
         lead = re.split(r'[:\n]', prompt, maxsplit=1)[0]
+        entry['family'] = details.get('native_result', {}).get('family')
         candidates.append((entry, topic_for(prompt), _words(lead), _words(prompt), _words(details['answer'])))
 
     groups, assigned = [], set()
@@ -186,6 +205,9 @@ def _groups(entries, reviewed, limit):
                 continue
             if strength := _match_strength(anchor, other):
                 scores.append((-strength, other[0]['id'] in reviewed, other_index))
+        if not scores and anchor[0].get('family'):
+            # Reserve this checked outcome for comparison when a second input arrives.
+            continue
         selected = [index] + [other_index for _, _, other_index in sorted(scores)[:MAX_TURNS - 1]]
         assigned.update(selected)
         groups.append([candidates[other_index][0] for other_index in selected])
@@ -199,8 +221,37 @@ def _same_source(db, row, entry):
             and _details(db, entry) == json.loads(row['details']))
 
 
-def plan(db, config):
-    """Materialize eligible source rows in the caller's batch transaction."""
+def reserved_results(db):
+    """Reserve each native result and replays of the same input across sessions."""
+    from scripts.learning_experience_evidence import _input_identity
+
+    ids, inputs = set(), set()
+    for row in db.execute("SELECT topic, skill, version, json_extract(details, '$.native_result.id'), "
+                          "json_extract(details, '$.native_result.input') FROM observations "
+                          "WHERE kind='task' AND json_valid(details)"):
+        if row[3] is not None:
+            ids.add(row[3])
+            inputs.add((row[0], row[1], row[2], row[4]))
+    if not inputs:
+        return ids
+    for row in db.execute("SELECT id, topic, skill, version, details FROM observations "
+                          "WHERE kind IN ('success','correction') AND json_valid(details) "
+                          "AND json_extract(details, '$.proof.provenance')='native'"):
+        if row[0] in ids:
+            continue
+        details = json.loads(row[4])
+        proof = details['proof']
+        case, fixtures = details.get('case'), proof.get('session_fixture_hashes')
+        if not isinstance(case, dict) or not isinstance(fixtures, dict):
+            continue
+        identity = _input_identity(case, fixtures, proof.get('input_rows_sha256'))
+        if identity and (row[1], row[2], row[3], identity) in inputs:
+            ids.add(row[0])
+    return ids
+
+
+def plan(db, config, *, reserve_topic=None):
+    """Reserve native inputs even when a focused review precedes the first batch."""
     try:
         entries = _entries(db, config)
     except (OSError, KeyError, TypeError, ValueError):
@@ -218,25 +269,42 @@ def plan(db, config):
         reviewed.update(decision.get('considered_task_ids', ()))
         target = reviewed if decision.get('status') == 'nothing_to_save' else used
         target.update(identifiers)
+    def materialize(entry):
+        row = saved.get(entry['witness'])
+        if row is None:
+            bindings = {entry['skill']: entry['version']} if entry['skill'] else None
+            write_observation(db, *_turn_key(entry), EVENT, 'task', entry['topic'], entry['independent'],
+                              bindings=bindings, case_id=entry['case_id'], details=_details(db, entry))
+            row = db.execute('SELECT * FROM observations WHERE witness=?', (entry['witness'],)).fetchone()
+            saved[entry['witness']] = row
+        return row
+
     eligible = []
     for entry in entries:
+        if reserve_topic is not None and entry['topic'] != reserve_topic:
+            continue
         current = saved.get(entry['witness'])
         entry['id'] = current['id'] if current is not None else None
+        result = json.loads(entry['details']).get('native_result')
+        if result:
+            if result['id'] in used:
+                continue
+            # Reserve even a lone result before the legacy feedback and creation
+            # queues run. Wait for a second input without spending a model call.
+            if current is None:
+                entry['id'] = materialize(entry)['id']
         if entry['id'] not in used and (current is None or _same_source(db, current, entry)):
             eligible.append(entry)
 
+    if reserve_topic is not None:
+        # Only scheduled Reflect may initiate ordinary task comparisons.
+        return []
     items = []
     limit = (config.get('automation') or {}).get('max_candidates_per_batch', 3)
+    # Checked procedures take priority over drafts based on model inference.
+    eligible.sort(key=lambda row: not row['independent'].startswith('native:'))
     for group in _groups(eligible, reviewed, limit):
-        rows = []
-        for entry in group:
-            row = saved.get(entry['witness'])
-            if row is None:
-                bindings = {entry['skill']: entry['version']} if entry['skill'] else None
-                write_observation(db, *_turn_key(entry), EVENT, 'task', entry['topic'], entry['independent'],
-                                  bindings=bindings, case_id=entry['case_id'], details=_details(db, entry))
-                row = db.execute('SELECT * FROM observations WHERE witness=?', (entry['witness'],)).fetchone()
-            rows.append(row)
+        rows = [materialize(entry) for entry in group]
         ids = sorted(row['id'] for row in rows)
         slot = sha256(json.dumps(ids).encode()).hexdigest()[:24]
         items.append({'operation': 'reflect', 'name': f'task-{slot}', 'topic': rows[0]['topic'],
@@ -244,13 +312,13 @@ def plan(db, config):
     return items
 
 
-def validate(db, config, rows):
+def validate(db, config, rows, *, original=None):
     """Validate the materialized rows against live journal data and protection rules."""
     try:
         if (not 0 < len(rows) <= MAX_TURNS or len({row['id'] for row in rows}) != len(rows)
                 or len({(row['skill'], row['version']) for row in rows}) != 1):
             raise ValueError('Ordinary reflection sources must form one bounded group')
-        eligible = {entry['witness']: entry for entry in _entries(db, config)}
+        eligible = {entry['witness']: entry for entry in _entries(db, config, original=original)}
         for row in rows:
             source = db.execute('SELECT * FROM observations WHERE id=?', (row['id'],)).fetchone()
             entry = eligible.get(row['witness'])

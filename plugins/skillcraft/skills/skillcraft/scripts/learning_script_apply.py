@@ -13,12 +13,6 @@ from scripts.learning_promotion import _changed_files, tree_modes, write_recover
 from scripts.utils import digest, tree_hash
 
 
-def require_resource_authority(lesson, resource_changes):
-    """Ordinary task evidence can authorize edits to SKILL.md alone."""
-    if resource_changes and 'task_evidence' in (lesson or {}):
-        raise ValueError('Resource changes inferred from ordinary tasks require explicit owner apply')
-
-
 def _static_checks(source, snapshot, record, settings):
     from scripts.learning_candidates import _mode_map
     from scripts.learning_worker import SCHEDULED_DRAFT_EDITABLE, editable_path
@@ -34,7 +28,6 @@ def _static_checks(source, snapshot, record, settings):
     reference_changes = [path for path in changes if path.startswith('references/')]
     other_changes = [path for path in changes if path not in script_changes and path not in reference_changes
                      and path != 'SKILL.md']
-    require_resource_authority(record.get('lesson'), script_changes or reference_changes or other_changes)
     if not script_changes and not reference_changes:
         raise ValueError('Static publication requires a changed script or reference')
     if other_changes:
@@ -208,7 +201,8 @@ def _qualify_ab(config, name, source, snapshot, record, directory, harnesses, in
     return comparisons
 
 
-def publish_script_draft(config, candidate, settings, *, origin, promotion_guard=None, review_evidence=(), ab_inputs=None):
+def publish_script_draft(config, candidate, settings, *, origin, promotion_guard=None, review_evidence=(),
+                         ab_inputs=None, task_context=None):
     """Apply one exact revision using the existing Learning approval and catalog gate."""
     from scripts.learning import approval_still_current, config_for, require_model_approval
     from scripts.compliance import require_standard, runner_hash
@@ -220,6 +214,9 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
 
     record, snapshot = load_candidate(candidate_id=candidate['id'], state_dir=config['state'])
     name = record['name']
+    from_task = 'task_evidence' in (record.get('lesson') or {})
+    if from_task and (origin != 'reflect' or task_context is None or promotion_guard is None):
+        raise ValueError('Task resources require verified native results from Reflect')
     if record['kind'] != 'revision' or not record.get('requires_manual_apply'):
         raise ValueError('Automatic script publication requires a staged revision with script changes')
     require_standard(snapshot)
@@ -229,6 +226,11 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
         current = config_for(config['root'], trusted_internal=True)
         if not current or current['fingerprint'] != config['fingerprint']:
             raise ValueError('Owner configuration changed before script publication')
+        if from_task:
+            from scripts.learning_task_review import validate
+
+            db, rows, lesson = task_context
+            validate(db, current, rows, lesson, record)
         policy = current.get('automation') or {}
         if not (policy.get('improve') and policy.get('auto_apply')):
             raise ValueError('Automatic script publication requires improve and auto_apply')
@@ -347,7 +349,13 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
 
     @contextmanager
     def guard():
-        with (promotion_guard() if promotion_guard is not None else nullcontext()):
+        if from_task:
+            from scripts.learning_task_review import publication_lock
+
+            lock = publication_lock(config, task_context[0], promotion_guard)
+        else:
+            lock = promotion_guard() if promotion_guard is not None else nullcontext()
+        with lock:
             checked_policy()
             check_inputs = (ab_inputs or {}).get('before_model')
             if requires_ab and check_inputs is not None:

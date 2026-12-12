@@ -519,9 +519,9 @@ Scheduled revisions, Periodic Review in `improve` mode, and Reflect can
 add or update files under `scripts/` within an enrolled skill's approved
 `editable` patterns. With `improve: true` and `auto_apply: true`, they
 use the same automatic publication path under the current Learning approval.
-A draft inferred from ordinary completed tasks that changes a script or
-reference stays private until explicit owner apply. This also applies if
-the same draft edits SKILL.md.
+For drafts inferred from ordinary tasks, automatic script and reference
+revisions also require two independent checked results. Missing checks
+keep the entire draft private, including a change to SKILL.md.
 An explicit per-skill `auto_apply: false`
 keeps its candidates in review.
 
@@ -737,19 +737,19 @@ answer excerpts only. It skips records at the 700-character retention limit
 because a missing ending could change the reported outcome. Examples already
 considered do not trigger another review on their own.
 
-Ordinary task lessons stay in private drafts by default. To authorize automatic
-SKILL.md creation and revision for one scope, the owner can run
-`learning.py enable PATH --allow-task-text` with `reflect`, `auto_apply`,
-`ab_before_apply: false` and the applicable `create` or `improve` permission.
-This authorizes model inference without native proof of task success. A
-misleading answer could become a persistent instruction. A separate review
-of the exact change can use the same model and cannot eliminate this risk.
-Shared `enable PATH` without the flag revokes the permission. Check
-`task_text_approved` in shared `status`. Native enrollment and Hermes profile
-collection cannot grant it. No per-topic approval is required. Previously
-reviewed private drafts stay private when the owner enables this option.
-Reflect can propose scripts or references in a private draft for explicit
-owner apply. The journal links the source turns and versions. `model_inference`
+The existing `reflect`, `auto_apply` and applicable `create` or `improve`
+permissions govern publication. A pair of checked tasks can produce a new
+text skill or a revision to SKILL.md, a reference or a script. Each task
+must match a successful native artifact check in the active training data.
+The check contract must match across distinct input data. Replays, holdouts,
+overlapping tool events and already attributed repair episodes cannot supply
+a second success. Script review is static. A separate model request reviews
+the exact diff, including the supporting checks, before publication.
+
+A self-report or command exit alone leaves a private proposal. A topic
+without native checks is still considered for drafting. A later checked pair
+can be reviewed on its own evidence. The journal links the source turns,
+native proof hashes and versions. `model_inference`
 identifies an inferred lesson. `benefit: unmeasured` means that a later A/B
 on independent tasks is needed to tell whether behavior improved.
 

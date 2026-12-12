@@ -92,7 +92,7 @@ class ScriptApplyTests(unittest.TestCase):
             content_path=self.draft, state_dir=self.config['state'], project_root=self.project, name=self.name,
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
             lesson={'task_evidence': [{'id': 42}], 'script_changes': []})
-        with self.assertRaisesRegex(ValueError, 'explicit owner apply'):
+        with self.assertRaisesRegex(ValueError, 'verified native results'):
             self.apply(candidate, origin='scheduled', expect_review=False)
         self.assertEqual(tree_hash(self.source), candidate['source_hash'])
 
@@ -109,7 +109,7 @@ class ScriptApplyTests(unittest.TestCase):
             content_path=self.draft, state_dir=self.config['state'], project_root=self.project, name=self.name,
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
             lesson={'task_evidence': [{'id': 42}], 'reference_changes': []})
-        with self.assertRaisesRegex(ValueError, 'explicit owner apply'):
+        with self.assertRaisesRegex(ValueError, 'verified native results'):
             self.apply(candidate, origin='scheduled', expect_review=False)
         self.assertEqual(tree_hash(self.source), candidate['source_hash'])
 

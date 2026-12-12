@@ -760,6 +760,11 @@ def _create_groups(db, automation, *, config=None):
     ).fetchall()
     if config is not None and automation.get('reflect') is True:
         rows = _filter_reflection_holdout(config, db, rows)
+        if automation.get('ab_before_apply') is False and 'details' in cols:
+            from scripts.learning_tasks import reserved_results
+
+            reserved = reserved_results(db)
+            rows = [row for row in rows if row['id'] not in reserved]
     groups = {}
     for row in rows:
         topic = _topic(row["topic"])
@@ -1132,6 +1137,12 @@ def _rank_scheduled_candidates(config, db, candidates):
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
     reflection_only = reflect_topic is not None
+    tasks = []
+    if (automation.get('reflect') and automation.get('ab_before_apply') is False
+            and (automation.get('create') or automation.get('improve')) and _table_exists(db, 'observations')):
+        from scripts import learning_tasks
+
+        tasks = learning_tasks.plan(db, config, reserve_topic=reflect_topic)
     if reflection_only:
         groups = []
     else:
@@ -1177,12 +1188,8 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
         from scripts.learning_reflection import plan
         no_ab = automation.get('ab_before_apply') is False
         reflection_occupants = [] if no_ab else [item for item in candidates if not item.get('skip_reason')]
-        reflected = unprocessed(plan(db, config, reflection_occupants))
-        if no_ab and not reflection_only and (automation.get('create') or automation.get('improve')):
-            from scripts import learning_tasks
-
-            # Explicit feedback and recovery of pending writes take precedence.
-            reflected.extend(unprocessed(learning_tasks.plan(db, config)))
+        # Explicit feedback and recovery of pending writes take precedence.
+        reflected = unprocessed(plan(db, config, reflection_occupants) + tasks)
         if reflect_topic is not None:
             lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
             reflected = [item for item in reflected if (
@@ -1328,6 +1335,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
                                 limit=1 if reflect_topic is not None else None)
             if reflect_topic is not None and not planned:
+                # A checked input may now be waiting for its second example.
+                db.commit()
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
                 "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic,after_turn_id) "
