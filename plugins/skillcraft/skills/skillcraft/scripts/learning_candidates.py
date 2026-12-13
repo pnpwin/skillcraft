@@ -837,31 +837,59 @@ def _probe_hermes(root: Path, target: Path) -> dict:
                                    else interpreter_candidate)
             interpreter = interpreter or sys.executable
         interpreter = str(_trusted_catalog_executable(interpreter, project_root, home_installs=(".hermes",)))
+        profile = os.environ.get("SKILLCRAFT_HERMES_HOME") or os.environ.get("HERMES_HOME")
+        profile = str(Path(profile).expanduser().resolve()) if profile else str(Path.home() / ".hermes")
+        # Catalog inspection needs no provider credentials. Keep dynamic-loader,
+        # Python startup, and credential variables from the caller out of scope.
+        environment = {"PATH": os.defpath,
+                       "HOME": str(Path.home()), "HERMES_HOME": profile,
+                       "TERMINAL_CWD": str(project_root)}
         bootstrap = ""
         if os.environ.get("SKILLCRAFT_HERMES_PACKAGED") == "1":
-            # Read the installed runtime's current dependency selection. Importing
-            # hermes_bootstrap here could repair or update an installation. Never
-            # execute startup hooks or .pth files just to inspect the catalog.
+            # Use the installed runtime's current dependency selection without
+            # executing startup hooks, .pth files or installer maintenance.
             installed = Path.home() / ".hermes" / "hermes-agent"
-            module = installed / "hermes_bootstrap.py"
-            _trusted_catalog_file(module, project_root, home_installs=(".hermes",), executable=False)
-            if module.resolve(strict=True) != module:
-                raise ValueError("Hermes package must be the installed runtime")
-            dependencies = installed / 'pm/environments.py'
-            _trusted_catalog_file(dependencies, project_root, home_installs=(".hermes",), executable=False)
-            if dependencies.resolve(strict=True) != dependencies:
-                raise ValueError("Hermes dependency resolver must be part of the installed runtime")
-            bootstrap = (
-                "import os; from pathlib import Path; app = Path(" + repr(str(installed)) + "); "
+
+            def trusted(path, *, directory=False):
+                _trusted_catalog_file(path, project_root, home_installs=(".hermes",),
+                                      executable=False, directory=directory)
+                if path.resolve(strict=True) != path:
+                    raise ValueError("Hermes runtime paths must be canonical")
+
+            trusted(installed / "hermes_bootstrap.py")
+            trusted(installed / "pm/environments.py")
+            init = installed / "pm/__init__.py"
+            if init.exists() or init.is_symlink():
+                trusted(init)
+            # Resolve dependencies without putting them on sys.path until the
+            # parent has checked their ownership and every ancestor.
+            resolver = (
+                "import json, sys; from pathlib import Path; app = Path(sys.argv[1]); "
                 "sys.path.insert(0, str(app)); from pm.environments import committed_venv, installs_root, site_packages; "
-                "deps = site_packages(committed_venv(app)); "
-                # Named profiles keep their own catalog but share the install tree.
-                "base = installs_root(); "
-                "project = Path(os.environ['TERMINAL_CWD'])\n"
-                "if deps.resolve(strict=True) != deps or not deps.is_relative_to(base) "
-                "or deps.is_relative_to(project): raise ValueError('Unexpected Hermes dependency root')\n"
-                "sys.path.insert(1, str(deps)); "
+                "print(json.dumps([str(installs_root()), str(site_packages(committed_venv(app)))]))"
             )
+            selected = subprocess.run([interpreter, "-I", "-B", "-S", "-c", resolver, str(installed)],
+                                      cwd=Path("/"), env=environment, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
+            base, deps = map(Path, json.loads(selected.stdout.strip().splitlines()[-1]))
+            if not deps.is_relative_to(base) or deps == base:
+                raise ValueError("Unexpected Hermes dependency root")
+            trusted(deps, directory=True)
+            # Named profiles keep their own catalog but share the install tree.
+            found = False
+            for location in (installed, deps):
+                package = location / "tools"
+                if not package.exists() and not package.is_symlink():
+                    continue
+                trusted(package, directory=True)
+                for name in ("__init__.py", "skills_tool.py"):
+                    module = package / name
+                    if module.exists() or module.is_symlink():
+                        trusted(module)
+                        found |= name == "skills_tool.py"
+            if not found:
+                raise ValueError("Missing installed Hermes skill catalog")
+            bootstrap = "sys.path[:0] = " + repr([str(installed), str(deps)]) + "; "
         program = (
             "import hashlib, json, sys; " + bootstrap +
             "from tools.skills_tool import _skill_catalog, skill_view, skills_list; "
@@ -875,13 +903,6 @@ def _probe_hermes(root: Path, target: Path) -> dict:
             "'directory': view.get('skill_dir'), 'content_hash': "
             "hashlib.sha256(content.encode()).hexdigest() if isinstance(content, str) else None}))"
         )
-        profile = os.environ.get("SKILLCRAFT_HERMES_HOME") or os.environ.get("HERMES_HOME")
-        profile = str(Path(profile).expanduser().resolve()) if profile else str(Path.home() / ".hermes")
-        # Catalog inspection needs no provider credentials. Keep dynamic-loader,
-        # Python startup, and credential variables from the caller out of scope.
-        environment = {"PATH": os.defpath,
-                       "HOME": str(Path.home()), "HERMES_HOME": profile,
-                       "TERMINAL_CWD": str(project_root)}
         flags = ["-I", "-B", "-S"] if bootstrap else ["-I", "-B"]
         result = subprocess.run([interpreter, *flags, "-c", program, target.name], cwd=Path("/"), env=environment,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -897,7 +918,7 @@ def _probe_hermes(root: Path, target: Path) -> dict:
                 or response["content_hash"] != expected):
             raise ValueError("Native catalog did not return the exact enabled skill")
         return {"catalog": "Hermes skills_list/skill_view", "enabled": True, "content_hash": expected}
-    except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
+    except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as exc:
         raise RuntimeError("hermes_native_catalog_probe_unavailable") from exc
 
 
@@ -905,7 +926,7 @@ def _trusted_catalog_executable(value: str | Path, project_root: Path, *, home_i
     return _trusted_catalog_file(value, project_root, home_installs=home_installs, executable=True)
 
 
-def _trusted_catalog_file(value, project_root, *, home_installs, executable):
+def _trusted_catalog_file(value, project_root, *, home_installs, executable, directory=False):
     """Accept only runtime paths protected from project and other-user writes.
 
     Validate configured paths and all symlink hops. Preserve the launcher's
@@ -971,7 +992,8 @@ def _trusted_catalog_file(value, project_root, *, home_installs, executable):
     if enrolled_path(current):
         raise ValueError("Catalog runtime cannot be inside the enrolled project")
     info = current.stat()
-    if (not stat.S_ISREG(info.st_mode) or (executable and not info.st_mode & 0o111)
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not expected_type(info.st_mode) or (executable and not info.st_mode & 0o111)
             or info.st_uid not in owners or not trusted_writes(info)):
         raise ValueError("Catalog runtime executable is not trusted")
     # Keep the lexical venv path as argv[0]. Python uses it to locate the venv's

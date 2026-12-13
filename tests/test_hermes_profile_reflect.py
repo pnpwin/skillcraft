@@ -323,6 +323,21 @@ class HermesProfileReflectTest(unittest.TestCase):
             self.assertEqual(evidence['hash'], tree_hash(skill))
             self.assertTrue(evidence['enabled'])
 
+            for path in (tools.parent, tools, tools / 'skills_tool.py'):
+                with self.subTest(untrusted=path.name):
+                    mode = path.stat().st_mode
+                    try:
+                        path.chmod(mode | 0o002)
+                        with self.assertRaisesRegex(RuntimeError, 'hermes_native_catalog_probe_unavailable'):
+                            learning_candidates._probe_hermes(self.project, skill)
+                    finally:
+                        path.chmod(mode)
+            module = tools / 'skills_tool.py'
+            moved = module.rename(self.project / 'catalog.py')
+            module.symlink_to(moved)
+            with self.assertRaisesRegex(RuntimeError, 'hermes_native_catalog_probe_unavailable'):
+                learning_candidates._probe_hermes(self.project, skill)
+
     def test_turn_survives_plugin_reregistration_only_in_its_own_profile(self):
         profile, hooks = self.install('reloaded')
         original = hooks['pre_llm_call'].__self__

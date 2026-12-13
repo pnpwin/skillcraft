@@ -146,12 +146,12 @@ def _evidence(row):
         diagnostic = detail.get('test_diagnostic')
         if diagnostic:
             return {'id': row['id'], 'kind': 'unittest_diagnostic', 'draft_only': True,
-                    'test_observations': diagnostic['checks'], 'verified_expectations': [],
+                    'test_observations': [_excerpt(line, limit=None) for line in diagnostic['checks']], 'verified_expectations': [],
                     'request': _excerpt(detail['prompt'], limit=None), 'answer': '', 'feedback': '',
                     'skill': row['skill'], 'version': row['version'], 'ambiguous_use': False}
         result = detail.get('native_result')
         return {'id': row['id'], 'kind': 'verified_result' if result else 'model_inference',
-                'verified_expectations': result['checks'] if result else [],
+                'verified_expectations': [_excerpt(line, limit=None) for line in result['checks']] if result else [],
                 'result_only': detail.get('result_only', False),
                 'request': _excerpt(detail['prompt'], limit=None),
                 'answer': _excerpt(answer, limit=None), 'feedback': '',

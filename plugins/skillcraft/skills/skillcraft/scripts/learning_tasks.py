@@ -11,7 +11,7 @@ from scripts.learning_experience import holdout_resource_guard
 from scripts.learning_observations import (LEGACY_EXCERPT_LIMIT, OUTCOMES, STOP,
                                            WORD, topic_for, write_observation)
 from scripts.learning_reflection import (MAX_TURNS, SCHEMA, _holdout_cases, _holdout_relation_turns,
-                                         _relation_holdout_turn, _without_holdout)
+                                         _holdout_text_matches, _relation_holdout_turn, _without_holdout)
 
 EVENT = 'completed-task-v1'
 _COMMON = STOP | set(
@@ -111,6 +111,7 @@ def _entries(db, config, *, original=None):
     if not {'observed_turns', 'messages', 'observations'} <= tables:
         return []
     from scripts.learning_experience_evidence import task_successes
+    from scripts.learning_history import _excerpt
 
     from scripts.learning_task_receipts import checked_diagnostics, checked_tasks
 
@@ -159,6 +160,8 @@ def _entries(db, config, *, original=None):
     """)
     entries = []
     protected = holdout_resource_guard(config)
+    holdout = _holdout_cases(config, db)
+    matches_holdout, _ = _holdout_text_matches(holdout)
     holdout_text = None
     excluded = set(config.get('excluded_skills', ()))
     skills = config.get('skills', {})
@@ -167,6 +170,10 @@ def _entries(db, config, *, original=None):
         proof = successes.get(_turn_key(row))
         diagnostic = diagnostics.get(_turn_key(row)) if not proof else None
         evidence = proof or diagnostic
+        # Redacting a required parameter would change the meaning of the check.
+        if evidence and any(_excerpt(fact, limit=None) != fact or '[redacted]' in fact
+                            for fact in evidence.get('checks', ())):
+            continue
         if not proof and _turn_key(row) in checked:
             # Loss or revocation of a verified input is not a new inference.
             continue
@@ -205,6 +212,10 @@ def _entries(db, config, *, original=None):
             continue
         topic = evidence['topic'] if evidence else skill or topic_for(prompt) or f'conversation-{key[:16]}'
         if topic in excluded:
+            continue
+        # A checked condition may replace the request or suppress the answer.
+        # Exclude reserved examples before either source field is narrowed.
+        if evidence and holdout and (matches_holdout(prompt) or matches_holdout(answer)):
             continue
         details = {'prompt': prompt, 'answer': answer}
         # A checked file proves the extracted condition, not any extra
@@ -249,7 +260,6 @@ def _entries(db, config, *, original=None):
         })
     if not entries:
         return []
-    holdout = _holdout_cases(config, db)
     relations = _holdout_relation_turns(db, config)
     eligible = [row for row in entries if not _relation_holdout_turn(row, relations)]
     eligible = list(_without_holdout(db, eligible, holdout, relation_turns=relations))

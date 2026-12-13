@@ -215,6 +215,44 @@ class SessionRetentionTests(unittest.TestCase):
         self.observe('codex', 'safe', 'assistant', 'Done.')
         self.assertEqual(['safe'], [row['turn'] for group in self.plan() for row in group['rows']])
 
+    def test_check_reserved_text_before_reducing_verified_turn_to_result(self):
+        from scripts import learning_tasks
+
+        self.db.execute('INSERT INTO protected_session_cases VALUES(?,?,?,?)',
+                        ('invoice', 'v', 'g', json.dumps({'id': 'hidden', 'group': 'g',
+                         'prompt': 'Summarize private invoices.', 'trigger_negatives': ['Show archived receipts.']})))
+        checked = {}
+        for label, request_tail, reply_tail in [('ordinary', '', ''),
+                                                 ('protected', 'Summarize private invoices.', ''),
+                                                 ('negative', '', 'Show archived receipts.')]:
+            self.observe('codex', label, 'user', 'Render a monthly report. ' + 'Q ' * 440 + request_tail)
+            self.observe('codex', label, 'assistant', 'Analyzed the report. ' + 'A ' * 780 + reply_tail)
+            checked['codex', 'session', label] = dict(
+                id=20 + len(checked), source='task_file', requirement='Render a monthly report.',
+                topic='inventory', skill=None, version=None, input='item-' + label, family='inventory', checks=['ok'])
+        with patch('scripts.learning_task_receipts.checked_tasks', return_value=checked):
+            turn, = learning_tasks._entries(self.db, self.config)
+            self.assertEqual('ordinary', turn['turn'])
+            self.assertTrue(json.loads(turn['details'])['result_only'])
+
+    def test_redacted_parameters_do_not_become_verified_instructions(self):
+        from scripts import learning_reflection, learning_tasks
+
+        marker = 'ghp_' + 'fixture' * 2
+        check = f'Only include rows whose name equals "{marker}".'
+        self.observe('codex', 'sensitive', 'user', 'Render a monthly report.')
+        self.observe('codex', 'sensitive', 'assistant', 'A completed reply.')
+        fact = dict(id=45, topic='inventory', skill=None, version=None, input='key', checks=[check])
+        for kind, reader in [('native_result', 'checked_tasks'), ('test_diagnostic', 'checked_diagnostics')]:
+            with self.subTest(kind=kind):
+                details = json.dumps({'prompt': 'Render a report.', kind: fact})
+                material = learning_reflection._evidence(dict(id=1, kind='task', details=details,
+                                                              skill=None, version=None))
+                self.assertNotIn(marker, json.dumps(material))
+                with patch('scripts.learning_task_receipts.' + reader,
+                           return_value={('codex', 'session', 'sensitive'): fact}):
+                    self.assertEqual([], learning_tasks._entries(self.db, self.config))
+
     def test_materialized_native_result_keeps_its_original_evidence(self):
         from scripts import learning_tasks
 

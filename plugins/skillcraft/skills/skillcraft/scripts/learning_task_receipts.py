@@ -53,7 +53,9 @@ def begin(db, config, key, turn_key, prompt, inspections):
                                                     window_transaction)
     from scripts.learning_observations import TOPIC_TAG
 
-    if not _eligible(config) or TOPIC_TAG.search(prompt):
+    from scripts.learning import SECRET
+
+    if not _eligible(config) or TOPIC_TAG.search(prompt) or SECRET.search(prompt):
         return False
     try:
         snapshot = files.capture(config, prompt) or tests.capture(config, prompt)
