@@ -102,7 +102,7 @@ def _ensure_schema(db):
         db.execute('ALTER TABLE learning_batches ADD COLUMN after_turn_id INTEGER')
 
 
-def due(db, automation, *, now=None):
+def due(db, automation, *, now=None, include_tasks=True):
     """Return whether automatic work is due, persisting its next-run time."""
     _ensure_schema(db)
     if not isinstance(automation, dict) or not any(automation.get(key) is True for key in ("create", "improve")):
@@ -125,7 +125,11 @@ def due(db, automation, *, now=None):
             db.execute('UPDATE learning_automation_schedule SET next_due_at=?,updated_at=? WHERE id=1',
                        (configured_due, _stamp(current)))
             next_due = configured_due
-    return not next_due or _utc(next_due) <= current
+    if not next_due or _utc(next_due) <= current:
+        return True
+    return bool(include_tasks and automation.get('reflect') and automation.get('ab_before_apply') is False
+                and _table_exists(db, 'task_wakes')
+                and db.execute("SELECT 1 FROM task_wakes WHERE ready=1 LIMIT 1").fetchone())
 
 
 def batch_status(config, db):
@@ -163,14 +167,19 @@ def batch_status(config, db):
 
 def approved_catalog_probe(config, harnesses, skill_name):
     from scripts.learning_candidates import native_catalog_probe
-    from scripts.learning_worker import approved_runner
+    from scripts.learning_worker import approved_runner, runner_environment
 
     def catalog_probe(target_path, *, harness):
         probes = []
         target_hash = tree_hash(target_path)
-        for name, settings in harnesses.items():
-            with approved_runner(config, name, settings, skill_name=skill_name):
-                probe = native_catalog_probe(config['root'], name, {name: settings['model']})
+        profile = config.get('task_profile')
+        runners = {'hermes': {'home': str(profile)}} if profile is not None else harnesses
+        for name, settings in runners.items():
+            context = (runner_environment(name, settings) if profile is not None
+                       else approved_runner(config, name, settings, skill_name=skill_name))
+            with context:
+                models = {} if profile is not None else {name: settings['model']}
+                probe = native_catalog_probe(config['root'], name, models)
                 evidence = probe(target_path, harness=name)
             if (evidence.get('path') != str(Path(target_path).resolve()) or evidence.get('hash') != target_hash
                     or evidence.get('enabled') is False):
@@ -185,13 +194,15 @@ def approved_catalog_probe(config, harnesses, skill_name):
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
                      promotion_guard=None, origin=None, review_evidence=(), new_script_review=False,
                      experience_db=None):
-    from scripts.learning import config_for
+    from scripts.learning import learning_state
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
     from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, judge_revision,
                                          selected_files, verify_revision_receipt)
 
-    current = config_for(config['root'], trusted_internal=True)
+    from scripts.learning_profile import reload_policy, require_publication_policy
+
+    current = reload_policy(config)
     policy = (current or {}).get('automation') or {}
     if (not current or current['fingerprint'] != config['fingerprint']
             or not policy.get('auto_apply') or not harnesses
@@ -237,7 +248,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     skill_name = candidate['name'] if origin == 'periodic' or candidate.get('lesson') else None
 
     def review_revision(source, snapshot, record, receipt):
-        latest = config_for(config['root'], trusted_internal=True)
+        latest = reload_policy(config)
         if (not latest or latest['fingerprint'] != current['fingerprint']
                 or latest.get('automation_inputs') != current.get('automation_inputs')
                 or automation_approval(latest) != latest.get('automation_inputs')):
@@ -267,9 +278,11 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
                            catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
-                           harness=next(iter(harnesses)),
+                           harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
                            promotion_guard=promotion_guard, revision_review=review_revision,
-                           new_script_review=new_script_review, **approval)
+                           new_script_review=new_script_review,
+                           write_consent=require_publication_policy(config),
+                           publication_state=learning_state(config['root']), **approval)
 
 
 def resume_verified_creation(candidate, attempt, cases, harness, model, settings, models):
@@ -1136,7 +1149,8 @@ def _rank_scheduled_candidates(config, db, candidates):
 
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
-    reflection_only = reflect_topic is not None
+    profile_tasks = config.get('task_profile') is not None
+    reflection_only = reflect_topic is not None or profile_tasks
     tasks = []
     if (automation.get('reflect') and automation.get('ab_before_apply') is False
             and (automation.get('create') or automation.get('improve')) and _table_exists(db, 'observations')):
@@ -1189,7 +1203,12 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
         no_ab = automation.get('ab_before_apply') is False
         reflection_occupants = [] if no_ab else [item for item in candidates if not item.get('skip_reason')]
         # Explicit feedback and recovery of pending writes take precedence.
-        reflected = unprocessed(plan(db, config, reflection_occupants) + tasks)
+        reflected_plan = plan(db, config, reflection_occupants)
+        if profile_tasks:
+            reflected_plan = [item for item in reflected_plan if item['operation'] == 'reflect-verify'
+                              and _profile_task_rows(item['rows'])]
+            tasks = [item for item in tasks if _profile_task_rows(item['rows'])]
+        reflected = unprocessed(reflected_plan + tasks)
         if reflect_topic is not None:
             lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
             reflected = [item for item in reflected if (
@@ -1217,6 +1236,10 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
             and automation.get('ab_before_apply') is True):
         candidates = _rank_scheduled_candidates(config, db, candidates)
     return candidates[:limit or automation.get("max_candidates_per_batch", 3)]
+
+
+def _profile_task_rows(rows):
+    return bool(rows) and all(row['kind'] == 'task' and row['harness'] == 'hermes' for row in rows)
 
 
 def _rows_for_item(db, item):
@@ -1271,6 +1294,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     from scripts.runtime import model_consent
 
     automation = config.get("automation", {})
+    profile_tasks = config.get('task_profile') is not None
     _ensure_schema(db)
     if after_turn_id is not None:
         from scripts.learning_after_turn import ensure_schema
@@ -1285,7 +1309,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         raise ValueError('Early review needs one topic and an approved reflection policy')
     legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
                                         "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
-                             if reflect_topic is None else None)
+                             if reflect_topic is None and not profile_tasks else None)
     if after_turn_id is not None and due(db, automation, now=now):
         return {'status': 'scheduled_due', 'items': []}
     if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now):
@@ -1294,12 +1318,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         # Recheck after locking because another hook may have completed the run.
         legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
                                             "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
-                                 if reflect_topic is None else None)
+                                 if reflect_topic is None and not profile_tasks else None)
         if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now):
             return {"status": "not_due", "items": []}
         stamp = _stamp(now)
         scope_hash = _scope_hash(config)
-        if reflect_topic is None:
+        if reflect_topic is None and not profile_tasks:
             # A scheduled batch can take over a recovered early batch when its
             # due time arrives; the queued lesson remains available to that batch.
             early = db.execute("SELECT * FROM learning_batches WHERE status='running' AND after_turn_id IS NOT NULL "
@@ -1334,7 +1358,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             else:
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
                                 limit=1 if reflect_topic is not None else None)
-            if reflect_topic is not None and not planned:
+            pair_only = reflect_topic is None and not due(db, automation, now=now, include_tasks=False)
+            if reflect_topic is None and _table_exists(db, 'task_wakes'):
+                if pair_only:
+                    # An extra pass is limited to checked task comparisons. Do
+                    # not run unrelated optimizers or move the weekly schedule.
+                    planned = [item for item in planned if item['operation'] == 'reflect'
+                               and item['name'].startswith('task-') and len(item['rows']) >= 2
+                               and all(json.loads(r['details']).get('native_result') for r in item['rows'])]
+                db.execute("UPDATE task_wakes SET ready=0 WHERE ready=1")
+            if (reflect_topic is not None or profile_tasks or pair_only) and not planned:
                 # A checked input may now be waiting for its second example.
                 db.commit()
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
@@ -1359,7 +1392,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                            (batch_id, stamp, after_turn_id))
                 db.execute("UPDATE after_turn_queue SET attempt_batch_id=COALESCE(attempt_batch_id,?) WHERE id=?",
                            (batch_id, after_turn_id))
-            if reflect_topic is None:
+            if reflect_topic is None and not pair_only:
                 interval = automation.get("interval_days", 7)
                 next_due = _stamp(_utc(now) + timedelta(days=interval))
                 db.execute(
@@ -1425,7 +1458,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 db.commit()
                 continue
             rows = _rows_for_item(db, item_row)
-            if not rows or update is None:
+            if profile_tasks and (operation not in {'reflect', 'reflect-verify'} or not _profile_task_rows(rows)):
+                rows = []
+            if not rows or (update is None and not profile_tasks):
                 status = "no_evidence" if not rows else "blocked"
                 result = {"status": status, "reason": "No eligible journal evidence" if not rows else "No update callback configured"}
                 db.execute(
@@ -1457,7 +1492,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                                                    (batch['after_turn_id'],)).fetchone()
                             early_witness = early_row['witness']
                             early_attempt_batch_id = early_row['attempt_batch_id'] or batch_id
-                        elif not focused_review and _table_exists(db, 'after_turn_queue'):
+                        elif not focused_review and not profile_tasks and _table_exists(db, 'after_turn_queue'):
                             exact_ids = _json(_row_ids(rows))
                             if len(rows) == 1:
                                 queued = db.execute("SELECT witness,attempt_batch_id FROM after_turn_queue WHERE row_ids=? "
@@ -1537,7 +1572,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                                   for row in items)
             db.execute("UPDATE after_turn_queue SET status=?,updated_at=? WHERE id=?",
                        ('pending' if budget_deferred else 'done', _stamp(), batch['after_turn_id']))
-        if (not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
+        if (not profile_tasks and not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
                 and _table_exists(db, 'after_turn_queue')):
             from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
 

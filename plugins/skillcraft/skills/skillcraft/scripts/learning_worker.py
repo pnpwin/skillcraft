@@ -100,19 +100,27 @@ def approved_codex_binary(config, binary_path, *, skill_name=None):
 
 @contextmanager
 def approved_runner(config, harness, settings, *, skill_name=None):
-    if (harness == 'codex' and config.get('managed_defaults') and 'codex_home' in settings
+    profile = config.get('task_profile')
+    if profile is not None:
+        from scripts.learning_profile import profile_runner
+        from scripts.runtime import require_model_consent
+
+        require_model_consent()
+        settings = profile_runner(config, harness, settings, skill_name)
+    if (harness == 'codex' and profile is None and config.get('managed_defaults') and 'codex_home' in settings
             and (os.environ.get('SKILLCRAFT_CODEX_HOME') or os.environ.get('CODEX_API_KEY'))):
         settings = {key: value for key, value in settings.items() if key != 'codex_home'}
     if harness != 'codex' or 'binary' not in settings:
         with runner_environment(harness, settings):
             yield
-        return
-
-    approved = approved_codex_binary(config, settings['binary'], skill_name=skill_name)
-    with tempfile.TemporaryDirectory(prefix='skillcraft-approved-runner-') as temporary:
-        binary = stage_binary(approved, Path(temporary) / 'codex')
-        with runner_environment(harness, {**settings, 'binary': str(binary)}):
-            yield
+    else:
+        approved = approved_codex_binary(config, settings['binary'], skill_name=skill_name)
+        with tempfile.TemporaryDirectory(prefix='skillcraft-approved-runner-') as temporary:
+            binary = stage_binary(approved, Path(temporary) / 'codex')
+            with runner_environment(harness, {**settings, 'binary': str(binary)}):
+                yield
+    if profile is not None:
+        require_model_consent()
 
 
 @contextmanager
@@ -332,7 +340,7 @@ def judge_revision(config, name, settings, options, original, candidate, output,
                              'Check that its instructions and any scripts serve that task.')
         prompt = instructions + '\n' + json.dumps({
             **{key: value for key, value in payload.items() if key not in {'instructions', 'schema'}},
-            'task_evidence': [sanitize(note) for note in evidence],
+            'task_evidence': [sanitize(note, limit=None) if task_lesson else sanitize(note) for note in evidence],
         }, ensure_ascii=False)
         if harness == 'hermes':
             prompt += '\nReturn only JSON matching this schema: ' + json.dumps(REVIEW_SCHEMA)
@@ -1606,6 +1614,36 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
         with project_lock(scope, lock_fd):
             recovered.extend(recover_interrupted(scope))
     return recovered
+
+
+def work_profile(project, profile, lock_fd):
+    from scripts.learning_batch import run_batch
+    from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
+
+    scope = profile_context(project, profile)
+    if scope is None:
+        os.close(lock_fd)
+        return
+    previous = os.environ.get(INTERNAL)
+    os.environ[INTERNAL] = '1'
+    try:
+        with project_lock(scope, lock_fd):
+            reload_config = lambda: profile_policy(scope)
+            config = reload_config()
+            if config is None:
+                recover_revoked_tasks(scope)
+                return
+            with connection(config) as db:
+                latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
+                                            "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
+                run_batch(config, db, reload_config=reload_config)
+    finally:
+        if previous is None:
+            os.environ.pop(INTERNAL, None)
+        else:
+            os.environ[INTERNAL] = previous
+    # A completion delivered while this worker held the lock can be due now.
+    wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
 
 
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False):

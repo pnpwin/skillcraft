@@ -602,6 +602,10 @@ def main():
     if event_name not in {'UserPromptSubmit', 'Stop'} or (automatic and not state_path):
         return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
+        # The journal process verifies the current policy and native source before recovery.
+        if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
+                and (python := python_executable(plugin_root))):
+            observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
 
     python = python_executable(plugin_root)

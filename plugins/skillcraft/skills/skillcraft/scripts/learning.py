@@ -108,8 +108,8 @@ SECRET = re.compile(
     r'''(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)''', re.I)
 
 
-def sanitize(text):
-    return SECRET.sub('[redacted]', text.strip())[:1200]
+def sanitize(text, *, limit=1200):
+    return SECRET.sub('[redacted]', text.strip())[:limit]
 
 
 def revision_reason(reason):
@@ -127,8 +127,8 @@ def revision_reason(reason):
     return 'See the local revision report for details'
 
 
-def prompt_key(text):
-    normalized = re.sub(r'\W+', ' ', sanitize(text).casefold()).strip()
+def prompt_key(text, *, limit=1200):
+    normalized = re.sub(r'\W+', ' ', sanitize(text, limit=limit).casefold()).strip()
     return sha256(normalized.encode()).hexdigest() if normalized else None
 
 
@@ -827,21 +827,33 @@ def queue_message_checkpoint(db, *, at_boundary=False):
     return bool(boundary and (not at_boundary or count == boundary) and queue(db, f'messages:{boundary}'))
 
 
+def private_worker_file(path):
+    descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY |
+                         getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), 0o600)
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        os.close(descriptor)
+        raise ValueError('Learning worker needs a private regular file')
+    return os.fdopen(descriptor, 'ab')
+
+
 def wake(config):
     if config.get('automation_needs_approval'):
         return
     # Hand the lock to the child before returning, so repeated delivery while a
     # worker is active cannot create a backlog of redundant processes.
     import fcntl
-    with (config['state'] / 'worker.lock').open('a') as lock:
+    command = [sys.executable, '-B', str(Path(__file__).resolve())]
+    if profile := config.get('task_profile'):
+        command.extend(('--hermes-home', str(profile)))
+    with private_worker_file(config['state'] / 'worker.lock') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        with (config['state'] / 'worker.log').open('ab') as log:
+        with private_worker_file(config['state'] / 'worker.log') as log:
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), 'work', str(config['root']),
-                 '--lock-fd', str(lock.fileno())],
+                [*command, 'work', str(config['root']), '--lock-fd', str(lock.fileno())],
                 cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
             )
@@ -997,6 +1009,11 @@ def add_model_steps(db, harness, session, turn, steps, *, schedule):
     return False
 
 
+def retain_task_content(automation):
+    return (automation is not None and automation.get('reflect') and automation.get('ab_before_apply') is False
+            and (automation.get('create') or automation.get('improve')))
+
+
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
             model_steps=0, defer_feedback=False, tool_events=None, artifact_snapshot=True, scope_root=None):
@@ -1026,19 +1043,27 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         raise ValueError('Invalid completed model step count')
     if type(artifact_snapshot) is not bool:
         raise ValueError('artifact_snapshot must be a boolean')
+    from scripts.learning_observations import expire_task_prompts, finish_task_prompt, save_task_text
+
     if role == 'abandoned':
         from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
 
-        if config.get('automation') is not None and (config['state'] / 'journal.sqlite').exists():
+        if (config['state'] / 'journal.sqlite').exists():
             with connection(config) as db:
-                clear_artifact_inspection(db, harness, session, turn)
+                if config.get('automation') is not None:
+                    clear_artifact_inspection(db, harness, session, turn)
+                if not db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
+                                  (harness, session, turn)).fetchone():
+                    finish_task_prompt(db, harness, session, turn)
         if not close_artifact_turn(config, harness, session, turn):
             raise OSError('Could not close the cancelled artifact window')
         return False
     from scripts.learning_observations import (observation_kind, retained_text, save_artifact_snapshot,
                                                save_completed_turn, save_feedback)
 
-    auto = config.get('automation') is not None
+    automation = config.get('automation')
+    auto = automation is not None
+    retain_task_text = retain_task_content(automation)
     activity_enabled = (config.get('activity_v1') is True and auto
                         and (config.get('automation') or {}).get('reflect') is True and hermes_home is None)
     hermes_activity_enabled = (config.get('activity_v1') is True and auto
@@ -1055,6 +1080,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             final_exists = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                                       key).fetchone()
             if not final_exists:
+                finish_task_prompt(db, *key)
                 had_prompt = db.execute("DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
                                         key).rowcount
                 db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
@@ -1074,6 +1100,13 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     paired = False
     with connection(config) as db:
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
+        if harness == 'codex' and role == 'user' and target_turn:
+            # A recovered answer may have superseded the hook's last assistant pointer.
+            db.execute('BEGIN IMMEDIATE')
+            latest = db.execute("SELECT turn,role FROM messages WHERE harness='codex' AND session=? "
+                                "ORDER BY seq DESC LIMIT 1", (session,)).fetchone()
+            if latest and (latest['role'] != 'assistant' or latest['turn'] != target_turn):
+                target_turn = None
         if uid and role == 'user':
             db.execute('BEGIN IMMEDIATE')
             latest = db.execute(
@@ -1084,12 +1117,15 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                                (session, uid)).fetchone()
             target_turn = (prior['turn'] if latest and prior and latest['role'] == 'assistant'
                            and latest['turn'] == prior['turn'] else None)
-        inserted = db.execute(
+        message = db.execute(
             'INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
             'VALUES (?,?,?,?,?,?,?,?)',
             (harness, session, turn, role, json.dumps(labels), sanitize(diagnostic) if diagnostic else None,
              case_key, excerpt),
-        ).rowcount
+        )
+        inserted = message.rowcount
+        if inserted and role == 'user' and auto:
+            expire_task_prompts(db, harness, session)
         if inserted and uid and role == 'assistant' and (labels or auto):
             db.execute('INSERT OR IGNORE INTO hermes_replies(session,turn,uid) VALUES (?,?,?)',
                        (session, turn, uid))
@@ -1103,14 +1139,17 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                            (harness, session, turn, target_turn, sanitize(text)))
             else:
                 record_feedback(db, harness, session, turn, target_turn, text)
+        elif inserted and role == 'user' and retain_task_text and not observation_kind(text, config):
+            save_task_text(db, message.lastrowid, role, text, excerpt, pending=True)
         if not inserted and role == 'assistant' and auto:
             # A replay can release a window left open by a busy ledger. It cannot issue evidence.
             from scripts.learning_observations import close_artifact_turn
 
             close_artifact_turn(config, harness, session, turn)
         if inserted and role == 'assistant':
-            paired = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
-                                (harness, session, turn)).fetchone() is not None
+            user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
+                              (harness, session, turn)).fetchone()
+            paired = user is not None
             if paired and hermes_home is not None and harness == 'hermes':
                 _record_hermes_view_receipts(db, session, tool_events)
             experience_enabled = (auto and paired and hermes_home is None
@@ -1144,13 +1183,18 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                     if auto and kind:
                         save_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind,
                                       reflect=config['automation'].get('reflect') is True)
+            if paired:
+                # A standalone teaching turn may have no previous turn to target.
+                keep = (retain_task_text and not feedback and user['excerpt']
+                        and not observation_kind(user['excerpt'], config))
+                finish_task_prompt(db, harness, session, turn, keep=keep)
+                if keep:
+                    save_task_text(db, message.lastrowid, role, text, excerpt)
             if paired and (activity_enabled or hermes_activity_enabled) and not defer_feedback:
                 if not feedback:
                     from scripts.learning_observations import save_standalone_rule
                     from scripts.learning_reflection import standalone_rule
 
-                    user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? "
-                                      "AND role='user'", (harness, session, turn)).fetchone()
                     home_rule = (config['scope'] == 'project' and user and user['excerpt']
                                  and standalone_rule(user['excerpt'])
                                  and learning_home.record_feedback(db, config, harness, session, turn, turn,
@@ -1399,8 +1443,15 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
     target = config_for(project)
     source = config_for(project, hermes_home=profile)
     if not target or not source or target['root'] != project or 'sessions' not in target['sources']:
+        if automatic:
+            from scripts.learning_profile import wake_profile
+
+            wake_profile(project, profile)
         raise ValueError('Enable session learning in both SkillCraft and the selected Hermes profile for this project')
     if automatic and not source['auto_import']:
+        from scripts.learning_profile import wake_profile
+
+        wake_profile(project, profile)
         raise ValueError('Automatic import requires explicit enrollment of this Hermes profile')
 
     journal = source['state'] / 'journal.sqlite'
@@ -1593,8 +1644,10 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
         wake(target)
     if automatic:
         from scripts.learning_home import dispatch
+        from scripts.learning_profile import wake_profile
 
         dispatch(target)
+        wake_profile(project, profile)
     return counts
 
 
@@ -2373,11 +2426,24 @@ def main(argv=None):
         home = args.hermes_home
         if home is not None:
             journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
-                                'recover-hermes', 'periodic-turn'}
+                                'recover-hermes', 'periodic-turn', 'work'}
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
+        if args.command == 'work' and home is not None:
+            if args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None or args.periodic_review_now:
+                raise ValueError('Profile task work requires the inherited Hermes hook lock')
+            from scripts.learning_worker import work_profile
+
+            work_profile(args.project, home, args.lock_fd)
+            return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)
+            if 'desktop_stop' in payload:
+                from scripts.learning_desktop import recover_stop
+
+                if home is None and set(payload) == {'project', 'desktop_stop'}:
+                    recover_stop(payload['project'], payload['desktop_stop'])
+                return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot)
             if home is not None:
@@ -2388,6 +2454,10 @@ def main(argv=None):
                 from scripts.learning_experience_publish import wake_recovery
 
                 wake_recovery(args.project)
+            else:
+                from scripts.learning_profile import wake_profile
+
+                wake_profile(args.project, home, recovery_only=True)
             print(json.dumps(native_inventory(args.project, args.harness, args.model,
                                               include_home=args.include_home, codex_home=args.codex_home,
                                               hermes_home=home, hermes_session=args.hermes_session),

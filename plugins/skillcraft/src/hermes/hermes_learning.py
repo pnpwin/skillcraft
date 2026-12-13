@@ -29,6 +29,13 @@ def run_learning(home, verb, *args, payload=None, interactive=False):
                PYTHONNOUSERSITE='1', PYTHONSAFEPATH='1')
     env.setdefault('HERMES_HOME', str(home.resolve()))
     env.setdefault('SKILLCRAFT_HERMES_PYTHON', sys.executable)
+    env.pop('SKILLCRAFT_HERMES_PACKAGED', None)
+    packaged = Path.home() / '.hermes/hermes-agent/hermes_bootstrap.py'
+    module = getattr(sys.modules.get('hermes_bootstrap'), '__file__', None)
+    # The launcher clears its temporary home pin during startup. The imported
+    # module and running interpreter identify the active packaged installation.
+    if module and Path(module) == packaged and env['SKILLCRAFT_HERMES_PYTHON'] == sys.executable:
+        env['SKILLCRAFT_HERMES_PACKAGED'] = '1'
     launcher = Path(sys.executable).with_name('hermes')
     if launcher.is_file():
         env.setdefault('SKILLCRAFT_HERMES_BIN', str(launcher))
@@ -121,6 +128,22 @@ def _native_terminal_is_local(task_id):
         return False
 
 
+def _session_file_command(args, result, status, task_id):
+    """Use Hermes' per-session cwd only for a separately checked final file."""
+    if not isinstance(args, dict) or 'workdir' in args or 'cwd' in args:
+        return None
+    try:
+        from tools.terminal_tool import tool_session_cwd
+
+        cwd = tool_session_cwd(task_id)
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+    native = _native_terminal_command({**args, 'workdir': cwd}, result, status)
+    if native and native['exit_code'] == 0:
+        return {**native, 'cwd_explicit': False, 'session_cwd': True}
+    return None
+
+
 def _native_terminal_command(args, result, status):
     """Read exact terminal evidence from Hermes' live post_tool_call receipt."""
     if not isinstance(args, dict):
@@ -156,6 +179,91 @@ def _native_terminal_command(args, result, status):
         **({'output_truncated': len(output) > limit} if inspection else {}),
         'cwd': workdir,
     }
+
+
+def _local_file_receipt(tool, args, result, status, task_id):
+    """Retain only digests from native local calls, never file contents or commands."""
+    if tool not in {'read_file', 'write_file', 'terminal', 'execute_code'} or not isinstance(args, dict):
+        return None
+    if tool in {'terminal', 'execute_code'} and status != 'error':
+        return None
+    try:
+        envelope = json.loads(result) if isinstance(result, str) else None
+        if not isinstance(envelope, dict):
+            return None
+        if status == 'error' and str(envelope.get('error', '')).startswith('BLOCKED:'):
+            if ((tool == 'terminal' and envelope.get('status') == 'blocked' and envelope.get('exit_code') == -1)
+                    or (tool == 'execute_code' and envelope.get('status') == 'error'
+                        and envelope.get('tool_calls_made') == 0 and envelope.get('duration_seconds') == 0)):
+                return {'not_run': True}
+        if (tool not in {'read_file', 'write_file'} or not isinstance(args.get('path'), str)
+                or not _native_terminal_is_local(task_id)):
+            return None
+        # A file tool can precede the first terminal call. Ask the same resolver
+        # that Hermes uses for file I/O, including the active task's overrides.
+        from tools.file_tools import _resolve_or_none
+
+        path = Path(_resolve_or_none(args['path'], task_id))
+        if not path.is_absolute() or '..' in Path(args['path']).parts:
+            return None
+        receipt = {'path': sha256(os.fsencode(path)).hexdigest()}
+        if tool == 'read_file' and status == 'error' and envelope.get('not_found') is True:
+            return {**receipt, 'absent': True}
+        if status != 'ok' or envelope.get('error'):
+            return None
+        if (tool == 'read_file' and envelope.get('not_found') is False and not envelope.get('is_binary')
+                and isinstance(envelope.get('content'), str) and envelope['content']):
+            return receipt
+        if (tool == 'write_file' and envelope.get('verified') is True
+                and envelope.get('resolved_path') == str(path) and envelope.get('files_modified') == [str(path)]
+                and isinstance(args.get('content'), str)):
+            data = args['content'].encode('utf-8')
+            if len(data) == envelope.get('bytes_written') and len(data) <= 1 << 20:
+                return {**receipt, 'output': sha256(data).hexdigest()}
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+    return None
+
+
+def _ordered_file_calls(history, turn):
+    """Require every live receipt in order, allowing simultaneous reads only."""
+    if not any(item.get('tool') == 'write_file' for item in turn.tool_events.values()):
+        return False
+    if not isinstance(history, list) or not all(isinstance(item, dict) for item in history):
+        return False
+    last_user = next((i for i in reversed(range(len(history))) if history[i].get('role') == 'user'), None)
+    if last_user is None or history[last_user].get('content') != turn.user_message:
+        return False
+    live = list(turn.tool_events)
+    pending = set()
+    index = 0
+    for item in history[last_user + 1:]:
+        if item.get('role') == 'assistant' and (calls := item.get('tool_calls')):
+            if pending or not isinstance(calls, list):
+                return False
+            for call in calls:
+                if not isinstance(call, dict):
+                    return False
+                function = call.get('function')
+                call_id = _native_call_id(call.get('id'))
+                event = turn.tool_events.get(call_id)
+                if (not call_id or not event or not event.get('task_file') or not isinstance(function, dict)
+                        or function.get('name') != event['tool'] or call_id in pending):
+                    return False
+                # Reads can finish in either order. Never reorder across a write.
+                if len(calls) > 1 and event['tool'] != 'read_file':
+                    return False
+                pending.add(call_id)
+            if set(live[index:index + len(calls)]) != pending:
+                return False
+            index += len(calls)
+        elif item.get('role') == 'tool':
+            call_id = _native_call_id(item.get('tool_call_id'))
+            if (call_id not in pending
+                    or item.get('tool_name', item.get('name')) != turn.tool_events[call_id]['tool']):
+                return False
+            pending.remove(call_id)
+    return not pending and index == len(live)
 
 
 def _terminal_history_positions(history, user_message):
@@ -348,6 +456,23 @@ class Learning:
         self.get_home = get_home
         self.sessions = OrderedDict()
         self.lock = Lock()
+        # Hermes may rebuild its plugin registry between post_tool_call and
+        # post_llm_call on the first gateway turn. Share only the bounded
+        # in-process turn cache of the same installed adapter and profile.
+        # Neither hook context nor raw command evidence is written to disk.
+        try:
+            home = get_home().resolve(strict=True)
+            if _trusted_owner_plugin(home):
+                from types import ModuleType
+
+                identity = sha256(os.fsencode(home) + Path(__file__).read_bytes()).hexdigest()
+                key = f'_skillcraft_turns_{os.getpid()}_{identity}'
+                state = ModuleType(key)
+                state.sessions, state.lock = self.sessions, self.lock
+                state = sys.modules.setdefault(key, state)
+                self.sessions, self.lock = state.sessions, state.lock
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
 
     def key(self, session_id, turn_id):
         if (self.context.session_surface() not in LOCAL_SURFACES
@@ -460,11 +585,17 @@ class Learning:
         # native ID is positive completion evidence even if a future
         # terminal outcome is not recognized here.
         event = {'id': event_id, 'tool': tool, 'status': outcome, 'completed': stable_id is not None}
-        native_command = (_native_terminal_command(args, result, status)
-                          if stable_id and tool_name == 'terminal'
-                          and _native_terminal_is_local(kwargs.get('task_id')) else None)
-        if native_command:
-            event['native_command'] = native_command
+        if stable_id and tool in {'terminal', 'execute_code'} and status == 'blocked':
+            # Hermes' pre-dispatch guard denied this call before the tool ran.
+            event.update(status='denied', task_file={'not_run': True})
+        elif stable_id and (receipt := _local_file_receipt(tool, args, result, outcome, kwargs.get('task_id'))):
+            event['task_file'] = receipt
+        local = stable_id and tool_name == 'terminal' and _native_terminal_is_local(kwargs.get('task_id'))
+        if local:
+            if command := _native_terminal_command(args, result, status):
+                event['native_command'] = command
+            elif command := _session_file_command(args, result, status, kwargs.get('task_id')):
+                event['task_command'] = command
         view = (_skill_view(result) if tool_name == 'skill_view' and status == 'ok'
                 and isinstance(args, dict) and not args.get('file_path') else None)
         with self.lock:
@@ -559,7 +690,7 @@ class Learning:
                         (event := turn.tool_events.get(event_id)) is not None
                         and event.get('id') == event_id
                         and event.get('tool') == 'terminal' and event.get('completed') is True
-                        and isinstance(event.get('native_command'), dict)
+                        and isinstance(event.get('native_command') or event.get('task_command'), dict)
                         for event_id in terminal_ids
                     )
                 if history_complete:
@@ -575,14 +706,22 @@ class Learning:
                     )
                 if not history_complete:
                     positions = {}
+                file_calls = _ordered_file_calls(conversation_history, turn)
                 tool_events = []
                 for existing in turn.tool_events.values():
                     event = dict(existing)
+                    existing.pop('task_file', None)
+                    if not file_calls:
+                        event.pop('task_file', None)
                     # Raw command/output evidence lives only until this
                     # publication attempt. Removing it from the in-memory
                     # turn also makes a retry fail closed after any failure.
                     command = existing.pop('native_command', None)
+                    session_command = existing.pop('task_command', None)
+                    event.pop('task_command', None)
                     position = positions.get(event.get('id'))
+                    if session_command and position and event.get('tool') == 'terminal' and event.get('completed'):
+                        event['task_command'] = {**session_command, 'start': position[0], 'end': position[1]}
                     if command is not None and position and event.get('tool') == 'terminal' \
                             and event.get('completed') is True:
                         event['native_command'] = {**command, 'start': position[0], 'end': position[1]}

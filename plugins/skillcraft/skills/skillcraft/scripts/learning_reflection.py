@@ -143,11 +143,18 @@ def _evidence(row):
     elif row['kind'] == 'task':
         from scripts.learning_history import _excerpt
 
+        diagnostic = detail.get('test_diagnostic')
+        if diagnostic:
+            return {'id': row['id'], 'kind': 'unittest_diagnostic', 'draft_only': True,
+                    'test_observations': diagnostic['checks'], 'verified_expectations': [],
+                    'request': _excerpt(detail['prompt'], limit=None), 'answer': '', 'feedback': '',
+                    'skill': row['skill'], 'version': row['version'], 'ambiguous_use': False}
         result = detail.get('native_result')
         return {'id': row['id'], 'kind': 'verified_result' if result else 'model_inference',
                 'verified_expectations': result['checks'] if result else [],
-                'request': _excerpt(detail['prompt'], limit=1200),
-                'answer': _excerpt(answer, limit=1800), 'feedback': '',
+                'result_only': detail.get('result_only', False),
+                'request': _excerpt(detail['prompt'], limit=None),
+                'answer': _excerpt(answer, limit=None), 'feedback': '',
                 'tools': detail.get('tools', {}), 'skill': row['skill'],
                 'version': row['version'], 'ambiguous_use': False}
     elif isinstance(proof, dict) and proof.get('provenance') == 'native':
@@ -410,6 +417,10 @@ def _holdout_cases(config, db):
         cases.extend(rows)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protected_session_cases'").fetchone():
         cases.extend(json.loads(row['payload']) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases'))
+    if config.get('task_profile') is not None:
+        from scripts.learning_profile import shared_holdouts
+
+        cases.extend(shared_holdouts(config))
     return cases
 
 
@@ -957,7 +968,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     homes = [(root, scope, config.get('hermes_skill_home'))]
     # A visible personal skill can govern a project task but is read-only here.
     if scope == 'project' and Path.home().resolve() != root:
-        homes.append((Path.home().resolve(), 'home', None))
+        homes.append((Path.home().resolve(), 'home', config.get('task_profile')))
     for base, scope_name, profile in homes:
         for path, linked in _scope_candidates(base, scope_name, include_links=False, hermes_home=profile):
             if not linked and NAME.fullmatch(path.name) and (not only_bound or path.name in bound):
@@ -1399,7 +1410,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         validate_routes(config, rows)
     except (OSError, KeyError, TypeError, ValueError) as error:
         return {'status': 'reflection_preflight_error', 'reason': sanitize(str(error))[:350]}
-    evidence = [item for row in rows if (item := _evidence(row))]
+    evidence = (learning_task_review.task_evidence(rows) if tasks else
+                [item for row in rows if (item := _evidence(row))])
     if repeated is not None:
         reason = None
         if len(evidence) != count or len({(row['session'], row['turn']) for row in rows}) < 2:
@@ -1418,6 +1430,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     if not evidence:
         return {'status': 'no_evidence'}
     historical_context = any(item['kind'] == 'historical_context' for item in evidence)
+    draft_only = any(item.get('draft_only') is True for item in evidence)
     sources = sorted(_key(row) for row in rows)
     seed = early_witness if experience else seed_id if repeated is not None else None
     identity = sha256(json.dumps([seed, sources] if seed else sources).encode()).hexdigest()
@@ -1508,7 +1521,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     )
     for row in prior_rows:
         entry = json.loads(row['lesson'])
-        if entry.get('rule') and entry.get('experience_hypothesis') is not True and not entry.get('task_evidence'):
+        if (entry.get('rule') and entry.get('experience_hypothesis') is not True
+                and entry.get('draft_only') is not True and not entry.get('task_evidence')):
             try:
                 # The earlier archive authorization does not carry over to a
                 # separate proposal that cannot verify its original owner turn.
@@ -1527,8 +1541,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     skill_name = next(iter(bound), None)
     skill_settings = config.get('skills', {}).get(skill_name, {})
     timeout = skill_settings.get('timeout', config['automation'].get('new_skill', {}).get('timeout', 180))
-    harnesses = skill_settings.get('harnesses') or config['automation'].get('harnesses', {})
-    override = skill_settings.get('optimizer')
+    from scripts.learning_profile import reflection_harnesses, reflection_optimizer
+
+    harnesses = reflection_harnesses(config, skill_settings, skill_name=skill_name)
+    override = reflection_optimizer(config, skill_settings, skill_name=skill_name)
     if not harnesses and override is None:
         return {'status': 'blocked', 'reason': 'Configure an approved model for reflection'}
     harness, optimizer_settings, optimizer_model = optimizer_profile(harnesses, override)
@@ -1646,7 +1662,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                    'an assistant claim, or a successful-looking output alone does not establish a '
                    'reusable rule. Skip when the user messages do not support a lesson beyond one task.')
     script_files = reference_files = None
-    if skill_name and not experience:
+    if skill_name and not experience and not draft_only:
         settings = config.get('skills', {}).get(skill_name, {})
         if _script_patterns(settings) or _reference_patterns(settings):
             target = targets.get(skill_name)
@@ -1744,7 +1760,15 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     else:
         prompt += ('\nIn "matches", list only existing skill names copied verbatim from "catalog". '
                    'Use "matches": [] if none covers the task.')
-    if tasks:
+    if draft_only:
+        prompt += (
+            '\nThe named unittest observation may inform one private hypothesis for review. '
+            'The native events report an assertion failure and then a pass while local source bytes changed. '
+            'They do not attest the imported code or establish causation. Keep verified and diagnostic claims '
+            'distinct. Use rule and applies_when for a bounded hypothesis and cite the diagnostic source ID. '
+            'Leave skill_md, old_text and new_text empty.'
+        )
+    elif tasks:
         prompt += learning_task_review.TASK_INSTRUCTIONS
         output_schema = learning_task_review.with_examples(output_schema)
     elif not combined_experience and config['automation'].get('ab_before_apply') is False:
@@ -1826,6 +1850,27 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             or not set(proposal['source_ids']) <= {item['id'] for item in evidence}):
         result = {'status': 'blocked', 'reason': 'Reflection response does not match the evidence or schema',
                   'lesson_id': identity}
+        _persist(db, identity, topic, rows, result)
+        return result
+
+    if draft_only:
+        try:
+            learning_tasks.validate(db, config, rows)
+        except ValueError as error:
+            return {'status': 'needs_review', 'draft_only': True, 'reason': sanitize(str(error))[:350]}
+        cited = set(proposal['source_ids'])
+        diagnostics = [item for item in evidence if item.get('draft_only') and item['id'] in cited]
+        rule = sanitize(proposal['rule'])[:700]
+        condition = sanitize(proposal['applies_when'])[:350]
+        draft = proposal['decision'] == 'draft' and diagnostics and rule.strip() and condition.strip()
+        status = 'needs_review' if draft or proposal['decision'] == 'conflict' else 'nothing_to_save'
+        result = {'status': status, 'draft_only': True, 'lesson_id': identity, 'candidate_id': None,
+                  'reason': sanitize(proposal['reason'])[:350], 'topic': topic,
+                  'source_ids': [item['id'] for item in diagnostics],
+                  'considered_task_ids': [row['id'] for row in rows]}
+        if draft:
+            result.update(rule=rule, applies_when=condition,
+                          test_observations={str(item['id']): item['test_observations'] for item in diagnostics})
         _persist(db, identity, topic, rows, result)
         return result
 

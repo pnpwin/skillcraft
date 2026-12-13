@@ -837,8 +837,33 @@ def _probe_hermes(root: Path, target: Path) -> dict:
                                    else interpreter_candidate)
             interpreter = interpreter or sys.executable
         interpreter = str(_trusted_catalog_executable(interpreter, project_root, home_installs=(".hermes",)))
+        bootstrap = ""
+        if os.environ.get("SKILLCRAFT_HERMES_PACKAGED") == "1":
+            # Read the installed runtime's current dependency selection. Importing
+            # hermes_bootstrap here could repair or update an installation. Never
+            # execute startup hooks or .pth files just to inspect the catalog.
+            installed = Path.home() / ".hermes" / "hermes-agent"
+            module = installed / "hermes_bootstrap.py"
+            _trusted_catalog_file(module, project_root, home_installs=(".hermes",), executable=False)
+            if module.resolve(strict=True) != module:
+                raise ValueError("Hermes package must be the installed runtime")
+            dependencies = installed / 'pm/environments.py'
+            _trusted_catalog_file(dependencies, project_root, home_installs=(".hermes",), executable=False)
+            if dependencies.resolve(strict=True) != dependencies:
+                raise ValueError("Hermes dependency resolver must be part of the installed runtime")
+            bootstrap = (
+                "import os; from pathlib import Path; app = Path(" + repr(str(installed)) + "); "
+                "sys.path.insert(0, str(app)); from pm.environments import committed_venv, installs_root, site_packages; "
+                "deps = site_packages(committed_venv(app)); "
+                # Named profiles keep their own catalog but share the install tree.
+                "base = installs_root(); "
+                "project = Path(os.environ['TERMINAL_CWD'])\n"
+                "if deps.resolve(strict=True) != deps or not deps.is_relative_to(base) "
+                "or deps.is_relative_to(project): raise ValueError('Unexpected Hermes dependency root')\n"
+                "sys.path.insert(1, str(deps)); "
+            )
         program = (
-            "import hashlib, json, sys; "
+            "import hashlib, json, sys; " + bootstrap +
             "from tools.skills_tool import _skill_catalog, skill_view, skills_list; "
             "name = sys.argv[1]; "
             "matches = [str(s.get('path')) for s in _skill_catalog() if s.get('load_name') == name]; "
@@ -857,7 +882,8 @@ def _probe_hermes(root: Path, target: Path) -> dict:
         environment = {"PATH": os.defpath,
                        "HOME": str(Path.home()), "HERMES_HOME": profile,
                        "TERMINAL_CWD": str(project_root)}
-        result = subprocess.run([interpreter, "-I", "-B", "-c", program, target.name], cwd=Path("/"), env=environment,
+        flags = ["-I", "-B", "-S"] if bootstrap else ["-I", "-B"]
+        result = subprocess.run([interpreter, *flags, "-c", program, target.name], cwd=Path("/"), env=environment,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, timeout=45, check=False)
         if result.returncode:
@@ -876,7 +902,11 @@ def _probe_hermes(root: Path, target: Path) -> dict:
 
 
 def _trusted_catalog_executable(value: str | Path, project_root: Path, *, home_installs=()) -> Path:
-    """Accept only executable paths protected from project and other-user writes.
+    return _trusted_catalog_file(value, project_root, home_installs=home_installs, executable=True)
+
+
+def _trusted_catalog_file(value, project_root, *, home_installs, executable):
+    """Accept only runtime paths protected from project and other-user writes.
 
     Validate configured paths and all symlink hops. Preserve the launcher's
     lexical location so a linked Python executable can still find its venv.
@@ -941,7 +971,7 @@ def _trusted_catalog_executable(value: str | Path, project_root: Path, *, home_i
     if enrolled_path(current):
         raise ValueError("Catalog runtime cannot be inside the enrolled project")
     info = current.stat()
-    if (not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111
+    if (not stat.S_ISREG(info.st_mode) or (executable and not info.st_mode & 0o111)
             or info.st_uid not in owners or not trusted_writes(info)):
         raise ValueError("Catalog runtime executable is not trusted")
     # Keep the lexical venv path as argv[0]. Python uses it to locate the venv's
@@ -950,6 +980,46 @@ def _trusted_catalog_executable(value: str | Path, project_root: Path, *, home_i
 
 
 def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
+                    publication_state: Path | None = None, **options) -> dict:
+    parameters = dict(candidate_id=candidate_id, state_dir=state_dir, project_root=project_root, **options)
+    if publication_state is None:
+        return _apply_candidate(**parameters)
+    from scripts.learning import read_regular
+    from scripts.learning_profile import publication_slot
+
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+    target = Path(record['target_path'])
+    revision = json.dumps([record['source_hash'], record['candidate_hash']], separators=(',', ':'))
+    change = hashlib.sha256(revision.encode()).hexdigest()
+    owner = hashlib.sha256(f'{Path(state_dir).resolve()}:{candidate_id}'.encode()).hexdigest()
+    with publication_slot(publication_state, target) as (folder, identity):
+        receipt = folder / f'{identity}-{change}.json'
+        existing = read_regular(receipt)
+        if existing and (json.loads(existing[0]).get('owner') != owner
+                         or record['status'] in {'rolling_back', 'rolled_back'}):
+            raise ValueError('This skill change was already published in another Learning journal')
+        try:
+            applied = _apply_candidate(**parameters)
+        except Exception:
+            check = options.get('write_consent')
+            if check is not None:
+                current, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+                try:
+                    check(current)
+                except (OSError, ValueError):
+                    from scripts.learning_reflection import _candidate_already_written
+
+                    if current['status'] == 'applying' and _candidate_already_written({'state': state_dir}, current):
+                        _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir,
+                                            enrolled_source=options.get('enrolled_source'),
+                                            expected_revision=current['record_revision'])
+            raise
+        if existing is None:
+            learning_promotion.write_recovery_record(receipt, {'owner': owner})
+        return applied
+
+
+def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     manual: bool = False, catalog_probe: Callable | None = None,
                     harness: str | None = None, home_root: Path | None = None,
                     collision_roots: Sequence[Path] = (), basic_review: Callable | None = None,
@@ -958,7 +1028,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     revision_review: Callable | None = None,
                     origin: str | None = None, enrolled_source: Path | None = None,
                     static_script_review: bool = False, new_script_review: bool = False,
-                    experience_review: Callable | None = None) -> dict:
+                    experience_review: Callable | None = None,
+                    write_consent: Callable | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     lesson = record.get("lesson")
@@ -981,6 +1052,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             and prior_publication.get("after_hash") == record.get("candidate_hash")
             and Path(record["target_path"]).is_dir()
             and _hash(Path(record["target_path"])) == record.get("candidate_hash")):
+        if write_consent is not None:
+            write_consent(record)
         return record
     _approved_target_root(Path(record["target_root"]), project_root, home_root,
                           revision_source=Path(record["source_path"]) if record["kind"] == "revision" else None,
@@ -1055,11 +1128,13 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             check(project_root, state_dir, record)
 
         def recheck_consent():
+            if write_consent is not None:
+                write_consent(record)
             if experience:
                 experience_review(record)
             require_current_archive_consent()
 
-        if needs_review or check_archive_consent or experience:
+        if needs_review or check_archive_consent or experience or write_consent is not None:
             def before_write(live, staged):
                 if needs_review:
                     revision_review(live, staged, record, record["revision_review"])
@@ -1218,13 +1293,17 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         record_revision = record["record_revision"]
     if catalog_probe is not None and harness:
         try:
+            if write_consent is not None:
+                write_consent(record)
             catalog = verify_catalog(target, harness=harness, catalog_probe=catalog_probe)
+            if write_consent is not None:
+                write_consent(record)
         except Exception as exc:
             record["catalog"] = {"verified": False, "reason": f"catalog_probe_error:{type(exc).__name__}",
                                  "harness": harness}
             record = _save_candidate(state_dir, candidate_id, record, record_revision)
             record_revision = record["record_revision"]
-            rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+            _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
             raise ValueError("catalog_verification_failed: promotion rolled back") from exc
         if catalog["target_hash"] != record["candidate_hash"]:
             catalog.update(verified=False, reason="published_candidate_hash_mismatch")
@@ -1232,7 +1311,7 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         record = _save_candidate(state_dir, candidate_id, record, record_revision)
         record_revision = record["record_revision"]
         if not catalog["verified"]:
-            rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+            _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
             raise ValueError("catalog_verification_failed: promotion rolled back")
     else:
         record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
@@ -1250,14 +1329,14 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     except Exception:
         # Do not leave a promoted tree in the crash-recovery `applying` state if
         # the required history snapshot cannot be made durable.
-        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+        _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
         raise
     try:
         record = _save_candidate(state_dir, candidate_id, record, record_revision)
     except ValueError:
         # A concurrent verify/retry may have updated state while the native
         # catalog was being queried. Restore the live tree instead of clobbering it.
-        rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+        _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
         raise
     return record
 
@@ -1265,6 +1344,20 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
                        expected_revision: int | None = None) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+    parameters = dict(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source,
+                      expected_revision=expected_revision)
+    if not (record.get('lesson') or {}).get('task_evidence'):
+        return _rollback_candidate(**parameters)
+    from scripts.learning import learning_state
+    from scripts.learning_profile import publication_slot
+
+    with publication_slot(learning_state(Path(record['project_root'])), Path(record['target_path'])):
+        return _rollback_candidate(**parameters)
+
+
+def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
+                        expected_revision: int | None = None) -> dict:
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     revision = record.get("record_revision", 0)
     with _candidate_lock(Path(state_dir).absolute()):

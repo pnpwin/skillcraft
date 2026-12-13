@@ -8,6 +8,7 @@ from scripts.learning_experience_evidence import episodes
 class ExperienceEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
             CREATE TABLE observations (

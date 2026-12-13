@@ -128,9 +128,11 @@ reasons, and clarifies or creates lessons supported by two successes on
 different inputs. A reported repair counts as one example. Verified repairs
 and persistent owner corrections follow their existing paths. Sources and
 versions are retained. Benefit remains unmeasured until a later independent A/B.
-For ordinary tasks, require two independently verified results from native
-artifact checks before automatic publication. A tool exit or a model claim
-alone leaves a private draft. With `reflect`, `auto_apply` and the applicable
+For ordinary tasks, require matching verified results on two distinct inputs
+before automatic publication. Reuse an approved native artifact check or an
+independent check of the final JSON for a supported, unambiguous task. A named
+`unittest` failure and pass, a tool exit alone, or a model claim can support a
+private draft. With `reflect`, `auto_apply` and the applicable
 `create` or `improve` permission, eligible lessons can create a text skill
 or revise SKILL.md, references or scripts. Keep the existing static checks
 and separate diff review. The due batch takes precedence and ranks
