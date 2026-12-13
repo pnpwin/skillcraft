@@ -206,6 +206,67 @@ class TaskOutcomeTests(unittest.TestCase):
                 self.assertEqual(self.db.execute("SELECT COUNT(*) FROM task_checks").fetchone()[0], 0)
         self.assertFalse(self.db.execute("SELECT 1 FROM task_wakes").fetchone())
 
+    def test_early_checked_pair_gets_the_slot_before_unrelated_feedback(self):
+        from datetime import datetime, timedelta, timezone
+        from scripts.learning_observations import write_observation
+
+        now = datetime.now(timezone.utc)
+        policy = self.config['automation']
+        policy['max_candidates_per_batch'] = 1
+
+        def run(at):
+            return learning_batch.run_batch(self.config, self.db, update=self.fail, now=at)
+
+        def schedule():
+            return self.db.execute('SELECT next_due_at FROM learning_automation_schedule').fetchone()[0]
+
+        self.assertEqual(run(now)['items'], [])
+        deadline = schedule()
+        for label in ('plum', 'pear'):
+            self.start(label, label)
+            self.finish(label, label)
+        write_observation(self.db, 'codex', 'notes', 'report', 'review', 'correction', 'meeting-actions',
+                          'other', excerpt='Always preserve the owner label in meeting notes.',
+                          details={'prompt': 'Create an action list.', 'answer': 'Done.', 'review_turn': 'feedback'})
+        self.db.commit()
+        self.assertTrue(learning_batch.due(self.db, policy, now=now))
+        with patch('scripts.learning_reflection.reflect', return_value={'status': 'nothing_to_save'}) as reflect:
+            self.assertEqual(run(now)['status'], 'done')
+            reflect.assert_called_once()
+            self.assertEqual([row['turn'] for row in reflect.call_args.args[3]], ['plum', 'pear'])
+            self.assertEqual(schedule(), deadline)
+            self.assertFalse(learning_batch.due(self.db, policy, now=now))
+            reflect.reset_mock()
+            self.assertEqual(run(now + timedelta(days=8))['status'], 'done')
+            reflect.assert_called_once()
+            self.assertEqual([row['turn'] for row in reflect.call_args.args[3]], ['report'])
+
+    def test_batch_limit_preserves_the_next_checked_pair_wake(self):
+        self.config['automation']['max_candidates_per_batch'] = 1
+
+        def run():
+            return learning_batch.run_batch(self.config, self.db, update=self.fail)
+
+        def skip(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            write_json(output / 'response.txt', {'decision': 'skip', 'reason': 'Already covered.',
+                       'rule': '', 'applies_when': '', 'source_ids': [], 'examples': [],
+                       'name': '', 'skill_md': '', 'old_text': '', 'new_text': ''})
+            return {'status': 'completed'}
+
+        self.assertEqual(run()['items'], [])
+        for label in ('plum', 'pear'):
+            self.start(label, label)
+            self.finish(label, label)
+        self.validate_skill('first', 'apple', 'Sort rows by date.')
+        self.validate_skill('second', 'cherry', 'Compare revisions.')
+        with patch('scripts.runtime.run_model', side_effect=skip) as model:
+            self.assertEqual(run()['status'], 'done')
+            self.assertEqual(run()['status'], 'done')
+            self.assertEqual(run()['status'], 'not_due')
+            self.assertEqual(model.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM learning_lessons").fetchone()[0], 2)
+
     def test_long_answer_independent_inputs_and_replay(self):
         self.start('plum', 'lint')
         self.finish('plum', 'lint', long=True, after=[self.command('plum', 3, 'rtk read outputs/plum.json')])

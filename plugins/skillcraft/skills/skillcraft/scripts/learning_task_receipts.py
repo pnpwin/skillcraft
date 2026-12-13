@@ -40,6 +40,24 @@ def _notify(db, policy, proof):
                (*key, result['input'], *key))
 
 
+def consume_wakes(db, config, planned):
+    """Leave other checked inputs ready when the batch ran out of slots."""
+    if len(planned) < config['automation'].get('max_candidates_per_batch', 3):
+        # Also retire obsolete notifications when no eligible work remains.
+        db.execute("UPDATE task_wakes SET ready=0 WHERE ready=1")
+        return
+    for item in planned:
+        if item['operation'] != 'reflect' or not item['name'].startswith('task-'):
+            continue
+        for row in item['rows']:
+            result = json.loads(row['details']).get('native_result')
+            if not result:
+                continue
+            bindings = {row['skill']: row['version']} if row['skill'] else {}
+            db.execute("UPDATE task_wakes SET ready=0 WHERE policy=? AND family=? AND binding=? AND input=?",
+                       (config['fingerprint'], result['family'], _digest(bindings), result['input']))
+
+
 def _eligible(config):
     policy = config.get('automation') or {}
     return (policy.get('reflect') is True and policy.get('ab_before_apply') is False

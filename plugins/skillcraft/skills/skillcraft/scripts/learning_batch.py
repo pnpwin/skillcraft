@@ -1148,9 +1148,9 @@ def _rank_scheduled_candidates(config, db, candidates):
     return selected
 
 
-def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None):
+def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None, pair_only=False):
     profile_tasks = config.get('task_profile') is not None
-    reflection_only = reflect_topic is not None or profile_tasks
+    reflection_only = reflect_topic is not None or profile_tasks or pair_only
     tasks = []
     if (automation.get('reflect') and automation.get('ab_before_apply') is False
             and (automation.get('create') or automation.get('improve')) and _table_exists(db, 'observations')):
@@ -1202,8 +1202,16 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None)
         from scripts.learning_reflection import plan
         no_ab = automation.get('ab_before_apply') is False
         reflection_occupants = [] if no_ab else [item for item in candidates if not item.get('skip_reason')]
-        # Explicit feedback and recovery of pending writes take precedence.
-        reflected_plan = plan(db, config, reflection_occupants)
+        if pair_only:
+            # An extra pass is limited to checked task comparisons. Do
+            # not run unrelated optimizers or move the weekly schedule.
+            # Filter before the batch limit so feedback cannot take the only slot.
+            reflected_plan = []
+            tasks = [item for item in tasks if len(item['rows']) >= 2
+                     and all(json.loads(r['details']).get('native_result') for r in item['rows'])]
+        else:
+            # Explicit feedback and recovery of pending writes take precedence.
+            reflected_plan = plan(db, config, reflection_occupants)
         if profile_tasks:
             reflected_plan = [item for item in reflected_plan if item['operation'] == 'reflect-verify'
                               and _profile_task_rows(item['rows'])]
@@ -1347,6 +1355,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if batch is not None and reflect_topic is not None and after_turn_id is None:
             return {'status': 'blocked', 'reason': 'Resume the running batch before requesting early review', 'items': []}
         if batch is None:
+            pair_only = reflect_topic is None and not due(db, automation, now=now, include_tasks=False)
             if after_turn_id is not None:
                 queued = db.execute('SELECT * FROM after_turn_queue WHERE id=?', (after_turn_id,)).fetchone()
                 row_ids = json.loads(queued['row_ids']) if queued else []
@@ -1357,16 +1366,11 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                              'source_table': 'observations', 'rows': rows}] if rows else [])
             else:
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
-                                limit=1 if reflect_topic is not None else None)
-            pair_only = reflect_topic is None and not due(db, automation, now=now, include_tasks=False)
+                                limit=1 if reflect_topic is not None else None, pair_only=pair_only)
             if reflect_topic is None and _table_exists(db, 'task_wakes'):
-                if pair_only:
-                    # An extra pass is limited to checked task comparisons. Do
-                    # not run unrelated optimizers or move the weekly schedule.
-                    planned = [item for item in planned if item['operation'] == 'reflect'
-                               and item['name'].startswith('task-') and len(item['rows']) >= 2
-                               and all(json.loads(r['details']).get('native_result') for r in item['rows'])]
-                db.execute("UPDATE task_wakes SET ready=0 WHERE ready=1")
+                from scripts.learning_task_receipts import consume_wakes
+
+                consume_wakes(db, config, planned)
             if (reflect_topic is not None or profile_tasks or pair_only) and not planned:
                 # A checked input may now be waiting for its second example.
                 db.commit()
