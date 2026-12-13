@@ -161,7 +161,7 @@ def _entries(db, config, *, original=None):
     entries = []
     protected = holdout_resource_guard(config)
     holdout = _holdout_cases(config, db)
-    matches_holdout, _ = _holdout_text_matches(holdout)
+    matches_holdout, _ = _holdout_text_matches(holdout, task_text=True)
     holdout_text = None
     excluded = set(config.get('excluded_skills', ()))
     skills = config.get('skills', {})
@@ -215,7 +215,7 @@ def _entries(db, config, *, original=None):
             continue
         # A checked condition may replace the request or suppress the answer.
         # Exclude reserved examples before either source field is narrowed.
-        if evidence and holdout and (matches_holdout(prompt) or matches_holdout(answer)):
+        if holdout and (matches_holdout(prompt) or matches_holdout(answer)):
             continue
         details = {'prompt': prompt, 'answer': answer}
         # A checked file proves the extracted condition, not any extra

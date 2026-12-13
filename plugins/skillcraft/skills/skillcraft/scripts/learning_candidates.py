@@ -863,9 +863,12 @@ def _probe_hermes(root: Path, target: Path) -> dict:
                 trusted(init)
             # Resolve dependencies without putting them on sys.path until the
             # parent has checked their ownership and every ancestor.
+            guard = Path(__file__).with_name("learning_hermes_imports.py").resolve(strict=True)
+            prelude = "import runpy; enable = runpy.run_path(" + repr(str(guard)) + ")['enable']; "
             resolver = (
+                prelude +
                 "import json, sys; from pathlib import Path; app = Path(sys.argv[1]); "
-                "sys.path.insert(0, str(app)); from pm.environments import committed_venv, installs_root, site_packages; "
+                "enable([app]); from pm.environments import committed_venv, installs_root, site_packages; "
                 "print(json.dumps([str(installs_root()), str(site_packages(committed_venv(app)))]))"
             )
             selected = subprocess.run([interpreter, "-I", "-B", "-S", "-c", resolver, str(installed)],
@@ -889,7 +892,7 @@ def _probe_hermes(root: Path, target: Path) -> dict:
                         found |= name == "skills_tool.py"
             if not found:
                 raise ValueError("Missing installed Hermes skill catalog")
-            bootstrap = "sys.path[:0] = " + repr([str(installed), str(deps)]) + "; "
+            bootstrap = prelude + "enable(" + repr([str(installed), str(deps)]) + "); "
         program = (
             "import hashlib, json, sys; " + bootstrap +
             "from tools.skills_tool import _skill_catalog, skill_view, skills_list; "

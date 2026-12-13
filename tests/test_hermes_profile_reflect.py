@@ -270,6 +270,16 @@ class HermesProfileReflectTest(unittest.TestCase):
             result = probe(source, harness='hermes')
         self.assertEqual((result['path'], result['hash']), (str(source), expected_hash))
 
+    def catalog_python(self):
+        # The Actions tool cache can have group-writable parents. Use an
+        # independently trusted system Python for the stdlib-only fixture.
+        for path in dict.fromkeys((sys.executable, '/usr/bin/python3')):
+            try:
+                return str(learning_candidates._trusted_catalog_executable(path, self.project))
+            except (OSError, ValueError):
+                continue
+        self.fail('No trusted Python available for the isolated catalog test')
+
     def test_packaged_hermes_bootstrap_is_only_selected_for_loaded_installation(self):
         from plugins.skillcraft.src.hermes import hermes_learning as adapter
 
@@ -286,6 +296,7 @@ class HermesProfileReflectTest(unittest.TestCase):
             root.mkdir(parents=True)
             path.symlink_to(self.project / 'bootstrap.py')
             (self.project / 'bootstrap.py').write_text('# no loader\n')
+            os.environ['SKILLCRAFT_HERMES_PYTHON'] = self.catalog_python()
             run.reset_mock()
             with self.assertRaises(RuntimeError):
                 learning_candidates._probe_hermes(self.project, self.project / 'fixture')
@@ -317,13 +328,18 @@ class HermesProfileReflectTest(unittest.TestCase):
         (skill / 'SKILL.md').write_text('---\nname: fixture\ndescription: Check fixture.\n---\n')
         with patch.dict(os.environ, {'SKILLCRAFT_HERMES_PACKAGED': '1',
                                      'SKILLCRAFT_HERMES_HOME': str(profile),
-                                     'SKILLCRAFT_HERMES_PYTHON': sys.executable}):
+                                     'SKILLCRAFT_HERMES_PYTHON': self.catalog_python()}):
             probe = learning_candidates.native_catalog_probe(self.project, 'hermes')
             evidence = probe(skill, harness='hermes')
             self.assertEqual(evidence['hash'], tree_hash(skill))
             self.assertTrue(evidence['enabled'])
 
-            for path in (tools.parent, tools, tools / 'skills_tool.py'):
+            helper = install / 'catalog_helper.py'
+            helper.write_text('VALUE = 1\n')
+            module = tools / 'skills_tool.py'
+            module.write_text('import catalog_helper\n' + module.read_text())
+            self.assertTrue(probe(skill, harness='hermes')['enabled'])
+            for path in (tools.parent, tools, tools / 'skills_tool.py', helper):
                 with self.subTest(untrusted=path.name):
                     mode = path.stat().st_mode
                     try:

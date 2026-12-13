@@ -235,6 +235,18 @@ class SessionRetentionTests(unittest.TestCase):
             self.assertEqual('ordinary', turn['turn'])
             self.assertTrue(json.loads(turn['details'])['result_only'])
 
+    def test_masked_holdout_matches_extended_text_but_not_a_marker_alone(self):
+        positive = 'Summarize monthly orders for sales@example.org'
+        negative = 'Read the invoice from https://example.org/a/statement.pdf to answer the question.'
+        self.db.execute('INSERT INTO protected_session_cases VALUES(?,?,?,?)',
+                        ('invoice', 'v', 'g', json.dumps({'id': 'hidden', 'group': 'g', 'prompt': positive,
+                         'trigger_negatives': [negative, 'other@example.org']})))
+        for label, request_tail, reply_tail in [('ordinary', 'List orders for support@example.org', ''),
+                                                ('positive', positive, ''), ('negative', '', negative)]:
+            self.observe('codex', label, 'user', 'Request ' + 'Q ' * 440 + request_tail)
+            self.observe('codex', label, 'assistant', 'Answer ' + 'A ' * 780 + reply_tail)
+        self.assertEqual(['ordinary'], [r['turn'] for g in self.plan() for r in g['rows']])
+
     def test_redacted_parameters_do_not_become_verified_instructions(self):
         from scripts import learning_reflection, learning_tasks
 

@@ -430,7 +430,7 @@ def holdout_identities(cases):
                               ensure_ascii=False).encode()).hexdigest() for case in cases}
 
 
-def _holdout_text_matches(holdout):
+def _holdout_text_matches(holdout, *, task_text=False):
     from scripts.learning import CASE_TAG, sanitize
     from scripts.learning_observations import TOPIC_TAG
     from scripts.learning_worker import families
@@ -439,7 +439,17 @@ def _holdout_text_matches(holdout):
     prompts = [case['prompt'] for case in holdout]
     prompts.extend(prompt for case in holdout for prompt in (case.get('trigger_negatives') or [])
                    if isinstance(prompt, str) and prompt.strip())
-    withheld = {value for _, value in families([{'prompt': sanitize(prompt)} for prompt in prompts]) if value}
+    variants = [sanitize(prompt) for prompt in prompts]
+    if task_text:
+        from scripts.learning_history import _excerpt
+
+        # Extended task messages use archive redaction. Match the same form
+        # without treating a lone redaction marker as a protected example.
+        for prompt in prompts:
+            masked = _excerpt(prompt, limit=None)
+            if re.search(r'\w', masked.replace('[redacted]', '')):
+                variants.append(masked)
+    withheld = {value for _, value in families([{'prompt': item} for item in variants]) if value}
 
     def matches(field):
         if ids.intersection(CASE_TAG.findall(field)):
