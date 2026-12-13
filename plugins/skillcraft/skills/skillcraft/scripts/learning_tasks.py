@@ -8,9 +8,10 @@ import sqlite3
 from scripts.harness import HARNESSES
 from scripts.learning import CASE_TAG, prompt_key
 from scripts.learning_experience import holdout_resource_guard
-from scripts.learning_observations import OUTCOMES, STOP, WORD, retained_text, topic_for, write_observation
+from scripts.learning_observations import (LEGACY_EXCERPT_LIMIT, OUTCOMES, STOP,
+                                           WORD, topic_for, write_observation)
 from scripts.learning_reflection import (MAX_TURNS, SCHEMA, _holdout_cases, _holdout_relation_turns,
-                                         _relation_holdout_turn, _without_holdout)
+                                         _holdout_text_matches, _relation_holdout_turn, _without_holdout)
 
 EVENT = 'completed-task-v1'
 _COMMON = STOP | set(
@@ -36,6 +37,39 @@ def _protected_copy(protected, text):
         if protected(None, body) or protected(None, body.rstrip(b'\r\n')):
             return True
     return False
+
+
+def _holdout_text_files(config):
+    """Also recognize literal fixture copies surrounded by prose in extended messages."""
+    from scripts.learning import local_path
+    from scripts.learning_history import _excerpt
+    from scripts.learning_observations import _read_inspection_input
+
+    fixtures = {}
+    for splits in (config.get('automation_inputs') or {}).get('cases', {}).values():
+        if snapshot := splits.get('holdout'):
+            fixtures.update(snapshot.get('fixtures', {}))
+    for approval in (config.get('approval') or {}).values():
+        fixtures.update((f['path'], f['sha256']) for f in approval.get('fixtures', []) if f['split'] == 'holdout')
+    for name, digest in fixtures.items():
+        root = config['root']
+        data = _read_inspection_input(root, local_path(root, name), digest, max_bytes=None)
+        try:
+            body = data.decode('utf-8-sig').strip()
+        except UnicodeDecodeError:
+            continue
+        if body:
+            yield body
+            clean = _excerpt(body, limit=None)
+            if clean and clean != body and clean != '[redacted]':
+                yield clean
+
+
+def _contains_fixture(text, body):
+    if body not in text:
+        return False
+    # A single scalar such as "1" should not match part of an unrelated number.
+    return not body.isalnum() or any(m[0] == body for m in re.finditer(r'\w+', text))
 
 
 def _turn_key(row):
@@ -77,30 +111,92 @@ def _entries(db, config, *, original=None):
     if not {'observed_turns', 'messages', 'observations'} <= tables:
         return []
     from scripts.learning_experience_evidence import task_successes
+    from scripts.learning_history import _excerpt
 
-    successes = task_successes(db, config, original=original)
+    from scripts.learning_task_receipts import checked_diagnostics, checked_tasks
+
+    successes = checked_tasks(db, config, original=original)
+    successes.update(task_successes(db, config, original=original))
+    diagnostics = checked_diagnostics(db, config, original=original)
     blocked = _blocked_turns(db, tables, successes)
-    rows = db.execute("""
-        SELECT t.*, u.case_key, u.excerpt AS user_excerpt, a.excerpt AS assistant_excerpt, a.bindings
+    # A later result must not overwrite an inference already cited by a lesson.
+    # Keep the original witness for tasks that were checked on first sight.
+    inferred, checked, result_only = {}, set(), set()
+    if 'task_checks' in tables:
+        # A result can be withdrawn before the first planner pass.
+        checked.update(tuple(r) for r in db.execute(
+            "SELECT harness,session,turn FROM task_checks WHERE status='verified'"))
+    for prior in db.execute("SELECT harness,session,turn,independent,skill,version, "
+                            "json_extract(details, '$.result_only') AS result_only FROM observations "
+                            "WHERE kind='task'"):
+        if prior['independent'].startswith('native:'):
+            checked.add(_turn_key(prior))
+            if prior['result_only']:
+                result_only.add(_turn_key(prior))
+        elif prior['independent'].startswith(('prompt:', 'diagnostic:')):
+            inferred[_turn_key(prior)] = prior
+    # Older journals can be read directly and have no completion metadata.
+    if 'task_answers' in tables:
+        columns = "r.excerpt AS full_answer"
+        joins = """
+        LEFT JOIN task_answers r ON r.seq = a.seq AND r.complete=1
+        """
+    else:
+        columns = "NULL AS full_answer"
+        joins = ""
+    if 'task_prompts' in tables:
+        columns += ", p.excerpt AS full_prompt"
+        joins += " LEFT JOIN task_prompts p ON p.seq = u.seq"
+    else:
+        columns += ", NULL AS full_prompt"
+    rows = db.execute(f"""
+        SELECT t.*, u.case_key, u.excerpt AS user_excerpt, a.excerpt AS assistant_excerpt, a.bindings,
+               {columns}
         FROM observed_turns t
         JOIN messages u ON u.harness=t.harness AND u.session=t.session AND u.turn=t.turn AND u.role='user'
         JOIN messages a ON a.harness=t.harness AND a.session=t.session AND a.turn=t.turn AND a.role='assistant'
+        {joins}
         WHERE u.seq < a.seq ORDER BY u.seq
     """)
     entries = []
     protected = holdout_resource_guard(config)
+    holdout = _holdout_cases(config, db)
+    matches_holdout, _ = _holdout_text_matches(holdout, task_text=True)
+    holdout_text = None
     excluded = set(config.get('excluded_skills', ()))
     skills = config.get('skills', {})
     for row in rows:
         prompt, answer = row['prompt'], row['answer']
+        proof = successes.get(_turn_key(row))
+        diagnostic = diagnostics.get(_turn_key(row)) if not proof else None
+        evidence = proof or diagnostic
+        # Redacting a required parameter would change the meaning of the check.
+        if evidence and any(_excerpt(fact, limit=None) != fact or '[redacted]' in fact
+                            for fact in evidence.get('checks', ())):
+            continue
+        if not proof and _turn_key(row) in checked:
+            # Loss or revocation of a verified input is not a new inference.
+            continue
         if (row['harness'] not in HARNESSES or not prompt.strip() or not answer.strip()
-                or prompt != row['user_excerpt'] or answer != row['assistant_excerpt']
-                # Legacy journal entries at the retention limit may omit a
-                # qualification or a failed outcome. Require complete evidence.
-                or len(prompt) >= 700 or len(answer) >= 700):
+                or prompt != row['user_excerpt'] or answer != row['assistant_excerpt']):
+            continue
+        # A preview alone cannot establish that the final condition survived.
+        # Older partial records still require independent evidence.
+        partial_prompt = len(prompt) >= LEGACY_EXCERPT_LIMIT and not row['full_prompt']
+        partial_answer = len(answer) >= LEGACY_EXCERPT_LIMIT and not row['full_answer']
+        if partial_prompt and not (evidence or {}).get('requirement'):
+            continue
+        if partial_answer and not evidence:
+            continue
+        prompt = row['full_prompt'] or prompt
+        answer = row['full_answer'] or answer
+        if not prompt.strip() or not answer.strip():
             continue
         case_key = row['case_key']
-        key = case_key if case_key and re.fullmatch(r'[0-9a-f]{64}', case_key) else prompt_key(prompt)
+        if row['full_prompt']:
+            key = prompt_key(prompt, limit=None)
+        else:
+            key = case_key if case_key and re.fullmatch(r'[0-9a-f]{64}', case_key) else prompt_key(prompt)
         if not key or _turn_key(row) in blocked:
             continue
         try:
@@ -112,34 +208,80 @@ def _entries(db, config, *, original=None):
                        for name, version in bindings.items())):
             continue
         skill, version = next(iter(bindings.items()), (None, None))
-        proof = successes.get(_turn_key(row))
-        if proof and (proof['skill'], proof['version']) != (skill, version):
+        if evidence and (evidence['skill'], evidence['version']) != (skill, version):
             continue
-        topic = proof['topic'] if proof else skill or topic_for(prompt) or f'conversation-{key[:16]}'
+        topic = evidence['topic'] if evidence else skill or topic_for(prompt) or f'conversation-{key[:16]}'
         if topic in excluded:
             continue
-        details = {'prompt': retained_text(prompt), 'answer': retained_text(answer)}
-        if any(_protected_copy(protected, text) for text in {prompt, answer, *details.values()}):
+        # A checked condition may replace the request or suppress the answer.
+        # Exclude reserved examples before either source field is narrowed.
+        if holdout and (matches_holdout(prompt) or matches_holdout(answer)):
+            continue
+        details = {'prompt': prompt, 'answer': answer}
+        # A checked file proves the extracted condition, not any extra
+        # instructions that may appear elsewhere in the full request.
+        if evidence and (partial_prompt or evidence.get('source') == 'skill_metadata'
+                         or (evidence.get('source') == 'task_file' and row['full_prompt'])):
+            details['prompt'] = evidence['requirement']
+        # Preserve the source of already materialized result-only drafts on revalidation.
+        if evidence and (partial_answer or diagnostic or _turn_key(row) in result_only
+                         or evidence.get('source') in {'task_file', 'skill_metadata'}):
+            # No inferred method from a truncated or untrusted answer.
+            details['answer'] = ''
+            details['result_only'] = True
+        if row['full_prompt'] or row['full_answer']:
+            if holdout_text is None:
+                holdout_text = tuple(_holdout_text_files(config))
+            if any(_contains_fixture(text, body) for body in holdout_text for text in (prompt, answer)):
+                continue
+        if any(_protected_copy(protected, text) for text in
+               {row['prompt'], row['answer'], prompt, answer, details['prompt'], details['answer']}):
             continue
         independent = f'prompt:{key}'
+        event = EVENT
         if proof:
+            prior = inferred.get(_turn_key(row))
+            if prior is not None:
+                if ((prior['skill'], prior['version']) != (skill, version)
+                        or (prior['independent'].startswith('prompt:') and prior['independent'] != independent)):
+                    continue
+                event = EVENT + '-checked'
             details['native_result'] = proof
             independent = 'native:' + proof['input']
+        elif diagnostic:
+            details['test_diagnostic'] = diagnostic
+            independent = 'diagnostic:' + diagnostic['input']
         case = CASE_TAG.search(prompt)
         entries.append(dict(zip(_TURN_FIELDS, _turn_key(row))) | {
-            'witness': json.dumps([*_turn_key(row), EVENT, 'task']), 'kind': 'task', 'topic': topic,
+            'witness': json.dumps([*_turn_key(row), event, 'task']), 'kind': 'task', 'topic': topic,
             'skill': skill, 'version': version, 'independent': independent, 'excerpt': '',
             'case_id': case[1] if case else None,
             'details': json.dumps(details, ensure_ascii=False),
         })
     if not entries:
         return []
-    holdout = _holdout_cases(config, db)
     relations = _holdout_relation_turns(db, config)
     eligible = [row for row in entries if not _relation_holdout_turn(row, relations)]
+    eligible = list(_without_holdout(db, eligible, holdout, relation_turns=relations))
+    # A later example can connect an earlier literal copy with a renamed
+    # version. Join all aliases before counting any independent inputs.
+    aliases = {}
+
+    def representative(key):
+        while key in aliases:
+            key = aliases[key]
+        return key
+
+    for row in eligible:
+        fact = successes.get(_turn_key(row)) or {}
+        if fact.get('source') == 'skill_metadata':
+            literal = representative(row['independent'])
+            renamed = representative('native:' + fact['normalized_body'])
+            if literal != renamed:
+                aliases[renamed] = literal
     distinct = {}
-    for row in _without_holdout(db, eligible, holdout, relation_turns=relations):
-        distinct.setdefault(row['independent'], row)
+    for row in eligible:
+        distinct.setdefault(representative(row['independent']), row)
     return list(distinct.values())
 
 
@@ -167,6 +309,8 @@ def _words(text):
 def _match_strength(first, other):
     anchor, topic, lead, request, answer = first
     candidate, other_topic, other_lead, other_request, other_answer = other
+    if anchor['draft_only'] or candidate['draft_only']:
+        return 0
     if (anchor['skill'], anchor['version']) != (candidate['skill'], candidate['version']):
         return 0
     if anchor.get('family') or candidate.get('family'):
@@ -193,6 +337,7 @@ def _groups(entries, reviewed, limit):
         prompt = details['prompt']
         lead = re.split(r'[:\n]', prompt, maxsplit=1)[0]
         entry['family'] = details.get('native_result', {}).get('family')
+        entry['draft_only'] = bool(details.get('test_diagnostic'))
         candidates.append((entry, topic_for(prompt), _words(lead), _words(prompt), _words(details['answer'])))
 
     groups, assigned = [], set()
@@ -273,7 +418,8 @@ def plan(db, config, *, reserve_topic=None):
         row = saved.get(entry['witness'])
         if row is None:
             bindings = {entry['skill']: entry['version']} if entry['skill'] else None
-            write_observation(db, *_turn_key(entry), EVENT, 'task', entry['topic'], entry['independent'],
+            event = json.loads(entry['witness'])[3]
+            write_observation(db, *_turn_key(entry), event, 'task', entry['topic'], entry['independent'],
                               bindings=bindings, case_id=entry['case_id'], details=_details(db, entry))
             row = db.execute('SELECT * FROM observations WHERE witness=?', (entry['witness'],)).fetchone()
             saved[entry['witness']] = row

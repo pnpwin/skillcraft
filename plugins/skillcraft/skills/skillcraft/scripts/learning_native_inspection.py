@@ -18,6 +18,15 @@ IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}')
 SHELL_WORD = r"(?:[\w/.:@%+,=-]+|'[\w/.:@%+,= -]+'|\"[\w/.:@%+,= -]+\")"
 SHELL_LINE = re.compile(rf'[ \t]*{SHELL_WORD}(?:[ \t]+{SHELL_WORD})*[ \t]*')
 JQ_PATH = r'[\w./][\w./-]*'
+JQ_FILE = rf"""(?:{JQ_PATH}|'{JQ_PATH}'|"{JQ_PATH}")"""
+# Match the original shell spelling. Tokenization alone loses the difference
+# between a redirection and a quoted '<' or '>' argument.
+JQ_STDIN_WRITE = re.compile(
+    r"[ \t]*(?:jq|/usr/bin/jq|/opt/homebrew/bin/jq)[ \t]+"
+    r"(?:(?:-c|-e|-ce|-ec|--compact-output|--exit-status)[ \t]+)?"
+    r"""(?:'[^'\r\n]+'|"[^"\r\n]+"|\.[\w.]*)[ \t]*"""
+    rf"<[ \t]*{JQ_FILE}[ \t]*>[ \t]*{JQ_FILE}[ \t]*"
+)
 JQ_REPORT_READ = re.compile(
     rf"[ \t]*(?:jq|/usr/bin/jq|/opt/homebrew/bin/jq)[ \t]+(?:-e|--exit-status)[ \t]+"
     rf"(?:--slurpfile[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+(?P<fixture>{JQ_PATH})[ \t]+)?"
@@ -196,7 +205,7 @@ def _inner_command(raw):
     return raw
 
 
-def _report_command(raw, root):
+def _report_command(raw, root, *, project_relative=False):
     from scripts.learning_tool_recovery import _artifact_name, _command_target
 
     raw = _inner_command(raw)
@@ -215,9 +224,19 @@ def _report_command(raw, root):
     if not argv:
         return None
     program = argv[0]
+    # Compact output changes whitespace only. Keep the original command for
+    # shell validation and limit this form to independently rechecked JSON.
+    if (project_relative and isinstance(raw, str) and len(argv) == 6
+            and argv[1] in ('-c', '--compact-output')):
+        argv = [program, *argv[2:]]
     copy = len(argv) == 3 and program in {'cp', '/bin/cp', '/usr/bin/cp'} and not argv[1].startswith('-')
     if copy:
         source, target = argv[1:]
+    elif project_relative and isinstance(raw, str) and JQ_STDIN_WRITE.fullmatch(raw):
+        # Only ordinary tasks independently recompute the expected JSON.
+        program_filter, _, source, _, target = argv[-5:]
+        if program_filter.startswith('-'):
+            return None
     elif (isinstance(raw, str) and len(argv) == 5 and not argv[1].startswith('-')
           and not argv[2].startswith('-') and argv[3] == '>'
           and (native := _command_target(raw)) and native[0] == 'jq'):
@@ -225,6 +244,8 @@ def _report_command(raw, root):
     else:
         return None
     source, target = _literal_path(source, root), _literal_path(target, root)
+    if source and target and project_relative:
+        return target, source, copy
     if source and target and (output := _artifact_name(target)):
         return output, source, copy
     return None

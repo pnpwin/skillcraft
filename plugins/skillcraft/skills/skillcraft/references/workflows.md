@@ -108,6 +108,9 @@ flowchart TD
     F -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
     HISTORY --> JOURNAL
     H --> J{"Automatic forwarding enabled or manual import requested?"}
+    H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
+    PROFILE_TASKS -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
+    PROFILE_BATCH --> REFLECT
     J -->|No| K["Keep evidence in the Hermes profile journal"]
     J -->|Yes, with shared enrollment| L["Import feedback only when scope, source, skill version, and completed turn match"]
     J -->|Yes, both scopes use automation| U["Import completed observations; some may remain unbound"]
@@ -145,7 +148,7 @@ flowchart TD
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
-    AUTO -->|Yes| DUE{"Interval due or a batch is resuming?"}
+    AUTO -->|Yes| DUE{"Interval due, checked task pair ready, or batch resuming?"}
     DUE -->|No| EARLY{"New confirmed lesson and early budget available?"}
     EARLY -->|No| WAIT["Keep the evidence and schedule"]
     EARLY -->|Yes| REFLECT
@@ -156,7 +159,7 @@ flowchart TD
     REFLECT -->|Ordinary lesson| LESSON{"Two independent task successes on different inputs or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
-    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Matching native results on two independent inputs?"}
+    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Matching approved checks or checked JSON results on two independent inputs?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]
     TASK_CHECK -->|Yes| DRAFT
     COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]
@@ -236,10 +239,11 @@ an independent holdout exists. The automatic enrollment preset sets
 journal tasks without pre-approved topic train/holdout cases. It checks
 existing coverage, skips one-off observations, duplicates, and unresolved
 lessons with reasons, and clarifies or creates lessons supported by two
-successes on different inputs, a correction with its outcome, or a persistent
-owner correction. With the applicable automation and `auto_apply` enabled,
-eligible lessons use the shared apply path without separate topic approval.
-Sources and versions are retained; benefit remains unmeasured until a later
+verified successes on different inputs. Explicit corrections retain their
+own publication rules. With the applicable automation and `auto_apply`
+enabled, eligible lessons use the shared apply path without separate topic
+approval. A named `unittest` failure and pass can support a private draft.
+Sources and versions are retained. Benefit remains unmeasured until a later
 independent A/B. Verified-repair hypotheses retain the separate
 `experience_auto_apply` approval and require reproducible independent holdout
 gain, protected-case checks, and natural-selection checks. Ordinary drafts remain

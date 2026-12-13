@@ -204,7 +204,7 @@ def _qualify_ab(config, name, source, snapshot, record, directory, harnesses, in
 def publish_script_draft(config, candidate, settings, *, origin, promotion_guard=None, review_evidence=(),
                          ab_inputs=None, task_context=None):
     """Apply one exact revision using the existing Learning approval and catalog gate."""
-    from scripts.learning import approval_still_current, config_for, require_model_approval
+    from scripts.learning import approval_still_current, learning_state, require_model_approval
     from scripts.compliance import require_standard, runner_hash
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, _save_candidate, apply_candidate, load_candidate
@@ -223,7 +223,9 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     source = Path(record['source_path'])
 
     def checked_policy(revision=None):
-        current = config_for(config['root'], trusted_internal=True)
+        from scripts.learning_profile import reload_policy
+
+        current = reload_policy(config)
         if not current or current['fingerprint'] != config['fingerprint']:
             raise ValueError('Owner configuration changed before script publication')
         if from_task:
@@ -257,7 +259,9 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     current, current_settings = checked_policy()
     policy = current['automation']
     periodic_harnesses = (policy.get('periodic_review') or {}).get('harnesses') if origin == 'periodic' else None
-    harnesses = periodic_harnesses or current_settings.get('harnesses') or policy.get('harnesses')
+    from scripts.learning_profile import reflection_harnesses, require_publication_policy
+
+    harnesses = periodic_harnesses or reflection_harnesses(current, current_settings, skill_name=name)
     if not harnesses:
         raise ValueError('No approved harness for script review and catalog verification')
 
@@ -366,5 +370,8 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
 
     return apply_candidate(candidate_id=record['id'], state_dir=config['state'], project_root=config['root'],
                            collision_roots=collision_roots(current), enrolled_source=source,
-                           catalog_probe=approved_catalog_probe(current, harnesses, name), harness=next(iter(harnesses)),
-                           promotion_guard=guard, revision_review=review, origin=origin, static_script_review=True)
+                           catalog_probe=approved_catalog_probe(current, harnesses, name),
+                           harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
+                           promotion_guard=guard, revision_review=review, origin=origin, static_script_review=True,
+                           write_consent=require_publication_policy(config),
+                           publication_state=learning_state(config['root']))

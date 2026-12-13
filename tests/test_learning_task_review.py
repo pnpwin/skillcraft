@@ -88,7 +88,16 @@ class TaskReviewTests(unittest.TestCase):
         evidence, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
         examples = []
         turns = evidence['turns']
+        if all(turn.get('result_only') for turn in turns):
+            self.assertEqual([t['checked_input_number'] for t in turns], [1, 2])
+            self.assertTrue(all('request_origin' not in t for t in turns))
+        else:
+            self.assertTrue(all('checked_input_number' not in t for t in turns))
         for task in (turns[-2:] if self.last_two else turns):
+            if task.get('result_only') and task.get('verified_expectations'):
+                examples.append({'id': task['id'], 'input': task['request'].split(' from ')[1].split('. ')[0],
+                                 'result': task['verified_expectations'][0], 'failure': ''})
+                continue
             label = task['request'].split(': ')[-1].rstrip('.')
             examples.append({'id': task['id'], 'input': label, 'result': 'The report matched the ledger.',
                              'failure': 'missed a transfer' if 'missed' in task['answer'] else ''})
@@ -117,7 +126,10 @@ class TaskReviewTests(unittest.TestCase):
         self.assertTrue(kwargs['text_only'])
         payload = json.loads(prompt.split('\n', 1)[1])
         notes = payload['task_evidence']
-        self.assertTrue(any(note.startswith('Task ') and 'answer: ' in note for note in notes))
+        if any('is result-only.' in note for note in notes):
+            self.assertEqual(sum('checked result:' in note for note in notes), 2)
+        else:
+            self.assertTrue(any(note.startswith('Task ') and 'answer: ' in note for note in notes))
         if 'west' in str(notes):
             self.assertIn('account in west.', str(notes))
             self.assertIn('account in east.', str(notes))
@@ -269,6 +281,62 @@ class TaskReviewTests(unittest.TestCase):
         self.batch(10)
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
         self.assertEqual(len(self.lesson()['sources']), 2)
+
+    def check_unscripted_pair(self, path=None):
+        existing = path is not None
+        if path and path.startswith('scripts/'):
+            self.script_path = path
+        elif path and path.startswith('references/'):
+            self.reference_path = path
+            self.old += ' Read [owner rules](references/owners.md) before selecting an owner.'
+        self.enable(existing=existing, native=False)
+        self.assertFalse(self.config['automation'].get('cases'))
+        for folder in ('evals', 'outputs'):
+            (self.project / folder).mkdir()
+        if self.reference_path or self.script_path:
+            (self.skill / path).parent.mkdir()
+            (self.skill / path).write_text('Inspect transfers.\n' if self.reference_path else 'VALUE = "initial"\n')
+        before = tree_hash(self.skill) if existing else None
+        for label in ('red', 'blue'):
+            source = f'evals/{label}.json'
+            target = f'outputs/{label}.json'
+            rows = [{'account': label, 'version': 2, 'owner': 'latest'},
+                    {'account': label, 'version': 1, 'owner': 'prior'},
+                    {'account': 'other', 'version': 1, 'owner': 'stable'}]
+            write_json(self.project / source, rows)
+            prompt = (f'Read the JSON array from {source}. For each "account" keep the whole row with the greatest '
+                      f'numeric "version", regardless of file order. Write the resulting JSON array to {target}.')
+            learning.observe(self.project, 'codex', label, label, 'user', prompt, [])
+            write_json(self.project / target, [rows[0], rows[2]])
+            event = {'tool': 'command', 'status': 'unknown', 'completed': True, 'id': label,
+                     'native_command': {'command': f"jq 'group_by(.account) | map(max_by(.version))' {source} > {target}",
+                                        'output': '', 'cwd': str(self.project), 'exit_code': 0, 'start': 1, 'end': 2}}
+            learning.observe(self.project, 'codex', label, label, 'assistant', 'A' * 900,
+                             learning.source_inventory(self.config) if existing else [], tool_events=[event])
+        report = self.batch()
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'], report)
+        lesson = self.lesson()
+        self.assertEqual(lesson['verification_status'], 'applied_checked', lesson.get('verification_reason'))
+        self.assertEqual(lesson['before_version'], before)
+        self.assertEqual(lesson['applied_version'], tree_hash(self.skill))
+        self.assertEqual(lesson['benefit'], 'unmeasured')
+        if existing:
+            self.assertIn('<!-- keep -->', (self.skill / 'SKILL.md').read_text())
+        self.assertIn('latest' if self.script_path else self.step, (self.skill / (path or 'SKILL.md')).read_text())
+        self.assertEqual(self.batch(10)['items'], [])
+        self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
+
+    def test_file_pair_without_cases_creates_skill(self):
+        self.check_unscripted_pair()
+
+    def test_file_pair_without_cases_revises_text(self):
+        self.check_unscripted_pair('SKILL.md')
+
+    def test_file_pair_without_cases_revises_reference(self):
+        self.check_unscripted_pair('references/owners.md')
+
+    def test_file_pair_without_cases_revises_script(self):
+        self.check_unscripted_pair('scripts/owners.py')
 
     def test_two_native_successes_in_one_session_publish_once(self):
         self.enable()

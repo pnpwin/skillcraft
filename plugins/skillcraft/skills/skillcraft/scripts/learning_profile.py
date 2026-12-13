@@ -1,0 +1,278 @@
+"""Profile-local task Reflect shares only policy and publication identities."""
+from contextlib import closing, contextmanager
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+
+from scripts.learning import connection, learning_state, skill_source
+from scripts.learning_automation import automation_approval
+
+
+def profile_context(project, profile):
+    root, profile = Path(project).resolve(), Path(profile)
+    if not profile.is_absolute() or profile.resolve() != profile:
+        return None
+    state = learning_state(root, profile)
+    for path in (profile, profile / 'skillcraft', state.parent, state):
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return None
+    if state.lstat().st_mode & 0o077:
+        return None
+    for name in ('journal.sqlite', 'journal.sqlite-journal', 'journal.sqlite-wal', 'journal.sqlite-shm'):
+        try:
+            info = (state / name).lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or info.st_mode & 0o022):
+            return None
+    return {'root': root, 'state': state, 'task_profile': profile}
+
+
+def profile_policy(scope):
+    """Use the shared project approval and prove this profile is still connected."""
+    from scripts.learning import config_for
+
+    root, profile = scope['root'], scope['task_profile']
+    if profile_context(root, profile) != scope:
+        return None
+    try:
+        local = config_for(root, hermes_home=profile, trusted_internal=True)
+        shared = config_for(root, trusted_internal=True)
+        if (not shared or not local or shared['scope'] != 'project'
+                or shared['root'] != root or local['root'] != root or local['state'] != scope['state']
+                or local['fingerprint'] != shared['fingerprint'] or not local['auto_import']
+                or 'sessions' not in local['sources'] or 'sessions' not in shared['sources']):
+            return None
+        policy = shared.get('automation') or {}
+        models = (local.get('automation') or {}).get('harnesses', {})
+        if (not policy.get('reflect') or policy.get('ab_before_apply') is not False
+                or not (policy.get('create') or policy.get('improve'))
+                or not reflection_harnesses({**shared, **scope, 'profile_harnesses': models}, {})
+                or automation_approval(shared) != shared.get('automation_inputs')):
+            return None
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    # Preserve the shared target selection and approval hashes. Only the journal,
+    # artifacts, runner profile and discovery of read-only skills are local.
+    return {**shared, **scope, 'hermes': True, 'hermes_skill_home': profile,
+            'profile_harnesses': local['automation']['harnesses'], 'profile_skills': local['skills']}
+
+
+def reload_policy(config):
+    if (profile := config.get('task_profile')) is not None:
+        return profile_policy({'root': config['root'], 'state': config['state'], 'task_profile': profile})
+    from scripts.learning import config_for
+
+    return config_for(config['root'], trusted_internal=True)
+
+
+def _bound_runner(profile, harness, settings):
+    if harness != 'hermes':
+        return settings
+    configured = settings.get('home')
+    if configured and Path(configured).expanduser().resolve() != profile:
+        return None
+    return {**settings, 'home': str(profile)}
+
+
+def reflection_harnesses(config, settings, *, skill_name=None):
+    harnesses = settings.get('harnesses') or config['automation'].get('harnesses', {})
+    profile = config.get('task_profile')
+    if profile is None:
+        return harnesses
+    local = config.get('profile_skills', {}).get(skill_name, {})
+    allowed = local.get('harnesses') or config['profile_harnesses']
+    common = {}
+    for harness, options in harnesses.items():
+        if options == allowed.get(harness):
+            runner = _bound_runner(profile, harness, options)
+            if runner is not None:
+                common[harness] = runner
+    return common
+
+
+def reflection_optimizer(config, settings, *, skill_name=None):
+    optimizer = settings.get('optimizer')
+    profile = config.get('task_profile')
+    if optimizer is None or profile is None:
+        return optimizer
+    local = config['profile_skills'].get(skill_name, {})
+    if optimizer == local.get('optimizer'):
+        bound = _bound_runner(profile, optimizer['harness'], optimizer)
+        if bound is not None:
+            return bound
+    raise ValueError('Reflection optimizer is outside the joint project and profile approval')
+
+
+def profile_runner(config, harness, settings, skill_name):
+    skill_settings = config['skills'].get(skill_name, {})
+    allowed = reflection_harnesses(config, skill_settings, skill_name=skill_name)
+    if settings == allowed.get(harness):
+        return settings
+    override = reflection_optimizer(config, skill_settings, skill_name=skill_name)
+    if override is not None and override == {'harness': harness, **settings}:
+        return settings
+    raise ValueError('Reflection runner is outside the joint project and profile approval')
+
+
+def _same_selection(shared, local):
+    # The profile marker permits collection, never a new edit scope. Only
+    # the current shared approval can materialize implicit built-in paths.
+    # An explicit list (including []) must always agree exactly.
+    from scripts.learning_editable import DEFAULT_EDITABLE
+
+    if local is None:
+        return False
+    if 'editable' not in local and shared.get('editable') == DEFAULT_EDITABLE:
+        return {key: value for key, value in shared.items() if key != 'editable'} == local
+    return shared == local
+
+
+def require_publication_policy(config):
+    """Return a final write check bound to both approvals and the shared target."""
+    if config.get('task_profile') is None:
+        return None
+
+    def check(record):
+        current = reload_policy(config)
+        if (not current or current['fingerprint'] != config['fingerprint']
+                or current['approval'] != config['approval']
+                or current['automation_inputs'] != config['automation_inputs']):
+            raise ValueError('Shared or Hermes profile approval changed before publication')
+        policy = current['automation']
+        name = record['name']
+        if not policy.get('auto_apply') or name in current['excluded_skills']:
+            raise ValueError('Target skill is outside the current publication policy')
+        if record['kind'] == 'revision':
+            settings = current['skills'].get(name)
+            if (not policy.get('improve') or not settings or settings.get('auto_apply') is False
+                    or 'linked_target' in settings or settings != config['skills'].get(name)
+                    or not _same_selection(settings, current['profile_skills'].get(name))
+                    or str(skill_source(current, settings)) != record['target_path']):
+                raise ValueError('Target skill is no longer enrolled for Hermes revision')
+        elif not policy.get('create') or name in current['skills']:
+            # A successfully swapped tree now appears in automatic discovery.
+            settings = current['skills'].get(name)
+            if (not policy.get('create') or not settings
+                    or record['status'] not in {'applying', 'applied_checked', 'applied_verified'}
+                    or str(skill_source(current, settings)) != record['target_path']):
+                raise ValueError('Target skill is no longer approved for Hermes creation')
+
+    return check
+
+
+def _unfinished_task_items(db):
+    return db.execute(
+        "SELECT i.* FROM learning_batch_items i JOIN learning_batches b ON i.batch_id=b.id "
+        "WHERE b.status='running' AND b.manual_topic IS NULL AND i.status IN ('pending','running') "
+        "AND i.operation IN ('reflect','reflect-verify')"
+    ).fetchall()
+
+
+def recover_revoked_tasks(scope, *, scan_only=False):
+    """Only still-pending task transactions can require restoration after revocation."""
+    from scripts.learning_task_review import recover_revoked_item
+
+    journal = scope['state'] / 'journal.sqlite'
+    if not journal.is_file():
+        return False
+    mode = 'ro' if scan_only else 'rw'
+    with closing(sqlite3.connect(f'{journal.as_uri()}?mode={mode}', uri=True, timeout=10)) as db, db:
+        db.row_factory = sqlite3.Row
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'learning_batches', 'learning_batch_items'} <= tables:
+            return False
+        items = _unfinished_task_items(db)
+        if scan_only:
+            return bool(items)
+        for item in items:
+            recovery = recover_revoked_item(scope, db, item) if 'learning_lessons' in tables else None
+            result = {'status': 'approval_changed'}
+            if recovery:
+                result['recovery'] = recovery
+            db.execute("UPDATE learning_batch_items SET status='done',result=? WHERE id=?",
+                       (json.dumps(result), item['id']))
+            db.execute("UPDATE learning_batches SET status='interrupted' WHERE id=?", (item['batch_id'],))
+        return bool(items)
+
+
+def wake_profile(project, profile, *, after_message=None, recovery_only=False):
+    """Use the existing wake handoff against the profile's own journal."""
+    from scripts.learning import wake
+    from scripts.learning_batch import due
+
+    scope = profile_context(project, profile)
+    if scope is None:
+        return
+    config = profile_policy(scope)
+    if config is None:
+        if recover_revoked_tasks(scope, scan_only=True):
+            wake(scope)
+        return
+    if recovery_only:
+        # The last item and the batch report commit separately. If a worker
+        # stopped between them, the batch still needs its final checkpoint.
+        with connection(config) as db:
+            running = (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_batches'").fetchone()
+                       and db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
+                                      "AND manual_topic IS NULL LIMIT 1").fetchone())
+        if running:
+            wake(config)
+        return
+    with connection(config) as db:
+        completions = db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(a.seq),0) FROM messages a JOIN messages u "
+            "ON a.harness=u.harness AND a.session=u.session AND a.turn=u.turn "
+            "WHERE a.harness='hermes' AND a.role='assistant' AND u.role='user'"
+        ).fetchone()
+        pending = ((after_message is None or completions[1] > after_message)
+                   and completions[0] >= 2 and due(db, config['automation']))
+    if pending:
+        wake(config)
+
+
+def shared_holdouts(config):
+    # Inherited holdouts are used for exclusions in memory only. Do not copy
+    # their contents to this journal or use them as reflection material.
+    journal = learning_state(config['root']) / 'journal.sqlite'
+    if journal.resolve() != journal:
+        raise ValueError('Shared holdout journal escaped its approved scope')
+    if not journal.exists():
+        return []
+    if not journal.is_file():
+        raise ValueError('Shared holdout journal must be a regular file')
+    with closing(sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protected_session_cases'").fetchone():
+            return [json.loads(row[0]) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases')]
+    return []
+
+
+@contextmanager
+def publication_slot(state, target):
+    """Serialize a canonical target across profile journals without mirroring artifacts."""
+    folder = Path(state) / 'publication-slots'
+    if folder.resolve() != folder:
+        raise ValueError('Publication slot must be in the shared Learning state')
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    metadata = folder.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        raise ValueError('Publication slots require a private directory')
+    identity = sha256(str(Path(target).resolve()).encode()).hexdigest()
+    lock = folder / f'{identity}.lock'
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Publication slot lock is not a regular file')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield folder, identity
+    finally:
+        os.close(fd)

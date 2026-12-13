@@ -1,4 +1,5 @@
 """Shared contracts, YAML handling and immutable filesystem inputs."""
+from datetime import date
 import hashlib
 import json
 import os
@@ -43,6 +44,17 @@ class UniqueKeyLoader(yaml.SafeLoader):
             except TypeError as error:
                 raise ValueError('YAML mapping keys must be scalar/hashable') from error
         return super().construct_mapping(node, deep=deep)
+
+    def construct_document(self, node):
+        data = super().construct_document(node)
+        metadata = data.get('metadata') if isinstance(data, dict) else None
+        if isinstance(metadata, dict) and isinstance(metadata.get('created_at'), date):
+            # SafeLoader validated the timestamp and flattened merges. Preserve
+            # the original spelling here only, including Z and fractional seconds.
+            for field in ('metadata', 'created_at'):
+                node = next(value for key, value in reversed(node.value) if key.value == field)
+            metadata['created_at'] = node.value
+        return data
 
 
 def parse_frontmatter(text, *, required=False):

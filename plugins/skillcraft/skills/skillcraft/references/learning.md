@@ -332,8 +332,16 @@ hermes skillcraft enable "$HOME" --auto-import
 ```
 
 SkillCraft forwards verified feedback and adds the completed turn's messages
-and model steps to the shared counts. Enrollment without `--auto-import` keeps collection
-in the profile journal. To import that journal explicitly, set
+and model steps to the shared counts. With both project enrollments current
+and `ab_before_apply: false`, completed turns also wake scheduled task Reflect
+when work is due in the active profile. Ordinary task requests and replies
+stay in that profile's journal. The worker uses model settings approved in
+both scopes, rechecks approval during model work and before publication, and
+verifies the published skill in the profile's native catalog. Existing
+connected profiles use their current approval.
+
+Enrollment without `--auto-import` keeps collection in the profile journal.
+To import that journal explicitly, set
 `HERMES_PROFILE_HOME` to the source profile directory (`$HOME/.hermes` for the
 default profile on a standard installation).
 
@@ -706,11 +714,11 @@ hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 
 The preset selects all eligible skills and enables creation, improvement,
 reflection, and automatic publication. It sets `ab_before_apply: false`, a
-seven-day interval, and a maximum of three candidates per batch. Run plain
-`enable` again to activate event-driven Reflect on an existing scope after
-upgrading. Existing policy and journal records are retained. Run `enable` after
-editing an authored policy to approve its new values. Omitting `ab_before_apply`
-in an authored policy keeps the mandatory A/B gate.
+seven-day interval, and a maximum of three candidates per batch. Existing
+enrollments use their current approval for ordinary task Reflect after an
+upgrade. Run `enable` after editing an authored policy to approve its new
+values. Omitting `ab_before_apply` in an authored policy keeps the mandatory
+A/B gate.
 
 The Hermes preset enrolls the active profile alongside the shared scope and
 enables automatic import. Select a named profile with `hermes -p PROFILE`
@@ -730,26 +738,90 @@ tasks from the enrolled journal. It groups related requests within and across
 sessions, even for topics without configured cases. The model cites distinct
 inputs and outcomes for at least two independent successes. A reported repair
 counts as one example, even with exact quotes about a failure and fix.
-A retry or continuation counts once. One-off requests, existing
-guidance and unresolved attempts get a reason for skipping. An earlier skipped
-example can support a new similar task. The scheduler uses complete request and
-answer excerpts only. It skips records at the 700-character retention limit
-because a missing ending could change the reported outcome. Examples already
-considered do not trigger another review on their own.
+A retry or continuation counts once. In multi-turn comparisons, Reflect and
+the reviewer see local session numbers without the original session IDs.
+A shared session can contain independent jobs. Different chats can continue
+one job. Treat a turn as a follow-up only when the evidence links it to the
+same work. Leave uncertain links unresolved.
+One-off requests, existing guidance and
+unresolved attempts get a reason for skipping. An earlier skipped example can
+support a new similar task. For new eligible tasks, SkillCraft keeps complete
+sanitized requests and answers for Reflect. The shared journal previews stay
+short. A pending request is discarded on cancellation, exclusion or a superseding
+Codex request. New submissions also clear pending texts older than seven days.
+Longer messages can increase storage, model input and token use.
+Redaction is best effort. Sensitive text may reach the configured provider.
+Reflect uses only paired messages. Older incomplete previews still need a
+captured requirement or checked result and cannot be restored from a preview.
+For checked files the verified condition determines what can be learned.
+If the full independent review exceeds its input budget, publication stops.
+Previously reviewed examples need new evidence to trigger review.
+
+If a Desktop Stop reaches an enrolled project without a matching prompt
+callback, SkillCraft can recover a text-only pair from the latest native
+turn. It requires the same profile, project, session, turn and final answer,
+an approved session policy and no skill exclusions. Ambiguous, aborted or
+older turns are skipped. Recovery leaves pending work intact and cannot
+issue a skill read, command outcome or user feedback. A missing Stop cannot
+be recovered by this hook. The native transcript must still contain the full
+turn in the recovery window.
 
 The existing `reflect`, `auto_apply` and applicable `create` or `improve`
-permissions govern publication. A pair of checked tasks can produce a new
-text skill or a revision to SKILL.md, a reference or a script. Each task
-must match a successful native artifact check in the active training data.
-The check contract must match across distinct input data. Replays, holdouts,
-overlapping tool events and already attributed repair episodes cannot supply
-a second success. Script review is static. A separate model request reviews
-the exact diff, including the supporting checks, before publication.
+permissions govern publication. Two independent tasks with matching checks on
+different input data can produce a new text skill or a revision to SKILL.md,
+a reference or a script. Replays of the same data count once, including
+renamed or reordered inputs. Holdouts, overlapping tool events and already
+attributed repair episodes cannot supply a second success. A separate model
+request reviews the exact diff and supporting checks. Script review is static.
 
-A self-report or command exit alone leaves a private proposal. A topic
-without native checks is still considered for drafting. A later checked pair
-can be reviewed on its own evidence. The journal links the source turns,
-native proof hashes and versions. `model_inference`
+SkillCraft can reuse a successful native artifact check from approved training
+data. For a task without configured cases, it can also independently check
+the final JSON for an unambiguous bounded request with an attributable native
+write. For a single-input `jq` transformation, compact output (`-c` or
+`--compact-output`) uses the same content check as formatted output.
+Supported operations are distinct scalar values from rows matching one exact
+field value, and the complete row with the greatest numeric value in each
+group, with an unambiguous winner. The checker recomputes the expected result
+from the captured input. Its evidence establishes the output property. Advice
+about a particular tool or command needs separate evidence.
+
+Learning recognizes complete English and Russian requests that identify the
+source, operation, and destination. Extra conditions it cannot interpret
+prevent confirmation. A failed transformation followed by a verified write
+on the same input counts once. In Hermes, a matching sequence of local
+`read_file` and `write_file` receipts can also establish the write. The
+reported destination and hash of the written contents must match the final
+file. A read receipt identifies a path. SkillCraft independently recomputes
+the result from the full input, even if the agent saw only some lines.
+Parallel reads can finish in any order before a write. Missing or
+conflicting receipts and concurrent writes cannot confirm a result.
+If a checked result arrives after a turn was reviewed, Learning retains the
+earlier decision and records the new evidence separately. Withdrawing a
+checked result does not turn it back into an unverified example.
+
+When a request mentions a skill, Learning can also recognize one standalone
+Python invocation of the bundled `quick_validate.py` or a byte-identical project
+copy on a project skill. The event identifies the file to inspect. It does
+not attest the Python environment or its imports. A complete native response
+is required. Learning checks the
+current SKILL.md metadata independently. The native result must agree with the
+file, including the SHA-256 digest for JSON output. Plain output requires a
+matching verdict and recommendations. Both forms require reliable timing and
+a file unchanged since the check. The same procedure body under another
+name counts once. The result supports metadata advice only. It cannot prove
+that a script works, a plugin loaded or the whole task succeeded. Historical
+turns without the original start record cannot acquire this evidence later.
+
+For locally verified file and metadata results, Reflect and the reviewer see
+input numbers scoped to the comparison. They can distinguish inputs with the
+same description without receiving their hashes. A generated description is
+marked as a checked condition. It conveys no user permission. Distinct inputs
+still require independent tasks and a useful common step.
+
+A named `unittest` assertion failure followed by a pass in the same turn can
+support a private draft. A self-report or command exit alone also leaves a
+private proposal. A later checked pair can be reviewed on its own evidence.
+The journal links the source turns, native proof hashes and versions. `model_inference`
 identifies an inferred lesson. `benefit: unmeasured` means that a later A/B
 on independent tasks is needed to tell whether behavior improved.
 

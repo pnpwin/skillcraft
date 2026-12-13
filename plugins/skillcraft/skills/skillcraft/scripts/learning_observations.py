@@ -1,4 +1,4 @@
-"""Store bounded, completed-turn observations separately from version-bound evidence."""
+"""Store completed-turn observations separately from version-bound evidence."""
 from contextlib import ExitStack
 from hashlib import sha256
 import json
@@ -12,12 +12,25 @@ from pathlib import Path, PurePosixPath
 from scripts.learning import CASE_TAG, classify, prompt_key, sanitize
 
 
-SCHEMA = """
+from scripts.learning_task_receipts import SCHEMA as TASK_CHECKS_SCHEMA
+
+SCHEMA = TASK_CHECKS_SCHEMA + """
 CREATE TABLE IF NOT EXISTS observed_turns (
     harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
     prompt TEXT NOT NULL, answer TEXT NOT NULL,
     PRIMARY KEY(harness, session, turn)
 );
+CREATE TABLE IF NOT EXISTS task_answers (
+    seq INTEGER PRIMARY KEY,
+    excerpt TEXT NOT NULL,
+    complete INTEGER NOT NULL CHECK(complete IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS task_prompts (
+    seq INTEGER PRIMARY KEY,
+    excerpt TEXT NOT NULL,
+    pending_since INTEGER
+);
+CREATE INDEX IF NOT EXISTS task_pending ON task_prompts(pending_since) WHERE pending_since IS NOT NULL;
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY, witness TEXT NOT NULL UNIQUE,
     harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
@@ -65,6 +78,7 @@ SAFE_FILE = re.compile(r'[a-zA-Z0-9_-]{1,64}\.(?:csv|json|md|txt|tsv)')
 TOOL_NAME = re.compile(r'^[a-zA-Z0-9_.:-]{1,96}$')
 OUTCOMES = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
 TERMINAL_OUTCOMES = OUTCOMES - {'unknown'}
+LEGACY_EXCERPT_LIMIT = 700
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 MAX_INSPECTION_CASES = 8
 ARTIFACT_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
@@ -98,7 +112,41 @@ def observation_kind(text, config):
 
 
 def retained_text(text):
-    return sanitize(text)[:700]
+    return sanitize(text)[:LEGACY_EXCERPT_LIMIT]
+
+
+def save_task_text(db, seq, role, text, excerpt, *, pending=False):
+    """Keep complete, sanitized task text separate from shared journal previews."""
+    if len(excerpt) < LEGACY_EXCERPT_LIMIT:
+        return
+
+    from scripts.learning_history import _excerpt
+
+    clean = _excerpt(text, limit=None)
+    if role == 'user':
+        db.execute("INSERT INTO task_prompts(seq,excerpt,pending_since) VALUES(?,?,CASE WHEN ? THEN strftime('%s','now') END)",
+                   (seq, clean, pending))
+    else:
+        db.execute('INSERT INTO task_answers(seq,excerpt,complete) VALUES(?,?,1)', (seq, clean))
+
+
+def expire_task_prompts(db, harness, session):
+    # Codex supersedes the pending turn on the next Submit. Other adapters
+    # may overlap turns. Sweep lost completions on subsequent activity.
+    db.execute("DELETE FROM task_prompts WHERE pending_since < strftime('%s','now','-7 days')")
+    if harness == 'codex':
+        db.execute("""DELETE FROM task_prompts WHERE pending_since IS NOT NULL AND seq IN (
+            SELECT seq FROM messages WHERE harness=? AND session=? AND role='user'
+        )""", (harness, session))
+
+
+def finish_task_prompt(db, harness, session, turn, *, keep=False):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_prompts'").fetchone():
+        return
+    action = 'UPDATE task_prompts SET pending_since=NULL' if keep else 'DELETE FROM task_prompts'
+    db.execute(action + """ WHERE seq IN (
+        SELECT seq FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'
+    )""", (harness, session, turn))
 
 
 def declared_check(feedback):
@@ -466,8 +514,11 @@ def close_artifact_turn(config, harness, session, turn):
 
 
 def clear_artifact_inspection(db, harness, session, turn):
-    return db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
-                      (harness, session, turn)).rowcount
+    key = (harness, session, turn)
+    pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? AND status IN ('pending','watching')",
+                         key).rowcount
+    return pending + db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                                key).rowcount
 
 
 def _approved_inspection_topics(config):
@@ -511,14 +562,20 @@ def save_artifact_snapshot(db, config, harness, session, turn, prompt):
     declared = (config.get('automation_inputs') or {}).get('cases') or {}
     supports_inspection = any((splits.get('train') or {}).get('native_artifacts') for splits in declared.values())
     match = _case_for_prompt(config, prompt, inspection=supports_inspection)
+    configured = match is not None
     tagged = CASE_TAG.search(prompt)
     if match and match[2].get('native_artifact') is True and not tagged:
         match = None
     # An explicit case selection, even an invalid one, never falls back to native discovery.
     inspections = _enrolled_inspections(config) if not match and not tagged else []
+    turn_key = (harness, session, turn)
+    if not configured and not tagged:
+        from scripts.learning_task_receipts import begin
+
+        if begin(db, config, key, turn_key, prompt, inspections):
+            return True
     if not match and not inspections:
         return False
-    turn_key = (harness, session, turn)
     try:
         with window_transaction(config) as ledger:
             if ledger is not None:
@@ -800,6 +857,11 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
     if config is None:
         return None
     turn_key = (harness, session, turn)
+    if completion_proofs is None:
+        from scripts.learning_task_receipts import finish
+
+        if finish(db, config, key, turn_key, bindings, tool_events, allow_inspection):
+            return None
     baseline = db.execute('SELECT * FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
                           turn_key).fetchone()
     live = completion_proofs is None

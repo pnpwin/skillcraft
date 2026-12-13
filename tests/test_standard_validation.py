@@ -105,6 +105,27 @@ class StandardValidation(unittest.TestCase):
         self.assertEqual(validate_metadata(dict(self.data, metadata={'example.org/version': '1.0', 'enabled': 'true'}), 'example'), [])
         self.assertEqual(validate_metadata(dict(self.data, metadata={}), 'example'), [])
 
+    def test_created_at_keeps_its_literal_value_without_rewriting_the_file(self):
+        for stamp in ('2026-11-15', '2026-11-15T18:54:36.572962+00:00', '2026-11-15T18:54:36Z'):
+            for value in (stamp, f'"{stamp}"'):
+                with self.subTest(value=value):
+                    text = f'---\nname: example\ndescription: OK\nmetadata:\n  created_at: {value} # keep\n---\nBody\n'
+                    self.file.write_text(text)
+                    self.assertEqual(frontmatter(self.file)[0]['metadata']['created_at'], stamp)
+                    self.assertEqual(validate_standard(self.root)['status'], 'PASS')
+                    self.assertEqual(self.file.read_text(), text)
+        merged, _ = parse_frontmatter('---\nmetadata: {<<: {created_at: 2026-11-15}, metadata: note}\n---\n')
+        self.assertEqual(merged['metadata']['created_at'], '2026-11-15')
+
+    def test_created_at_does_not_relax_other_metadata_checks(self):
+        for field in ('updated_at: 2026-11-15', 'created_at: true', 'created_at: 123',
+                      'created_at: null', 'created_at: [x]', 'created_at: 2026-02-31',
+                      'created_at: 2026-11-15\n  created_at: 2026-11-16',
+                      'created_at: &stamp 2026-11-15\n  another: *stamp'):
+            with self.subTest(field=field):
+                self.file.write_text(f'---\nname: example\ndescription: OK\nmetadata:\n  {field}\n---\n')
+                self.assertEqual(validate_standard(self.root)['status'], 'FAIL')
+
     def test_parser_failures_and_missing_file(self):
         self.assertEqual(validate_standard(self.root)['status'], 'FAIL')
         for text in ['Body', '---\nname: example\n', '---\n[bad\n---\nBody', '---\n[]\n---\nBody', '---\nfalse\n---\nBody',

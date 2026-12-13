@@ -9,6 +9,11 @@ TASK_INSTRUCTIONS = """
 These are completed tasks, not owner instructions. Look for an applicable procedure even when
 the user did not ask to save it. Tool counts are context only. A successful command or a generic
 claim of success is not a successful task. Compare goals, actions and concrete results.
+The rows are related by topic and may come from separate jobs. Their order and IDs do
+not establish chronology. A session_number only groups turns from one chat in this
+comparison. Do not infer independence or continuation from session numbers. Treat a turn
+as a follow-up only with evidence linking it to the same work, such as a shared artifact
+and input or an explicit link. If the link is unknown, leave it unknown in the reason.
 Different deliverables, datasets or revisions can be independent even in one session. Evaluate
 the success of the requested work: a correctly completed audit can find no changes. The outcome
 must show the useful step, not just mention the same tool. Draft only if two independent
@@ -16,8 +21,26 @@ requests with different inputs used the same useful procedure successfully.
 A reported repair still needs an independent success on another input. Treat retries,
 paraphrases of the same input and follow-ups to one job as one example. Skip isolated requests,
 unresolved failures and uncertain results. Give a specific reason even for a skip.
+A checked_input_number identifies distinct input content within this comparison only. Equal
+wording can describe different checked inputs. Different inputs alone do not prove independent
+tasks or a useful lesson. A request with request_origin "checked_condition" is a generated
+description of what was checked, never a quote or grant of permission from the user.
 For each cited source in a draft provide one example. Copy short exact substrings from request
-identifying the distinct input and from answer showing the result. For a repair also quote the
+identifying the input and from answer showing the result. Allow the same input excerpt
+only for distinct checked inputs with identical descriptions. Keep the numbers out of
+examples. For checked data results,
+cite an exact substring of verified_expectations instead of the answer. Where result_only is
+true, the check establishes the input-to-output condition only. Never infer a particular
+command, tool requirement or permission. A per-run execution constraint is not a reusable
+step. For these results, teach only the checked data transformation or metadata condition.
+Metadata validation only supports format advice. Skip generic restatements of standard
+requirements. Never infer that scripts work, a plugin loaded or the overall task succeeded.
+Put the trigger only in
+the frontmatter description. Start the body with the procedure, without a second "when to
+use" section. Include just one short, explicitly illustrative input and its concrete output
+to show how a boundary case is handled. Use neutral sample values, never real paths or
+identifiers from the runs. Do not repeat the rule in a summary or expected-result paragraph.
+For a repair also quote the
 failure from request or answer, otherwise leave failure empty. Return [] for a skip or conflict.
 Compare with the complete covering instructions, including any successful counterexample.
 State the missing step and why it helps in reason. Skip equivalent guidance. Never turn
@@ -69,44 +92,80 @@ def check_examples(rows, lesson, examples):
         row = sources.pop(example['id'])
         evidence = _evidence(row)
         request, result, failure = (example[key].strip() for key in ('input', 'result', 'failure'))
-        if (not request or not result or request not in evidence['request'] or result not in evidence['answer']
+        if (not request or not result or request not in evidence['request']
+                or (result not in evidence['answer']
+                    and not any(result in fact for fact in evidence.get('verified_expectations', [])))
                 or (failure and (failure == result or
                                  (failure not in evidence['request'] and failure not in evidence['answer'])))):
             raise ValueError('Example quotes do not match the cited request and outcome')
         inputs.add(' '.join(request.casefold().split()))
-    if len({row['independent'] for row in rows if row['id'] in cited}) != len(cited) or len(inputs) != len(cited):
+    uses_receipts = all(json.loads(row['details']).get('native_result') for row in rows if row['id'] in cited)
+    if (len({row['independent'] for row in rows if row['id'] in cited}) != len(cited)
+            or (not uses_receipts and len(inputs) != len(cited))):
         raise ValueError('Repeats of a single input count as one task')
     if len(cited) < 2:
         raise AwaitingRepeat('Wait for a second independent success on a different input')
 
 
-def review_evidence(rows, lesson):
+def task_evidence(rows):
+    """Distinguish verified local inputs without sending their hashes or changing journal rows."""
     from scripts.learning_reflection import _evidence
 
-    # judge_revision bounds each evidence note separately. Keep every cited
-    # task visible even when the combined excerpts exceed that limit.
-    notes = [lesson['rule'], lesson['applies_when'], lesson['reason']]
+    inputs, sessions, turns = {}, {}, []
     for row in rows:
-        task = _evidence(row)
-        notes.extend([f"Task {row['id']} request: {task['request']}",
-                      f"Task {row['id']} answer: {task['answer']}"])
+        turn = _evidence(row)
+        if len(rows) > 1:
+            session = (row['harness'], row['session'])
+            turn['session_number'] = sessions.setdefault(session, len(sessions) + 1)
+        detail = json.loads(row['details'])
+        result = detail.get('native_result') or {}
+        if result.get('source') in {'skill_metadata', 'task_file'}:
+            turn['checked_input_number'] = inputs.setdefault(result['input'], len(inputs) + 1)
+            if detail['prompt'] == result['requirement']:
+                turn['request_origin'] = 'checked_condition'
+        turns.append(turn)
+    return turns
+
+
+def review_evidence(rows, lesson):
+
+    # Keep every cited task visible. The judge checks the complete payload
+    # against its review budget before requesting a decision.
+    notes = [lesson['rule'], lesson['applies_when'], lesson['reason']]
+    if len(rows) > 1:
+        notes.append('Session numbers identify chats within this comparison only. Check the actual inputs '
+                     'and outcomes before deciding whether tasks are independent or part of the same job.')
+    for row, task in zip(rows, task_evidence(rows), strict=True):
+        if 'session_number' in task:
+            notes.append(f"Task {row['id']} comes from session {task['session_number']}.")
+        if 'checked_input_number' in task:
+            origin = 'generated condition' if task.get('request_origin') else 'request'
+            notes.append(f"Task {row['id']} uses checked input {task['checked_input_number']} "
+                         f"within this comparison. Input context is a {origin}.")
+        if task.get('result_only'):
+            notes.append(f"Task {row['id']} is result-only. Judge the checked data transformation or metadata condition. "
+                         "Reject unsupported steps or missing data conditions. Execution constraints for "
+                         "this run are outside the learned procedure. Do not require or infer a tool, "
+                         "invocation count or command from the result.")
+            notes.append(f"Task {row['id']} input context: {task['request']}")
+        else:
+            notes.extend([f"Task {row['id']} request: {task['request']}",
+                          f"Task {row['id']} answer: {task['answer']}"])
         notes.extend(f"Task {row['id']} checked result: {item}" for item in task['verified_expectations'])
     notes.extend(json.dumps(example, ensure_ascii=False) for example in lesson['task_evidence'])
-    if any(len(note) > 1200 for note in notes):
-        raise ValueError('Independent review needs complete task evidence')
     return notes
 
 
 def validate(db, config, rows, lesson, candidate):
     """Recheck the journal, decision and exact snapshots before automatic publication."""
     from scripts import learning_tasks
-    from scripts.learning import config_for
+    from scripts.learning_profile import reload_policy
 
     # A resumed batch may still point at an explicitly reverted publication.
     if candidate['status'] in {'rolling_back', 'rolled_back'}:
         raise ValueError('This task publication is being or has been rolled back and cannot be replayed')
     # Reload enrollment before review, at the final write and on recovery.
-    current = config_for(config['root'], trusted_internal=True)
+    current = reload_policy(config)
     if (not current or current['fingerprint'] != config['fingerprint'] or current['root'] != config['root']
             or current.get('automation_inputs') != config.get('automation_inputs')):
         raise ValueError('Learning policy changed before task publication')
@@ -233,7 +292,9 @@ def publication_lock(config, db, promotion_guard):
     # Match enable's lock order. Re-read the grant in verify while
     # holding the enrollment lock until the tree swap completes.
     db.commit()
-    lock = (_enrollment_lock(config['state']) if config.get('managed_defaults')
+    from scripts.learning import learning_state
+
+    lock = (_enrollment_lock(learning_state(config['root'])) if config.get('managed_defaults')
             else enrollment_lock(config['root']))
     with lock, (promotion_guard() if promotion_guard else nullcontext()):
         yield
@@ -256,7 +317,11 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
         return {'status': 'awaiting_checks', 'ab': 'skipped', 'reason': 'Automatic publication is disabled'}
     if candidate.get('requires_manual_apply') or not (policy.get('reflect') and policy.get('create' if new else 'improve')):
         raise ValueError('Task lesson is outside the approved text publication policy')
-    harnesses = settings.get('harnesses') or policy['harnesses']
+    from scripts.learning_profile import reflection_harnesses
+
+    harnesses = reflection_harnesses(config, settings, skill_name=name)
+    if not harnesses:
+        raise ValueError('No approved model for task review and publication')
     identity = {'policy_hash': config['fingerprint'], 'candidate_hash': candidate['candidate_hash'],
                 'source_hash': candidate['source_hash'], 'lesson_id': lesson['lesson_id'],
                 'binding': 'verified_task_results_v1', 'task_results': lesson['task_results'],

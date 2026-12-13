@@ -243,14 +243,15 @@ already exists, edit it explicitly and run plain `enable` to approve the change.
 hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 ```
 
-The Hermes command enrolls its active profile and forwards completed-turn
-evidence to the shared journal. Use `$HOME` as the scope for home Learning.
+The Hermes command enrolls its active profile and forwards eligible verified
+feedback and turn counts to the shared journal. Use `$HOME` as the scope for
+home Learning.
 The preset selects all eligible skills, enables creation, improvement, Reflect
-and automatic publication, and sets `ab_before_apply: false`. Re-run `enable`
-for the same scope after upgrading to activate event-driven Reflect on the
-existing approval. In Hermes, refresh the active profile enrollment too.
-SkillCraft keeps the journal and schedule. The shared policy applies to Codex CLI,
-OpenCode v2, and Hermes after native event capture. `work "$PWD" --reflect-topic
+and automatic publication, and sets `ab_before_apply: false`. Ordinary task
+Reflect uses current approvals in existing enrollments. Codex CLI, OpenCode
+v2, and Hermes capture evidence through their native hooks. An enrolled
+Hermes profile runs ordinary task Reflect on its own journal with model
+settings approved by both the project and the profile. `work "$PWD" --reflect-topic
 TOPIC` reviews one pending lesson without moving the next batch date. Find topics
 and remaining checks in `status` and `preview`.
 
@@ -277,11 +278,12 @@ different inputs. A reported repair counts as one example. Verified repairs
 and persistent owner corrections follow their existing paths.
 
 Reflect can propose a lesson for any topic. For automatic publication from
-ordinary tasks, SkillCraft must verify both results against matching native
-artifact checks on distinct inputs. With `reflect`, `auto_apply` and the
-applicable `create` or `improve` permission, it can create a text skill or
-revise SKILL.md, references or scripts after review. No extra opt-in is
-required. Without independent checks the proposal stays private. Sources and
+ordinary tasks, SkillCraft needs matching verified results on two distinct
+inputs. It can use approved native artifact checks or independently check
+the final JSON for supported tasks without configured cases. With `reflect`,
+`auto_apply` and the applicable `create` or `improve` permission, it can
+create a text skill or revise SKILL.md, references or scripts after review.
+Without independent checks the proposal stays private. Sources and
 versions are retained. Benefit is measured only by a later independent A/B. A protected case can require an explicit
 `verify-now`. With
 `ab_before_apply: true` or an omitted field in an authored policy, early drafts
@@ -296,8 +298,8 @@ flowchart TD
     M["Manual request"] --> S["Private draft"]
     S --> V["Optional A/B on request"] --> X["Explicit apply"]
     S --> X
-    E["Completed turns and accepted evaluations"] --> J["Project or home journal"]
-    J --> D{"Batch due?"}
+    E["Completed turns and accepted evaluations"] --> J["Project, home or Hermes profile journal"]
+    J --> D{"Batch due or checked task pair ready?"}
     D -->|Yes| R["Rank accumulated candidates"]
     D -->|"No, a new eligible lesson"| F["Review one lesson within the early budget"]
     D -->|"No eligible work"| W["Keep evidence"]

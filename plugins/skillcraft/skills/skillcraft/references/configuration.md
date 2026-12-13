@@ -165,7 +165,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. Inferred task lessons need matching native artifact checks on independent inputs before automatic publication, including script and reference revisions. Other eligible script revisions retain static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. Inferred task lessons require matching verified results on two distinct inputs before automatic publication, including script and reference revisions. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
 | `interval_days` | `7` | Positive integer. The next due time is calculated from the previous batch start. A new completed turn or accepted evaluation checks the deadline. |
 | `max_candidates_per_batch` | `3` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -187,9 +187,10 @@ collision, an intact staged snapshot, and a current version/source hash. A
 failed preflight leaves a preview with the reason and dispatches zero evaluation
 calls. This check is shared by strict A/B and the reflection no-A/B route.
 
-Re-enroll to activate event-driven Reflect after an upgrade and after changing
-approved datasets, fixtures or executables. Re-enrollment preserves the journal
-and schedule. In Hermes, renew the shared and active profile enrollments. When an
+Existing enrollments use their current approval for ordinary task Reflect
+after an upgrade. Re-enroll after changing approved datasets, fixtures or
+executables. Re-enrollment preserves the journal and schedule. In Hermes,
+renew the shared and active profile approvals when the policy changes. When an
 existing skill has both per-skill datasets, scheduled
 revisions use those datasets. Otherwise, the worker looks for qualifying
 verified session cases and protected checks. One verifiable case can support
@@ -320,11 +321,12 @@ forwarding completed feedback to the shared journal. See [Local Hermes chats](le
 `--linked-roots-preview-sha256 DIGEST`. Preview mode and approval mode are
 mutually exclusive.
 
-Inferred task lessons use the existing shared policy. No additional enrollment
-is needed. SkillCraft checks the active training data, native result receipts,
-distinct input data, skill version and tool events at publication. Without
-matching checks in `automation.cases`, ordinary task proposals stay private.
-Explicit teaching keeps its own publication rules.
+Inferred task lessons use current enrollment and `ab_before_apply: false`.
+SkillCraft rechecks native results on two distinct inputs, skill versions and
+tool events at publication. Approved training checks and supported checks of
+the final JSON can both establish task outcomes. See [scheduled Learning](learning.md#scheduled-learning)
+for the supported operations and draft-only evidence. Explicit teaching keeps
+its own publication rules.
 
 For a new scope, `learning.py enable PATH --harness HARNESS --model MODEL`
 creates the automatic Learning policy. `HARNESS` is `codex`, `opencode`, or
@@ -336,9 +338,9 @@ the new settings. Existing authored
 policies that omit `ab_before_apply` retain mandatory A/B before automatic
 publication.
 
-The same Learning policy, journal, checks, and schedule apply across Codex CLI,
-OpenCode V2, and Hermes. Each runtime uses native events to submit
-completed-turn evidence to that shared workflow.
+Codex CLI, OpenCode V2, and Hermes use the same policy schema, publication
+checks and scheduling rules. Each runtime captures evidence from completed
+turns through native events.
 
 Per-harness profile values in `harnesses` take precedence over their matching
 process environment settings for background runs. The Codex `binary` option
@@ -351,13 +353,13 @@ The Hermes profile journals events from completed local chat turns. Version-boun
 feedback requires a verified skill read.
 Use `--auto-import` or `learning.py import-hermes` to forward that evidence to
 the shared Learning worker after enabling shared Learning for the same scope.
-The shared worker uses approved or verified training cases to prepare a
-candidate and evaluates it on separate holdout cases. To
-include Hermes in the quality runs, set `harnesses.hermes.model` and supply
-deterministic file checks for all expectations. To select Hermes as the
-proposal generator, use the `optimizer` setting above. Applying a passing
-candidate follows the normal `auto_apply` rules. See
-[Collection and promotion](learning.md#collection-and-promotion).
+With current project and profile enrollment and `ab_before_apply: false`,
+completed local tasks also wake scheduled Reflect in the active profile.
+Ordinary task evidence stays in that profile and model settings must be
+approved in both scopes. The existing `auto_apply` rules govern publication.
+For Hermes A/B quality runs, set `harnesses.hermes.model` and supply
+deterministic file checks for all expectations. See
+[Local Hermes chats](learning.md#local-hermes-chats).
 
 ## Runner settings
 
