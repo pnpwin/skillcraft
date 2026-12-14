@@ -145,6 +145,24 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(self.calls, ['reflect'])
         self.assertFalse(self.skill.exists())
 
+    def test_only_corrections_can_quote_the_preceding_request(self):
+        previous = {'request': 'What percentage is 9 accepted out of 12?', 'answer': 'Accepted: 75%.'}
+        source = {'id': 42, 'basis': 'correction', 'request': 'Include the denominator too.',
+                  'previous_dialogue': previous, 'answer': self.answer, 'excerpt': '9/12 (75%)'}
+        check = {'id': 42, 'verdict': 'supported', 'request': '9 accepted out of 12',
+                 'result': self.answer, 'previous': previous['answer'], 'check': '9/12 is 75%.'}
+        for quote in (check['request'], source['request']):
+            assessment = {'checks': [dict(check, request=quote)]}
+            self.assertEqual(learning_deliverables.verify([source], assessment), assessment)
+        for material, invalid in (
+                (dict(source, basis='delivered'), dict(check, previous='')),
+                (source, dict(check, request='unrelated request')),
+                (source, dict(check, request=previous['answer'])),
+                (source, dict(check, previous='')),
+                (source, dict(check, result=previous['answer']))):
+            with self.subTest(material=material, invalid=invalid), self.assertRaises(ValueError):
+                learning_deliverables.verify([material], {'checks': [invalid]})
+
     def test_review_schema_rejects_bad_types_and_duplicate_ids(self):
         material = [{'id': 42, 'basis': 'delivered', 'request': 'alpha', 'answer': 'beta', 'excerpt': 'beta'}]
         valid = {'id': 42, 'verdict': 'supported', 'request': 'alpha', 'result': 'beta', 'previous': '',

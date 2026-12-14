@@ -50,8 +50,9 @@ Do not infer facts about unseen artifacts or actions. For each id give verdict
 supported or insufficient, exact request and result quotes justifying that verdict,
 and a concise independent check stating how the observable result follows from the
 evidence. A supported result must cover the selected output excerpt. For a correction
-also give the exact previous answer quote showing the defect. Otherwise use an empty
-previous string. Return each id exactly once."""
+the request quote may come from the current or immediately preceding request.
+Also quote the previous answer showing the defect. For delivered use only the
+current request and an empty previous string. Return each id exactly once."""
 _FIELDS = ('id', 'verdict', 'request', 'result', 'previous', 'check')
 _SCHEMA = {
     'type': 'object', 'additionalProperties': False, 'required': ['checks'],
@@ -109,6 +110,11 @@ def validate_sources(rows, lesson, candidate):
     return material
 
 
+def matches_request(source, basis, quote):
+    previous = source.get('previous_dialogue') or {}
+    return quote in source['request'] or (basis == 'correction' and quote in previous.get('request', ''))
+
+
 def verify(material, assessment):
     if not isinstance(assessment, dict) or set(assessment) != {'checks'}:
         raise ValueError('Missing independent dialogue review')
@@ -125,7 +131,7 @@ def verify(material, assessment):
         before = item['previous'].strip()
         request, result = item['request'].strip(), item['result'].strip()
         if (not source or not item['check'].strip() or not request or not result
-                or request not in source['request'] or result not in source['answer']
+                or not matches_request(source, source['basis'], request) or result not in source['answer']
                 or source['excerpt'] not in result
                 or (source['basis'] == 'correction' and
                     (not before or before not in source['previous_dialogue']['answer']

@@ -98,10 +98,7 @@ def check_examples(rows, lesson, examples):
         request, result, failure = (example[key].strip() for key in ('input', 'result', 'failure'))
         failure_source = ((evidence.get('previous_dialogue') or {}).get('answer', '')
                           if example.get('basis') == 'correction' else evidence['answer'])
-        input_sources = [evidence['request']]
-        if example.get('basis') == 'correction':
-            input_sources.append((evidence.get('previous_dialogue') or {}).get('request', ''))
-        if (not request or not result or not any(request in text for text in input_sources)
+        if (not request or not result or not delivered.matches_request(evidence, example.get('basis'), request)
                 or (result not in evidence['answer']
                     and not any(result in fact for fact in evidence.get('verified_expectations', [])))
                 or (failure and (failure == result or
