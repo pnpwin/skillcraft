@@ -27,6 +27,7 @@ class HomeTaskRouteTest(unittest.TestCase):
             '---\nname: shell-probe\ndescription: Diagnose shell commands and check results.\n---\n\nCheck output.\n')
         self.enterContext(patch.object(Path, 'home', return_value=self.home))
         self.enterContext(patch.dict(os.environ, {learning.INTERNAL: '0'}))
+        self.real_wake = learning.wake
         self.wake = self.enterContext(patch.object(learning, 'wake'))
         for directory, scope in ((self.home, 'home'), (self.project, 'project')):
             write_json(directory / learning.CONFIG, {
@@ -99,6 +100,58 @@ class HomeTaskRouteTest(unittest.TestCase):
         self.assertEqual(self.receive()[0]['queue_id'], outcomes[0]['queue_id'])
         learning_home.wake_task_destination(self.config)
         self.assertEqual(self.wake.call_count, 1)
+
+    def test_busy_home_retries_one_witness_after_unlock(self):
+        self.stage('unrelated')
+        self.busy_delivery(self.stage('selected'))
+
+    def test_busy_home_retries_normal_outbox_after_unlock(self):
+        self.stage('ordinary')
+        self.busy_delivery(None)
+
+    def busy_delivery(self, witness):
+        import fcntl
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from scripts.learning_worker import project_lock
+
+        busy = Event()
+        flock = fcntl.flock
+
+        def observe_lock(fd, op):
+            try:
+                return flock(fd, op)
+            except BlockingIOError:
+                busy.set()
+                raise
+
+        def child(command, *, pass_fds, **kwargs):
+            # Run the actual intake with a copy of the handed-off lock.
+            args = command[command.index('work'):]
+            self.assertEqual(args[-2:], ['--lock-fd', str(pass_fds[0])])
+            args[-1] = str(os.dup(pass_fds[0]))
+            with (patch('scripts.learning_home.verify_task_review'),
+                  patch('scripts.learning_worker.work_imported_history', return_value=[]),
+                  redirect_stdout(StringIO())):
+                self.assertEqual(learning.main(args), 0)
+
+        self.wake.side_effect = self.real_wake
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(learning.subprocess, 'Popen', side_effect=child) as spawn):
+            with project_lock(self.owner):
+                # An ordinary capture hook must still coalesce without waiting.
+                pool.submit(learning.wake, self.owner).result(timeout=5)
+                with patch.object(fcntl, 'flock', side_effect=observe_lock):
+                    route = pool.submit(learning_home.wake_task_destination, self.config, witness=witness)
+                    self.assertTrue(busy.wait(timeout=5))
+                spawn.assert_not_called()
+            route.result(timeout=5)
+            spawn.assert_called_once()
+            learning_home.wake_task_destination(self.config, witness=witness)
+            spawn.assert_called_once()
+        row, = self.owner_rows()
+        if witness:
+            self.assertEqual(row['session'], witness)
 
     def test_rejects_changed_route_and_version(self):
         witness = self.stage()

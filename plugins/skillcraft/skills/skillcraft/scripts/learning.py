@@ -864,7 +864,13 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            if home_lesson_origin is None:
+                return
+            # Ordinary hooks can coalesce. A routed wake carries an origin
+            # (and sometimes one witness) that the active Home worker cannot
+            # discover. Only the project worker sends this, after releasing
+            # its own lock. Wait here so the child starts with fresh policy.
+            fcntl.flock(lock, fcntl.LOCK_EX)
         with private_worker_file(config['state'] / 'worker.log') as log:
             subprocess.Popen(
                 [*command, *args, '--lock-fd', str(lock.fileno())],

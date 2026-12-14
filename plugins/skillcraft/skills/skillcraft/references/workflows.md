@@ -168,7 +168,8 @@ flowchart TD
     CHOOSE -->|Personal| OWNER_CHECK
     COVERAGE -->|Personal skill| OWNER_CHECK{"Current approvals and version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
-    OWNER_CHECK -->|Yes| HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
+    OWNER_CHECK -->|Yes| HANDOFF["Release the project lock and wait for Home if busy"]
+    HANDOFF --> HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
     HOME_TASK --> PREFLIGHT
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]

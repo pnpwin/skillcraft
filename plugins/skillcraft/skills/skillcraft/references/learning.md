@@ -268,6 +268,11 @@ material to the Home model or journal. Inferred rules cannot count as direct
 user instructions.
 A linked source without its own verified enrollment remains read-only.
 
+If Home is busy, the project worker releases its own lock and waits for
+Home before handing off the pending rule. A manual `work` invocation can
+therefore wait for another review to finish. Capture hooks return without
+waiting for that handoff. A targeted retry passes only the selected rule.
+
 A combined or ambiguous skill read, a project-bound instruction, a stale skill
 version, or a stale approval keeps a correction from publishing. A route is
 rechecked before review and publication. A replay of the same lesson for the

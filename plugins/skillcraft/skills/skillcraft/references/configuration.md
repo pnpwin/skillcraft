@@ -332,7 +332,7 @@ For a new scope, `learning.py enable PATH --harness HARNESS --model MODEL`
 creates the automatic Learning policy. `HARNESS` is `codex`, `opencode`, or
 `hermes`. The generated policy uses
 `selection: all`, enables `create`, `improve`, `reflect`, and `auto_apply`, sets
-`ab_before_apply: false`, and uses the seven-day/three-candidate defaults. If a
+`ab_before_apply: false`, and defaults to a one-day interval and up to ten candidates per batch. If a
 policy already exists, edit it explicitly and run plain `enable PATH` to approve
 the new settings. Existing authored
 policies that omit `ab_before_apply` retain mandatory A/B before automatic
