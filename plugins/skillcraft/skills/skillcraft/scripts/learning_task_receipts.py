@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import sqlite3
 
+from scripts.learning_defaults import candidate_limit
 from scripts.learning_experience_evidence import _digest, _linked_tool_events
 
 SCHEMA = """
@@ -42,7 +43,7 @@ def _notify(db, policy, proof):
 
 def consume_wakes(db, config, planned):
     """Leave other checked inputs ready when the batch ran out of slots."""
-    if len(planned) < config['automation'].get('max_candidates_per_batch', 3):
+    if len(planned) < candidate_limit(config['automation']):
         # Also retire obsolete notifications when no eligible work remains.
         db.execute("UPDATE task_wakes SET ready=0 WHERE ready=1")
         return

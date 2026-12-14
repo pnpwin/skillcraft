@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from scripts.learning import dataset_snapshot, local_path
+from scripts.learning_defaults import DEFAULT_MAX_CANDIDATES_PER_BATCH
 from scripts.inputs import input_specs
 from scripts.utils import digest
 
@@ -14,7 +15,8 @@ def default_automation(harnesses):
     """The default Learning policy for an owner-activated installation."""
     return {
         'reflect': True, 'create': True, 'improve': True, 'auto_apply': True,
-        'ab_before_apply': False, 'interval_days': 7, 'max_candidates_per_batch': 3,
+        'ab_before_apply': False, 'interval_days': 1,
+        'max_candidates_per_batch': DEFAULT_MAX_CANDIDATES_PER_BATCH,
         'harnesses': harnesses,
     }
 
@@ -42,8 +44,10 @@ def parse_automation(raw):
                 'cases', 'harnesses', 'periodic_review'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')
-    policy = {'create': False, 'improve': False, 'auto_apply': False, 'ab_before_apply': True, 'interval_days': 7,
-              'max_candidates_per_batch': 3, 'cases': {}, 'harnesses': defaults.get('harnesses', {}),
+    policy = {'create': False, 'improve': False, 'auto_apply': False, 'ab_before_apply': True,
+              'interval_days': 1 if value.get('reflect') is True else 7,
+              'max_candidates_per_batch': DEFAULT_MAX_CANDIDATES_PER_BATCH,
+              'cases': {}, 'harnesses': defaults.get('harnesses', {}),
               **value}
     if any(type(policy[key]) is not bool for key in flags if key in policy):
         raise ValueError('automation.create, improve, auto_apply, reflect and ab_before_apply must be booleans')

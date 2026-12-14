@@ -3,12 +3,15 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts import learning, learning_observations, learning_reflection, learning_tasks
+from scripts.learning_dialogue import record_target
 from scripts.learning_home import SCHEMA as HOME_SCHEMA
 
 
@@ -109,6 +112,17 @@ class LearningTasksTests(unittest.TestCase):
                       answer='See [French](https://reports.example.org/locale)')
         self.assertEqual([['one'], ['two']], [[row['turn'] for row in item['rows']] for item in self.plan()])
 
+    def test_plan_limits_distinct_versions_to_ten_unless_overridden(self):
+        for index in range(11):
+            self.complete(str(index), f'Convert quarterly inventory to a table: {index}',
+                          bindings={'inventory': f'version-{index}'})
+        self.config['automation'] = {}
+        self.assertEqual(len(self.plan()), 10)
+        self.config['automation']['max_candidates_per_batch'] = 3
+        self.assertEqual(len(self.plan()), 3)
+        self.config['automation']['max_candidates_per_batch'] = 12
+        self.assertEqual(len(self.plan()), 11)
+
     def test_grouping_is_bounded_and_requires_similar_request_and_same_binding(self):
         for index in range(learning_reflection.MAX_TURNS + 1):
             self.complete(str(index), f'Convert quarterly inventory to a table: {index}',
@@ -184,6 +198,106 @@ class LearningTasksTests(unittest.TestCase):
         self.complete('tag', 'A classified evaluation task [skillcraft-case:reserved]')
         self.complete('task', 'Draft a harmless release note')
         self.assertEqual([['task']], [[row['turn'] for row in item['rows']] for item in self.plan()])
+
+    def test_native_targets_attach_natural_feedback_without_a_second_queue(self):
+        scenarios = (
+            ('codex', 'Почему в графике xFlow показываются значения меньше Гбит/с?',
+             'Для точек ниже 1 Гбит/с выбраны меньшие единицы.',
+             'Так исправь значения на графиках тогда', 'На графиках теперь единая шкала в Гбит/с.'),
+            ('opencode', 'Veuillez résumer la note pour toute l’équipe.',
+             'Le résumé ne mentionne pas la date de livraison.',
+             'Il manque le 12 juin.', 'Le résumé inclut maintenant la livraison le 12 juin.'),
+            ('hermes', '表に生産量をまとめてください。', '表ではすべての数値を丸めました。',
+             '注記：小数桁を維持。', '元の小数桁を維持した表を作成しました。'),
+        )
+        self.config['automation']['max_candidates_per_batch'] = 6
+        for harness, prompt, answer, annotation, revision in scenarios:
+            self.complete('original', prompt, answer=answer, harness=harness)
+            self.complete('follow-up', annotation, answer=revision, harness=harness)
+            record_target(self.db, harness, 'session', 'original', None)
+            record_target(self.db, harness, 'session', 'follow-up', 'original')
+            self.assertIsNone(learning_observations.observation_kind(annotation, self.config))
+        rows = [row for item in self.plan() for row in item['rows']]
+        self.assertEqual(6, len(rows))
+        self.assertTrue(all(row['kind'] == 'task' for row in rows))
+        for harness, prompt, answer, annotation, revision in scenarios:
+            row, = [row for row in rows if row['harness'] == harness and row['turn'] == 'follow-up']
+            evidence = learning_reflection._evidence(row)
+            self.assertEqual('model_inference', evidence['kind'])
+            self.assertEqual([], evidence['verified_expectations'])
+            self.assertEqual((annotation, revision), (evidence['request'], evidence['answer']))
+            self.assertEqual({'request': prompt, 'answer': answer}, evidence['previous_dialogue'])
+            learning_tasks.validate(self.db, self.config, [row])
+
+    def test_explicit_missing_or_nonadjacent_target_does_not_use_journal_fallback(self):
+        self.complete('first', 'Explain why one table has empty cells')
+        self.complete('unfinished', 'Try an alternative template', answer=None)
+        self.complete('second', 'Please explain the relationship')
+        self.complete('third', 'Create tomorrow’s menu')
+        self.complete('fourth', 'Пересчитай последний столбец')
+        record_target(self.db, 'codex', 'session', 'third', None)
+        record_target(self.db, 'codex', 'session', 'fourth', 'second')
+        self.config['automation']['max_candidates_per_batch'] = 5
+        rows = [row for item in self.plan() for row in item['rows']]
+        self.assertEqual({'first', 'second', 'third', 'fourth'}, {row['turn'] for row in rows})
+        self.assertTrue(all('previous_dialogue' not in learning_reflection._evidence(row) for row in rows))
+
+    def test_old_journal_uses_adjacent_context_without_authority(self):
+        self.db.execute('DROP TABLE dialogue_targets')
+        self.complete('first', 'Generate a short summary', answer='Token=private-marker. The source is blank.')
+        self.complete('second', 'Replace the heading with the actual document title')
+        rows = [row for item in self.plan() for row in item['rows']]
+        row, = [row for row in rows if row['turn'] == 'second']
+        evidence = learning_reflection._evidence(row)
+        self.assertEqual('model_inference', evidence['kind'])
+        self.assertEqual('[redacted] The source is blank.', evidence['previous_dialogue']['answer'])
+        self.assertNotIn('private-marker', row['details'])
+
+    def test_previous_context_is_revalidated_for_holdout_and_scope(self):
+        protected = 'Compile the private quarterly audit with test data'
+        self.complete('first', protected)
+        self.complete('second', 'Keep the quarter labels intact')
+        rows = [row for item in self.plan() for row in item['rows']]
+        row, = [row for row in rows if row['turn'] == 'second']
+        self.assertIn('previous_dialogue', learning_reflection._evidence(row))
+        changes = (
+            ("INSERT INTO protected_session_cases VALUES('inventory','a','protected',?)",
+             (json.dumps({'id': 'reserved', 'prompt': protected}),)),
+            ("UPDATE messages SET bindings=? WHERE turn='first' AND role='assistant'", ('{"other":"1"}',)),
+            ("UPDATE messages SET session='other' WHERE turn='first'", ()),
+        )
+        for statement, values in changes:
+            with self.subTest(statement=statement):
+                self.db.execute('SAVEPOINT changed_dialogue')
+                self.db.execute(statement, values)
+                with self.assertRaises(ValueError):
+                    learning_tasks.validate(self.db, self.config, [row])
+                self.db.execute('ROLLBACK TO changed_dialogue')
+                self.db.execute('RELEASE changed_dialogue')
+
+    def test_capture_retains_ordinary_target_only_for_completed_context(self):
+        with TemporaryDirectory() as root:
+            config = {'root': Path(root), 'state': Path(root) / 'state', 'scope': 'home', 'sources': {'sessions'},
+                      'fingerprint': 'test', 'skills': {},
+                      'automation': {'reflect': True, 'create': True, 'ab_before_apply': False}}
+            with (patch.object(learning, 'config_for', return_value=config),
+                  patch.object(learning, 'wake'), patch('scripts.learning_batch.due', return_value=False)):
+                def capture(turn, role, text, **kwargs):
+                    return learning.observe(root, 'codex', 'session', turn, role, text, [], **kwargs)
+
+                self.assertTrue(capture('task', 'user', 'Render speed in a graph', defer_feedback=True))
+                self.assertTrue(capture('task', 'assistant', 'The graph mixed units.'))
+                self.assertTrue(capture('fix', 'user', 'Use the same unit throughout', target_turn='task',
+                                        defer_feedback=True))
+                with learning.connection(config) as db:
+                    self.assertEqual([], db.execute('SELECT * FROM pending_feedback').fetchall())
+                    self.assertEqual(['task'], [row['turn'] for row in learning_tasks._entries(db, config)])
+                self.assertTrue(capture('fix', 'assistant', 'All points are now in Gbit/s.'))
+            with learning.connection(config) as db:
+                row, = [row for item in learning_tasks.plan(db, config) for row in item['rows']
+                        if row['turn'] == 'fix']
+                self.assertEqual('The graph mixed units.',
+                                 learning_reflection._evidence(row)['previous_dialogue']['answer'])
 
     def test_holdout_fixture_copies_excluded_even_without_native_proof(self):
         self.config['automation']['max_candidates_per_batch'] = 6

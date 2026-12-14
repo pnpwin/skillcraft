@@ -1,12 +1,14 @@
 """Select ordinary completed turns for scheduled Reflect in the current journal."""
 from collections import Counter
 from hashlib import sha256
+from collections import deque
 import json
 import re
 import sqlite3
 
 from scripts.harness import HARNESSES
 from scripts.learning import CASE_TAG, prompt_key
+from scripts.learning_defaults import candidate_limit
 from scripts.learning_experience import holdout_resource_guard
 from scripts.learning_observations import (LEGACY_EXCERPT_LIMIT, OUTCOMES, STOP,
                                            WORD, topic_for, write_observation)
@@ -149,6 +151,13 @@ def _entries(db, config, *, original=None):
         joins += " LEFT JOIN task_prompts p ON p.seq = u.seq"
     else:
         columns += ", NULL AS full_prompt"
+    order = 'u.seq < a.seq'
+    if 'codex_dialogue_order' in tables:
+        # A recovered user message may be newer than its already stored answer.
+        # Require the verified native turn and an unbound, exact text pair.
+        order += """ OR (u.harness='codex' AND a.bindings='{}'
+            AND u.diagnostic='Recovered Desktop text only. No skill or tool evidence.'
+            AND EXISTS (SELECT 1 FROM codex_dialogue_order o WHERE o.session=u.session AND o.turn=u.turn))"""
     rows = db.execute(f"""
         SELECT t.*, u.case_key, u.excerpt AS user_excerpt, a.excerpt AS assistant_excerpt, a.bindings,
                {columns}
@@ -156,7 +165,7 @@ def _entries(db, config, *, original=None):
         JOIN messages u ON u.harness=t.harness AND u.session=t.session AND u.turn=t.turn AND u.role='user'
         JOIN messages a ON a.harness=t.harness AND a.session=t.session AND a.turn=t.turn AND a.role='assistant'
         {joins}
-        WHERE u.seq < a.seq ORDER BY u.seq
+        WHERE {order} ORDER BY u.seq
     """)
     entries = []
     protected = holdout_resource_guard(config)
@@ -263,6 +272,9 @@ def _entries(db, config, *, original=None):
     relations = _holdout_relation_turns(db, config)
     eligible = [row for row in entries if not _relation_holdout_turn(row, relations)]
     eligible = list(_without_holdout(db, eligible, holdout, relation_turns=relations))
+    from scripts.learning_dialogue import attach_previous_dialogue
+
+    eligible = attach_previous_dialogue(db, eligible)
     # A later example can connect an earlier literal copy with a renamed
     # version. Join all aliases before counting any independent inputs.
     aliases = {}
@@ -330,7 +342,7 @@ def _match_strength(first, other):
     return 0
 
 
-def _groups(entries, reviewed, limit):
+def _groups(entries, reviewed, limit, *, recent_first=None):
     candidates = []
     for entry in entries:
         details = json.loads(entry['details'])
@@ -340,10 +352,14 @@ def _groups(entries, reviewed, limit):
         entry['draft_only'] = bool(details.get('test_diagnostic'))
         candidates.append((entry, topic_for(prompt), _words(lead), _words(prompt), _words(details['answer'])))
 
-    groups, assigned = [], set()
-    for index, anchor in enumerate(candidates):
-        if index in assigned or anchor[0]['id'] in reviewed:
+    groups, assigned, awaiting_pair = [], set(), 0
+    anchors = deque(index for index, anchor in enumerate(candidates) if anchor[0]['id'] not in reviewed)
+    while anchors:
+        newest = recent_first is not None and bool(len(groups) % 2) != recent_first
+        index = anchors.pop() if newest else anchors.popleft()
+        if index in assigned:
             continue
+        anchor = candidates[index]
         scores = []
         for other_index, other in enumerate(candidates):
             if other_index == index or other_index in assigned:
@@ -352,13 +368,24 @@ def _groups(entries, reviewed, limit):
                 scores.append((-strength, other[0]['id'] in reviewed, other_index))
         if not scores and anchor[0].get('family'):
             # Reserve this checked outcome for comparison when a second input arrives.
+            awaiting_pair += 1
             continue
+        if not scores and recent_first is not None and anchor[0]['skill'] and not anchor[0]['draft_only']:
+            # Give the reviewer two differently worded examples on the same skill
+            # version so it can decide if a shared procedure exists.
+            for other_index, other in enumerate(candidates):
+                entry = other[0]
+                if (other_index != index and other_index not in assigned and entry['id'] not in reviewed
+                        and not entry['family'] and not entry['draft_only']
+                        and (entry['skill'], entry['version']) == (anchor[0]['skill'], anchor[0]['version'])):
+                    scores.append((0, False, other_index))
+                    break
         selected = [index] + [other_index for _, _, other_index in sorted(scores)[:MAX_TURNS - 1]]
         assigned.update(selected)
         groups.append([candidates[other_index][0] for other_index in selected])
-        if len(groups) >= limit:
+        if limit is not None and len(groups) >= limit:
             break
-    return groups
+    return groups, awaiting_pair
 
 
 def _same_source(db, row, entry):
@@ -395,18 +422,47 @@ def reserved_results(db):
     return ids
 
 
-def plan(db, config, *, reserve_topic=None):
-    """Reserve native inputs even when a focused review precedes the first batch."""
+def _attempted(db, scope_hash, defer_since):
+    if scope_hash is None or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_batch_items'").fetchone():
+        return set(), set()
+    reviewed, deferred = set(), set()
+    for row in db.execute(
+        "SELECT i.status,i.result,i.row_ids,b.created_at FROM learning_batch_items i "
+        "JOIN learning_batches b ON b.id=i.batch_id "
+        "WHERE i.scope_hash=? AND i.operation='reflect' AND i.name LIKE 'task-%'",
+        (scope_hash,),
+    ):
+        result = json.loads(row['result'] or '{}').get('status')
+        if row['status'] in {'pending', 'running'}:
+            deferred.update(json.loads(row['row_ids']))
+        elif row['status'] == 'done' and result not in {
+                'approval_changed', 'reflection_preflight_error', 'awaiting_review', 'deferred_budget'}:
+            reviewed.update(json.loads(row['row_ids']))
+        elif defer_since is not None and row['created_at'] >= defer_since:
+            deferred.update(json.loads(row['row_ids']))
+    return reviewed, deferred
+
+
+def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
+         queue_view=False, scope_hash=None, defer_since=None):
+    """Plan ordinary comparisons, or count them without materializing task evidence."""
+    empty = {'ready_groups': 0, 'ready_tasks': 0, 'waiting_for_pair': 0,
+             'deferred_tasks': 0} if queue_view else []
     try:
         entries = _entries(db, config)
     except (OSError, KeyError, TypeError, ValueError):
-        return []
+        return {**dict.fromkeys(empty), 'status': 'unavailable'} if queue_view else []
     if not entries:
-        return []
-    db.execute(SCHEMA)
+        return empty
+    if not queue_view:
+        db.execute(SCHEMA)
     saved = {row['witness']: row for row in db.execute("SELECT * FROM observations WHERE kind='task'")}
-    reviewed, used = set(), set()
-    for lesson in db.execute('SELECT source_rows, lesson FROM learning_lessons'):
+    reviewed, deferred = _attempted(db, scope_hash, defer_since)
+    used = set()
+    has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
+    lessons = db.execute('SELECT source_rows, lesson FROM learning_lessons') if has_lessons else ()
+    for lesson in lessons:
         identifiers = json.loads(lesson['source_rows'])
         decision = json.loads(lesson['lesson'])
         # A draft can cite just part of a group. The rest were seen but can
@@ -437,8 +493,12 @@ def plan(db, config, *, reserve_topic=None):
                 continue
             # Reserve even a lone result before the legacy feedback and creation
             # queues run. Wait for a second input without spending a model call.
-            if current is None:
+            if current is None and not queue_view:
                 entry['id'] = materialize(entry)['id']
+        if pair_only and not result:
+            continue
+        if config.get('task_profile') is not None and entry['harness'] != 'hermes':
+            continue
         if entry['id'] not in used and (current is None or _same_source(db, current, entry)):
             eligible.append(entry)
 
@@ -446,10 +506,17 @@ def plan(db, config, *, reserve_topic=None):
         # Only scheduled Reflect may initiate ordinary task comparisons.
         return []
     items = []
-    limit = (config.get('automation') or {}).get('max_candidates_per_batch', 3)
-    # Checked procedures take priority over drafts based on model inference.
-    eligible.sort(key=lambda row: not row['independent'].startswith('native:'))
-    for group in _groups(eligible, reviewed, limit):
+    limit = None if queue_view else candidate_limit(config.get('automation') or {})
+    # The checked-pair pass always prioritizes independently established procedures.
+    if recent_first is None:
+        eligible.sort(key=lambda row: not row['independent'].startswith('native:'))
+    available = [entry for entry in eligible if entry['id'] not in deferred]
+    groups, awaiting_pair = _groups(available, reviewed, limit, recent_first=recent_first)
+    if queue_view:
+        return {'ready_groups': len(groups), 'waiting_for_pair': awaiting_pair,
+                'ready_tasks': sum(entry['id'] not in reviewed for group in groups for entry in group),
+                'deferred_tasks': sum(entry['id'] in deferred and entry['id'] not in reviewed for entry in eligible)}
+    for group in groups:
         rows = [materialize(entry) for entry in group]
         ids = sorted(row['id'] for row in rows)
         slot = sha256(json.dumps(ids).encode()).hexdigest()[:24]

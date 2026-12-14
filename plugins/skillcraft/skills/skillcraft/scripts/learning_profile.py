@@ -235,7 +235,7 @@ def wake_profile(project, profile, *, after_message=None, recovery_only=False):
             "WHERE a.harness='hermes' AND a.role='assistant' AND u.role='user'"
         ).fetchone()
         pending = ((after_message is None or completions[1] > after_message)
-                   and completions[0] >= 2 and due(db, config['automation']))
+                   and completions[0] >= 2 and due(db, config['automation'], include_catchup=True))
     if pending:
         wake(config)
 

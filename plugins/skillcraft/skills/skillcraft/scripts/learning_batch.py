@@ -15,6 +15,7 @@ import shutil
 import tempfile
 from hashlib import sha256
 
+from scripts.learning_defaults import V1_MAX_CANDIDATES_PER_BATCH, candidate_limit
 from scripts.learning_promotion import write_recovery_record
 from scripts.utils import read_json, tree_hash
 
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS learning_batches (
     updated_at TEXT NOT NULL,
     report TEXT NOT NULL DEFAULT '{}',
     manual_topic TEXT,
-    after_turn_id INTEGER
+    after_turn_id INTEGER,
+    schedule_kind TEXT
 );
 CREATE TABLE IF NOT EXISTS learning_batch_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS learning_batch_items (
 """
 
 ELIGIBLE_KINDS = {"success", "failure", "correction"}
+MAX_CATCHUP_BATCHES = 2
 
 
 def _utc(value=None):
@@ -100,9 +103,42 @@ def _ensure_schema(db):
         db.execute('ALTER TABLE learning_batches ADD COLUMN manual_topic TEXT')
     if 'after_turn_id' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
         db.execute('ALTER TABLE learning_batches ADD COLUMN after_turn_id INTEGER')
+    if 'schedule_kind' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
+        db.execute('ALTER TABLE learning_batches ADD COLUMN schedule_kind TEXT')
 
 
-def due(db, automation, *, now=None, include_tasks=True):
+def _ordinary_reflect(automation):
+    return (automation.get('reflect') is True and automation.get('ab_before_apply') is False
+            and any(automation.get(key) is True for key in ('create', 'improve')))
+
+
+def _pair_ready(db, automation):
+    return (_ordinary_reflect(automation) and _table_exists(db, 'task_wakes')
+            and db.execute("SELECT 1 FROM task_wakes WHERE ready=1 LIMIT 1").fetchone() is not None)
+
+
+def _catchup_remaining(db, automation, now=None):
+    if (not _ordinary_reflect(automation) or automation.get('interval_days', 7) != 1
+            or not _table_exists(db, 'learning_batches')
+            or 'schedule_kind' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}):
+        return 0
+    regular = db.execute("SELECT id,created_at,status,report FROM learning_batches "
+                         "WHERE schedule_kind='scheduled' ORDER BY id DESC LIMIT 1").fetchone()
+    if regular is None or _utc(regular['created_at']) + timedelta(days=1) <= _utc(now):
+        return 0
+    if db.execute("SELECT 1 FROM learning_batches WHERE status='running' AND manual_topic IS NOT NULL LIMIT 1").fetchone():
+        # A catch-up pass must leave an interrupted focused review resumable.
+        return 0
+    passes = db.execute("SELECT status,report FROM learning_batches WHERE id>? AND schedule_kind='catchup' "
+                        "ORDER BY id", (regular['id'],)).fetchall()
+    cap = candidate_limit(automation)
+    if any(row['status'] not in {'done', 'blocked', 'awaiting_checks'}
+           or json.loads(row['report']).get('candidate_count', 0) < cap for row in (regular, *passes)):
+        return 0
+    return max(0, MAX_CATCHUP_BATCHES - len(passes))
+
+
+def due(db, automation, *, now=None, include_tasks=True, include_catchup=False):
     """Return whether automatic work is due, persisting its next-run time."""
     _ensure_schema(db)
     if not isinstance(automation, dict) or not any(automation.get(key) is True for key in ("create", "improve")):
@@ -127,16 +163,22 @@ def due(db, automation, *, now=None, include_tasks=True):
             next_due = configured_due
     if not next_due or _utc(next_due) <= current:
         return True
-    return bool(include_tasks and automation.get('reflect') and automation.get('ab_before_apply') is False
-                and _table_exists(db, 'task_wakes')
-                and db.execute("SELECT 1 FROM task_wakes WHERE ready=1 LIMIT 1").fetchone())
+    return bool((include_tasks and _pair_ready(db, automation))
+                or (include_catchup and _catchup_remaining(db, automation, now=current)))
 
 
-def batch_status(config, db):
-    """Return the latest durable batch report and scheduler timestamps."""
-    _ensure_schema(db)
-    batch = db.execute("SELECT * FROM learning_batches ORDER BY id DESC LIMIT 1").fetchone()
-    schedule = db.execute("SELECT * FROM learning_automation_schedule WHERE id=1").fetchone()
+def batch_status(config, db, *, now=None):
+    """Return durable batches, the schedule and ordinary Reflect coverage without writing."""
+    batch = (db.execute("SELECT * FROM learning_batches ORDER BY id DESC LIMIT 1").fetchone()
+             if _table_exists(db, 'learning_batches') else None)
+    schedule = (db.execute("SELECT * FROM learning_automation_schedule WHERE id=1").fetchone()
+                if _table_exists(db, 'learning_automation_schedule') else None)
+    policy = config['automation']
+    interval = policy.get('interval_days', 7)
+    if schedule is not None:
+        schedule = dict(schedule)
+        if schedule['last_started_at']:
+            schedule['next_due_at'] = _stamp(_utc(schedule['last_started_at']) + timedelta(days=interval))
     report = json.loads(batch["report"]) if batch else None
     topics = []
     if config['automation'].get('reflect') and _table_exists(db, 'observations'):
@@ -144,22 +186,33 @@ def batch_status(config, db):
 
         lessons = {row['id']: row['topic'] for row in db.execute(
             'SELECT id, topic FROM learning_lessons')} if _table_exists(db, 'learning_lessons') else {}
-        topics = sorted({lessons.get(item['topic'], item['topic']) for item in plan(db, config, [])})
+        topics = sorted({lessons.get(item['topic'], item['topic']) for item in plan(db, config, [], initialize=False)})
     result = {
         "batch": dict(batch) if batch else None,
         "report": report,
-        "schedule": dict(schedule) if schedule else None,
+        "schedule": schedule,
         "reflection_topics": topics,
         "pending_items": db.execute(
             "SELECT COUNT(*) FROM learning_batch_items WHERE status IN ('pending','running') "
             "OR result LIKE '%\"status\": \"awaiting_checks\"%'"
-        ).fetchone()[0],
+        ).fetchone()[0] if _table_exists(db, 'learning_batch_items') else 0,
         "resources": (report or {}).get("resources") if report else None,
         "resource_report_html": (report or {}).get("resource_report_html") if report else None,
     }
+    if _ordinary_reflect(policy):
+        from scripts.learning_tasks import plan as task_plan
+
+        started = schedule['last_started_at'] if schedule else None
+        defer_since = started if interval == 1 and started and _utc(now) < _utc(schedule['next_due_at']) else None
+        result['reflect_queue'] = {
+            **task_plan(db, config, recent_first=False, queue_view=True, scope_hash=_scope_hash(config),
+                        defer_since=defer_since),
+            'interval_days': interval,
+            'catchup_batches_available': _catchup_remaining(db, policy, now=now),
+        }
     try:
         from scripts.learning_after_turn import status as after_turn_status
-        result['after_turn'] = after_turn_status(db)
+        result['after_turn'] = after_turn_status(db, now=now)
     except sqlite3.Error:
         result['after_turn'] = None
     return result
@@ -891,6 +944,11 @@ def _scope_hash(config):
         # Legacy policies implicitly required A/B, so omit that default as well.
         automation = {key: value for key, value in automation.items()
                       if key != 'new_skill' and not (key == 'ab_before_apply' and value is True)}
+        if config.get('default_reflect_interval'):
+            # The cadence changed without any change to the authorized work.
+            automation['interval_days'] = 7
+        if config.get('default_candidate_limit'):
+            automation['max_candidates_per_batch'] = V1_MAX_CANDIDATES_PER_BATCH
     value = {"fingerprint": config.get("fingerprint"),
              "automation": automation,
              "automation_inputs": config.get("automation_inputs")}
@@ -1151,15 +1209,19 @@ def _rank_scheduled_candidates(config, db, candidates):
     return selected
 
 
-def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None, pair_only=False):
+def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None, pair_only=False,
+          catchup_only=False, schedule_pass=None, defer_since=None):
     profile_tasks = config.get('task_profile') is not None
-    reflection_only = reflect_topic is not None or profile_tasks or pair_only
+    reflection_only = reflect_topic is not None or profile_tasks or pair_only or catchup_only
+    cap = limit or candidate_limit(automation)
     tasks = []
-    if (automation.get('reflect') and automation.get('ab_before_apply') is False
-            and (automation.get('create') or automation.get('improve')) and _table_exists(db, 'observations')):
+    if _ordinary_reflect(automation) and _table_exists(db, 'observations'):
         from scripts import learning_tasks
 
-        tasks = learning_tasks.plan(db, config, reserve_topic=reflect_topic)
+        recent_first = (None if schedule_pass is None else bool(
+            (schedule_pass if cap > 1 else schedule_pass // 2) % 2))
+        tasks = learning_tasks.plan(db, config, reserve_topic=reflect_topic, pair_only=pair_only,
+                                    recent_first=recent_first, scope_hash=scope_hash, defer_since=defer_since)
     if reflection_only:
         groups = []
     else:
@@ -1205,13 +1267,8 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
         from scripts.learning_reflection import plan
         no_ab = automation.get('ab_before_apply') is False
         reflection_occupants = [] if no_ab else [item for item in candidates if not item.get('skip_reason')]
-        if pair_only:
-            # An extra pass is limited to checked task comparisons. Do
-            # not run unrelated optimizers or move the weekly schedule.
-            # Filter before the batch limit so feedback cannot take the only slot.
+        if pair_only or catchup_only:
             reflected_plan = []
-            tasks = [item for item in tasks if len(item['rows']) >= 2
-                     and all(json.loads(r['details']).get('native_result') for r in item['rows'])]
         else:
             # Explicit feedback and recovery of pending writes take precedence.
             reflected_plan = plan(db, config, reflection_occupants)
@@ -1219,7 +1276,15 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
             reflected_plan = [item for item in reflected_plan if item['operation'] == 'reflect-verify'
                               and _profile_task_rows(item['rows'])]
             tasks = [item for item in tasks if _profile_task_rows(item['rows'])]
-        reflected = unprocessed(reflected_plan + tasks)
+        reflected = unprocessed(reflected_plan)
+        tasks = unprocessed(tasks)
+        if schedule_pass is not None and not catchup_only:
+            # Reserve room for ordinary complete tasks even when explicit feedback
+            # is continuously arriving. At a cap of one, alternate queue priority.
+            slots = (cap + 1) // 2 if cap > 1 else int(schedule_pass % 2 == 0)
+            reflected = tasks[:slots] + reflected + tasks[slots:]
+        else:
+            reflected += tasks
         if reflect_topic is not None:
             lesson_ids = {row[0] for row in db.execute('SELECT id FROM learning_lessons WHERE topic=?', (reflect_topic,))}
             reflected = [item for item in reflected if (
@@ -1246,7 +1311,7 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
     if (reflect_topic is None and config.get('activity_v1') is True
             and automation.get('ab_before_apply') is True):
         candidates = _rank_scheduled_candidates(config, db, candidates)
-    return candidates[:limit or automation.get("max_candidates_per_batch", 3)]
+    return candidates[:cap]
 
 
 def _profile_task_rows(rows):
@@ -1323,14 +1388,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                              if reflect_topic is None and not profile_tasks else None)
     if after_turn_id is not None and due(db, automation, now=now):
         return {'status': 'scheduled_due', 'items': []}
-    if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now):
+    if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now, include_catchup=True):
         return {"status": "not_due", "items": []}
     with _batch_lock(config):
         # Recheck after locking because another hook may have completed the run.
         legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
                                             "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
                                  if reflect_topic is None and not profile_tasks else None)
-        if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now):
+        if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now, include_catchup=True):
             return {"status": "not_due", "items": []}
         stamp = _stamp(now)
         scope_hash = _scope_hash(config)
@@ -1358,7 +1423,17 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if batch is not None and reflect_topic is not None and after_turn_id is None:
             return {'status': 'blocked', 'reason': 'Resume the running batch before requesting early review', 'items': []}
         if batch is None:
-            pair_only = reflect_topic is None and not due(db, automation, now=now, include_tasks=False)
+            scheduled = reflect_topic is None and due(db, automation, now=now, include_tasks=False)
+            pair_only = reflect_topic is None and not scheduled and _pair_ready(db, automation)
+            catchup_only = reflect_topic is None and not scheduled and not pair_only
+            schedule_kind = ('scheduled' if scheduled else 'pair' if pair_only else
+                             'catchup' if catchup_only else None)
+            schedule_pass = None
+            if scheduled or catchup_only:
+                schedule_pass = db.execute("SELECT COUNT(*) FROM learning_batches "
+                                           "WHERE schedule_kind IN ('scheduled','catchup')").fetchone()[0]
+            current_cycle = db.execute("SELECT last_started_at FROM learning_automation_schedule WHERE id=1").fetchone()
+            defer_since = current_cycle[0] if current_cycle and catchup_only else None
             if after_turn_id is not None:
                 queued = db.execute('SELECT * FROM after_turn_queue WHERE id=?', (after_turn_id,)).fetchone()
                 row_ids = json.loads(queued['row_ids']) if queued else []
@@ -1369,19 +1444,20 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                              'source_table': 'observations', 'rows': rows}] if rows else [])
             else:
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
-                                limit=1 if reflect_topic is not None else None, pair_only=pair_only)
+                                limit=1 if reflect_topic is not None else None, pair_only=pair_only,
+                                catchup_only=catchup_only, schedule_pass=schedule_pass, defer_since=defer_since)
             if reflect_topic is None and _table_exists(db, 'task_wakes'):
                 from scripts.learning_task_receipts import consume_wakes
 
                 consume_wakes(db, config, planned)
-            if (reflect_topic is not None or profile_tasks or pair_only) and not planned:
+            if (reflect_topic is not None or (profile_tasks and not catchup_only) or pair_only) and not planned:
                 # A checked input may now be waiting for its second example.
                 db.commit()
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
-                "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic,after_turn_id) "
-                "VALUES('running',?,?, '{}',?,?)",
-                (stamp, stamp, reflect_topic, after_turn_id),
+                "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic,after_turn_id,schedule_kind) "
+                "VALUES('running',?,?, '{}',?,?,?)",
+                (stamp, stamp, reflect_topic, after_turn_id, schedule_kind),
             )
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             for ordinal, item in enumerate(planned):
@@ -1399,7 +1475,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                            (batch_id, stamp, after_turn_id))
                 db.execute("UPDATE after_turn_queue SET attempt_batch_id=COALESCE(attempt_batch_id,?) WHERE id=?",
                            (batch_id, after_turn_id))
-            if reflect_topic is None and not pair_only:
+            if scheduled:
                 interval = automation.get("interval_days", 7)
                 next_due = _stamp(_utc(now) + timedelta(days=interval))
                 db.execute(
@@ -1571,7 +1647,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         report = _report({**batch_obj, "status": status, "updated_at": _stamp()}, items, config, db)
         db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
                    (status, _stamp(), _json(report), batch_id))
-        if not unfinished and batch['manual_topic'] is None:
+        if not unfinished and batch['manual_topic'] is None and batch['schedule_kind'] != 'catchup':
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
         if not unfinished and batch['after_turn_id'] is not None:

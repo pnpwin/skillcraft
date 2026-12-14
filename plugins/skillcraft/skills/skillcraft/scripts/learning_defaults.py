@@ -14,9 +14,17 @@ from scripts.harness import HARNESSES, model_ref
 from scripts.utils import safe_id
 
 
+DEFAULT_MAX_CANDIDATES_PER_BATCH = 10
+# Used only to reproduce v1 policy fingerprints for existing journals.
+V1_MAX_CANDIDATES_PER_BATCH = 3
+
 RECORD = 'defaults-v1.json'
 PREFERENCES = Path('.config/skillcraft/learning-defaults.json')
 MODEL_NAME = re.compile(r'[A-Za-z0-9._:/#-]{1,160}\Z')
+
+
+def candidate_limit(automation):
+    return automation.get('max_candidates_per_batch', DEFAULT_MAX_CANDIDATES_PER_BATCH)
 
 
 def native_root(project):
@@ -133,6 +141,9 @@ def default_snapshot(root, *, hermes_home=None):
     }
     if profile is not None:
         raw['_managed_hermes_profile'] = profile
+    # Keep the managed v1 policy identity stable for existing journal receipts.
+    raw['automation']['interval_days'] = 7
+    raw['automation']['max_candidates_per_batch'] = V1_MAX_CANDIDATES_PER_BATCH
     raw['automation']['ab_before_apply'] = options.get('ab_before_apply', False)
     raw['automation']['periodic_review'] = {'mode': 'improve'}
     return (json.dumps(raw, ensure_ascii=False, sort_keys=True).encode(), 0o600)
