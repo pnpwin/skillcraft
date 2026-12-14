@@ -298,24 +298,37 @@ def editable_path(base, value, patterns, *, limits=None):
     return path
 
 
-def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_paths=None):
+def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_paths=None,
+                          metadata_stamp=None, intended_skill_mode=None):
+    from scripts.learning_metadata import author_skill_bytes
     from scripts.learning_promotion import _changed_files
 
     patterns = settings.get('editable', EDITABLE)
     if not isinstance(patterns, list) or not patterns or not all(isinstance(item, str) and item for item in patterns):
         raise ValueError('editable must be a list of approved path patterns')
     limits = SCHEDULED_EDITABLE if scheduled else None
-    for path in _changed_files(source, candidate):
+    paths = _changed_files(source, candidate)
+    if isinstance(metadata_stamp, dict):
+        source_skill, candidate_skill = source / 'SKILL.md', candidate / 'SKILL.md'
+        before = source_skill.read_bytes()
+        authored = author_skill_bytes(before, candidate_skill.read_bytes(), metadata_stamp)
+        if intended_skill_mode is None:
+            intended_skill_mode = stat.S_IMODE(candidate_skill.stat().st_mode)
+        if authored == before and intended_skill_mode == stat.S_IMODE(source_skill.stat().st_mode):
+            paths = [path for path in paths if path != 'SKILL.md']
+    for path in paths:
         editable_path(candidate, path, patterns, limits=limits)
         if supplied_paths is not None and (source / path).exists() and path not in supplied_paths:
             raise ValueError('Revision changed an existing file outside the approved optimizer inputs')
 
 
 def judge_revision(config, name, settings, options, original, candidate, output, *, scheduled,
-                   supplied_paths, evidence=(), text_only=False, new_skill=False, task_lesson=False):
+                   supplied_paths, evidence=(), text_only=False, new_skill=False, task_lesson=False,
+                   metadata_stamp=None, intended_skill_mode=None):
     from scripts.learning_revision_review import REVIEW_INSTRUCTIONS, REVIEW_SCHEMA, review_revision
 
-    verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths)
+    verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths,
+                          metadata_stamp=metadata_stamp, intended_skill_mode=intended_skill_mode)
     harness, models = next(iter(options.items()))
     model = models.get('judge_model') or models['model']
     protected = holdout_resource_guard(config)
@@ -355,15 +368,17 @@ def judge_revision(config, name, settings, options, original, candidate, output,
         return parse_json_response((output / 'response.txt').read_text(encoding='utf-8'))
 
     return review_revision(original, candidate, source_hash=tree_hash(original), candidate_hash=tree_hash(candidate),
-                           policy_hash=config['fingerprint'], reviewer=review)
+                           policy_hash=config['fingerprint'], reviewer=review, metadata_stamp=metadata_stamp)
 
 
-def verify_revision_receipt(config, settings, source, candidate, receipt, *, scheduled):
+def verify_revision_receipt(config, settings, source, candidate, receipt, *, scheduled,
+                            metadata_stamp=None, intended_skill_mode=None):
     from scripts.learning_revision_review import verify_receipt
 
-    verify_revision_paths(settings, source, candidate, scheduled=scheduled)
+    verify_revision_paths(settings, source, candidate, scheduled=scheduled,
+                          metadata_stamp=metadata_stamp, intended_skill_mode=intended_skill_mode)
     verify_receipt(receipt, source, candidate, source_hash=tree_hash(source), candidate_hash=tree_hash(candidate),
-                   policy_hash=config['fingerprint'])
+                   policy_hash=config['fingerprint'], metadata_stamp=metadata_stamp)
 
 
 def selected_files(original, patterns, excluded, *, limits=None, protected=None, owner_source=None):
@@ -393,7 +408,7 @@ def selected_files(original, patterns, excluded, *, limits=None, protected=None,
 
 
 def apply_replacements(original, candidate, proposal, patterns, *, limits=None, allow_description=False,
-                       protected=None, owner_source=None, metadata_at=None):
+                       protected=None, owner_source=None):
     if not isinstance(proposal, dict) or not isinstance(proposal.get('changes'), list):
         raise ValueError('Expected a list of candidate file replacements')
     if len(proposal['changes']) > 8:
@@ -401,6 +416,7 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
     shutil.copytree(original, candidate)
     seen = set()
     diff = {}
+    changed = False
     line_count = 0
     for edit in proposal['changes']:
         if not isinstance(edit, dict) or set(edit) != {'path', 'content'} or not isinstance(edit['content'], str):
@@ -425,6 +441,8 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
         if line_count > 250:
             raise ValueError('Candidate exceeded the small-patch line budget')
         diff[name] = ''.join(unified_diff(old_lines, new_lines, fromfile=f'a/{name}', tofile=f'b/{name}'))
+        if mode is None or old_data != new.encode('utf-8'):
+            changed = True
         path.parent.mkdir(parents=True, exist_ok=True)
         # The copy inherits snapshot modes. Open it for editing without changing its final mode.
         read_only = mode is not None and not (mode & stat.S_IWUSR)
@@ -435,7 +453,7 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
         finally:
             if read_only:
                 path.chmod(mode)
-    if not any(diff.values()):
+    if not changed:
         return None
     source_metadata, _ = frontmatter(original / 'SKILL.md', required=True)
     target_metadata, _ = frontmatter(candidate / 'SKILL.md', required=True)
@@ -444,16 +462,6 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
         target_metadata = {key: value for key, value in target_metadata.items() if key != 'description'}
     if source_metadata != target_metadata:
         raise ValueError('The experience worker edits the skill body and resources; frontmatter is fixed')
-    if metadata_at is not None and diff.get('SKILL.md') and not requires_code_verification(original, candidate):
-        from scripts.learning_metadata import write_stamp
-
-        source_skill = original / 'SKILL.md'
-        stamped = write_stamp(candidate / 'SKILL.md', metadata_at, original=source_skill)
-        if stamped:
-            diff['SKILL.md'] = ''.join(unified_diff(
-                source_skill.read_text(encoding='utf-8').splitlines(keepends=True), stamped.splitlines(keepends=True),
-                fromfile='a/SKILL.md', tofile='b/SKILL.md',
-            ))
     require_standard(candidate)
     return ''.join(diff.values())
 
@@ -1062,11 +1070,21 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         candidate = attempt / 'candidate' / name
         candidate.parent.mkdir()
         patch = apply_replacements(original, candidate, proposed, patterns, limits=limits,
-                                   protected=protected, owner_source=source, metadata_at=time.time())
+                                   protected=protected, owner_source=source)
         if patch is None:
             report['status'] = 'no_change'
             return report
         (attempt / 'candidate.diff').write_text(patch, encoding='utf-8')
+        scheduled_code = scheduled and requires_code_verification(original, candidate)
+        metadata_stamp = None
+        prepared_at = None
+        if not scheduled_code or is_linked:
+            from scripts.learning_metadata import prepare_revision_stamp
+
+            prepared_at = time.time()
+            metadata_stamp = prepare_revision_stamp(original, candidate, prepared_at)
+            if metadata_stamp:
+                report['metadata_stamp'] = metadata_stamp
         report['candidate'] = str(candidate)
         candidate_hash = tree_hash(candidate)
         candidate_modes = tree_modes(candidate)
@@ -1079,7 +1097,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             require_standard(candidate)
             if tree_hash(source) != version or tree_modes(source) != source_modes:
                 raise ValueError('The opted-in skill changed before evaluation')
-            if requires_code_verification(original, candidate):
+            if scheduled_code:
                 if not is_linked:
                     from scripts.learning_candidates import stage_candidate
                     from scripts.learning_reflection import collision_roots
@@ -1089,7 +1107,9 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                              source_path=source, expected_source_hash=version,
                                              collision_roots=collision_roots(config), requires_manual_apply=True,
                                              enrolled_source=source)
-                    report['candidate_id'] = staged['id']
+                    candidate_hash = staged['candidate_hash']
+                    report.update(candidate_id=staged['id'], candidate=staged['candidate_path'],
+                                  candidate_hash=candidate_hash)
                 script_changes = any(Path(row['path']).parts[:1] == ('scripts',) for row in proposed['changes'])
                 if script_changes and not is_linked:
                     strict_ab = (config.get('automation') or {}).get('ab_before_apply') is not False
@@ -1141,6 +1161,14 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         if session_inputs is not None:
             protected.update(row['id'] for row in train + holdout if row.get('protect'))
         report['protected_cases'] = sorted(protected & (train_ids | holdout_ids))
+        checked_snapshots = None
+        if metadata_stamp is not None:
+            from scripts.learning_candidates import _evaluation_hash
+
+            checked_snapshots = {
+                'previous_skill': _evaluation_hash(original),
+                'with_skill': _evaluation_hash(candidate),
+            }
         improved = False
         for harness, models in options.items():
             workspace = attempt / f'ab-{harness}'
@@ -1153,6 +1181,13 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             if (quality['errors'] or quality['validation_errors'] or not manifest.get('controlled')
                     or not manifest.get('environment_consistent')):
                 raise ValueError(f'Controlled A/B was incomplete in {harness}')
+            if checked_snapshots is not None:
+                configurations = manifest.get('configurations', {})
+                if (any(configurations.get(arm, {}).get('snapshot_hash') != expected
+                        for arm, expected in checked_snapshots.items())
+                        or tree_hash(original) != version or tree_modes(original) != source_modes
+                        or tree_hash(candidate) != candidate_hash or tree_modes(candidate) != candidate_modes):
+                    raise ValueError(f'Controlled A/B used different skill snapshots in {harness}')
             expected_pairs = (len(train) + len(holdout)) * repeats
             deltas = quality.get('deltas', {})
             for baseline in ('previous_skill', 'without_skill'):
@@ -1164,6 +1199,9 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 'improved': gains, 'regressed': losses, 'summary': str(workspace / 'summary.md'),
                 'resources': quality.get('resources'),
             }
+            if checked_snapshots is not None:
+                validation['snapshots'] = {**checked_snapshots, 'source_hash': version,
+                                           'candidate_hash': candidate_hash, 'candidate_modes': candidate_modes}
             if scheduled:
                 from scripts.learning_candidates import render_quality_review
                 validation['html'] = str(render_quality_review(workspace))
@@ -1202,6 +1240,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 attempt / 'revision-review',
                 scheduled=scheduled, supplied_paths=supplied_files,
                 evidence=[row['evidence'] for row in training],
+                metadata_stamp=metadata_stamp,
             )
         report['status'] = 'qualified'
         # Persist the exact hashes, preservation review, A/B evidence and protected cases
@@ -1231,8 +1270,13 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                    'reason': 'Linked skill sources are read-only to automatic learning'}
         elif automatic:
             def before_write(live, staged):
+                from scripts.learning_candidates import require_revision_stamp
+
                 current = approval_for_revision(live)
-                verify_revision_receipt(current, settings, live, staged, report['revision_review'], scheduled=scheduled)
+                require_revision_stamp(live, staged, metadata_stamp, candidate_modes=candidate_modes,
+                                       prepared_at=prepared_at)
+                verify_revision_receipt(current, settings, live, staged, report['revision_review'],
+                                        scheduled=scheduled, metadata_stamp=metadata_stamp)
 
             report['promotion'] = promote(source, candidate, version, config['state'],
                                           expected_candidate_hash=candidate_hash,
@@ -1305,13 +1349,27 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
     intent_path = attempt / 'activation-intent.json'
 
     def verified_before_write(intent, live, staged):
+        from scripts.learning_candidates import require_revision_stamp
+
         if (not config or not settings or settings.get('auto_apply') is not True
                 or intent.get('auto_apply') is not True or intent.get('policy_hash') != config['fingerprint']
                 or intent.get('passed_ab') is not True or intent.get('trigger_validation') != 'passed'
                 or intent.get('source') != str(live)
                 or not approval_still_current(config, require_model_approval(config, name=name), name=name)):
             raise ValueError('Verified activation no longer matches the current policy or package')
-        verify_revision_receipt(config, settings, live, staged, report.get('revision_review'), scheduled=True)
+        stamp = report.get('metadata_stamp')
+        if isinstance(stamp, dict):
+            bindings = intent.get('validations', {})
+            if (not bindings or bindings != report.get('validations')
+                    or any(result.get('snapshots', {}).get('candidate_hash') != intent['after_hash']
+                           or result.get('snapshots', {}).get('source_hash') != intent['before_hash']
+                           or result.get('snapshots', {}).get('candidate_modes') != intent['candidate_modes']
+                           for result in bindings.values())):
+                raise ValueError('Saved A/B does not match the stamped revision')
+        require_revision_stamp(live, staged, stamp, candidate_modes=intent['candidate_modes'],
+                               started=promotion.is_file())
+        verify_revision_receipt(config, settings, live, staged, report.get('revision_review'), scheduled=True,
+                                metadata_stamp=stamp)
 
     if report.get('scheduled') and intent_path.is_file() and not promotion.is_file() and not linked:
         intent = read_json(intent_path)
@@ -1358,7 +1416,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                 report.update(status='blocked', reason='Skill source changed before promotion recovery')
                 write_recovery_record(path, report)
                 return 'blocked'
-        from scripts.learning_promotion import _tree_hash, promote, recover_exchange, tree_modes
+        from scripts.learning_promotion import _matches_tree, _tree_hash, promote, recover_exchange, tree_modes
         record = read_json(promotion)
         try:
             rolled_back = attempt / 'catalog-rollback.json'
@@ -1370,23 +1428,37 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
             if not recovered:
                 current_hash = _tree_hash(source)
                 if current_hash == record.get('before_hash'):
-                    intent_path = attempt / 'activation-intent.json'
-                    candidate = Path(report.get('candidate', ''))
-                    if (not report.get('scheduled') or not intent_path.is_file()
-                            or not candidate.is_dir()
-                            or _tree_hash(candidate) != record.get('after_hash')):
+                    if not report.get('scheduled') or not intent_path.is_file():
+                        raise ValueError('Promotion was not activated and its verified candidate is unavailable')
+                    intent = read_json(intent_path)
+                    candidate = Path(report['candidate']).resolve(strict=True)
+                    checked_modes = intent['candidate_modes']
+                    if (not candidate.is_relative_to(attempt.resolve()) or not candidate.is_dir()
+                            or intent['before_hash'] != record['before_hash']
+                            or intent['after_hash'] != record['after_hash']
+                            or checked_modes != record['after_modes']
+                            or _tree_hash(candidate) != intent['after_hash']
+                            or tree_modes(candidate) != checked_modes):
                         raise ValueError('Promotion was not activated and its verified candidate is unavailable')
                     record = promote(source, candidate, record['before_hash'], state,
                                      expected_candidate_hash=record['after_hash'],
                                      expected_source_modes=record.get('before_modes'),
-                                     expected_candidate_modes=tree_modes(candidate),
-                                     record_path=promotion, before_write=lambda live, staged: verified_before_write(
-                                         read_json(intent_path), live, staged))
+                                     expected_candidate_modes=checked_modes, record_path=promotion,
+                                     before_write=lambda live, staged: verified_before_write(intent, live, staged))
                     recovered = True
                 else:
                     report.update(status='blocked', reason='Skill source has an external hash; preserved without rollback')
                     write_recovery_record(path, report)
                     return 'blocked'
+            stamp = report.get('metadata_stamp')
+            if recovered and isinstance(stamp, dict):
+                from scripts.learning_candidates import require_revision_stamp
+
+                backup = Path(record['backup'])
+                if (backup.is_symlink() or not backup.resolve(strict=True).is_relative_to((state / 'snapshots').resolve())
+                        or not _matches_tree(backup, record['before_hash'], record['before_modes'])):
+                    raise ValueError('Interrupted revision has no matching source snapshot')
+                require_revision_stamp(backup, source, stamp, candidate_modes=record['after_modes'], started=True)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
             report.update(status='blocked', reason=sanitize(str(error)))
             write_recovery_record(path, report)

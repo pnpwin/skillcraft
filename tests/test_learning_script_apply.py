@@ -55,7 +55,7 @@ class ScriptApplyTests(unittest.TestCase):
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
         )
 
-    def stage_reference(self, *, skill=None, **references):
+    def stage_reference(self, *, skill=None, editable=None, **references):
         (self.draft / 'references').mkdir(exist_ok=True)
         for name, body in references.items():
             path = self.draft / 'references' / name
@@ -63,18 +63,22 @@ class ScriptApplyTests(unittest.TestCase):
             path.write_text(body)
         if skill is not None:
             (self.draft / 'SKILL.md').write_text(skill)
-        self.definition['skills'][self.name]['editable'] = ['SKILL.md', 'references/*.md']
+        self.definition['skills'][self.name]['editable'] = editable or ['SKILL.md', 'references/*.md']
         self.enable_policy()
         return learning_candidates.stage_candidate(
             content_path=self.draft, state_dir=self.config['state'], project_root=self.project, name=self.name,
             kind='revision', source_path=self.source, enrolled_source=self.source, requires_manual_apply=True,
         )
 
-    def apply(self, candidate, catalog=None, *, expect_review=True, origin='reflect', ab_inputs=None):
+    def apply(self, candidate, catalog=None, *, expect_review=True, origin='reflect', ab_inputs=None,
+              review_files=None):
         def probe(*_args):
             return catalog or (lambda path, **_: {'path': str(path), 'hash': tree_hash(path), 'enabled': True})
 
         def review(prompt, output, *_args, **_kwargs):
+            if review_files is not None:
+                payload = json.loads(prompt.split('\n', 1)[1])
+                self.assertEqual(set(payload['files']), set(review_files))
             return approved_review_response(prompt, output)
 
         with (patch.object(learning_worker, 'run_model', side_effect=review) as judge,
@@ -124,11 +128,61 @@ class ScriptApplyTests(unittest.TestCase):
         self.assertIn('# Preserve this comment.', (self.source / 'scripts/fixture.py').read_text())
         self.assertTrue((self.source / 'scripts/extra.py').is_file())
 
+    def test_scoped_script_publication_allows_only_the_generated_skill_stamp(self):
+        skill = self.skill.replace('\n---\n', '\nmetadata:\n  provenance: skillcraft\n---\n')
+        body = skill.replace('\n', '\r\n').encode()
+        for root in (self.source, self.draft):
+            (root / 'SKILL.md').write_bytes(body)
+        draft_skill = self.draft / 'SKILL.md'
+        draft_skill.chmod(0o755)
+        candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new')})
+        with self.assertRaisesRegex(ValueError, 'cannot remove files or change existing permissions'):
+            self.apply(candidate)
+        self.assertEqual(tree_hash(self.source), candidate['source_hash'])
+        draft_skill.chmod(0o644)
+        candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new')})
+
+        record = self.apply(candidate, review_files={'scripts/fixture.py'})
+
+        self.assertEqual(record['status'], 'applied_checked')
+        self.assertEqual(tree_hash(self.source), candidate['candidate_hash'])
+        applied = (self.source / 'SKILL.md').read_bytes()
+        stamp = [line for line in applied.splitlines(keepends=True) if b'updated_at:' in line]
+        self.assertEqual(len(stamp), 1)
+        self.assertTrue(stamp[0].endswith(b'\r\n'))
+        self.assertEqual(applied.replace(stamp[0], b''), body)
+
+    def test_scoped_reference_publication_allows_a_stamp_but_requires_editable_for_a_new_link(self):
+        skill = self.skill.replace('\n---\n', '\nmetadata:\n  provenance: skillcraft\n---\n')
+        linked_skill = skill + '\n- [owner rules](references/owner-rules.md)\n'
+        (self.source / 'SKILL.md').write_text(skill, encoding='utf-8')
+        candidate = self.stage_reference(skill=linked_skill, editable=['references/*.md'],
+                                         **{'owner-rules.md': 'Follow the owner rules.\n'})
+        with self.assertRaisesRegex(ValueError, 'SKILL.md'):
+            self.apply(candidate)
+        self.assertEqual(tree_hash(self.source), candidate['source_hash'])
+
+        linked_bytes = linked_skill.replace('\n', '\r\n').encode()
+        for root in (self.source, self.draft):
+            (root / 'SKILL.md').write_bytes(linked_bytes)
+        (self.source / 'references').mkdir()
+        (self.source / 'references/owner-rules.md').write_text('Read the owner rules.\n', encoding='utf-8')
+        candidate = self.stage_reference(editable=['references/*.md'],
+                                         **{'owner-rules.md': 'Follow the owner rules.\n'})
+
+        record = self.apply(candidate, review_files={'references/owner-rules.md'})
+
+        self.assertEqual(record['status'], 'applied_checked')
+        self.assertEqual(tree_hash(self.source), candidate['candidate_hash'])
+        self.assertIn(b'updated_at:', (self.source / 'SKILL.md').read_bytes())
+
     def test_publishes_reachable_reference_and_safe_skill_link_without_execution(self):
         reference = 'references/owner-rules.md'
-        linked_skill = self.skill + f'\n- [owner rules]({reference})\n'
+        skill = self.skill.replace('\n---\n', '\nmetadata:\n  provenance: skillcraft\n---\n')
+        (self.source / 'SKILL.md').write_bytes(skill.replace('\n', '\r\n').encode())
+        linked_skill = skill + f'\n- [owner rules]({reference})\n'
         candidate = self.stage_reference(skill=linked_skill, **{'owner-rules.md': '# Owner rules\nPreserve the exact label.\n'})
-        record = self.apply(candidate)
+        record = self.apply(candidate, review_files={'SKILL.md', reference})
         self.assertEqual('applied_checked', record['status'])
         self.assertEqual('static_review', record['code_verification'])
         self.assertEqual(candidate['candidate_hash'], tree_hash(self.source))

@@ -908,7 +908,15 @@ class LearningTest(unittest.TestCase):
         return {'status': 'completed'}
 
     def fake_quality(self, candidate, evals, workspace, model, *, repeats, previous, **kwargs):
-        write_json(workspace / 'manifest.json', {'controlled': True, 'environment_consistent': True})
+        from scripts.learning_candidates import _evaluation_hash
+
+        write_json(workspace / 'manifest.json', {
+            'controlled': True, 'environment_consistent': True,
+            'configurations': {
+                'previous_skill': {'snapshot_hash': _evaluation_hash(previous)},
+                'with_skill': {'snapshot_hash': _evaluation_hash(candidate)},
+            },
+        })
         for case in ('fail', 'secret-case'):
             for arm in ('previous_skill', 'with_skill'):
                 for repeat in range(1, repeats + 1):
@@ -942,6 +950,8 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(tree_hash(self.source), version)
 
     def test_qualified_text_change_applies_and_rolls_back_after_worker_restart(self):
+        original = self.markdown.read_text()
+        self.markdown.write_text(original.replace('\n---\n', '\nmetadata: {provenance: skillcraft}\n---\n', 1))
         self.seed_worker()
         before = self.markdown.read_text()
         def stop_after_swap(path, value):
@@ -962,6 +972,7 @@ class LearningTest(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertTrue(json.loads((Path(row['path']) / 'report.json').read_text())['recovered'])
         self.assertIn('Preserve the supplied date', self.markdown.read_text())
+        self.assertIn('updated_at: "', self.markdown.read_text())
         learning_worker.rollback_revision(self.config, row['id'])
         self.assertEqual(self.markdown.read_text(), before)
 
@@ -981,6 +992,8 @@ class LearningTest(unittest.TestCase):
         model.assert_not_called()
 
     def test_scheduled_revision_checks_catalog_before_finalizing_and_can_rollback(self):
+        original = self.markdown.read_text()
+        self.markdown.write_text(original.replace('\n---\n', '\nmetadata: {provenance: skillcraft}\n---\n', 1))
         self.configuration['automation'] = {'improve': True, 'auto_apply': True}
         write_json(self.project / learning.CONFIG, self.configuration)
         self.config = learning.config_for(self.project, enrolling=True)
@@ -1007,6 +1020,8 @@ class LearningTest(unittest.TestCase):
         report = json.loads((Path(revision['path']) / 'report.json').read_text())
         self.assertEqual(report['revision_review']['verdict'], 'approve')
         self.assertTrue(report['catalogs']['codex']['verified'])
+        self.assertEqual(report['validations']['codex']['snapshots']['candidate_hash'], tree_hash(self.source))
+        self.assertIn('updated_at: "', self.markdown.read_text())
         self.assertNotEqual(tree_hash(self.source), before)
         learning_worker.rollback_revision(self.config, revision['id'])
         self.assertEqual(tree_hash(self.source), before)
@@ -1034,11 +1049,14 @@ class LearningTest(unittest.TestCase):
 
     def test_scheduled_revision_stages_script_changes_without_execution(self):
         from scripts.learning_candidates import apply_candidate, load_candidate, verify_candidate
+        from scripts.learning_script_apply import publish_script_draft
 
         legacy = self.project / 'skills' / 'demo'
         legacy.parent.mkdir()
         self.source.rename(legacy)
         self.source = legacy
+        skill = self.source / 'SKILL.md'
+        skill.write_text(skill.read_text().replace('\n---\n', '\nmetadata:\n  provenance: skillcraft\n---\n'))
         self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': True}
         self.configuration['skills']['demo'].update(source='skills/demo', editable=['scripts/*.sh'])
         script = self.source / 'scripts' / 'existing.sh'
@@ -1059,6 +1077,7 @@ class LearningTest(unittest.TestCase):
 
         with (patch.object(learning_worker, 'run_model', side_effect=propose) as optimizer,
               patch.object(learning_worker, 'run_quality') as quality,
+              patch('scripts.learning_script_apply.publish_script_draft', wraps=publish_script_draft) as publish,
               patch('scripts.learning_promotion._run_isolated_tests') as execute):
             batch = learning_worker.work(self.config)
             result = batch['items'][0]['result']['candidate']
@@ -1066,6 +1085,11 @@ class LearningTest(unittest.TestCase):
             report = json.loads(Path(result['report']).read_text())
             cid = report['candidate_id']
             record, snapshot = load_candidate(candidate_id=cid, state_dir=self.config['state'])
+            self.assertEqual(Path(report['candidate']), snapshot)
+            self.assertEqual(report['candidate_hash'], tree_hash(snapshot))
+            self.assertEqual(publish.call_args.args[1]['candidate_hash'], report['candidate_hash'])
+            self.assertTrue(publish.call_args.kwargs['ab_inputs']['holdout'])
+            self.assertIn('updated_at:', (snapshot / 'SKILL.md').read_text())
             self.assertTrue(record['requires_manual_apply'])
             self.assertTrue(learning.staged_candidates(self.config['state'])[0]['requires_manual_apply'])
             self.assertEqual('# Keep the comment.\nprintf fixed\n', (snapshot / 'scripts/existing.sh').read_text())
@@ -1083,10 +1107,14 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(before, tree_hash(self.source))
 
     def test_scheduled_script_revision_uses_static_review_on_existing_no_ab_policy(self):
+        from scripts.learning_candidates import load_candidate
+
         legacy = self.project / 'skills' / 'demo'
         legacy.parent.mkdir()
         self.source.rename(legacy)
         self.source = legacy
+        skill = self.source / 'SKILL.md'
+        skill.write_text(skill.read_text().replace('\n---\n', '\nmetadata:\n  provenance: skillcraft\n---\n'))
         self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': False}
         self.configuration['skills']['demo'].update(source='skills/demo', editable=['scripts/*.sh'])
         script = self.source / 'scripts' / 'existing.sh'
@@ -1104,9 +1132,21 @@ class LearningTest(unittest.TestCase):
             ]})
             return {'status': 'completed'}
 
+        def finish(config, candidate, _settings, **_kwargs):
+            report_path, = (config['state'] / 'revisions').glob('*/*/report.json')
+            report = json.loads(report_path.read_text())
+            record, snapshot = load_candidate(candidate_id=report['candidate_id'], state_dir=config['state'])
+            self.assertEqual(report['status'], 'publishing_script')
+            self.assertEqual(report['candidate'], str(snapshot))
+            self.assertEqual(report['candidate_hash'], tree_hash(snapshot))
+            self.assertEqual(report['candidate_hash'], candidate['candidate_hash'])
+            self.assertEqual(candidate['metadata_stamp'], record['metadata_stamp'])
+            self.assertIn('updated_at:', (snapshot / 'SKILL.md').read_text())
+            return {'status': 'applied_checked', 'code_verification': 'static_review',
+                    'candidate_hash': record['candidate_hash']}
+
         with (patch.object(learning_worker, 'run_model', side_effect=propose) as optimizer,
-              patch('scripts.learning_script_apply.publish_script_draft', return_value={
-                  'status': 'applied_checked', 'code_verification': 'static_review'}) as publish,
+              patch('scripts.learning_script_apply.publish_script_draft', side_effect=finish) as publish,
               patch.object(learning_worker, 'run_quality') as quality,
               patch('scripts.learning_triggers.qualify') as trigger,
               patch('scripts.learning_promotion.verify_code') as execute,
@@ -1116,8 +1156,10 @@ class LearningTest(unittest.TestCase):
         self.assertEqual('applied', result['status'], result)
         published_report = json.loads(Path(result['candidate']['report']).read_text())
         self.assertEqual('static_review', published_report['code_verification'])
+        self.assertEqual(published_report['candidate_hash'], published_report['script_publication']['candidate_hash'])
         self.assertIs(optimizer.call_args.kwargs['text_only'], True)
         self.assertEqual('scheduled', publish.call_args.kwargs['origin'])
+        self.assertIsNone(publish.call_args.kwargs['ab_inputs'])
         self.assertTrue(publish.call_args.args[1]['requires_manual_apply'])
         quality.assert_not_called()
         trigger.assert_not_called()

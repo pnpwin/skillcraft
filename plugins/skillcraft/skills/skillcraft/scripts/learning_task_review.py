@@ -344,14 +344,17 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
             receipt = judge_revision(config, name, settings, harnesses, source, snapshot, attempt / 'review',
                                      scheduled=False, supplied_paths={'SKILL.md'},
                                      evidence=review_evidence(rows, lesson), text_only=True, new_skill=new,
-                                     task_lesson=True)
+                                     task_lesson=True, metadata_stamp=candidate.get('metadata_stamp'),
+                                     intended_skill_mode=candidate['candidate_modes_map']['SKILL.md'])
             checks = {**identity, 'review': receipt}
 
         def verify(record, staged):
             validate(db, config, rows, lesson, record)
             if not written:
                 check_text_snapshot(config, db, record, staged)
-            verify_revision_receipt(config, settings, source, staged, checks['review'], scheduled=False)
+            verify_revision_receipt(config, settings, source, staged, checks['review'], scheduled=False,
+                                    metadata_stamp=record.get('metadata_stamp'),
+                                    intended_skill_mode=record['candidate_modes_map']['SKILL.md'])
             return checks
 
         def lock_approval():

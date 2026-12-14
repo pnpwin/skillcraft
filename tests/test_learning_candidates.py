@@ -76,7 +76,8 @@ class LearningCandidates(unittest.TestCase):
         self.assertIn('\r\n... # End\r\n---\r\n', stamped)
         self.assertEqual(body, '# Body\r\n')
 
-    def test_worker_stamps_only_when_skill_markdown_is_in_the_revision(self):
+    def test_worker_replacements_leave_the_service_stamp_out_of_the_author_diff(self):
+        from scripts.learning_metadata import prepare_revision_stamp
         from scripts.learning_worker import apply_replacements
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,20 +88,77 @@ class LearningCandidates(unittest.TestCase):
             reference = source / 'references' / 'guide.md'
             reference.parent.mkdir()
             reference.write_text('# Old guidance\n', encoding='utf-8')
-            for path, replacement in (('SKILL.md', original_text.replace('Original', 'Revised')),
-                                      ('references/guide.md', '# New guidance\n')):
-                with self.subTest(path=path):
-                    target = root / path.replace('/', '-') / 'demo'
+            changes = [
+                ('SKILL.md', original_text.replace('Original', 'Revised')),
+                ('references/guide.md', '# New guidance\n'),
+                ('assets/example.txt', 'New asset\n'),
+            ]
+            for label, edits in [(path, [(path, replacement)]) for path, replacement in changes] + [('mixed', changes)]:
+                with self.subTest(label=label):
+                    target = root / label.replace('/', '-') / 'demo'
                     target.parent.mkdir()
-                    proposal = {'changes': [{'path': path, 'content': replacement}]}
-                    patch_text = apply_replacements(source, target, proposal, [path], metadata_at=2000)
-                    meta, _ = frontmatter(target / 'SKILL.md')
+                    proposal = {'changes': [{'path': path, 'content': replacement} for path, replacement in edits]}
+                    patch_text = apply_replacements(source, target, proposal, [path for path, _ in edits])
                     self.assertTrue(patch_text)
-                    if path == 'SKILL.md':
-                        self.assertEqual(meta['metadata']['updated_at'], timestamp_text(2000))
-                        self.assertIn('updated_at:', patch_text)
-                    else:
-                        self.assertEqual((target / 'SKILL.md').read_text(encoding='utf-8'), original_text)
+                    self.assertNotIn('updated_at:', patch_text)
+                    self.assertIsNotNone(prepare_revision_stamp(source, target, 2000))
+                    meta, _ = frontmatter(target / 'SKILL.md')
+                    self.assertEqual(meta['metadata']['updated_at'], timestamp_text(2000))
+
+    def test_manual_resource_revision_preserves_prepared_stamp_across_apply_retry_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = ('---\r\nname: demo\r\ndescription: Example\r\nmetadata: # Keep this comment\r\n'
+                        '  provenance: skillcraft\r\n  updated_at: "1970-01-01T00:16:40Z"\r\n---\r\n# Original\r\n')
+            source = self.tree(root / 'project/.agents/skills/demo', original)
+            (source / 'SKILL.md').chmod(0o640)
+            resource = Path('assets/example.txt')
+            (source / resource).parent.mkdir()
+            (source / resource).write_bytes(b'old\n')
+            proposal = root / 'proposal'
+            (proposal / resource).parent.mkdir(parents=True)
+            (proposal / resource).write_bytes(b'new\n')
+            args = {'project_root': root / 'project', 'state_dir': root / 'state'}
+            with patch.object(learning_candidates.time, 'time', return_value=2000):
+                staged = learning_candidates.stage_candidate(content_path=proposal, name='demo', kind='revision',
+                                                             source_path=source, **args)
+            prepared = original.replace(timestamp_text(1000), timestamp_text(2000)).encode()
+            self.assertEqual((Path(staged['candidate_path']) / 'SKILL.md').read_bytes(), prepared)
+
+            (source / 'SKILL.md').chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'candidate_source_mode_mismatch'):
+                learning_candidates.apply_candidate(candidate_id=staged['id'], manual=True, **args)
+            (source / 'SKILL.md').chmod(0o640)
+
+            with patch.object(learning_candidates.time, 'time', return_value=3000):
+                for _ in range(2):
+                    applied = learning_candidates.apply_candidate(candidate_id=staged['id'], manual=True, **args)
+                    self.assertEqual(applied['publication']['after_hash'], staged['candidate_hash'])
+                    self.assertEqual((source / 'SKILL.md').read_bytes(), prepared)
+                    self.assertEqual((source / 'SKILL.md').stat().st_mode & 0o777, 0o640)
+                    self.assertEqual((source / resource).read_bytes(), b'new\n')
+            learning_candidates.rollback_candidate(candidate_id=staged['id'], state_dir=args['state_dir'])
+            self.assertEqual((source / 'SKILL.md').read_bytes(), original.encode())
+            self.assertEqual((source / resource).read_bytes(), b'old\n')
+
+    def test_unwritten_legacy_resource_candidate_requires_restage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.tree(
+                root / 'project/.agents/skills/demo',
+                '---\nname: demo\ndescription: Example\nmetadata: {provenance: skillcraft}\n---\n# Original\n',
+            )
+            proposal = root / 'proposal'
+            proposal.mkdir()
+            (proposal / 'example.txt').write_text('new\n', encoding='utf-8')
+            args = {'project_root': root / 'project', 'state_dir': root / 'state'}
+            with patch('scripts.learning_metadata.prepare_revision_stamp', return_value=None):
+                legacy = learning_candidates.stage_candidate(content_path=proposal, name='demo', kind='revision',
+                                                              source_path=source, **args)
+
+            with self.assertRaisesRegex(ValueError, 'candidate_restage_required'):
+                learning_candidates.apply_candidate(candidate_id=legacy['id'], manual=True, **args)
+            self.assertFalse((source / 'example.txt').exists())
 
     def test_opencode_runner_is_available_from_installed_plugin_dependencies(self):
         from scripts.runtime import opencode_runner_executable
