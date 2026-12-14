@@ -398,7 +398,7 @@ def receive_task_lessons(home, project_root, *, witness=None):
 
 
 def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
-    from scripts.learning import connection
+    from scripts.learning import connection, wake
     from scripts.learning_worker import project_lock, work_imported_history
 
     with project_lock(home, lock_fd):
@@ -410,6 +410,11 @@ def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
         queue_ids = [item['queue_id'] for item in intake if 'queue_id' in item]
         with connection(home) as db:
             review = work_imported_history(home, db, queue_ids)
+    if any(item['status'] == 'scheduled_due' for item in review):
+        # Acknowledging intake prevents a second project wake. Release the
+        # inherited lock first so the normal Home worker can run its due batch
+        # and drain the existing queue under the ordinary budget.
+        wake(home)
     return {'intake': intake, 'review': review}
 
 

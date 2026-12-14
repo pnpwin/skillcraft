@@ -276,6 +276,17 @@ class HomeTaskRouteTest(unittest.TestCase):
     def test_owner_worker_reviews_exact_bounded_change_in_disposable_home(self):
         self.check_publication(interrupt=False)
 
+    def test_first_home_schedule_hands_pending_inference_to_unlocked_worker(self):
+        self.check_publication(interrupt=False, scheduled=True)
+
+    def test_due_home_schedule_resumes_inference_without_an_unrelated_turn(self):
+        from scripts.learning_worker import work
+
+        work(self.owner)
+        with learning.connection(self.owner) as db:
+            db.execute("UPDATE learning_automation_schedule SET last_started_at='2020-01-01T00:00:00Z' WHERE id=1")
+        self.check_publication(interrupt=False, scheduled=True)
+
     def test_revocation_after_interruption_restores_home_file(self):
         self.check_publication(interrupt=True)
 
@@ -285,7 +296,7 @@ class HomeTaskRouteTest(unittest.TestCase):
     def test_project_revocation_during_catalog_check_rolls_back(self):
         self.check_publication(interrupt='probe')
 
-    def check_publication(self, *, interrupt):
+    def check_publication(self, *, interrupt, scheduled=False):
         self.stage_delivery()
         before = tree_hash(self.source)
         calls = []
@@ -341,7 +352,9 @@ class HomeTaskRouteTest(unittest.TestCase):
                 (self.project / learning.CONFIG).rename(self.project / 'inactive')
             return {'path': str(path), 'harness': harness, 'hash': tree_hash(path)}
 
-        with (patch('scripts.learning_batch.due', return_value=False),
+        from contextlib import nullcontext
+
+        with (nullcontext() if scheduled else patch('scripts.learning_batch.due', return_value=False),
               patch('scripts.runtime.run_model', side_effect=propose),
               patch('scripts.learning_worker.run_model', side_effect=judge),
               patch.object(learning, 'enrollment_lock', track_lock),
@@ -371,6 +384,34 @@ class HomeTaskRouteTest(unittest.TestCase):
                                                       update=self.fail, reload_config=lambda: None)
                     self.assertEqual(result['items'][0]['result']['recovery'], 'rolled_back', result)
                 self.assertEqual(before, tree_hash(self.source))
+                return
+            self.wake.reset_mock()
+            if scheduled:
+                import fcntl
+                from scripts.learning_worker import work
+
+                def check_wake(owner):
+                    self.assertEqual(owner, self.owner)
+                    with (owner['state'] / 'worker.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                self.wake.side_effect = check_wake
+                deferred = learning_home.process_task_lessons(self.owner, self.project)
+                self.assertEqual(deferred['review'][0]['status'], 'scheduled_due')
+                self.wake.assert_called_once_with(self.owner)
+                # Drive only the ordinary Home wakes requested by the worker.
+                for _ in range(3):
+                    if not self.wake.called:
+                        break
+                    self.wake.reset_mock()
+                    work(self.owner)
+                with learning.connection(self.owner) as db:
+                    queued = db.execute('SELECT status FROM after_turn_queue').fetchall()
+                    self.assertEqual([row['status'] for row in queued], ['done'])
+                    lesson, = db.execute('SELECT lesson FROM learning_lessons').fetchall()
+                    self.assertEqual(json.loads(lesson['lesson'])['verification_status'], 'applied_checked')
+                self.assertEqual(calls, ['reflect', 'review', 'catalog', 'confirmed'])
+                self.assertIn(self.RULE, (self.source / 'SKILL.md').read_text())
                 return
             report = learning_home.process_task_lessons(self.owner, self.project)
             result, = report['review'][0]['items']
