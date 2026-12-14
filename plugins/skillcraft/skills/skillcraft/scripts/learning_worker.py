@@ -324,7 +324,10 @@ def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_pa
 
 def judge_revision(config, name, settings, options, original, candidate, output, *, scheduled,
                    supplied_paths, evidence=(), text_only=False, new_skill=False, task_lesson=False, dialogue_lesson=False,
-                   metadata_stamp=None, intended_skill_mode=None):
+                   inferred_task_lesson=False, metadata_stamp=None, intended_skill_mode=None):
+    from scripts.learning_instruction_context import (
+        SHORT_SKILL_BYTES, TASK_REVIEW_BYTES, TASK_SKILL_BYTES, exact_replacement,
+    )
     from scripts.learning_revision_review import REVIEW_INSTRUCTIONS, REVIEW_SCHEMA, review_revision
 
     verify_revision_paths(settings, original, candidate, scheduled=scheduled, supplied_paths=supplied_paths,
@@ -358,13 +361,29 @@ def judge_revision(config, name, settings, options, original, candidate, output,
             instructions += (' The source is intentionally empty. Check that the new skill has a narrow, '
                              'recognizable selection trigger for the recurring task in the owner evidence. '
                              'Check that its instructions and any scripts serve that task.')
-        prompt = instructions + '\n' + json.dumps({
+        material = {
             **{key: value for key, value in payload.items() if key not in {'instructions', 'schema'}},
             'task_evidence': [sanitize(note, limit=None) if task_lesson else sanitize(note) for note in evidence],
-        }, ensure_ascii=False)
+        }
+        limit = 128_000
+        if (task_lesson or inferred_task_lesson) and text_only and not scheduled and set(payload['files']) == {'SKILL.md'}:
+            file = payload['files']['SKILL.md']
+            before, after = file['before'], file['after']
+            if len(before.encode('utf-8')) > SHORT_SKILL_BYTES:
+                if max(len(before.encode('utf-8')), len(after.encode('utf-8'))) > TASK_SKILL_BYTES:
+                    raise ValueError('Skill instructions are too large for complete independent review')
+                material['files'] = {'SKILL.md': {'before': before, 'after_edit': exact_replacement(before, after)}}
+                instructions += (
+                    ' SKILL.md includes the complete source and an exact candidate replacement. '
+                    'The candidate equals the source before after_edit.start, followed by after_edit.text '
+                    'and the source from after_edit.end onward. Offsets count Unicode characters from zero. '
+                    'Use the full source and the computed changes to check the revision.'
+                )
+                limit = TASK_REVIEW_BYTES
+        prompt = instructions + '\n' + json.dumps(material, ensure_ascii=False)
         if harness == 'hermes':
             prompt += '\nReturn only JSON matching this schema: ' + json.dumps(REVIEW_SCHEMA)
-        if len(prompt.encode()) > 128_000:
+        if len(prompt.encode()) > limit:
             raise ValueError('Revision diff is too large for complete independent review')
         with approved_runner(config, harness, models, skill_name=name):
             result = run_model(prompt, output, model, mode='optimizer' if harness == 'hermes' else 'judge',
@@ -1735,7 +1754,8 @@ def work_profile(project, profile, lock_fd):
     wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
 
 
-def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False):
+def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False,
+         retry_lesson=None):
     from scripts.learning_experience_publish import recover_interrupted
 
     if config.get('automation_needs_approval'):
@@ -1744,7 +1764,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         return {**AUTOMATION_APPROVAL_REQUIRED, **({'rolled_back': recovered} if recovered else {})}
     if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
         raise ValueError('Early review needs an approved reflection policy')
-    if config.get('scope') == 'project' and not periodic_review_now and not retry_blocked:
+    if config.get('scope') == 'project' and not periodic_review_now and not retry_blocked and retry_lesson is None:
         from scripts.learning_home import dispatch
 
         dispatch(config)
@@ -1754,6 +1774,15 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
     try:
         with project_lock(config, lock_fd), connection(config) as db:
             recover_interrupted(config)
+            if retry_lesson is not None:
+                from scripts.learning import config_for
+                from scripts.learning_batch import run_batch
+
+                if reflect_topic is not None or retry_blocked or periodic_review_now or lock_fd is not None:
+                    raise ValueError('Retry a saved lesson separately from other work')
+                return run_batch(config, db, retry_lesson=retry_lesson,
+                                 reload_config=lambda: config_for(config['root'], trusted_internal=True),
+                                 update=lambda *args: scheduled_candidate(config, db, *args))
             periodic_policy = (config.get('automation') or {}).get('periodic_review')
             if periodic_review_now and periodic_policy is None:
                 raise ValueError('Periodic review is not enabled for this project')

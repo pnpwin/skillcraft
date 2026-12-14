@@ -46,6 +46,20 @@ _WORD = re.compile(r'[^\W\d_]+', re.UNICODE)
 _RECIPIENT = re.compile(
     r'\b(?:send|email|mail|notify|forward|upload|share)\b|(?:отправ\w*|перешл\w*|уведом\w*|выгруз\w*)', re.I)
 _QUOTED = re.compile(r"'[^']+'")
+TASK_KIND = 'home_inference'
+TASK_PREFIX = 'home-inference:'
+TASK_OUTBOX = """CREATE TABLE IF NOT EXISTS home_task_lessons (
+    witness TEXT PRIMARY KEY, route TEXT NOT NULL
+)"""
+TASK_INTAKE = """CREATE TABLE IF NOT EXISTS received_home_task_status (
+    witness TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT
+)"""
+_TASK_TEXT_STARTS = _DIRECTIVE_STARTS | frozenset({
+    'Capture', 'Collect', 'Describe', 'Diagnose', 'During', 'For', 'If', 'Preserve',
+    'Retain', 'Run', 'Save', 'Shell', 'Treat', 'При', 'Собирай', 'Фиксируй',
+})
+_TASK_PUBLIC_TERMS = _PUBLIC_TERMS | frozenset({'DNS', 'HTTP', 'HTTPS', 'IP', 'SSH', 'SSL', 'TCP', 'TLS'})
+PORTABILITY_ERROR = 'The Home lesson needs a portable rule and condition without private values'
 
 
 def _schema(db):
@@ -95,6 +109,349 @@ def _source(home, name):
     if not source.is_relative_to(home['root']):
         raise ValueError('The home skill is outside the authorized home scope')
     return source
+
+
+def _task_text(text, project, limit):
+    from scripts.learning import sanitize
+
+    if (not isinstance(text, str) or not 12 <= len(text) <= limit or text != text.strip()
+            or sanitize(text) != text or len(text.splitlines()) != 1 or _VALUE.search(text)
+            or _SCOPED.search(text) or _RECIPIENT.search(text) or _QUOTED.search(text)
+            or re.search(r'[?;]|\b[a-zA-Z]+\.[a-zA-Z]+\b|(?:^|\s)--?\w', text)
+            or len(text.split()) < 4):
+        return False
+    name = project.name
+    if len(name) > 2 and re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text, re.I):
+        return False
+    return all(word in _TASK_PUBLIC_TERMS or (index == 0 and word in _TASK_TEXT_STARTS)
+               or not any(letter.isupper() for letter in word)
+               for sentence in re.split(r'(?<=[.!?])\s+', text)
+               for index, word in enumerate(_WORD.findall(sentence)))
+
+
+# Cross-scope inferences cannot introduce a new project-specific vocabulary
+# into Home. Extra terms must already occur in the enrolled owner's own file.
+_SHARED_WORDS = frozenset("""
+a about above across action after all also an and any are as at available be before both but by can each
+else empty failed for found from has if in include including into is it its limit missing never no not of
+on once only or other out over per same separate so still than that the their them then this to under up
+use using visible was when whether which while with without within were will would check show record
+preserve collect keep verify read capture compare label describe state document note count summarize
+report require avoid treat distinguish extract use explain identify select specify return indicate
+changes data different actual requested evidence value values results result input inputs output outputs
+format file files fields field row rows table total totals column columns source sources number numbers
+filter filters group groups list order name names review change text page section link links range time
+interval period scope site sites coverage dashboard dashboards series mean average difference differences
+interface interfaces direction traffic rate rates sample sampling raw estimated omitted skipped logs log
+error errors exit code codes status success successful failure failures standard stream streams stdout
+stderr command commands running shell test tests checking diagnostic diagnostics message messages network
+connection connections connect connected attempt attempts timeout timed window cause conditions before
+remains remain uncertain incomplete available cannot establish established does did do during original
+neither nor retry counts end start separately run operations operation finding findings outcome outcomes
+user request requests supply supplies supplied destination destinations port ports probe probes silent
+quiet stay stays exits successfully unsuccessfully reports returns errors succeeds fails process processes
+""".split())
+
+
+def _owner_vocabulary(source, rule, condition):
+    from scripts.learning import read_regular
+    from scripts.learning_instruction_context import TASK_SKILL_BYTES
+
+    current = read_regular(source / 'SKILL.md', max_bytes=TASK_SKILL_BYTES)
+    if not current:
+        return False
+    known = set(_WORD.findall(current[0].decode('utf-8').casefold()))
+    public = {word.casefold() for word in _TASK_PUBLIC_TERMS | _TASK_TEXT_STARTS}
+    for text in (rule, condition):
+        if not re.fullmatch(r'[^\W\d_]+(?:[ ,.-]+[^\W\d_]+)*\.?', text):
+            return False
+        if not set(_WORD.findall(text.casefold())) <= known | public | _SHARED_WORDS:
+            return False
+    return True
+
+
+def _task_source(home, name):
+    from scripts.learning import read_regular
+    from scripts.learning_experience import holdout_resource_guard
+    from scripts.learning_instruction_context import TASK_SKILL_BYTES
+    from scripts.learning_worker import EDITABLE, editable_path
+
+    source = _source(home, name)
+    if name in home.get('excluded_skills', ()):
+        raise ValueError('The selected skill is excluded from Home Learning')
+    settings = home['skills'][name]
+    markdown = editable_path(source, 'SKILL.md', settings.get('editable', EDITABLE))
+    protected = holdout_resource_guard(home)
+    saved = None if protected(markdown, None) else read_regular(markdown, max_bytes=TASK_SKILL_BYTES)
+    if not saved or protected(markdown, saved[0]):
+        raise ValueError('The selected Home skill contains protected holdout material')
+    return source
+
+
+def task_target(project, name, receipt):
+    """Resolve an exact catalog version against the independently enrolled Home source."""
+    from scripts.utils import tree_hash
+
+    home = home_configuration(project)
+    if home is None or project.get('task_profile'):
+        raise ValueError('Enable Home Learning independently before routing a personal-skill lesson')
+    if name in project.get('excluded_skills', ()):
+        raise ValueError('The selected skill is excluded from project Learning')
+    source, version = receipt
+    owned = _task_source(home, name)
+    if owned != source or tree_hash(owned) != version:
+        raise ValueError('The exact reviewed source is not the current enrolled Home skill')
+    return {'name': name, 'version': version, 'path': str(owned), 'project_root': str(project['root']),
+            'project_policy': _policy_identity(project), 'home_policy': _policy_identity(home)}
+
+
+def stage_task_lesson(db, project, target, lesson, rows, proposal):
+    """Commit a minimized outbox entry with the project lesson in one transaction."""
+    from scripts import learning_tasks
+    from scripts.learning_reflection import _holdout_cases, _holdout_text_matches
+
+    current = task_target(project, target['name'], (Path(target['path']), target['version']))
+    if current != target:
+        raise ValueError('The Home enrollment changed during project Reflect')
+    rule, condition = proposal['rule'], proposal['applies_when']
+    protected, _ = _holdout_text_matches(_holdout_cases(project, db), task_text=True)
+    if (not _task_text(rule, project['root'], 700) or not _task_text(condition, project['root'], 350)
+            or protected(rule) or protected(condition)
+            or not _owner_vocabulary(Path(target['path']), rule, condition)):
+        raise ValueError(PORTABILITY_ERROR)
+    cited = [row for row in rows if row['id'] in lesson['source_ids']]
+    bindings = {(row['skill'], row['version']) for row in cited if row['skill']}
+    if not cited or (bindings and bindings != {(target['name'], target['version'])}):
+        raise ValueError('The cited project evidence does not govern this Home skill version')
+    learning_tasks.validate(db, project, cited)
+    verified = [row for row in cited if str(row['id']) in lesson.get('task_results', {})]
+    independent = len({row['independent'] for row in verified})
+    # Hash native results locally, without disclosing their content or session identifiers.
+    provenance = _identity(sorted(lesson.get('task_results', {}).values()))
+    route = {'origin_lesson': lesson['lesson_id'], 'target': target, 'rule': rule, 'condition': condition,
+             'provenance': provenance, 'verified_pair': independent >= 2 and len(verified) == len(cited)}
+    from scripts.learning_route_proof import assess
+    from scripts.learning_deliverables import digest
+
+    if not lesson.get('task_evidence') or not (lesson.get('dialogue_digest') or route['verified_pair']):
+        raise ValueError('Keep this suggestion in the project until task results can be independently checked')
+    try:
+        proof = assess(project, db, cited, lesson, target)
+    except PermissionError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+        raise ValueError(f'Project review did not authorize transfer to Home: {error}') from error
+    lesson['transfer_review'] = proof
+    route['review_hash'] = digest(proof)
+    witness = route['id'] = _identity(route)
+    db.execute(TASK_OUTBOX)
+    db.execute('INSERT OR IGNORE INTO home_task_lessons VALUES(?,?)', (witness, json.dumps(route, ensure_ascii=False)))
+    stored = db.execute('SELECT route FROM home_task_lessons WHERE witness=?', (witness,)).fetchone()
+    if json.loads(stored['route']) != route:
+        raise ValueError('The saved project route differs from the current proposal')
+    return witness
+
+
+def verify_task_review(route):
+    from scripts.learning import config_for
+    from scripts.learning_route_proof import verify
+
+    root = Path(route['target']['project_root'])
+    project = config_for(root, trusted_internal=True)
+    if not project or project['root'] != root or _policy_identity(project) != route['target']['project_policy']:
+        raise ValueError('Origin policy changed since the project assessment')
+    with _origin_outbox(project) as origin:
+        origin.execute('BEGIN')
+        _check_task_origin(origin, route)
+        verify(origin, project, route)
+
+
+def _origin_outbox(project):
+    journal = project['state'] / 'journal.sqlite'
+    if journal.resolve(strict=True) != journal or not journal.is_file():
+        raise ValueError('The origin journal no longer matches its enrolled scope')
+    db = sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True, timeout=2)
+    db.row_factory = sqlite3.Row
+    return closing(db)
+
+
+def _check_task_route(home, project, route, *, check_version=True):
+    from scripts.utils import tree_hash
+
+    target = route['target']
+    current = home_configuration(project) if project else None
+    if (current is None or home.get('scope') != 'home' or current['root'] != home['root']
+            or _policy_identity(current) != target['home_policy']
+            or _policy_identity(home) != target['home_policy']):
+        raise ValueError('Home Learning approval changed before the inferred lesson could be used')
+    if (str(project['root']) != target['project_root'] or _policy_identity(project) != target['project_policy']
+            or target['name'] in project.get('excluded_skills', ())):
+        raise ValueError('Project Learning approval changed before the inferred lesson could be used')
+    source = _task_source(current, target['name'])
+    if str(source) != target['path'] or (check_version and tree_hash(source) != target['version']):
+        raise ValueError('The reviewed Home skill moved or changed. Reflect against its current version.')
+    if set(route) - {'target', 'condition', 'rule', 'provenance', 'verified_pair', 'origin_lesson', 'id', 'review_hash'}:
+        raise ValueError('Unexpected fields in inferred route')
+    if set(target) != {'name', 'version', 'path', 'project_root', 'project_policy', 'home_policy'}:
+        raise ValueError('Unexpected fields in inferred target')
+    if (not _task_text(route['rule'], project['root'], 700)
+            or not _task_text(route['condition'], project['root'], 350)
+            or not _owner_vocabulary(source, route['rule'], route['condition'])
+            or type(route['verified_pair']) is not bool
+            or not all(isinstance(route[key], str) and re.fullmatch(r'[0-9a-f]{64}', route[key])
+                       for key in ('id', 'origin_lesson', 'provenance', 'review_hash'))):
+        raise ValueError('The inferred lesson is not portable or lacks bounded provenance')
+
+
+def _check_task_origin(origin, route):
+    """Verify provenance without loading the originating task's prompts, answers, or fixtures."""
+    saved = origin.execute('''SELECT json_extract(lesson,'$.status') AS status,
+            json_extract(lesson,'$.home_witness') AS witness, json_extract(lesson,'$.source_ids') AS source_ids,
+            json_extract(lesson,'$.task_results') AS task_results, json_extract(lesson,'$.name') AS name,
+            json_extract(lesson,'$.rule') AS rule, json_extract(lesson,'$.applies_when') AS condition
+        FROM learning_lessons WHERE id=?''', (route['origin_lesson'],)).fetchone()
+    target = route['target']
+    if (not saved or saved['status'] != 'routed_to_home' or saved['witness'] != route['id']
+            or (saved['name'], saved['rule'], saved['condition']) != (target['name'], route['rule'], route['condition'])):
+        raise ValueError('The originating Reflect lesson did not authorize this exact Home route')
+    observations = origin.execute('''SELECT id, skill, version,
+            json_extract(details,'$.native_result.proof_hash') AS proof,
+            dense_rank() OVER (ORDER BY independent) AS independence
+        FROM observations WHERE kind='task' AND id IN (SELECT value FROM json_each(?))''',
+        (saved['source_ids'],)).fetchall()
+    results = {str(row['id']): row['proof'] for row in observations if row['proof']}
+    independent = len({row['independence'] for row in observations if row['proof']})
+    witness = _identity({key: value for key, value in route.items() if key != 'id'})
+    if (witness != route['id'] or not observations or len(observations) != len(json.loads(saved['source_ids']))
+            or any(row['skill'] and (row['skill'], row['version']) != (target['name'], target['version'])
+                   for row in observations)
+            or results != json.loads(saved['task_results']) or _identity(sorted(results.values())) != route['provenance']
+            or (independent >= 2 and len(results) == len(observations)) != route['verified_pair']):
+        raise ValueError('The originating Reflect result no longer supports this inferred rule')
+
+
+def receive_task_lessons(home, project_root, *, witness=None):
+    """Owner-only intake, with read-only access to the explicit origin outbox."""
+    from scripts.learning import config_for, connection
+    from scripts.learning_after_turn import enqueue_observations
+    from scripts.learning_observations import write_observation
+
+    project = config_for(project_root, trusted_internal=True)
+    if not project or project.get('scope') != 'project' or project['root'] != project_root:
+        raise ValueError('The origin of a Home lesson must be an enrolled project root')
+    if home.get('scope') != 'home' or not _enabled(home):
+        raise ValueError('Receive project task lessons from the enrolled Home worker')
+    with _origin_outbox(project) as origin:
+        if not origin.execute("SELECT 1 FROM sqlite_master WHERE name='home_task_lessons'").fetchone():
+            return []
+        entries = origin.execute('SELECT witness,route FROM home_task_lessons WHERE ? IS NULL OR witness=? ORDER BY rowid',
+                                 (witness, witness)).fetchall()
+    outcomes = []
+    with connection(home) as db:
+        _schema(db)
+        db.execute(TASK_INTAKE)
+        for entry in entries:
+            witness = entry['witness']
+            outcome = {'witness': witness}
+            outcomes.append(outcome)
+            try:
+                route = json.loads(entry['route'])
+                if route['id'] != witness:
+                    raise ValueError('The inferred lesson no longer matches the origin outbox')
+                target = route['target']
+                lesson = _identity([TASK_KIND, target['path'],
+                                    ' '.join(route['condition'].casefold().split()),
+                                    ' '.join(route['rule'].casefold().split())])
+                original = db.execute('SELECT witness FROM received_home_lessons WHERE lesson=?', (lesson,)).fetchone()
+                if original and original['witness'] != witness:
+                    outcome['status'] = 'duplicate'
+                    continue
+                topic = TASK_PREFIX + witness
+                if original:
+                    queued = db.execute('SELECT id,status FROM after_turn_queue WHERE topic=?', (topic,)).fetchone()
+                    if queued and queued['status'] == 'done':
+                        outcome['status'] = 'already_received'
+                        continue
+                _check_task_route(home, project, route)
+                with _origin_outbox(project) as origin:
+                    _check_task_origin(origin, route)
+                verify_task_review(route)
+                if not original:
+                    harnesses = home['automation'].get('harnesses') or {}
+                    if not harnesses:
+                        raise ValueError('Configure an approved Home model before reviewing the inferred rule')
+                    db.execute('INSERT INTO received_home_lessons VALUES(?,?)', (lesson, witness))
+                    write_observation(db, next(iter(harnesses)), witness, witness, witness,
+                                      TASK_KIND, topic, topic, bindings={target['name']: target['version']},
+                                      excerpt=route['rule'], details={'home_inference': route})
+                row = db.execute('SELECT * FROM observations WHERE topic=? AND kind=?', (topic, TASK_KIND)).fetchone()
+                enqueue_observations(db, [row], allowed_hermes_turns={witness})
+                queued = db.execute('SELECT id FROM after_turn_queue WHERE topic=?', (topic,)).fetchone()
+                outcome.update(status='received', queue_id=queued['id'])
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                outcome.update(status='needs_review', reason=str(error))
+            finally:
+                if 'status' in outcome:
+                    db.execute('INSERT OR REPLACE INTO received_home_task_status VALUES(?,?,?)',
+                               (witness, outcome['status'], outcome.get('reason')))
+    return outcomes
+
+
+def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
+    from scripts.learning import connection
+    from scripts.learning_worker import project_lock, work_imported_history
+
+    with project_lock(home, lock_fd):
+        from scripts.learning_experience_publish import recover_interrupted
+
+        if recovered := recover_interrupted(home):
+            return {'status': 'interrupted', 'rolled_back': recovered}
+        intake = receive_task_lessons(home, project_root, witness=witness)
+        queue_ids = [item['queue_id'] for item in intake if 'queue_id' in item]
+        with connection(home) as db:
+            review = work_imported_history(home, db, queue_ids)
+    return {'intake': intake, 'review': review}
+
+
+def wake_task_destination(project, *, witness=None):
+    from scripts.learning import wake
+
+    home = home_configuration(project)
+    if home is None:
+        return
+    try:
+        with _origin_outbox(project) as origin:
+            if not origin.execute("SELECT 1 FROM sqlite_master WHERE name='home_task_lessons'").fetchone():
+                return
+            pending = {row['witness'] for row in origin.execute(
+                'SELECT witness FROM home_task_lessons WHERE ? IS NULL OR witness=?', (witness, witness))}
+        if (home['state'] / 'journal.sqlite').is_file():
+            with _origin_outbox(home) as owner:
+                if owner.execute("SELECT 1 FROM sqlite_master WHERE name='received_home_task_status'").fetchone():
+                    pending.difference_update(row['witness'] for row in owner.execute(
+                        'SELECT witness FROM received_home_task_status'))
+    except (OSError, sqlite3.Error):
+        return
+    if pending:
+        wake(home, home_lesson_origin=project['root'], **({'home_lesson_witness': witness} if witness else {}))
+
+
+def _validate_task_observation(home, row, route, *, check_version):
+    from scripts.learning import config_for
+
+    target = route['target']
+    topic = TASK_PREFIX + route['id']
+    if (row['kind'] != TASK_KIND or row['topic'] != topic or row['independent'] != topic
+            or row['session'] != route['id'] or row['turn'] != route['id']
+            or row['excerpt'] != route['rule'] or row['skill'] != target['name'] or row['version'] != target['version']):
+        raise ValueError('The inferred Home observation differs from its original route')
+    project = config_for(Path(target['project_root']), trusted_internal=True)
+    _check_task_route(home, project, route, check_version=check_version)
+    with _origin_outbox(project) as origin:
+        saved = origin.execute('SELECT route FROM home_task_lessons WHERE witness=?', (route['id'],)).fetchone()
+        _check_task_origin(origin, route)
+    if saved is None or json.loads(saved['route']) != route:
+        raise ValueError('The project outbox no longer supports this exact Home inference')
 
 
 def _linked_project_owner(project, bindings):
@@ -330,7 +687,13 @@ def dispatch(project):
 def validate_routes(home, rows, *, check_version=True):
     """Revalidate both current permissions and the durable outbox before writes."""
     for row in rows:
-        meta = json.loads(row['details']).get('home_route')
+        detail = json.loads(row['details'])
+        if row['kind'] == TASK_KIND or row['independent'].startswith(TASK_PREFIX) or 'home_inference' in detail:
+            if not isinstance(detail.get('home_inference'), dict):
+                raise ValueError('The inferred Home lesson is missing its original route')
+            _validate_task_observation(home, row, detail['home_inference'], check_version=check_version)
+            continue
+        meta = detail.get('home_route')
         if not meta:
             if row['independent'].startswith('home:'):
                 raise ValueError('The home lesson is missing its original route')

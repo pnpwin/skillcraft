@@ -124,6 +124,14 @@ def recover_interrupted(config, *, approved=True):
     recovered = []
     for candidate in staged_candidates(config['state'], limit=None):
         lesson = candidate.get('lesson') or {}
+        if lesson.get('home_inference') and candidate['status'] in {'applying', 'rolling_back'}:
+            # An interrupted inferred publication has no completed catalog receipt.
+            # Restore even if either source has since been completely unenrolled.
+            from scripts.learning_task_review import recover_home_swap
+
+            if recover_home_swap(config, candidate):
+                recovered.append(candidate['id'])
+            continue
         if candidate['status'] != 'applying' or lesson.get('experience_hypothesis') is not True:
             continue
         record, _ = load_candidate(candidate_id=candidate['id'], state_dir=config['state'])
@@ -174,8 +182,13 @@ def recovery_scopes(project, *, only_project=False):
 def pending_recovery(scope):
     from scripts.learning import staged_candidates
 
-    return any(item['status'] == 'applying' and (item.get('lesson') or {}).get('experience_hypothesis') is True
-               for item in staged_candidates(scope['state'], limit=None))
+    for item in staged_candidates(scope['state'], limit=None):
+        lesson = item.get('lesson') or {}
+        if item['status'] == 'applying' and lesson.get('experience_hypothesis') is True:
+            return True
+        if item['status'] in {'applying', 'rolling_back'} and lesson.get('home_inference'):
+            return True
+    return False
 
 
 def wake_recovery(project):

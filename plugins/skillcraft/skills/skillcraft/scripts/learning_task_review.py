@@ -216,7 +216,11 @@ def validate(db, config, rows, lesson, candidate):
     if lesson.get('dialogue_digest'):
         delivered.validate_sources(rows, lesson, candidate)
         return
-    # validate() above rebuilds the native results from the original observations.
+    validate_native(rows, lesson, candidate)
+
+
+def validate_native(rows, lesson, candidate):
+    # The caller rebuilds native results from the original observations before using them.
     # Never authorize a write from the model's quotes or a successful tool exit.
     outcomes = [json.loads(row['details']).get('native_result') for row in rows]
     if not all(outcomes):
@@ -246,7 +250,7 @@ def recover_revoked_item(config, db, item):
     for row in db.execute(f'SELECT id, lesson, candidate_id FROM learning_lessons WHERE {field}=? '
                           'AND candidate_id IS NOT NULL', (item['topic'],)):
         lesson = json.loads(row['lesson'])
-        if not lesson.get('task_evidence'):
+        if not (lesson.get('task_evidence') or lesson.get('home_inference')):
             continue
         if not verify and (lesson.get('reflection_batch') != item['batch_id']
                            or sorted(lesson.get('considered_task_ids', ())) != sorted(json.loads(item['row_ids']))):
@@ -256,6 +260,7 @@ def recover_revoked_item(config, db, item):
             if candidate['status'] not in {'applying', 'rolling_back'}:
                 return None
             if (candidate['project_root'] != str(config['root'])
+                    or candidate['lesson'].get('home_inference') != lesson.get('home_inference')
                     or candidate['lesson']['lesson_id'] != row['id']
                     or candidate['candidate_hash'] != lesson['candidate_version']
                     or candidate['source_hash'] != lesson['before_version']):
@@ -273,6 +278,35 @@ def recover_revoked_item(config, db, item):
                    (json.dumps(lesson, ensure_ascii=False), row['id']))
         return restored['status']
     return None
+
+
+def recover_home_swap(config, candidate):
+    import sqlite3
+    from contextlib import closing
+
+    from scripts.learning_candidates import load_candidate
+
+    root, state = config['root'], config['state']
+    journal = state / 'journal.sqlite'
+    try:
+        candidate, _ = load_candidate(candidate_id=candidate['id'], state_dir=state)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    if (root != Path.home().resolve() or candidate.get('project_root') != str(root)
+            or not journal.is_file() or journal.resolve() != journal):
+        return False
+    identity = (candidate.get('lesson') or {}).get('lesson_id')
+    with closing(sqlite3.connect(journal.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.row_factory = sqlite3.Row
+        row = db.execute('SELECT lesson FROM learning_lessons WHERE id=? AND candidate_id=?',
+                         (identity, candidate['id'])).fetchone()
+        if not row:
+            return False
+        lesson = json.loads(row['lesson'])
+        if not lesson.get('home_inference') or not lesson.get('reflection_batch'):
+            return False
+        item = {'operation': 'reflect-verify', 'topic': identity, 'batch_id': lesson['reflection_batch']}
+        return recover_revoked_item(config, db, item) == 'rolled_back'
 
 
 def _original_snapshot(config, candidate):
@@ -313,7 +347,7 @@ def publication_lock(config, db, promotion_guard):
         yield
 
 
-def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard):
+def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard, *, inferred_route=None):
     """Require independent approval of the exact text diff, even for a new skill."""
     from scripts.learning_basic import _new_skill_settings, check_text_snapshot
     from scripts.learning_batch import publish_creation
@@ -337,12 +371,38 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
         raise ValueError('No approved model for task review and publication')
     identity = {'policy_hash': config['fingerprint'], 'candidate_hash': candidate['candidate_hash'],
                 'source_hash': candidate['source_hash'], 'lesson_id': lesson['lesson_id'],
-                'binding': 'verified_task_results_v1', 'task_results': lesson['task_results'],
+                'binding': 'verified_task_results_v1',
                 'status': 'passed', 'ab': 'skipped'}
+    if inferred_route:
+        from scripts.learning_home import validate_routes
+
+        if not inferred_route.get('review_hash'):
+            return {'status': 'needs_review',
+                    'reason': 'Automatic Home publication needs a current independent project review of the exact rule'}
+        identity.update(binding='inferred_home_rule_v1', route=inferred_route['id'],
+                        provenance=inferred_route['provenance'], origin_review=inferred_route['review_hash'])
+    else:
+        identity['task_results'] = lesson['task_results']
     material = None
     if lesson.get('dialogue_digest'):
         material = delivered.validate_sources(rows, lesson, candidate)
         identity.update(binding=delivered.BINDING, dialogue_digest=lesson['dialogue_digest'])
+
+    def check_origin(record, *, written):
+        if not inferred_route:
+            validate(db, config, rows, lesson, record)
+            return
+        if (new or len(rows) != 1 or lesson.get('home_inference') != inferred_route['id']
+                or (record.get('lesson') or {}).get('home_inference') != inferred_route['id']
+                or record['source_path'] != inferred_route['target']['path']
+                or record['source_hash'] != inferred_route['target']['version']
+                or lesson['rule'] != inferred_route['rule'] or lesson['applies_when'] != inferred_route['condition']):
+            raise ValueError('The Home candidate does not match the reviewed inference and source')
+        validate_routes(config, rows, check_version=not written)
+        from scripts.learning_home import verify_task_review
+
+        verify_task_review(inferred_route)
+
     with tempfile.TemporaryDirectory(dir=config['state']) as temporary:
         source = Path(temporary) if new else Path(candidate['source_path'])
         written = _candidate_already_written(config, candidate)
@@ -354,17 +414,23 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
                 source = _original_snapshot(config, candidate)
         else:
             require_model_consent()
-            validate(db, config, rows, lesson, candidate)
+            check_origin(candidate, written=False)
             check_text_snapshot(config, db, candidate, snapshot)
             directory = _candidate_dir(config['state'], candidate['id'])
             attempt = Path(tempfile.mkdtemp(prefix='task-review-', dir=directory))
             assessment = delivered.examine(config, name, settings, harnesses, material, attempt / 'outcome') if material else None
             if assessment:
                 validate(db, config, rows, lesson, candidate)
+            evidence = (['Project inference supported by a separate project review of the evidence and exact rule. '
+                         'Review the exact bounded rule against the enrolled Home instructions. '
+                         'Condition: ' + inferred_route['condition'] + '\nAction: ' + inferred_route['rule']]
+                        if inferred_route else review_evidence(rows, lesson))
             receipt = judge_revision(config, name, settings, harnesses, source, snapshot, attempt / 'review',
                                      scheduled=False, supplied_paths={'SKILL.md'},
-                                     evidence=review_evidence(rows, lesson), text_only=True, new_skill=new,
-                                     task_lesson=True, dialogue_lesson=bool(material), metadata_stamp=candidate.get('metadata_stamp'),
+                                     evidence=evidence, text_only=True, new_skill=new,
+                                     task_lesson=not inferred_route, dialogue_lesson=bool(material),
+                                     **({'inferred_task_lesson': True} if inferred_route else {}),
+                                     metadata_stamp=candidate.get('metadata_stamp'),
                                      intended_skill_mode=candidate['candidate_modes_map']['SKILL.md'])
             checks = {**identity, 'review': receipt}
             if assessment:
@@ -373,7 +439,7 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
         def verify(record, staged):
             if material:
                 delivered.verify(material, checks.get('dialogue_review'))
-            validate(db, config, rows, lesson, record)
+            check_origin(record, written=written)
             if not written:
                 check_text_snapshot(config, db, record, staged)
             verify_revision_receipt(config, settings, source, staged, checks['review'], scheduled=False,
@@ -381,9 +447,31 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard)
                                     intended_skill_mode=record['candidate_modes_map']['SKILL.md'])
             return checks
 
-        def lock_approval():
-            return publication_lock(config, db, promotion_guard)
+        @contextmanager
+        def lock_approval(*, confirming=False):
+            # Only the project-to-Home direction nests enrollment locks.
+            from scripts.learning import config_for, enrollment_lock, learning_state
+            from scripts.learning_defaults import _enrollment_lock
+
+            origin_lock = nullcontext()
+            if inferred_route:
+                root = Path(inferred_route['target']['project_root'])
+                origin = config_for(root, trusted_internal=True)
+                if not origin or origin['root'] != root or root == config['root']:
+                    raise ValueError('The originating enrollment is no longer available')
+                origin_lock = (_enrollment_lock(learning_state(root)) if origin.get('managed_defaults')
+                               else enrollment_lock(root))
+            # At confirmation the original tree has already been replaced.
+            # Only the pre-swap guard may require its original digest.
+            with origin_lock, publication_lock(config, db, None if confirming else promotion_guard):
+                yield
+
+        def route_consent(record):
+            check_origin(record, written=True)
 
         published = publish_creation(config, candidate, harnesses, collision_roots(config),
-                                     basic_review=verify, promotion_guard=lock_approval, origin='reflect')
+                                     basic_review=verify, promotion_guard=lock_approval, origin='reflect',
+                                     **({'route_consent': route_consent,
+                                         'route_confirmation': lambda: lock_approval(confirming=True)}
+                                        if inferred_route else {}))
     return {'status': published['status'], 'ab': 'skipped', 'candidate': published}
