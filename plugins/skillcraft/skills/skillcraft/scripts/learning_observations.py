@@ -12,9 +12,10 @@ from pathlib import Path, PurePosixPath
 from scripts.learning import CASE_TAG, classify, prompt_key, sanitize
 
 
+from scripts.learning_dialogue import SCHEMA as DIALOGUE_SCHEMA
 from scripts.learning_task_receipts import SCHEMA as TASK_CHECKS_SCHEMA
 
-SCHEMA = TASK_CHECKS_SCHEMA + """
+SCHEMA = DIALOGUE_SCHEMA + TASK_CHECKS_SCHEMA + """
 CREATE TABLE IF NOT EXISTS observed_turns (
     harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
     prompt TEXT NOT NULL, answer TEXT NOT NULL,

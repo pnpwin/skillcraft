@@ -87,7 +87,8 @@ Review and trust SkillCraft's bundled `UserPromptSubmit` and `Stop` hooks in
 Codex before using conversation collection. Trust `PostModelRequest` for
 model-step counting where the installed Codex exposes it. Scheduled Learning also
 uses `PostToolUse` for tool outcomes. Review and trust that hook when enabling
-scheduled collection. The marketplace package uses the Codex compatibility
+scheduled collection. The optional `SessionStart` hook checks for gaps
+when Desktop resumes a session. The marketplace package uses the Codex compatibility
 manifest for hook discovery.
 [Codex hook trust](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
 Completed quality evaluations and validated HTML feedback feed the same journal.
@@ -727,7 +728,7 @@ hermes skillcraft enable "$PWD" --model "openai-codex:MODEL"
 
 The preset selects all eligible skills and enables creation, improvement,
 reflection, and automatic publication. It sets `ab_before_apply: false`, a
-seven-day interval, and a maximum of three candidates per batch. Existing
+one-day interval, and a maximum of 10 candidates per batch. Existing
 enrollments use their current approval for ordinary task Reflect after an
 upgrade. Run `enable` after editing an authored policy to approve its new
 values. Omitting `ab_before_apply` in an authored policy keeps the mandatory
@@ -748,9 +749,23 @@ no-A/B mode.
 
 With `ab_before_apply: false`, scheduled Reflect also considers ordinary completed
 tasks from the enrolled journal. It groups related requests within and across
-sessions, even for topics without configured cases. The model cites distinct
-inputs and outcomes for at least two independent successes. A reported repair
-counts as one example, even with exact quotes about a failure and fix.
+sessions, even for topics without configured cases. When available, the previous exchange from the same
+session and skill version helps interpret short corrections. Neither exchange
+grants new permissions. No special phrasing or topic list is required.
+For a Codex-only project task, a name found only in private Hermes or
+OpenCode directories under Home does not establish coverage in Codex.
+It remains reserved against name collisions. Used skills, enrolled sources
+and visible aliases keep their normal coverage checks.
+
+For directly inspectable work, one example can support a narrow procedure
+in `SKILL.md`. A separate model request sees the task and selected result
+without the proposed skill. It checks the work against the inputs or constraints,
+including the prior defect and demonstrated repair for a correction. Quotes
+must match the source. A second review checks the exact diff. A table, chart
+labels, slide text or a calculation can supply evidence in any language.
+A link or a claim that a file was checked cannot establish its contents.
+This route does not inspect arbitrary files. A reported result still needs
+two independent examples for a private draft and cannot publish on its own.
 A retry or continuation counts once. In multi-turn comparisons, Reflect and
 the reviewer see local session numbers without the original session IDs.
 A shared session can contain independent jobs. Different chats can continue
@@ -770,14 +785,31 @@ For checked files the verified condition determines what can be learned.
 If the full independent review exceeds its input budget, publication stops.
 Previously reviewed examples need new evidence to trigger review.
 
-If a Desktop Stop reaches an enrolled project without a matching prompt
-callback, SkillCraft can recover a text-only pair from the latest native
-turn. It requires the same profile, project, session, turn and final answer,
-an approved session policy and no skill exclusions. Ambiguous, aborted or
-older turns are skipped. Recovery leaves pending work intact and cannot
-issue a skill read, command outcome or user feedback. A missing Stop cannot
-be recovered by this hook. The native transcript must still contain the full
-turn in the recovery window.
+In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
+eligible `Stop` callbacks can reconcile missed text pairs in the same live
+session. Large transcripts resume in slices on later callbacks. Recovery
+checks the local profile, project, native thread, identifiers, completion
+and enrollment time. It skips ambiguous turns and scopes with exclusions.
+It cannot recover attachments, tool results, skill use or feedback verdicts.
+A session with no further callback needs an explicit recovery.
+Recovered links use native turn order for new observations. Recovery does
+not retroactively change already materialized evidence or regrade old lessons.
+
+Preview a specific Desktop rollout under the current profile’s `sessions` or
+`archived_sessions` directory. Supply the original project and identifiers.
+Repeat `--turn` for up to 128 distinct turns from the same session.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" recover-codex "$PWD" \
+  --transcript "$ROLLOUT_PATH" --session "$SESSION_ID" --turn "$TURN_ID"
+```
+
+Add `--save` to store eligible missing text locally. An incomplete selection
+fails before writing. Repeating a saved selection adds no duplicates. Recovery
+does not start a model or publish. Later runs can send the recovered
+text to the configured model provider. Redaction is best effort. Use only
+turns approved for that scope and provider. See `codex_capture` in `status` and the bounded local diagnostic log
+under `$PLUGIN_DATA/learning-capture/diagnostics.jsonl` for hook outcomes.
 
 The existing `reflect`, `auto_apply` and applicable `create` or `improve`
 permissions govern publication. Two independent tasks with matching checks on
@@ -921,8 +953,8 @@ scheduled model work.
     "improve": true,
     "reflect": true,
     "auto_apply": false,
-    "interval_days": 7,
-    "max_candidates_per_batch": 3,
+    "interval_days": 1,
+    "max_candidates_per_batch": 10,
     "harnesses": {"codex": {"model": "<model available in your Codex profile>"}}
   }
 }
@@ -974,18 +1006,24 @@ verification. The batch resource reports count reflection and evaluation when
 each runs.
 
 The scheduler persists `next_due_at` from the last batch start and
-`interval_days` (seven days by default). The first batch is due when the schedule
+`interval_days`. The default is one day with Reflect and seven days
+without it. Authored intervals take precedence. Periodic Review keeps its
+separate schedule. After a full Reflect batch, up to two more batches can
+run on later events in that interval, each with the same candidate limit.
+An empty scan ends catch-up. Ordinary task selection rotates between recent
+and older work. Inspect `automation.reflect_queue` in `status` for eligible
+groups, waiting and deferred work, and remaining catch-up capacity.
+An unavailable queue has unknown counts. There is no background timer. The first batch is due when the schedule
 is initialized. A fresh completed turn or accepted evaluation checks the deadline.
 An explicit `work` checks it when no new event has arrived. An early lesson keeps
 the next batch date. The due batch ranks candidates with approved independent
 checks ahead of drafts awaiting cases and prioritizes reproducible defects.
 It uses the oldest available journal order as a tie-breaker, with a stable
 source-local order for legacy records that share no timestamp.
-`verify-now` evaluates a chosen candidate immediately. The default of three
-candidates per project or home batch is a starting setting. Raise
-`max_candidates_per_batch` when you can run more (for example, to six). Each
-batch combines eligible lessons into at
-most one candidate per skill. With one case, one harness, a pilot and three
+`verify-now` evaluates a chosen candidate immediately. Each project or
+home batch processes up to 10 candidates by default. Set
+`max_candidates_per_batch` to any positive integer to override this limit.
+Each batch combines eligible lessons into at most one candidate per skill. With one case, one harness, a pilot and three
 repeats, creation runs the executor eight times and revision runs it twelve
 times. Generation, judging and trigger checks add separate runs. The batch
 summary and candidate reports include stage-by-stage usage, elapsed time and

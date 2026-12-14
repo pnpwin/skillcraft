@@ -143,15 +143,16 @@ def reserve_attempt(db, witness, batch_id, *, now=None):
 
 
 def status(db, *, now=None):
-    ensure_schema(db)
-    from datetime import datetime, timezone
+    from datetime import datetime
     current = datetime.fromisoformat(_stamp(now).replace('Z', '+00:00'))
     cutoff = _stamp(current - timedelta(seconds=WINDOW_SECONDS))
-    return {
-        'pending': db.execute("SELECT COUNT(*) FROM after_turn_queue WHERE status='pending'").fetchone()[0],
-        'attempts_24h': db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?',
-                                   (cutoff,)).fetchone()[0],
-        'attempt_limit_24h': MAX_ATTEMPTS_PER_WINDOW,
-        'queue_ids': [row[0] for row in db.execute(
-            "SELECT id FROM after_turn_queue WHERE status='pending' ORDER BY id LIMIT 20")],
-    }
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    result = {'pending': 0, 'attempts_24h': 0, 'attempt_limit_24h': MAX_ATTEMPTS_PER_WINDOW, 'queue_ids': []}
+    if 'after_turn_queue' in tables:
+        result['pending'] = db.execute("SELECT COUNT(*) FROM after_turn_queue WHERE status='pending'").fetchone()[0]
+        result['queue_ids'] = [row[0] for row in db.execute(
+            "SELECT id FROM after_turn_queue WHERE status='pending' ORDER BY id LIMIT 20")]
+    if 'after_turn_attempts' in tables:
+        result['attempts_24h'] = db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?',
+                                            (cutoff,)).fetchone()[0]
+    return result

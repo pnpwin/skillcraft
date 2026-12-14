@@ -9,21 +9,69 @@ import os
 import re
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
 from urllib.parse import unquote, urlsplit
 
 SUBPROCESS_TIMEOUT_SECONDS = 4
+RECONCILE_TIMEOUT_SECONDS = 1.25
+DIAGNOSTIC_BYTES = 128 * 1024
+RECOVERY_STATUSES = {
+    'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
+    'scan_pending', 'reconciled', 'recovered', 'skipped',
+}
+
+
+def diagnostic(project, stage, reason, **counts):
+    """Record only controlled labels and numeric counters, never hook arguments."""
+    data = os.environ.get('PLUGIN_DATA')
+    if not data:
+        print(f'SkillCraft Codex capture: {stage}/{reason}', file=sys.stderr)
+        return
+    try:
+        record = {
+            'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'scope': hashlib.sha256(os.fsencode(Path(project).resolve())).hexdigest() if project else None,
+            'stage': stage, 'reason': reason, **counts,
+        }
+        directory = Path(data).resolve() / 'learning-capture'
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if directory.is_symlink():
+            raise OSError('Unsafe capture directory')
+        path = directory / 'diagnostics.jsonl'
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise OSError('Unsafe diagnostic file')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.fstat(fd).st_size >= DIAGNOSTIC_BYTES:
+                os.ftruncate(fd, 0)
+            os.write(fd, (json.dumps(record, separators=(',', ':')) + '\n').encode())
+        finally:
+            os.close(fd)
+    except (OSError, RuntimeError, ValueError):
+        print(f'SkillCraft Codex capture: {stage}/{reason}', file=sys.stderr)
+
 INSPECTION_OUTPUT_LIMIT = 8192  # Keep in sync with learning_native_inspection.MAX_RECEIPT.
 
 
-def read_state(path):
+def read_state(path, project=None):
     try:
         value = json.loads(path.read_text(encoding='utf-8'))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
+        if isinstance(value, dict):
+            return value
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        pass
+    if project:
+        diagnostic(project, 'hook', 'state_unavailable')
+    return {}
 
 
 def write_state(path, value):
@@ -63,15 +111,30 @@ def inventory(python, script, project, *, activate=False, model=None):
         args.extend(('--codex-home', str(codex_profile().resolve())))
     if activate and model:
         args.extend(('--model', model))
+    return run_capture(python, script, project, args, 'inventory', SUBPROCESS_TIMEOUT_SECONDS)
+
+
+def run_capture(python, script, project, args, stage, timeout, *, payload=None, receipt=False):
+    environment = os.environ.copy()
+    if receipt:
+        environment['SKILLCRAFT_CAPTURE_RECEIPT'] = '1'
     try:
         result = subprocess.run(
             [python, '-B', str(script), *args],
             cwd=project, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=SUBPROCESS_TIMEOUT_SECONDS, check=True, text=True,
+            timeout=timeout, check=True, text=True, env=environment,
+            **({'input': json.dumps(payload)} if payload is not None else {}),
         )
-        return json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+        return json.loads(result.stdout) if result.stdout else True
+    except subprocess.TimeoutExpired:
+        diagnostic(project, stage, 'timeout')
+    except subprocess.CalledProcessError:
+        diagnostic(project, stage, 'nonzero_exit')
+    except OSError:
+        diagnostic(project, stage, 'launch_failed')
+    except (ValueError, subprocess.SubprocessError):
+        diagnostic(project, stage, 'invalid_receipt')
+    return None
 
 
 def codex_profile():
@@ -116,17 +179,44 @@ def native_model(path, session, turn):
 
 
 def observe(python, script, payload):
-    try:
-        result = subprocess.run(
-            [python, '-B', str(script), 'observe'],
-            input=json.dumps(payload), text=True, cwd=payload['project'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=SUBPROCESS_TIMEOUT_SECONDS,
-            env=os.environ.copy(), check=False,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    project = payload['project']
+    roles = {'user': 'prompt', 'assistant': 'stop', 'abandoned': 'abandon'}
+    stage = roles.get(payload.get('role'), 'orphan_stop')
+    result = run_capture(python, script, project, ['observe'], stage, SUBPROCESS_TIMEOUT_SECONDS,
+                         payload=payload, receipt=True)
+    if isinstance(result, dict):
+        if result.get('inserted') is False and payload.get('role') != 'abandoned':
+            diagnostic(project, stage, 'not_inserted')
+            return False
+        if result.get('status') in {'recovered', 'skipped'}:
+            diagnostic(project, stage, result['status'])
+    return result is not None
+
+
+def reconcile(python, script, project, event):
+    transcript = event.get('transcript_path')
+    session = event.get('session_id')
+    if not isinstance(session, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
+        return None
+    if not isinstance(transcript, str):
+        diagnostic(project, 'reconcile', 'transcript_unavailable')
+        return None
+    if not Path(transcript).is_relative_to(codex_profile().resolve() / 'sessions'):
+        diagnostic(project, 'reconcile', 'transcript_rejected')
+        return None
+    # Send the verified event fields only. Prompt and answer come from the rollout.
+    envelope = {key: event[key] for key in ('cwd', 'session_id', 'turn_id', 'hook_event_name', 'transcript_path',
+                                            'stop_hook_active', 'agent_id', 'agent_type') if key in event}
+    result = run_capture(python, script, project, ['observe'], 'reconcile', RECONCILE_TIMEOUT_SECONDS,
+                         payload={'project': project, 'desktop_reconcile': envelope}, receipt=True)
+    if not isinstance(result, dict):
+        return {'status': 'scan_pending'}
+    status = result.get('status')
+    if status in RECOVERY_STATUSES and (status != 'reconciled' or result.get('recovered') or result.get('skipped')):
+        counts = {key: result[key] for key in ('recovered', 'skipped', 'attachments')
+                  if type(result.get(key)) is int and result[key] >= 0}
+        diagnostic(project, 'reconcile', status, **counts)
+    return result
 
 
 def enabled(project, *, automation=False):
@@ -342,7 +432,7 @@ def post_tool_use(event, state_path, turn, state):
                     previous['native_conflict'] = True
                 write_state(path, data)
     except OSError:
-        pass
+        diagnostic(event.get('cwd'), 'tool', 'state_unavailable')
 
 
 def discard_tool_state(state_path, turn):
@@ -566,23 +656,39 @@ def main():
     try:
         event = json.load(sys.stdin)
     except (ValueError, OSError):
+        diagnostic(None, 'hook', 'invalid_payload')
+        return 0
+    if not isinstance(event, dict):
+        diagnostic(None, 'hook', 'invalid_payload')
+        return 0
+    if os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1':
+        return 0
+    try:
+        return capture(event)
+    except Exception:
+        project = event.get('cwd')
+        diagnostic(project if isinstance(project, str) else None, 'hook', 'capture_failed')
         return 0
 
-    if not isinstance(event, dict) or os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1':
-        return 0
+
+def capture(event):
     plugin_root = Path(os.environ.get('PLUGIN_ROOT') or Path(__file__).resolve().parents[2]).resolve()
     script = plugin_root / 'skills/skillcraft/scripts/learning.py'
     project = event.get('cwd')
     session = event.get('session_id')
     turn = event.get('turn_id')
     event_name = event.get('hook_event_name')
-    if not script.is_file() or not isinstance(project, str) or not isinstance(session, str) or not isinstance(turn, str):
+    if not isinstance(project, str) or not isinstance(session, str) or (event_name != 'SessionStart' and not isinstance(turn, str)):
+        diagnostic(None, 'hook', 'invalid_payload')
+        return 0
+    if not script.is_file():
+        diagnostic(project, 'hook', 'script_unavailable')
         return 0
     data_root = os.environ.get('PLUGIN_DATA')
     data_dir = Path(data_root).resolve() if data_root else None
     session_key = hashlib.sha256(session.encode()).hexdigest()
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
-    state = read_state(state_path) if state_path else {}
+    state = read_state(state_path, project) if state_path else {}
     automatic = installed_user_plugin(plugin_root) and not (event.get('agent_id') or event.get('agent_type'))
     if automatic and isinstance(state.get('learning_root'), str):
         project = state['learning_root']
@@ -591,6 +697,10 @@ def main():
             # Inventory starts rollback-only recovery if the approval was revoked
             # after an automatic tree swap. It will still reject normal capture.
             inventory(python, script, project)
+        return 0
+    if event_name == 'SessionStart':
+        if automatic and (python := python_executable(plugin_root)):
+            reconcile(python, script, project, event)
         return 0
     if event_name == 'PostToolUse':
         post_tool_use(event, state_path, turn, state)
@@ -603,14 +713,20 @@ def main():
         return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         # The journal process verifies the current policy and native source before recovery.
-        if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
-                and (python := python_executable(plugin_root))):
-            observe(python, script, {'project': project, 'desktop_stop': event})
+        if (python := python_executable(plugin_root)):
+            reconcile(python, script, project, event)
+            if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
+                    and state.get('last_assistant_turn') != turn):
+                observe(python, script, {'project': project, 'desktop_stop': event})
+        else:
+            diagnostic(project, 'stop', 'python_unavailable')
         return 0
 
     python = python_executable(plugin_root)
     if not python:
+        diagnostic(project, 'prompt' if event_name == 'UserPromptSubmit' else 'stop', 'python_unavailable')
         return 0
+    backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
     if (event_name == 'Stop' and state.get('pending_turn') == turn
             and aborted_turn(event.get('transcript_path'), session, turn)):
         observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
@@ -622,6 +738,9 @@ def main():
         if not isinstance(resolved, dict):
             return 0
         project, versions = resolved['root'], resolved['versions']
+        if not isinstance(project, str) or not isinstance(versions, list):
+            diagnostic(event.get('cwd'), 'inventory', 'invalid_receipt')
+            return 0
     else:
         versions = inventory(python, script, project)
     if versions is None:
@@ -639,6 +758,10 @@ def main():
         # be attributed to an older completed answer across that gap.
         pending = state.get('pending_turn')
         target_turn = None if pending else state.get('last_assistant_turn')
+        if backfill and (backfill.get('status') == 'scan_pending'
+                         or backfill.get('status') == 'reconciled'
+                         and (backfill.get('latest') != target_turn or backfill.get('skipped'))):
+            target_turn = None
         if (isinstance(pending, str) and aborted_turn(event.get('transcript_path'), session, pending)
                 and not observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
                                                  'turn': pending, 'role': 'abandoned', 'text': '', 'loaded': []})):

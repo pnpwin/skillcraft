@@ -56,6 +56,131 @@ class LearningBatchTests(unittest.TestCase):
                             now=self.now.replace(day=2)))
         self.assertEqual("done", batch_status(self.config, self.db)["batch"]["status"])
 
+    def test_daily_reflect_drains_backlog_and_preserves_a_slot_for_feedback(self):
+        from datetime import timedelta
+        from scripts.learning import SCHEMA as LEARNING_SCHEMA
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA, save_completed_turn
+
+        self.db.executescript(LEARNING_SCHEMA)
+        self.db.executescript(OBSERVATION_SCHEMA)
+        self.config["selection"] = "all"
+        self.config["automation"] = parse_automation({
+            "selection": "all", "automation": {
+                "create": True, "reflect": True, "ab_before_apply": False,
+                "max_candidates_per_batch": 3,
+                "periodic_review": {"mode": "audit"},
+            },
+        })
+
+        def add_task(index):
+            prompt = f"Task with exclusive bound version {index}"
+            session, turn = f"session-{index}", f"task-{index}"
+            bindings = json.dumps({"demo": f"version-{index}"})
+            for role, excerpt, selected in (("user", prompt, "{}"), ("assistant", "Done.", bindings)):
+                self.db.execute("INSERT INTO messages(harness,session,turn,role,bindings,excerpt) "
+                                "VALUES('codex',?,?,?,?,?)", (session, turn, role, selected, excerpt))
+            save_completed_turn(self.db, "codex", session, turn, "Done.",
+                                json.loads(bindings), [])
+
+        for index in range(13):
+            add_task(index)
+        self.db.execute("INSERT INTO observations(witness,harness,session,turn,kind,topic,independent,excerpt,details)"
+                        "VALUES('feedback','codex','owner','rule','correction','handoff','owner-input',?,?)",
+                        ("Always preserve the last column.", json.dumps({
+                            "prompt": "Prepare the logistics handoff.",
+                            "answer": "The last column was lost.", "review_turn": "owner-review",
+                        })))
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        with self.subTest("status opens no write transaction and materializes no rows"):
+            queue = batch_status(self.config, self.db, now=self.now)["reflect_queue"]
+            self.assertEqual((13, 13, 0), (queue["ready_groups"], queue["ready_tasks"],
+                                          queue["catchup_batches_available"]))
+            self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM observations WHERE kind='task'").fetchone()[0])
+        self.db.execute("PRAGMA query_only=OFF")
+
+        seen = []
+
+        def reflect(config, db, topic, rows, batch_id, name, **options):
+            seen.extend(row["turn"] for row in rows)
+            return {"status": "nothing_to_save"}
+
+        def run(at):
+            return run_batch(self.config, self.db, now=at, update=self.fail)
+
+        with patch("scripts.learning_reflection.reflect", side_effect=reflect):
+            self.assertEqual(3, run(self.now)["candidate_count"])
+            self.assertEqual(["task-0", "task-12", "rule"], seen)
+            catchup_time = self.now + timedelta(minutes=1)
+            self.assertFalse(due(self.db, self.config["automation"], now=catchup_time))
+            self.assertTrue(due(self.db, self.config["automation"], now=catchup_time, include_catchup=True))
+            with self.subTest("an interrupted focused review keeps precedence over catch-up"):
+                self.db.execute("SAVEPOINT focused_review")
+                try:
+                    self.db.execute("INSERT INTO learning_batches(status,created_at,updated_at,manual_topic,after_turn_id) "
+                                    "VALUES('running','2026-01-01T00:01:00Z','2026-01-01T00:01:00Z','focused',1)")
+                    self.assertFalse(due(self.db, self.config["automation"], now=catchup_time, include_catchup=True))
+                finally:
+                    self.db.execute("ROLLBACK TO focused_review")
+                    self.db.execute("RELEASE focused_review")
+            self.assertEqual(3, run(catchup_time)["candidate_count"])
+            self.assertEqual(3, run(catchup_time + timedelta(minutes=1))["candidate_count"])
+            self.assertEqual("not_due", run(catchup_time + timedelta(minutes=2))["status"])
+            self.assertEqual(5, batch_status(self.config, self.db, now=catchup_time)["reflect_queue"]["ready_tasks"])
+
+            add_task(13)
+            day_two = self.now + timedelta(days=1)
+            self.assertEqual(3, run(day_two)["candidate_count"])
+            self.assertIn("task-13", seen)
+            self.assertEqual(3, run(day_two + timedelta(minutes=1))["candidate_count"])
+            self.assertEqual(0, run(day_two + timedelta(minutes=2))["candidate_count"])
+            self.assertEqual("not_due", run(day_two + timedelta(minutes=3))["status"])
+            self.assertEqual(0, run(self.now + timedelta(days=2))["candidate_count"])
+
+        self.assertEqual({f"task-{index}" for index in range(14)} | {"rule"}, set(seen))
+        self.assertEqual(15, len(seen))
+        self.assertEqual(0, batch_status(self.config, self.db, now=self.now + timedelta(days=2))[
+            "reflect_queue"]["ready_tasks"])
+        self.assertEqual(1, self.config["automation"]["interval_days"])
+        self.assertEqual(7, self.config["automation"]["periodic_review"]["interval_days"])
+
+    def test_daily_default_adapts_existing_weekly_schedule_but_keeps_explicit_week(self):
+        from datetime import timedelta
+        from scripts.learning_automation import parse_automation
+        from scripts.learning_batch import _scope_hash
+
+        run_batch(self.config, self.db, now=self.now, update=self.fail)
+        raw = {"selection": "all", "automation": {"create": True, "reflect": True, "interval_days": 7}}
+        weekly = {**self.config, "automation": parse_automation(raw)}
+        raw["automation"].pop("interval_days")
+        daily = {**weekly, "automation": parse_automation(raw), "default_reflect_interval": True}
+        tomorrow = self.now + timedelta(days=1)
+        self.assertFalse(due(self.db, weekly["automation"], now=tomorrow, include_catchup=True))
+        self.assertEqual(_scope_hash(weekly), _scope_hash(daily))
+        self.assertEqual("2026-01-02T00:00:00Z", batch_status(daily, self.db, now=tomorrow)["schedule"]["next_due_at"])
+        self.assertEqual("2026-01-08T00:00:00Z",
+                         self.db.execute("SELECT next_due_at FROM learning_automation_schedule").fetchone()[0])
+        self.assertTrue(due(self.db, daily["automation"], now=tomorrow))
+
+    def test_scheduled_reflect_compares_distinct_wordings_on_the_same_skill_version(self):
+        from scripts.learning_tasks import _groups
+
+        entries = [
+            {"id": 1, "skill": "demo", "version": "a",
+             "details": json.dumps({"prompt": "Locate delimiter offsets", "answer": "Three tabs."})},
+            {"id": 2, "skill": "demo", "version": "b",
+             "details": json.dumps({"prompt": "Inspect duplicate punctuation", "answer": "Two periods."})},
+            {"id": 3, "skill": "demo", "version": "a",
+             "details": json.dumps({"prompt": "Find separator positions", "answer": "Markers located."})},
+        ]
+        groups, waiting = _groups(entries, set(), None, recent_first=False)
+        self.assertEqual([[1, 3], [2]], [[entry["id"] for entry in group] for group in groups])
+        self.assertEqual(0, waiting)
+        groups, _ = _groups(entries, {1}, None, recent_first=False)
+        self.assertEqual([[2], [3]], [[entry["id"] for entry in group] for group in groups])
+
+
     def test_create_group_uses_one_verified_case_and_deduplicates_replays(self):
         self.db.execute("""CREATE TABLE observations(
             id INTEGER PRIMARY KEY, witness TEXT UNIQUE, harness TEXT, session TEXT, turn TEXT,

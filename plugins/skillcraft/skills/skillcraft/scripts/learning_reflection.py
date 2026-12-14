@@ -150,13 +150,20 @@ def _evidence(row):
                     'request': _excerpt(detail['prompt'], limit=None), 'answer': '', 'feedback': '',
                     'skill': row['skill'], 'version': row['version'], 'ambiguous_use': False}
         result = detail.get('native_result')
-        return {'id': row['id'], 'kind': 'verified_result' if result else 'model_inference',
-                'verified_expectations': [_excerpt(line, limit=None) for line in result['checks']] if result else [],
-                'result_only': detail.get('result_only', False),
-                'request': _excerpt(detail['prompt'], limit=None),
-                'answer': _excerpt(answer, limit=None), 'feedback': '',
-                'tools': detail.get('tools', {}), 'skill': row['skill'],
-                'version': row['version'], 'ambiguous_use': False}
+        evidence = {'id': row['id'], 'kind': 'verified_result' if result else 'model_inference',
+                    'verified_expectations': [_excerpt(line, limit=None) for line in result['checks']] if result else [],
+                    'result_only': detail.get('result_only', False),
+                    'request': _excerpt(detail['prompt'], limit=None),
+                    'answer': _excerpt(answer, limit=None), 'feedback': '',
+                    'tools': detail.get('tools', {}), 'skill': row['skill'],
+                    'version': row['version'], 'ambiguous_use': False}
+        previous = detail.get('previous_dialogue')
+        if not result and isinstance(previous, dict):
+            dialogue = {field: _excerpt(text, limit=None) for field in ('request', 'answer')
+                        if isinstance(text := previous.get(field), str)}
+            if len(dialogue) == 2 and all(dialogue.values()):
+                evidence['previous_dialogue'] = dialogue
+        return evidence
     elif isinstance(proof, dict) and proof.get('provenance') == 'native':
         authority = 'verified_result'
     elif detail.get('review_turn') and row['excerpt'].strip():
@@ -550,11 +557,12 @@ def _without_holdout(db, observations, holdout, *, include_case_material=False, 
     return eligible
 
 
-def plan(db, config, existing):
+def plan(db, config, existing, *, initialize=True):
     """Use the existing batch budget. Keep saved drafts ready for later A/B."""
     from scripts.learning_experience_publish import allowed as experience_publish_allowed, resolved_conflicts
 
-    db.execute(SCHEMA)
+    if initialize:
+        db.execute(SCHEMA)
     automation = config['automation']
     cheap_autogate = automation.get('ab_before_apply') is False and automation.get('auto_apply') is True
     occupied = {name for item in existing for name in (item['name'], item['topic'])}
@@ -567,7 +575,8 @@ def plan(db, config, existing):
     from scripts.learning_tasks import reserved_results
     reserved = reserved_results(db) if automation.get('ab_before_apply') is False else set()
     rows = [row for row in source_rows if row['kind'] != 'failure' and row['id'] not in reserved]
-    lessons = db.execute('SELECT * FROM learning_lessons ORDER BY rowid').fetchall()
+    has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
+    lessons = db.execute('SELECT * FROM learning_lessons ORDER BY rowid').fetchall() if has_lessons else []
     from scripts.learning import staged_candidates
 
     candidates = {item['id']: item for item in staged_candidates(config['state'], limit=None)}
@@ -965,7 +974,7 @@ def _candidate_has_reference_changes(candidate, snapshot):
 
 
 def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False,
-             tasks=False):
+             tasks=False, codex_reserved=None):
     from scripts.learning import config_for, read_regular, sanitize, skill_source
     from scripts.learning_history import _excerpt
     from scripts.learning_selection import _scope_candidates
@@ -993,6 +1002,21 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             selected[name] = (source, settings)
         except (OSError, ValueError):
             continue
+    if codex_reserved is not None and scope == 'project':
+        # A name only in another runtime's private Home directory cannot
+        # describe an available Codex skill. Keep it reserved for collisions.
+        home = Path.home().resolve()
+        other_roots = [home / rel for rel in ('.hermes/skills', '.opencode/skills',
+                                               '.config/opencode/skills', 'opencode/skills')]
+        for name, paths in list(choices.items()):
+            if (name in selected or name in bound or name in config.get('excluded_skills', ())
+                    or not all(any(path.is_relative_to(base) for base in other_roots)
+                               and not path.is_relative_to(root) for path in paths)
+                    or any(os.path.lexists(base / folder / name) for base in (home, root)
+                           for folder in ('.agents/skills', '.codex/skills'))):
+                continue
+            codex_reserved.add(name)
+            del choices[name]
     catalog, targets = {}, {}
     words = set(re.findall(r'[^\W\d_]{3,}', ' '.join(item['request'] for item in evidence).casefold()))
     mentioned_skills = set()
@@ -1524,7 +1548,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout before reading skill context'}
     catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience or tasks else {}
+    reserved_names = set()
+    codex_only = (tasks and {row['harness'] for row in rows} == {'codex'}
+                  and set(config['automation'].get('harnesses', {})) == {'codex'}
+                  and not config.get('task_profile'))
     catalog, targets, truncated = _catalog(config, bound, evidence, repeated_lesson=repeated or hypothesis,
+                                           codex_reserved=reserved_names if codex_only else None,
                                            tasks=tasks,
                                            only_bound=combined_experience and not new_experience, protected=protected,
                                            **catalog_checks)
@@ -1789,6 +1818,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         )
     elif tasks:
         prompt += learning_task_review.TASK_INSTRUCTIONS
+        if any('previous_dialogue' in turn for turn in evidence):
+            from scripts.learning_dialogue import TASK_INSTRUCTIONS as DIALOGUE_INSTRUCTIONS
+
+            prompt += DIALOGUE_INSTRUCTIONS
         output_schema = learning_task_review.with_examples(output_schema)
     elif not combined_experience and config['automation'].get('ab_before_apply') is False:
         prompt += ('\nWhen the user gives a durable instruction, copy the complete directive and all its '
@@ -1989,6 +2022,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             if bound and set(proposal['matches']) != set(bound):
                 raise ValueError('The cited skill differs from the one used in these tasks')
             learning_task_review.check_examples(rows, lesson, examples)
+            from scripts import learning_deliverables as delivered
+
+            material = delivered.sources(rows, examples)
+            if material:
+                if script_changes or reference_changes:
+                    raise ValueError('Dialogue lessons can change SKILL.md only')
+                lesson['dialogue_digest'] = delivered.digest(material)
             lesson['task_evidence'] = examples
             lesson['task_results'] = {str(idx): source_details[idx]['native_result']['proof_hash']
                                       for idx in cited if source_details[idx].get('native_result')}
@@ -2062,17 +2102,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         status = 'needs_review'
         lesson['reason'] = 'Script and reference changes require one existing enrolled skill'
     elif not NAME.fullmatch(name) or len(name) > 64 or (not matches and (truncated or name in catalog
-            or name in config.get('excluded_skills', ()))):
+            or name in reserved_names or name in config.get('excluded_skills', ()))):
         status = 'needs_review'
     else:
         candidate_id = 'lesson-' + identity[:24]
-        checked_tasks = (tasks and len(cited) >= 2 and
+        checked_tasks = bool(lesson.get('dialogue_digest')) or (tasks and len(cited) >= 2 and
                          set(lesson.get('task_results', {})) == {str(idx) for idx in cited})
 
         def private_prediction(item):
             previous = item.get('lesson') or {}
             return (checked_tasks and item['status'] == 'staged' and previous.get('task_evidence')
-                    and previous.get('task_results') == {} and not item['verification'].get('trusted_pass'))
+                    and previous.get('task_results') == {} and not previous.get('dialogue_digest')
+                    and not item['verification'].get('trusted_pass'))
 
         in_progress = next((item for item in staged_candidates(config['state'], limit=None)
                             if item['name'] == name and item['id'] != candidate_id
@@ -2358,6 +2399,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         reference_candidate = bool(reference_paths or lesson.get('reference_changes'))
         script_candidate = (candidate['kind'] == 'revision'
                             and bool(script_paths or lesson.get('script_changes') or reference_candidate))
+        if lesson.get('dialogue_digest') and (script_candidate or script_paths or reference_paths):
+            raise ValueError('Dialogue lessons cannot authorize resource changes')
         enrolled_source = None
         # Recovery verifies the saved publication intent. The active tree can
         # already carry the new hash at this point.

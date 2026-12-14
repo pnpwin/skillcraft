@@ -1,8 +1,12 @@
-"""An installed Desktop Stop may arrive without its prompt callback."""
+"""Recover completed Desktop turns without attributing hook-only evidence."""
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -50,8 +54,18 @@ class DesktopRecoveryTests(unittest.TestCase):
         self.pending = dict(learning_root=str(self.project), pending_turn='old', prompt_turns=['old'])
         capture.write_state(self.state_path, self.pending)
 
+    def write_rollout(self, rows, at=None, *, append=False):
+        at = at or datetime.now(timezone.utc)
+        with self.path.open('a' if append else 'w') as stream:
+            for kind, data in rows:
+                payload = data.copy()
+                if payload.get('type') == 'task_started':
+                    payload.setdefault('started_at', int(at.timestamp()))
+                    payload.setdefault('turn_attribution', {'turn_trigger': 'composer'})
+                stream.write(json.dumps(dict(timestamp=at.isoformat(), type=kind, payload=payload)) + '\n')
+
     def send(self, rows=None, **extra):
-        self.path.write_text(''.join(json.dumps(dict(type=k, payload=p)) + '\n' for k, p in (rows or self.rows)))
+        self.write_rollout(rows or self.rows)
 
         def observe(python, script, payload):
             with mock.patch.object(learning.sys, 'stdin', io.StringIO(json.dumps(payload))):
@@ -91,11 +105,12 @@ class DesktopRecoveryTests(unittest.TestCase):
             self.assertEqual((turn['request'], turn['answer']), (question, answer))
 
     def test_unrelated_large_desktop_recovery_still_requires_task_policy(self):
-        from scripts.learning_desktop import _record_pair
+        from scripts.learning_desktop import _approval_stamp, _record_pair
 
         for strict, prompt in [(True, 'Question'), (False, 'Remember this rule: use reports')]:
             self.cfg['automation']['ab_before_apply'] = strict
-            self.assertFalse(_record_pair(self.cfg, self.home, self.session, self.turn, prompt, 'A' * 65537))
+            self.assertFalse(_record_pair(self.cfg, self.home, self.session, self.turn, prompt, 'A' * 65537,
+                                          _approval_stamp(self.cfg)))
         self.assertEqual(self.counts(), [0] * 5)
 
     def test_invalid_or_late_stop_does_not_replace_a_pending_turn(self):
@@ -174,6 +189,183 @@ class DesktopRecoveryTests(unittest.TestCase):
         return ('response_item', dict(type='message', role='user', content=[dict(type='input_text', text=text)],
                                      internal_chat_message_metadata_passthrough=dict(
                                          turn_id='previous', content_item_kinds=[kind])))
+
+    def completed_rows(self, identity=None):
+        rows = self.rows[1:] + [('event_msg', dict(type='task_complete', turn_id=self.turn))]
+        if identity:
+            rows = [(kind, {**data, 'turn_id': identity} if 'turn_id' in data else data) for kind, data in rows]
+        return rows
+
+    def reconcile(self, **extra):
+        from scripts.learning_desktop import reconcile
+
+        event = {**self.event, 'hook_event_name': 'SessionStart', **extra}
+        event.pop('turn_id', None)
+        return reconcile(str(self.project), event)
+
+    def test_completed_turns_fill_both_missing_callbacks_and_the_single_missing_stop(self):
+        second = '21234567-aaaa-7111-bbbb-012345678901'
+        self.write_rollout(self.rows[:1] + self.completed_rows() + self.completed_rows(second))
+        learning.observe(self.project, 'codex', self.session, second, 'user', 'Explain the plan', [],
+                         artifact_snapshot=False)
+        with learning.connection(self.cfg) as db:
+            db.execute('INSERT INTO pending_feedback VALUES (?,?,?,?,?)',
+                       ('codex', self.session, second, 'old', 'It works.'))
+        self.assertEqual(self.reconcile()['recovered'], 2)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertEqual(self.counts(), [4, 2, 0, 0, 0])
+        with learning.connection(self.cfg) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE bindings != '{}'").fetchone()[0], 0)
+            for table in ('model_steps', 'evidence', 'checkpoints'):
+                self.assertEqual(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
+        self.assertEqual(capture.read_state(self.state_path), self.pending)
+
+    def test_matching_partial_receipts_only_and_preserved_existing_answer(self):
+        second = '21234567-aaaa-7111-bbbb-012345678901'
+        self.write_rollout(self.rows[:1] + self.completed_rows() + self.completed_rows(second))
+        with learning.connection(self.cfg) as db:
+            db.executemany('INSERT INTO messages(harness,session,turn,role,bindings,excerpt) VALUES (?,?,?,?,?,?)', [
+                ('codex', self.session, self.turn, 'assistant', '{}', 'Completed.'),
+                ('codex', self.session, second, 'user', '{}', 'Unrelated existing prompt'),
+            ])
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        self.assertEqual(self.counts(), [3, 1, 0, 0, 0])
+
+    def test_incremental_reconciliation_keeps_old_gaps_beyond_the_tail(self):
+        second = '21234567-aaaa-7111-bbbb-012345678901'
+        large = [('event_msg', {'type': 'unrelated', 'data': 'x' * (3 * 1024 * 1024)})] * 4
+        self.write_rollout(self.rows[:1] + self.completed_rows() + large + self.completed_rows(second))
+        self.assertGreater(self.path.stat().st_size, 8 * 1024 * 1024)
+        self.assertEqual(self.reconcile()['recovered'], 2)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        third = '31234567-aaaa-7111-bbbb-012345678901'
+        self.write_rollout(self.completed_rows(third)[:-1], append=True)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.write_rollout(self.completed_rows(third)[-1:], append=True)
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        self.assertEqual(self.counts()[:2], [6, 3])
+
+    def test_completed_direct_turn_with_two_text_items_and_an_attachment(self):
+        rows = self.completed_rows()
+        env = ('response_item', dict(type='message', role='user',
+                                    content=[dict(type='input_text', text='Private preamble')],
+                                    internal_chat_message_metadata_passthrough=dict(
+                                        content_item_kinds=['agents_md.instructions'])))
+        added = ('response_item', dict(type='message', role='user',
+                                      content=[dict(type='input_text', text='Second request'),
+                                               dict(type='input_image', image_url='PRIVATE-IMAGE')],
+                                      internal_chat_message_metadata_passthrough=dict(
+                                          turn_id=self.turn, content_item_kinds=['user.text', 'user.image'])))
+        self.write_rollout(self.rows[:1] + rows[:1] + [env] + rows[1:3] + [added] + rows[3:])
+        result = self.reconcile()
+        self.assertEqual((result['recovered'], result['attachments']), (1, 1))
+        with learning.connection(self.cfg) as db:
+            self.assertEqual(db.execute('SELECT prompt FROM observed_turns').fetchone()[0],
+                             'Explain the plan\n\nSecond request')
+
+    def test_scope_and_abort_boundaries(self):
+        for marker in ('turn_aborted', 'turn_failed', 'turn_interrupted'):
+            self.write_rollout(self.rows + [('event_msg', dict(type=marker, turn_id=self.turn))])
+            self.assertEqual(self.reconcile()['recovered'], 0)
+        marker = self.cfg['state'] / 'enabled'
+        approved = datetime.fromtimestamp(marker.stat().st_mtime, timezone.utc)
+        self.write_rollout(self.rows[:1] + self.completed_rows(), approved - timedelta(seconds=2))
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.write_rollout([('session_meta', {**self.rows[0][1], 'source': 'cli'})] + self.completed_rows())
+        self.assertEqual(self.reconcile()['status'], 'transcript_rejected')
+        self.write_rollout([('session_meta', {**self.rows[0][1], 'parent_thread_id': 'child'})] + self.completed_rows())
+        self.assertEqual(self.reconcile()['status'], 'transcript_rejected')
+        self.write_rollout(self.rows[:1] + self.completed_rows())
+        self.assertEqual(self.reconcile(cwd=str(self.home))['status'], 'event_rejected')
+        self.assertEqual(self.reconcile(agent_id='child')['status'], 'event_rejected')
+        self.config.write_text(json.dumps({**self.policy, 'selection': 'explicit'}))
+        self.assertEqual(self.reconcile()['status'], 'policy_inactive')
+        self.assertEqual(self.counts(), [0] * 5)
+
+    def test_active_turn_can_span_multiple_scan_slices(self):
+        from scripts import learning_desktop
+
+        extra = [('event_msg', {'type': 'unrelated', 'data': 'not evidence'})] * 8
+        self.write_rollout(self.rows[:4] + extra + self.rows[4:] + self.completed_rows()[-1:])
+        elapsed = iter(index * 0.3 for index in range(1000))
+        result = []
+        with mock.patch.object(learning_desktop, 'monotonic', side_effect=lambda: next(elapsed)):
+            for _ in range(10):
+                result.append(self.reconcile())
+                if result[-1]['status'] != 'scan_pending':
+                    break
+        self.assertGreater(len(result), 2)
+        self.assertEqual(sum(row['recovered'] for row in result), 1)
+        self.assertEqual(self.counts()[:2], [2, 1])
+        with learning.connection(self.cfg) as db:
+            cursor = db.execute('SELECT progress FROM codex_recovery_cursor').fetchone()[0]
+            self.assertNotIn('Explain the plan', cursor)
+            self.assertNotIn('Completed.', cursor)
+
+    def test_repeated_matching_turn_context_reconciles_but_conflicting_context_does_not(self):
+        second = '21234567-aaaa-7111-bbbb-012345678901'
+        first_rows = self.completed_rows()
+        first_rows.insert(3, self.rows[2])
+        second_rows = self.completed_rows(second)
+        second_rows.insert(3, ('turn_context', {'cwd': str(self.home), 'turn_id': second}))
+        self.write_rollout(self.rows[:1] + first_rows + second_rows)
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        self.assertEqual(self.counts()[:2], [2, 1])
+
+    def test_installed_session_start_manifest_command_repairs_a_missed_turn(self):
+        from tests.test_learning_capture import CAPTURE
+
+        version = self.home / '.codex/plugins/cache/pnpwin/skillcraft/test'
+        shutil.copytree(CAPTURE.parents[1], version, ignore=shutil.ignore_patterns(
+            '.venv', 'node_modules', '__pycache__',
+        ))
+        command = json.loads((version / 'hooks/hooks.json').read_text())['hooks']['SessionStart'][0]['hooks'][0]['command']
+        self.write_rollout(self.rows[:1] + self.completed_rows())
+        python_bin = self.home / 'fixture-bin'
+        python_bin.mkdir()
+        (python_bin / 'python3').symlink_to(sys.executable)
+        result = subprocess.run(
+            command, shell=True, cwd=self.project, timeout=10, capture_output=True, text=True,
+            env={'HOME': str(self.home), 'PATH': str(python_bin) + os.pathsep + os.defpath,
+                 'CODEX_HOME': str(self.home / '.codex'), 'PLUGIN_ROOT': str(version),
+                 'PLUGIN_DATA': str(self.home / 'data')},
+            input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(self.project),
+                              'session_id': self.session, 'source': 'resume', 'transcript_path': str(self.path)}),
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, result.stderr), ('', ''))
+        self.assertEqual(self.counts()[:2], [2, 1])
+
+    def test_native_callbacks_report_scoped_failures_without_raw_payload_or_stderr(self):
+        from scripts.learning_desktop import diagnostics
+
+        callback = {**self.event, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'PRIVATE-PROMPT'}
+        with mock.patch.object(capture.subprocess, 'run', side_effect=[
+                subprocess.TimeoutExpired('PRIVATE-COMMAND', 1),
+                subprocess.CalledProcessError(1, 'PRIVATE-COMMAND', stderr='PRIVATE-STDERR'),
+        ]) as run, mock.patch.object(capture.sys, 'stdin', io.StringIO(json.dumps(callback))):
+            self.assertEqual(capture.main(), 0)
+        self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list],
+                         [capture.RECONCILE_TIMEOUT_SECONDS, capture.SUBPROCESS_TIMEOUT_SECONDS])
+        status = diagnostics(self.project)
+        self.assertEqual([(row['stage'], row['reason']) for row in status],
+                         [('reconcile', 'timeout'), ('inventory', 'nonzero_exit')])
+        self.assertEqual(diagnostics(self.home), [])
+        path = self.home / 'data/learning-capture/diagnostics.jsonl'
+        for secret in ('PRIVATE-', str(self.project), self.session, self.turn):
+            self.assertNotIn(secret, path.read_text())
+
+    def test_session_resume_dispatches_without_a_turn_id(self):
+        self.write_rollout(self.rows[:1] + self.completed_rows())
+        event = {**self.event, 'hook_event_name': 'SessionStart'}
+        del event['turn_id']
+        receipt = io.StringIO()
+        with mock.patch.dict(os.environ, {'SKILLCRAFT_CAPTURE_RECEIPT': '1'}), \
+                mock.patch.object(learning.sys, 'stdin', io.StringIO(json.dumps(
+                    {'project': str(self.project), 'desktop_reconcile': event}))), \
+                mock.patch.object(learning.sys, 'stdout', receipt):
+            self.assertEqual(learning.main(['observe']), 0)
+        self.assertEqual(json.loads(receipt.getvalue())['recovered'], 1)
 
     def check_goal_offset(self, offset):
         rows = self.rows.copy()

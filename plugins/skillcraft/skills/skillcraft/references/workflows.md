@@ -148,7 +148,7 @@ flowchart TD
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
-    AUTO -->|Yes| DUE{"Interval due, checked task pair ready, or batch resuming?"}
+    AUTO -->|Yes| DUE{"Daily or configured interval due, catch-up available, checked pair ready, or resuming?"}
     DUE -->|No| EARLY{"New confirmed lesson and early budget available?"}
     EARLY -->|No| WAIT["Keep the evidence and schedule"]
     EARLY -->|Yes| REFLECT
@@ -156,10 +156,10 @@ flowchart TD
     SCAN --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
-    REFLECT -->|Ordinary lesson| LESSON{"Two independent task successes on different inputs or persistent owner correction?"}
+    REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
-    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Matching approved checks or checked JSON results on two independent inputs?"}
+    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]
     TASK_CHECK -->|Yes| DRAFT
     COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]

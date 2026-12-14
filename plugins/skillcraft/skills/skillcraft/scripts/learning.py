@@ -408,6 +408,9 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         activity_v1 = None
         auto_import = False
         if managed:
+            # Use current defaults after verifying the managed v1 fingerprint.
+            raw['automation'].pop('interval_days', None)
+            raw['automation'].pop('max_candidates_per_batch', None)
             from scripts.learning_automation import automation_approval, parse_automation
 
             approval = {}
@@ -473,6 +476,9 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
                 'automation': automation, 'automation_inputs': automation_inputs,
                 'activity_v1': activity_v1, 'managed_defaults': managed,
+                'default_reflect_interval': bool((automation or {}).get('reflect')
+                                                 and 'interval_days' not in raw['automation']),
+                'default_candidate_limit': bool(automation and 'max_candidates_per_batch' not in raw['automation']),
                 'automation_needs_approval': needs_automation_approval,
                 'excluded_skills': excluded, 'excluded_sources': excluded_sources}
     return None
@@ -688,6 +694,9 @@ def connection(config):
             if config['automation'].get('periodic_review') is not None and not config.get('hermes'):
                 from scripts.learning_periodic_schedule import ensure_schema
                 ensure_schema(db)
+                # The schedule seed issues INSERT OR IGNORE even on existing
+                # journals. Finish setup before callers scan or begin a write.
+                db.commit()
         if config.get('hermes'):
             db.execute("""CREATE TABLE IF NOT EXISTS hermes_replies (
                 session TEXT NOT NULL, turn TEXT NOT NULL, uid TEXT NOT NULL,
@@ -1126,6 +1135,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         inserted = message.rowcount
         if inserted and role == 'user' and auto:
             expire_task_prompts(db, harness, session)
+            if retain_task_text:
+                from scripts.learning_dialogue import record_target
+
+                record_target(db, harness, session, turn, target_turn)
         if inserted and uid and role == 'assistant' and (labels or auto):
             db.execute('INSERT OR IGNORE INTO hermes_replies(session,turn,uid) VALUES (?,?,?)',
                        (session, turn, uid))
@@ -1234,7 +1247,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         pending = bool(legacy_pending) or after_turn_pending or periodic_pending
         if auto and inserted and role == 'assistant' and hermes_home is None and (paired or not activity_enabled):
             from scripts.learning_batch import due
-            pending = bool(pending) or due(db, config['automation'])
+            pending = bool(pending) or due(db, config['automation'], include_catchup=paired)
     if pending:
         wake(config)
     if (role == 'assistant' and config['scope'] == 'project' and hermes_home is None
@@ -1626,7 +1639,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                 if fresh_turn:
                     from scripts.learning_batch import due
 
-                    checkpoint |= due(db, target['automation'])
+                    checkpoint |= due(db, target['automation'], include_catchup=True)
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s
@@ -2400,6 +2413,13 @@ def main(argv=None):
             parser.add_argument('--repeats', type=int, default=3)
             parser.add_argument('--timeout', type=int, default=180)
     hermes_import = sub.add_parser('import-hermes', help='Import verified conversations from an enrolled Hermes profile')
+    desktop = sub.add_parser('recover-codex', help='Preview missing completed Desktop turns, or save with --save',
+                             description=HISTORY_IMPORT_WARNING)
+    desktop.add_argument('project', type=Path)
+    desktop.add_argument('--transcript', type=Path, required=True, help='Absolute path to a local Desktop rollout')
+    desktop.add_argument('--session', required=True)
+    desktop.add_argument('--turn', action='append', required=True)
+    desktop.add_argument('--save', action='store_true', help='Save the selected eligible text pairs in the journal')
     history = sub.add_parser('import-history', help='Extract lessons from selected completed local Codex sessions',
                              description=HISTORY_IMPORT_WARNING)
     history.add_argument('project', type=Path)
@@ -2438,15 +2458,24 @@ def main(argv=None):
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)
+            receipt = os.environ.get('SKILLCRAFT_CAPTURE_RECEIPT') == '1'
+            if 'desktop_reconcile' in payload:
+                from scripts.learning_desktop import reconcile
+
+                if home is None and receipt and set(payload) == {'project', 'desktop_reconcile'}:
+                    print(json.dumps(reconcile(payload['project'], payload['desktop_reconcile'])))
+                return 0
             if 'desktop_stop' in payload:
                 from scripts.learning_desktop import recover_stop
 
                 if home is None and set(payload) == {'project', 'desktop_stop'}:
-                    recover_stop(payload['project'], payload['desktop_stop'])
+                    recovered = recover_stop(payload['project'], payload['desktop_stop'])
+                    if receipt:
+                        print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot)
-            if home is not None:
+            if home is not None or receipt:
                 print(json.dumps({'inserted': inserted}))
             return 0
         if args.command == 'native-inventory':
@@ -2470,6 +2499,12 @@ def main(argv=None):
             return 0
         if args.command == 'import-hermes':
             print(json.dumps(import_hermes(args.project, args.from_profile)))
+            return 0
+        if args.command == 'recover-codex':
+            from scripts.learning_recover_codex import recover
+            if args.save:
+                print(f'Warning: {HISTORY_IMPORT_WARNING}', file=sys.stderr, flush=True)
+            print(json.dumps(recover(args.project, args.transcript, args.session, args.turn, save=args.save)))
             return 0
         if args.command == 'import-history':
             from scripts.learning_history import import_history
@@ -2649,6 +2684,12 @@ def main(argv=None):
                         from scripts.learning_reflection import lesson_view
                         summary['lessons'] = lesson_view(config, db)
             if home is None:
+                if args.command == 'status':
+                    from scripts.learning_desktop import diagnostics as codex_diagnostics
+
+                    capture_diagnostics = codex_diagnostics(config['root'])
+                    if capture_diagnostics:
+                        summary['codex_capture'] = {'recent': capture_diagnostics}
                 records = staged_candidates(config['state'], limit=None)
                 summary['candidates'] = records[:20]
                 publication_states = {'applied_checked', 'applied_verified', 'applied_manual',

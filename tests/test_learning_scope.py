@@ -31,6 +31,24 @@ class LearningScopeTests(unittest.TestCase):
         (source / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: Test.\n---\n\nInstructions.\n')
         return source
 
+    def test_candidate_limit_defaults_preserve_existing_scope_identity(self):
+        from scripts.learning_automation import automatic_policy
+        from scripts.learning_batch import _scope_hash
+
+        preset = automatic_policy('project', 'codex', 'test-model')
+        self.assertEqual(preset['automation']['max_candidates_per_batch'], 10)
+        self.configure(self.project, selection='all', automation={'create': True})
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        self.assertEqual(config['automation']['max_candidates_per_batch'], 10)
+        previous = {**config, 'default_candidate_limit': False,
+                    'automation': {**config['automation'], 'max_candidates_per_batch': 3}}
+        self.assertEqual(_scope_hash(config), _scope_hash(previous))
+
+        self.configure(self.project, selection='all', automation={'create': True, 'max_candidates_per_batch': 3})
+        self.enable(self.project)
+        self.assertEqual(learning.config_for(self.project)['automation']['max_candidates_per_batch'], 3)
+
     def test_native_default_scopes_cover_home_git_and_markerless_projects(self):
         from scripts.learning_defaults import RECORD, enroll_native_scope
         from scripts.learning_editable import DEFAULT_EDITABLE
@@ -47,6 +65,7 @@ class LearningScopeTests(unittest.TestCase):
         self.assertFalse((self.home / learning.CONFIG).exists())
         for config, name, scope in ((home, 'home-skill', 'home'), (project, 'project-skill', 'project')):
             self.assertTrue(config['managed_defaults'])
+            self.assertEqual(config['automation']['max_candidates_per_batch'], 10)
             self.assertEqual(config['scope'], scope)
             self.assertEqual(config['selection'], 'all')
             self.assertEqual(list(config['skills']), [name])
