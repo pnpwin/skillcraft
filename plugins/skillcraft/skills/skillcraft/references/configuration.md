@@ -461,6 +461,7 @@ for the full current option list.
 | `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history. |
 | `learning.py repair-exchanges` | Enrolled project path | Archives verified exchange copies from previous releases outside the native skill catalog. Reports unverified matches. |
 | `learning.py work` | Project path | Checks the due time in scheduled mode. In the checkpoint workflow, `--retry-blocked` queues validation of a saved proposal. |
+| `learning.py work` | Project path | `--retry-lesson ID` reconsiders one saved ordinary task suggestion with status `needs_review`. Supply the original 64-character lesson ID. Requires current task evidence, the same approved scope and `ab_before_apply: false`. Cannot combine with a profile hook or other work modes. Repeating a completed retry returns `already_reflected`. |
 | `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |
 | `learning.py pin`, `unpin` | Project path and exact skill ID | `pin` also takes `--source PATH` for a discovered local skill. |
