@@ -199,6 +199,18 @@ class ScheduledPublicationRecovery(unittest.TestCase):
             report['revision_review'] = review_revision(source, candidate, source_hash=before, candidate_hash=after,
                                                         policy_hash=config['fingerprint'], reviewer=approve)
             (attempt / "report.json").write_text(json.dumps(report))
+            with patch.object(learning_promotion, '_atomic_exchange', side_effect=OSError('interrupted')):
+                with self.assertRaisesRegex(OSError, 'interrupted'):
+                    learning_promotion.promote(source, candidate, before, config['state'],
+                                               record_path=attempt / 'promotion.json')
+            file = candidate / 'SKILL.md'
+            mode = file.stat().st_mode & 0o777
+            file.chmod(mode ^ 0o020)
+            self.assertEqual(learning_worker.recover_attempt(
+                attempt, source, config["state"], config=config, settings=settings, db=self.db,
+                name="example"), "blocked")
+            self.assertEqual(learning_promotion._tree_hash(source), before)
+            file.chmod(mode)
             for _ in range(2):
                 self.assertEqual(learning_worker.recover_attempt(
                     attempt, source, config["state"], config=config, settings=settings, db=self.db,

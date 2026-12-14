@@ -4,11 +4,13 @@ from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 from urllib.parse import unquote, urlsplit
 import re
 
+from scripts.learning_metadata import author_skill_bytes
 from scripts.learning_promotion import _changed_files, tree_modes, write_recovery_record
 from scripts.utils import digest, tree_hash
 
@@ -24,6 +26,22 @@ def _static_checks(source, snapshot, record, settings):
             or tree_hash(snapshot) != record['candidate_hash']):
         raise ValueError('Static review snapshots differ from the staged revision')
     changes = _changed_files(source, snapshot)
+    modes = record['candidate_modes_map']
+    if source is not None and any(modes.get(relative) != mode for relative, mode in _mode_map(source).items()):
+        raise ValueError('Automatic script publication cannot remove files or change existing permissions')
+    proof = record.get('metadata_stamp')
+    authored_skill = None
+    if proof is not None and not isinstance(proof, bool):
+        skill_path = snapshot / 'SKILL.md'
+        if source is None or not (source / 'SKILL.md').is_file() or not skill_path.is_file():
+            raise ValueError('A revision metadata stamp requires source and candidate SKILL.md files')
+        mode = modes['SKILL.md']
+        if stat.S_IMODE(skill_path.stat().st_mode) not in {mode, mode & ~0o222}:
+            raise ValueError('Static publication cannot change SKILL.md permissions')
+        before_skill = (source / 'SKILL.md').read_bytes()
+        authored_skill = author_skill_bytes(before_skill, skill_path.read_bytes(), proof)
+        if authored_skill == before_skill and 'SKILL.md' in changes:
+            changes.remove('SKILL.md')
     script_changes = [path for path in changes if path.startswith('scripts/')]
     reference_changes = [path for path in changes if path.startswith('references/')]
     other_changes = [path for path in changes if path not in script_changes and path not in reference_changes
@@ -32,15 +50,15 @@ def _static_checks(source, snapshot, record, settings):
         raise ValueError('Static publication requires a changed script or reference')
     if other_changes:
         raise ValueError('Static publication cannot change unsupported paths')
-    modes = record['candidate_modes_map']
-    if source is not None and any(modes.get(relative) != mode for relative, mode in _mode_map(source).items()):
-        raise ValueError('Automatic script publication cannot remove files or change existing permissions')
     for relative in changes:
         path = editable_path(snapshot, relative, patterns, limits=SCHEDULED_DRAFT_EDITABLE)
         if not path.is_file() or path.is_symlink() or modes[relative] & 0o7000:
             raise ValueError(f'Unsupported entry for automatic script publication: {relative}')
-        with path.open('rb') as stream:
-            raw = stream.read(64_001)
+        if relative == 'SKILL.md' and authored_skill is not None:
+            raw = authored_skill
+        else:
+            with path.open('rb') as stream:
+                raw = stream.read(64_001)
         if not raw or len(raw) > 64_000 or b'\0' in raw:
             raise ValueError(f'Automatic script publication needs bounded text: {relative}')
         text = raw.decode('utf-8')
@@ -65,7 +83,7 @@ def _static_checks(source, snapshot, record, settings):
             if result.returncode or result.stderr:
                 raise ValueError(f'Invalid shell syntax in {relative}')
     if reference_changes:
-        _check_reference_snapshot(source, snapshot, reference_changes, changes)
+        _check_reference_snapshot(source, snapshot, reference_changes, changes, authored_skill)
 
 
 def check_new_script_bundle(snapshot, record, settings):
@@ -84,13 +102,16 @@ _LOCAL_LINK = re.compile(r'(?<!!)\[[^\]\n]+\]\(([^)]+)\)')
 _ADDITIVE_LINK = re.compile(r'\s*(?:[-*]\s+)?\[[^\]\n]+\]\((references/[A-Za-z0-9._/-]+)(?:#[A-Za-z0-9._-]+)?\)\s*')
 
 
-def _check_reference_snapshot(source, snapshot, changed_references, changes):
+def _check_reference_snapshot(source, snapshot, changed_references, changes, authored_skill=None):
     """Check local Markdown links and ensure edited references are reachable from SKILL.md."""
     from scripts.utils import parse_frontmatter
 
     before = (source / 'SKILL.md').read_text(encoding='utf-8')
     after_path = snapshot / 'SKILL.md'
-    after = after_path.read_text(encoding='utf-8')
+    if authored_skill is None:
+        after = after_path.read_text(encoding='utf-8')
+    else:
+        after = authored_skill.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
     if parse_frontmatter(before, required=True)[0] != parse_frontmatter(after, required=True)[0]:
         raise ValueError('Reference publication must preserve SKILL.md frontmatter')
     if 'SKILL.md' in changes:
@@ -110,8 +131,7 @@ def _check_reference_snapshot(source, snapshot, changed_references, changes):
                 or not linked <= set(changed_references)):
             raise ValueError('SKILL.md may only add a Markdown link to a changed reference')
 
-    def local_targets(document):
-        text = document.read_text(encoding='utf-8')
+    def local_targets(document, text):
         targets = []
         for raw in _LOCAL_LINK.findall(text):
             value = raw.strip().strip('<>')
@@ -137,7 +157,8 @@ def _check_reference_snapshot(source, snapshot, changed_references, changes):
             continue
         reachable.add(document)
         if document.suffix.lower() in {'.md', '.markdown'}:
-            pending.extend(local_targets(document))
+            text = after if document == start else document.read_text(encoding='utf-8')
+            pending.extend(local_targets(document, text))
     for relative in changed_references:
         path = (snapshot / relative).resolve()
         if path not in reachable:
@@ -335,6 +356,8 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
         if requires_ab and revision['script_ab']['source_modes'] != tree_modes(original):
             raise ValueError('Source permissions differ from the text-only script A/B baseline')
         _static_checks(original, staged, revision, approved_settings)
+        metadata_stamp = revision.get('metadata_stamp')
+        intended_skill_mode = revision['candidate_modes_map'].get('SKILL.md')
         if receipt is None:
             directory = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
             if directory.is_symlink():
@@ -348,8 +371,10 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
             receipt = judge_revision(latest, name, approved_settings, harnesses, original, staged,
                                      attempt / 'review', scheduled=False, supplied_paths=inputs,
                                      evidence=review_evidence, text_only=True,
+                                     metadata_stamp=metadata_stamp, intended_skill_mode=intended_skill_mode,
                                      task_lesson=bool((record.get('lesson') or {}).get('task_evidence')))
-        verify_revision_receipt(latest, approved_settings, original, staged, receipt, scheduled=False)
+        verify_revision_receipt(latest, approved_settings, original, staged, receipt, scheduled=False,
+                                metadata_stamp=metadata_stamp, intended_skill_mode=intended_skill_mode)
         return receipt
 
     @contextmanager

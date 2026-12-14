@@ -138,7 +138,7 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
     expected, proof = owner_bound_text(rows, lesson, record['name'], original=original,
                                       version=record['source_hash'], script_paths=staged_lesson.get('script_changes', ()),
                                       template_paths=template_paths)
-    if record.get('metadata_stamp'):
+    if record.get('metadata_stamp') is True:
         from scripts.learning_metadata import stamp_skill
 
         expected = stamp_skill(expected, record['created_at'], original=original)
@@ -182,9 +182,16 @@ def check_text_snapshot(config, db, record, candidate, *, allow_bundle=False):
         source, linked = source_identity(config, settings)
         if linked or str(source) != record['source_path'] or tree_hash(source) != version:
             raise ValueError('The selected skill or its source hash changed')
-        original = (source / 'SKILL.md').read_text(encoding='utf-8')
+        source_skill = source / 'SKILL.md'
+        original = source_skill.read_text(encoding='utf-8')
         expected, _ = parse_frontmatter(original)
-        if record.get('metadata_stamp'):
+        stamp = record.get('metadata_stamp')
+        if isinstance(stamp, dict):
+            from scripts.learning_metadata import author_skill_bytes
+
+            authored = author_skill_bytes(source_skill.read_bytes(), (candidate / 'SKILL.md').read_bytes(), stamp)
+            text = authored.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        elif stamp is True:
             from scripts.learning_metadata import PROVENANCE, timestamp_text
 
             metadata = expected.get('metadata')

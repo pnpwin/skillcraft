@@ -671,12 +671,16 @@ ID, scope, and check status.
 
 SkillCraft records `metadata.provenance: skillcraft` and a quoted UTC
 `metadata.created_at` when it stages a new skill. It preserves author metadata
-and respects an existing provenance value. For a SkillCraft-authored skill,
-ordinary revisions to `SKILL.md` record `metadata.updated_at` when the revision
-is prepared. The checked snapshot carries that value through publication, and
-rollback restores the previous file and its metadata. Use the Learning
-publication record to see when a change was applied, including updates scoped
-to scripts or references.
+and respects an existing provenance value. For a skill marked
+`metadata.provenance: skillcraft`, SkillCraft records the time it prepares a
+revision as quoted UTC in `metadata.updated_at` in `SKILL.md`. This applies to
+changes to any file in the skill, including scripts, references, and assets.
+Edits outside SkillCraft and proposals with no substantive changes leave the
+timestamp as it was. Publication installs the checked snapshot with its
+original preparation time. Rollback restores the previous file and its
+metadata. Use the Learning publication record to see when the revision was
+applied. If apply reports `candidate_restage_required`, stage the proposal
+again and repeat its checks to bind them to the new snapshot.
 
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" stage "$PWD" /path/to/drafts/meeting-actions

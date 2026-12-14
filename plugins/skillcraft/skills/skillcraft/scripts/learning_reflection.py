@@ -1192,7 +1192,7 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
             raise ValueError('A script reflection must target one existing skill without a mixed text patch')
         # A code snapshot uses the complete current tree as its base. The
         # staging layer overlays these files and preserves every untouched file.
-        text = original
+        text = original_bytes.decode('utf-8')
     elif checked_references and (proposal.get('old_text') or proposal.get('new_text')):
         old, new = proposal['old_text'], proposal['new_text']
         if (not source or not old or original.count(old) != 1 or old == new
@@ -1206,13 +1206,21 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
         if (not lines or len(targets) != len(lines)
                 or not targets <= {change['path'] for change in checked_references}):
             raise ValueError('A reference link patch may only add a local link to a changed reference')
-        text = original.replace(old, new, 1)
+        raw = original_bytes.decode('utf-8')
+        end = original.index(old) + len(old)
+        for newline in re.finditer(r'\r\n', raw):
+            if newline.start() >= end:
+                break
+            end += 1
+        newline = re.search(r'\r\n?|\n', raw)
+        added_text = new[len(old):].replace('\n', newline.group() if newline else '\n')
+        text = raw[:end] + added_text + raw[end:]
         before, _ = parse_frontmatter(original, required=True)
         after, _ = parse_frontmatter(text, required=True)
         if before != after:
             raise ValueError('A reference link patch must leave frontmatter intact')
     elif checked_references:
-        text = original
+        text = original_bytes.decode('utf-8')
     elif grounded is not None:
         text = grounded
     elif hypothesis_scope is not None:

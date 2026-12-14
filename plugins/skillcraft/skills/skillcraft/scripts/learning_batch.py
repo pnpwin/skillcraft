@@ -256,6 +256,8 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         settings = latest['skills'].get(record['name'])
         if not settings:
             raise ValueError('The skill is no longer enrolled for automatic revision')
+        stamp = {'metadata_stamp': record.get('metadata_stamp'),
+                 'intended_skill_mode': record['candidate_modes_map']['SKILL.md']}
         if receipt is None:
             reviews = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
             if reviews.is_symlink():
@@ -271,8 +273,9 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
             evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
                                             if isinstance(lesson.get(key), str))]
             receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
-                                     parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence)
-        verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True)
+                                     parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence,
+                                     **stamp)
+        verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
         return receipt
 
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],

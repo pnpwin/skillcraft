@@ -204,7 +204,7 @@ def _apply_mode_map(root: Path, modes: dict[str, int]) -> None:
         path.chmod(mode)
 
 
-def _revision_snapshot(source: Path, proposal: Path, destination: Path) -> str:
+def _revision_snapshot(source: Path, proposal: Path, destination: Path) -> None:
     """Overlay a revision proposal onto source so omitted support files survive."""
     source, proposal = _real_directory(source, "source"), _real_directory(proposal, "content")
     if destination.exists() or destination.is_symlink():
@@ -225,7 +225,6 @@ def _revision_snapshot(source: Path, proposal: Path, destination: Path) -> str:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, target)
-    return _hash(destination)
 
 
 def _evaluation_hash(path: Path) -> str:
@@ -321,7 +320,7 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                     expected_source_hash: str | None = None, lesson: dict | None = None,
                     requires_manual_apply: bool = False, enrolled_source: Path | None = None) -> dict:
     """Copy a skill into a private, hash-bound candidate record."""
-    from scripts.learning_metadata import write_stamp
+    from scripts.learning_metadata import prepare_revision_stamp, write_stamp
 
     name = _safe_name(name)
     if kind not in {"new", "revision"}:
@@ -340,31 +339,28 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
         try:
             candidate_path = destination / name
             source_hash = None
+            source_modes = None
             resolved_source = None
             if source_path is not None:
                 resolved_source = _real_directory(source_path, "source")
                 source_hash = _hash(resolved_source)
                 if expected_source_hash is not None and source_hash != expected_source_hash:
                     raise ValueError("candidate_source_hash_mismatch: source changed before staging")
-                candidate_hash = _revision_snapshot(resolved_source, Path(content_path), candidate_path)
-                if _hash(resolved_source) != source_hash:
-                    raise ValueError("candidate_source_hash_mismatch: source changed during staging")
+                source_modes = learning_promotion.tree_modes(resolved_source)
+                _revision_snapshot(resolved_source, Path(content_path), candidate_path)
             else:
-                candidate_hash = _snapshot(Path(content_path), candidate_path)
+                _snapshot(Path(content_path), candidate_path)
             skill_file = candidate_path / "SKILL.md"
             if not skill_file.is_file() or skill_file.is_symlink():
                 raise ValueError("candidate_skill_file_missing: SKILL.md is required")
             created_at = time.time()
-            original_skill = resolved_source / "SKILL.md" if resolved_source else None
-            # Resource-only revisions leave SKILL.md outside their edit. Code
-            # and reference review also require their original edit boundaries.
-            metadata_stamp = None
-            if original_skill is None or (not requires_manual_apply and original_skill.is_file()):
-                metadata_stamp = write_stamp(skill_file, created_at, original=original_skill)
-            if metadata_stamp:
-                candidate_hash = _hash(candidate_path)
-                if resolved_source is not None and _hash(resolved_source) != source_hash:
+            if resolved_source is None:
+                metadata_stamp = bool(write_stamp(skill_file, created_at))
+            else:
+                metadata_stamp = prepare_revision_stamp(resolved_source, candidate_path, created_at)
+                if not learning_promotion._matches_tree(resolved_source, source_hash, source_modes):
                     raise ValueError("candidate_source_hash_mismatch: source changed during staging")
+            candidate_hash = _hash(candidate_path)
             candidate_modes_map = _mode_map(candidate_path)
             candidate_modes = learning_promotion.tree_modes(candidate_path)
             _make_readonly(candidate_path)
@@ -381,7 +377,7 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                 "candidate_hash": candidate_hash, "candidate_modes": candidate_modes,
                 "candidate_modes_map": candidate_modes_map, "staged_modes": staged_modes,
                 "source_path": str(resolved_source) if resolved_source else None,
-                "source_hash": source_hash, "target_root": str(target_root),
+                "source_hash": source_hash, "source_modes": source_modes, "target_root": str(target_root),
                 "project_root": str(canonical_project),
                 "home_root": str(_real_directory(home_root, "home_root")) if home_root is not None else None,
                 "candidate_eval_hash": _evaluation_hash(candidate_path),
@@ -390,7 +386,7 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                 "record_revision": 0, "verification": None, "promotion": None, "catalog": None,
             }
             if metadata_stamp:
-                record["metadata_stamp"] = True
+                record["metadata_stamp"] = metadata_stamp
             if lesson is not None:
                 record["lesson"] = lesson
             if requires_manual_apply:
@@ -1060,6 +1056,25 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         return applied
 
 
+def require_revision_stamp(source, candidate, proof, *, candidate_modes, prepared_at=None, started=False):
+    """Keep old transactions recoverable and require a stamped snapshot for a new write."""
+    from scripts.learning_metadata import author_skill_bytes, revision_needs_stamp, timestamp_text
+    from scripts.utils import parse_frontmatter
+
+    before, after = source / "SKILL.md", candidate / "SKILL.md"
+    if isinstance(proof, dict):
+        author_skill_bytes(before.read_bytes(), after.read_bytes(), proof, prepared_at=prepared_at)
+        return
+    if started or not revision_needs_stamp(
+            source, candidate, modes_changed=candidate_modes != learning_promotion.tree_modes(source)):
+        return
+    if proof is True and prepared_at is not None:
+        metadata = parse_frontmatter(after.read_text(encoding="utf-8"), required=True)[0].get("metadata")
+        if isinstance(metadata, dict) and metadata.get("updated_at") == timestamp_text(prepared_at):
+            return
+    raise ValueError("candidate_restage_required: stage the revision again and repeat its checks before apply")
+
+
 def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     manual: bool = False, catalog_probe: Callable | None = None,
                     harness: str | None = None, home_root: Path | None = None,
@@ -1092,7 +1107,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             and prior_publication.get("active") is True
             and prior_publication.get("after_hash") == record.get("candidate_hash")
             and Path(record["target_path"]).is_dir()
-            and _hash(Path(record["target_path"])) == record.get("candidate_hash")):
+            and learning_promotion._matches_tree(Path(record["target_path"]), record["candidate_hash"],
+                                                 record["candidate_modes"])):
         if write_consent is not None:
             write_consent(record)
         return record
@@ -1126,6 +1142,24 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if current.get("record_revision", 0) != record_revision:
             raise ValueError("candidate_state_conflict: state changed before apply")
         record = current
+        pending = record.get("promotion") if record.get("status") == "applying" else None
+        allowed_source = record.get("source_path") if record["kind"] == "revision" else None
+        source = Path(allowed_source) if allowed_source else None
+        source_modes = record.get("source_modes")
+        source_written = bool(source is not None and pending and learning_promotion._matches_tree(
+            source, record["candidate_hash"], record["candidate_modes"]))
+
+        def verify_stamp(live, staged):
+            require_revision_stamp(live, staged, record.get("metadata_stamp"),
+                                   candidate_modes=record["candidate_modes"], prepared_at=record["created_at"],
+                                   started=bool(pending))
+
+        if source is not None and not source_written:
+            if _hash(source) != record["source_hash"]:
+                raise ValueError("candidate_source_hash_mismatch: revision source changed")
+            if source_modes is not None and learning_promotion.tree_modes(source) != source_modes:
+                raise ValueError("candidate_source_mode_mismatch: revision source permissions changed")
+            verify_stamp(source, candidate)
         if experience:
             experience_review(record)
         if basic_review is not None:
@@ -1134,14 +1168,9 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             if record["basic_checks"].get("code_verification") != "static_review":
                 raise ValueError("static_review_required: new scripts have no matching independent review")
             record["code_verification"] = "static_review"
-        pending = record.get("promotion") if record.get("status") == "applying" else None
-        allowed_source = record.get("source_path") if record["kind"] == "revision" else None
-        source = Path(allowed_source) if allowed_source else None
         needs_review = (source is not None and not manual and basic_review is None
-                        and (not pending or (pending.get("pending") and _hash(source) != record["candidate_hash"])))
+                        and (not pending or (pending.get("pending") and not source_written)))
         if not pending or needs_review:
-            if source is not None and _hash(source) != record["source_hash"]:
-                raise ValueError("candidate_source_hash_mismatch: revision source changed")
             if not (static_script_review or new_script_review):
                 code_checked = learning_promotion.verify_code(
                     source, candidate, allowed_tests or [], state / "code-tests",
@@ -1175,8 +1204,10 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 experience_review(record)
             require_current_archive_consent()
 
-        if needs_review or check_archive_consent or experience or write_consent is not None:
+        if source is not None or check_archive_consent or experience or write_consent is not None:
             def before_write(live, staged):
+                if source is not None:
+                    verify_stamp(live, staged)
                 if needs_review:
                     revision_review(live, staged, record, record["revision_review"])
                 recheck_consent()
@@ -1184,14 +1215,23 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if static_script_review and record.get("code_verification") != "static_review":
             raise ValueError("static_review_required: interrupted script publication has no review")
 
-        def verify_interrupted_script_review(promotion):
+        def verify_interrupted_revision(promotion):
+            stamp = isinstance(record.get("metadata_stamp"), dict)
+            if not (static_script_review or stamp):
+                return
             backup = Path(promotion.get("backup", ""))
-            receipt = record.get("revision_review")
             snapshots = state / "snapshots"
-            if (not receipt or snapshots.is_symlink() or backup.is_symlink() or not backup.is_dir()
-                    or not backup.resolve().is_relative_to(snapshots.resolve())):
-                raise ValueError("static_review_required: interrupted script publication has no valid backup")
-            revision_review(backup, candidate, record, receipt)
+            if (snapshots.is_symlink() or backup.is_symlink() or not backup.is_dir()
+                    or not backup.resolve().is_relative_to(snapshots.resolve())
+                    or not learning_promotion._matches_tree(backup, record["source_hash"],
+                                                            promotion.get("before_modes"))):
+                raise ValueError("candidate_recovery_record_mismatch: interrupted revision has no valid backup")
+            verify_stamp(backup, candidate)
+            if static_script_review:
+                receipt = record.get("revision_review")
+                if not receipt:
+                    raise ValueError("static_review_required: interrupted script publication has no matching review")
+                revision_review(backup, candidate, record, receipt)
 
         if pending and record["kind"] == "new":
             staged = Path(pending.get("stage_path", ""))
@@ -1209,8 +1249,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         if pending and not pending.get("pending"):
             if not learning_promotion._matches_tree(target, record["candidate_hash"], record["candidate_modes"]):
                 raise ValueError("candidate_collision: pending published tree changed")
-            if static_script_review:
-                verify_interrupted_script_review(pending)
+            verify_interrupted_revision(pending)
             promotion = pending
         elif record["kind"] == "new":
             if pending:
@@ -1281,12 +1320,11 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             if pending:
                 if pending.get("source") != str(source.resolve()) or pending.get("after_hash") != record["candidate_hash"]:
                     raise ValueError("candidate_promotion_intent_mismatch")
-                if _hash(source) == record["candidate_hash"]:
+                if source_written:
                     if (not recovery or recovery.get("after_hash") != record["candidate_hash"] or
                             not learning_promotion.recover_exchange(source, recovery, state)):
                         raise ValueError("candidate_recovery_record_mismatch")
-                    if static_script_review:
-                        verify_interrupted_script_review(recovery)
+                    verify_interrupted_revision(recovery)
                     promotion = {**recovery, "pending": False}
                 else:
                     if _hash(source) != record["source_hash"]:
@@ -1301,7 +1339,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         expected_candidate_hash=record["candidate_hash"],
                         expected_candidate_modes=record["candidate_modes"],
                         record_path=recovery_path,
-                        expected_source_modes=learning_promotion.tree_modes(source), before_write=before_write)
+                        expected_source_modes=source_modes or learning_promotion.tree_modes(source),
+                        before_write=before_write)
                     shutil.rmtree(deployment, ignore_errors=True)
                     promotion["pending"] = False
             else:
@@ -1323,7 +1362,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     source, deployment, record["source_hash"], state,
                     expected_candidate_hash=record["candidate_hash"],
                     expected_candidate_modes=record["candidate_modes"], record_path=recovery_path,
-                    expected_source_modes=learning_promotion.tree_modes(source), before_write=before_write)
+                    expected_source_modes=source_modes or learning_promotion.tree_modes(source),
+                    before_write=before_write)
                 shutil.rmtree(deployment, ignore_errors=True)
                 promotion["pending"] = False
         record["promotion"] = promotion
