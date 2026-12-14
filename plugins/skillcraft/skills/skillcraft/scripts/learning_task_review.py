@@ -330,6 +330,22 @@ def _original_snapshot(config, candidate):
     return backup
 
 
+def route_original(config, record, route):
+    """Bind post-swap proof checks to the saved tree while checking the live candidate."""
+    from scripts.learning_promotion import _matches_tree
+
+    target = route['target']
+    path = Path(record['target_path'])
+    if (record['kind'] != 'revision' or record['status'] not in {'applying', 'applied_checked'}
+            or record['name'] != target['name'] or record['source_hash'] != target['version']
+            or record['source_path'] != target['path'] or str(path) != target['path']
+            or path.is_symlink() or not record.get('candidate_modes')
+            or not _matches_tree(path, record['candidate_hash'], record['candidate_modes'])):
+        raise ValueError('The Home skill is not the active reviewed revision')
+    _original_snapshot(config, record)
+    return record['name'], record['source_hash']
+
+
 @contextmanager
 def publication_lock(config, db, promotion_guard):
     """Serialize the last policy check and tree swap with enrollment changes."""
@@ -401,7 +417,8 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard,
         validate_routes(config, rows, check_version=not written)
         from scripts.learning_home import verify_task_review
 
-        verify_task_review(inferred_route)
+        original = route_original(config, record, inferred_route) if written else None
+        verify_task_review(inferred_route, original=original)
 
     with tempfile.TemporaryDirectory(dir=config['state']) as temporary:
         source = Path(temporary) if new else Path(candidate['source_path'])
@@ -467,7 +484,8 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard,
                 yield
 
         def route_consent(record):
-            check_origin(record, written=True)
+            # The same callback runs immediately before the swap and after it.
+            check_origin(record, written=_candidate_already_written(config, record))
 
         published = publish_creation(config, candidate, harnesses, collision_roots(config),
                                      basic_review=verify, promotion_guard=lock_approval, origin='reflect',

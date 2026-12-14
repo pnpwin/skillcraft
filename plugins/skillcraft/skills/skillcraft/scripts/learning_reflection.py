@@ -2833,8 +2833,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                         validate_routes(config, rows, check_version=not pending_write)
                         if inferred_route:
                             from scripts.learning_home import verify_task_review
+                            from scripts.learning_task_review import route_original
 
-                            verify_task_review(inferred_route)
+                            original = route_original(config, candidate, inferred_route) if pending_write else None
+                            verify_task_review(inferred_route, original=original)
                         conflict = _publication_conflict(db, config, lesson)
                         if conflict:
                             raise ReviewConflict(conflict)

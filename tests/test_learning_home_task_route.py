@@ -115,6 +115,14 @@ class HomeTaskRouteTest(unittest.TestCase):
         self.assertIn('moved or changed', self.receive()[0]['reason'])
         self.assertEqual(self.owner_rows(), [])
 
+    def test_prompted_action_starts_pass_the_portable_text_filter(self):
+        for verb in ('Check', 'Keep', 'Compare', 'Capture', 'Record', 'Report', 'Use'):
+            with self.subTest(verb=verb):
+                rule = f'{verb} the command exit status before reporting success.'
+                self.assertTrue(learning_home._task_text(rule, self.project, 700))
+                self.assertTrue(learning_home._owner_vocabulary(self.source, rule, self.CONDITION))
+        self.assertFalse(learning_home._task_text('Check the status for PrivateHost here.', self.project, 700))
+
     def test_generic_network_vocabulary_never_permits_a_literal_address(self):
         description = 'When the user supplies a destination IP and requests a silent TCP probe'
         rule = 'Report the exit status only when the probe exits unsuccessfully.'

@@ -6,7 +6,7 @@ import tempfile
 from scripts import learning_deliverables as delivered
 
 
-def _evidence(db, project, rows, lesson, target):
+def _evidence(db, project, rows, lesson, target, *, original=None):
     from scripts import learning_tasks, learning_task_review as review
     from scripts.learning_reflection import (_holdout_cases, _without_holdout, _contains_holdout_text,
                                              _holdout_text_matches)
@@ -17,7 +17,9 @@ def _evidence(db, project, rows, lesson, target):
             or project['automation'].get('ab_before_apply') is not False
             or sorted(lesson['source_ids']) != sorted(row['id'] for row in rows)):
         raise ValueError('The originating project has no approved evidence for automatic transfer')
-    learning_tasks.validate(db, project, rows)
+    if original is not None and original != (target['name'], target['version']):
+        raise ValueError('The original snapshot does not match the reviewed Home target')
+    learning_tasks.validate(db, project, rows, original=original)
     review.check_examples(rows, lesson, lesson['task_evidence'])
     holdout = _holdout_cases(project, db)
     if len(_without_holdout(db, rows, holdout, config=project)) != len(rows):
@@ -81,7 +83,7 @@ def assess(project, db, rows, lesson, target):
     return {'inputs': delivered.digest([target, data]), 'result': assessment, 'decision': receipt}
 
 
-def verify(db, project, route):
+def verify(db, project, route, *, original=None):
     """Rebuild current project inputs locally. No task text enters Home storage or model calls."""
     saved = db.execute('SELECT lesson FROM learning_lessons WHERE id=?', (route['origin_lesson'],)).fetchone()
     if not saved:
@@ -94,7 +96,7 @@ def verify(db, project, route):
         raise ValueError('Project assessment changed')
     rows = db.execute("SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
                       (json.dumps(lesson['source_ids']),)).fetchall()
-    data, work = _evidence(db, project, rows, lesson, route['target'])
+    data, work = _evidence(db, project, rows, lesson, route['target'], original=original)
     if proof['inputs'] != delivered.digest([route['target'], data]) or not _check(data, proof['decision']):
         raise ValueError('Project assessment no longer covers the selected rule')
     if work:

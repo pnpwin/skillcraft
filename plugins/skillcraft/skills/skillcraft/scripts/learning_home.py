@@ -55,7 +55,7 @@ TASK_INTAKE = """CREATE TABLE IF NOT EXISTS received_home_task_status (
     witness TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT
 )"""
 _TASK_TEXT_STARTS = _DIRECTIVE_STARTS | frozenset({
-    'Capture', 'Collect', 'Describe', 'Diagnose', 'During', 'For', 'If', 'Preserve',
+    'Capture', 'Check', 'Collect', 'Describe', 'Diagnose', 'During', 'For', 'If', 'Preserve',
     'Retain', 'Run', 'Save', 'Shell', 'Treat', 'При', 'Собирай', 'Фиксируй',
 })
 _TASK_PUBLIC_TERMS = _PUBLIC_TERMS | frozenset({'DNS', 'HTTP', 'HTTPS', 'IP', 'SSH', 'SSL', 'TCP', 'TLS'})
@@ -137,7 +137,7 @@ else empty failed for found from has if in include including into is it its limi
 on once only or other out over per same separate so still than that the their them then this to under up
 use using visible was when whether which while with without within were will would check show record
 preserve collect keep verify read capture compare label describe state document note count summarize
-report require avoid treat distinguish extract use explain identify select specify return indicate
+report reporting require avoid treat distinguish extract use explain identify select specify return indicate
 changes data different actual requested evidence value values results result input inputs output outputs
 format file files fields field row rows table total totals column columns source sources number numbers
 filter filters group groups list order name names review change text page section link links range time
@@ -252,7 +252,7 @@ def stage_task_lesson(db, project, target, lesson, rows, proposal):
     return witness
 
 
-def verify_task_review(route):
+def verify_task_review(route, *, original=None):
     from scripts.learning import config_for
     from scripts.learning_route_proof import verify
 
@@ -263,7 +263,7 @@ def verify_task_review(route):
     with _origin_outbox(project) as origin:
         origin.execute('BEGIN')
         _check_task_origin(origin, route)
-        verify(origin, project, route)
+        verify(origin, project, route, original=original)
 
 
 def _origin_outbox(project):
