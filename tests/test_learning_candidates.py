@@ -9,11 +9,99 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import learning_candidates
+from scripts.learning_metadata import stamp_skill, timestamp_text
 from scripts.learning_revision_review import review_revision, verify_receipt
+from scripts.utils import frontmatter, parse_frontmatter
 from tests.revision_review_fixtures import approve
 
 
 class LearningCandidates(unittest.TestCase):
+    def test_skillcraft_metadata_is_in_the_published_snapshot_and_restored_on_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            project.mkdir()
+            state = root / 'state'
+            source_text = ('---\nname: demo\ndescription: Example\nmetadata: # author metadata\n'
+                           '  owner: example # keep this\n---\n\n# Original\n')
+            proposal = self.tree(root / 'proposal', source_text)
+            args = {'project_root': project, 'state_dir': state}
+            with patch.object(learning_candidates.time, 'time', return_value=1000):
+                created = learning_candidates.stage_candidate(content_path=proposal, name='demo', **args)
+            installed, _ = learning_candidates.load_candidate(candidate_id=created['id'], state_dir=state)
+            self.assertEqual(installed['candidate_hash'], created['candidate_hash'])
+            learning_candidates.apply_candidate(candidate_id=created['id'], manual=True, **args)
+            target = Path(created['target_path'])
+            file = target / 'SKILL.md'
+            prior = file.read_text(encoding='utf-8')
+            meta, _ = frontmatter(file)
+            self.assertEqual(meta['metadata'], {'owner': 'example', 'provenance': 'skillcraft',
+                                                'created_at': timestamp_text(1000)})
+            self.assertIn('owner: example # keep this', prior)
+            self.assertIn(f'created_at: "{timestamp_text(1000)}"', prior)
+            self.assertEqual(proposal.joinpath('SKILL.md').read_text(encoding='utf-8'), source_text)
+
+            revision = self.tree(root / 'revision', prior.replace('# Original', '# Revised'))
+            with patch.object(learning_candidates.time, 'time', return_value=2000):
+                staged = learning_candidates.stage_candidate(content_path=revision, name='demo', kind='revision',
+                                                             source_path=target, **args)
+            self.assertEqual(file.read_text(encoding='utf-8'), prior)
+            learning_candidates.apply_candidate(candidate_id=staged['id'], manual=True, **args)
+            meta, _ = frontmatter(file)
+            self.assertEqual(meta['metadata']['updated_at'], timestamp_text(2000))
+            self.assertEqual(meta['metadata']['created_at'], timestamp_text(1000))
+            learning_candidates.rollback_candidate(candidate_id=staged['id'], state_dir=state)
+            self.assertEqual(file.read_text(encoding='utf-8'), prior)
+
+    def test_metadata_leaves_foreign_skills_and_noop_revisions_unchanged(self):
+        foreign = '---\nname: demo\ndescription: Example\nmetadata: {provenance: other}\n---\n# Before\n'
+        updated = foreign.replace('# Before', '# After')
+        self.assertEqual(stamp_skill(foreign, 1000), foreign)
+        self.assertEqual(stamp_skill(updated, 2000, original=foreign), updated)
+        owned = foreign.replace('provenance: other', 'owner: example').replace('\n', '\r\n')
+        created = stamp_skill(owned, 1000)
+        self.assertIn('metadata: {provenance: skillcraft, created_at: "', created)
+        self.assertEqual(stamp_skill(created, 2000, original=created), created)
+        updated = stamp_skill(created.replace('# Before', '# After'), 2000, original=created)
+        repeated = stamp_skill(updated.replace('# After', '# Later'), 3000, original=updated)
+        self.assertIn(f'updated_at: "{timestamp_text(3000)}"', repeated)
+        self.assertEqual(repeated.count('updated_at:'), 1)
+        self.assertNotIn('\n', repeated.replace('\r\n', ''))
+
+    def test_metadata_precedes_an_explicit_yaml_document_end(self):
+        text = '---\r\nname: demo\r\ndescription: Check\r\n... # End\r\n---\r\n# Body\r\n'
+        stamped = stamp_skill(text, 1000)
+        metadata, body = parse_frontmatter(stamped, required=True)
+        self.assertEqual(metadata['metadata'], {'provenance': 'skillcraft', 'created_at': timestamp_text(1000)})
+        self.assertIn('\r\n... # End\r\n---\r\n', stamped)
+        self.assertEqual(body, '# Body\r\n')
+
+    def test_worker_stamps_only_when_skill_markdown_is_in_the_revision(self):
+        from scripts.learning_worker import apply_replacements
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original_text = ('---\nname: demo\ndescription: Example\nmetadata: {provenance: skillcraft}\n'
+                             '---\n# Original\n\n[Guide](references/guide.md)\n')
+            source = self.tree(root / 'source' / 'demo', original_text)
+            reference = source / 'references' / 'guide.md'
+            reference.parent.mkdir()
+            reference.write_text('# Old guidance\n', encoding='utf-8')
+            for path, replacement in (('SKILL.md', original_text.replace('Original', 'Revised')),
+                                      ('references/guide.md', '# New guidance\n')):
+                with self.subTest(path=path):
+                    target = root / path.replace('/', '-') / 'demo'
+                    target.parent.mkdir()
+                    proposal = {'changes': [{'path': path, 'content': replacement}]}
+                    patch_text = apply_replacements(source, target, proposal, [path], metadata_at=2000)
+                    meta, _ = frontmatter(target / 'SKILL.md')
+                    self.assertTrue(patch_text)
+                    if path == 'SKILL.md':
+                        self.assertEqual(meta['metadata']['updated_at'], timestamp_text(2000))
+                        self.assertIn('updated_at:', patch_text)
+                    else:
+                        self.assertEqual((target / 'SKILL.md').read_text(encoding='utf-8'), original_text)
+
     def test_opencode_runner_is_available_from_installed_plugin_dependencies(self):
         from scripts.runtime import opencode_runner_executable
 

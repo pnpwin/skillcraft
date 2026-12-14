@@ -189,13 +189,14 @@ class SessionObservationsTests(unittest.TestCase):
         action('rollback', str(self.project), '--candidate', candidate['id'])
         self.assertFalse(target.exists())
 
+        replacement = action('stage', str(self.project), str(draft))
+
         def native_probe(project, harness):
             self.assertEqual((project, harness), (self.project, 'codex'))
             return lambda target, *, harness: {
-                'harness': harness, 'path': str(target), 'hash': candidate['candidate_hash'],
+                'harness': harness, 'path': str(target), 'hash': replacement['candidate_hash'],
             }
 
-        replacement = action('stage', str(self.project), str(draft))
         with patch('scripts.harness.resolve_harness', return_value='codex'), \
                 patch('scripts.learning_candidates.native_catalog_probe', side_effect=native_probe):
             applied = action('apply', str(self.project), replacement['id'])

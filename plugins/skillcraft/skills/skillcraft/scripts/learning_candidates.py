@@ -321,6 +321,8 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                     expected_source_hash: str | None = None, lesson: dict | None = None,
                     requires_manual_apply: bool = False, enrolled_source: Path | None = None) -> dict:
     """Copy a skill into a private, hash-bound candidate record."""
+    from scripts.learning_metadata import write_stamp
+
     name = _safe_name(name)
     if kind not in {"new", "revision"}:
         raise ValueError("candidate_kind_invalid: expected new or revision")
@@ -349,8 +351,20 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                     raise ValueError("candidate_source_hash_mismatch: source changed during staging")
             else:
                 candidate_hash = _snapshot(Path(content_path), candidate_path)
-            if not (candidate_path / "SKILL.md").is_file() or (candidate_path / "SKILL.md").is_symlink():
+            skill_file = candidate_path / "SKILL.md"
+            if not skill_file.is_file() or skill_file.is_symlink():
                 raise ValueError("candidate_skill_file_missing: SKILL.md is required")
+            created_at = time.time()
+            original_skill = resolved_source / "SKILL.md" if resolved_source else None
+            # Resource-only revisions leave SKILL.md outside their edit. Code
+            # and reference review also require their original edit boundaries.
+            metadata_stamp = None
+            if original_skill is None or (not requires_manual_apply and original_skill.is_file()):
+                metadata_stamp = write_stamp(skill_file, created_at, original=original_skill)
+            if metadata_stamp:
+                candidate_hash = _hash(candidate_path)
+                if resolved_source is not None and _hash(resolved_source) != source_hash:
+                    raise ValueError("candidate_source_hash_mismatch: source changed during staging")
             candidate_modes_map = _mode_map(candidate_path)
             candidate_modes = learning_promotion.tree_modes(candidate_path)
             _make_readonly(candidate_path)
@@ -372,9 +386,11 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                 "home_root": str(_real_directory(home_root, "home_root")) if home_root is not None else None,
                 "candidate_eval_hash": _evaluation_hash(candidate_path),
                 "source_eval_hash": _evaluation_hash(resolved_source) if resolved_source else None,
-                "target_path": str(target_root / name), "created_at": time.time(),
+                "target_path": str(target_root / name), "created_at": created_at,
                 "record_revision": 0, "verification": None, "promotion": None, "catalog": None,
             }
+            if metadata_stamp:
+                record["metadata_stamp"] = True
             if lesson is not None:
                 record["lesson"] = lesson
             if requires_manual_apply:

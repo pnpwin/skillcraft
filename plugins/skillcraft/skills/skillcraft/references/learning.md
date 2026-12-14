@@ -669,6 +669,15 @@ request to install authorizes `apply` on that exact staged snapshot after its
 checks. Include every linked resource in the package and report the candidate
 ID, scope, and check status.
 
+SkillCraft records `metadata.provenance: skillcraft` and a quoted UTC
+`metadata.created_at` when it stages a new skill. It preserves author metadata
+and respects an existing provenance value. For a SkillCraft-authored skill,
+ordinary revisions to `SKILL.md` record `metadata.updated_at` when the revision
+is prepared. The checked snapshot carries that value through publication, and
+rollback restores the previous file and its metadata. Use the Learning
+publication record to see when a change was applied, including updates scoped
+to scripts or references.
+
 ```sh
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" stage "$PWD" /path/to/drafts/meeting-actions
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" verify-now "$PWD" CANDIDATE_ID \

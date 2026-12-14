@@ -138,6 +138,10 @@ def review(config, db, rows, lesson, record, candidate, *, creation_review=None)
     expected, proof = owner_bound_text(rows, lesson, record['name'], original=original,
                                       version=record['source_hash'], script_paths=staged_lesson.get('script_changes', ()),
                                       template_paths=template_paths)
+    if record.get('metadata_stamp'):
+        from scripts.learning_metadata import stamp_skill
+
+        expected = stamp_skill(expected, record['created_at'], original=original)
     if text != expected:
         raise ValueError('The snapshot is not the deterministic rendering of the owner instruction')
     if creation_review is not None:
@@ -179,7 +183,14 @@ def check_text_snapshot(config, db, record, candidate, *, allow_bundle=False):
         if linked or str(source) != record['source_path'] or tree_hash(source) != version:
             raise ValueError('The selected skill or its source hash changed')
         original = (source / 'SKILL.md').read_text(encoding='utf-8')
-        if modes != _mode_map(source) or parse_frontmatter(original)[0] != parse_frontmatter(text)[0]:
+        expected, _ = parse_frontmatter(original)
+        if record.get('metadata_stamp'):
+            from scripts.learning_metadata import PROVENANCE, timestamp_text
+
+            metadata = expected.get('metadata')
+            if isinstance(metadata, dict) and metadata.get('provenance') == PROVENANCE:
+                metadata['updated_at'] = timestamp_text(record['created_at'])
+        if modes != _mode_map(source) or expected != parse_frontmatter(text)[0]:
             raise ValueError('A basic review cannot change skill metadata or file modes')
         for relative in modes:
             if relative in {'.', 'SKILL.md'} or (source / relative).is_dir():
