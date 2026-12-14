@@ -11,6 +11,7 @@ from scripts.yaml_dependency import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED = {'.git', 'node_modules', '.venv', '__pycache__', '.DS_Store'}
+FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)', re.S)
 
 
 def read_json(path):
@@ -58,7 +59,7 @@ class UniqueKeyLoader(yaml.SafeLoader):
 
 
 def parse_frontmatter(text, *, required=False):
-    match = re.match(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)', text, re.S)
+    match = FRONTMATTER.match(text)
     if not match:
         if required or text.startswith(('---\n', '---\r\n')):
             raise ValueError('SKILL.md must start with properly closed YAML frontmatter')

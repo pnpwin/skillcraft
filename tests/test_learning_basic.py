@@ -14,7 +14,7 @@ from scripts.learning_automation import parse_automation
 from scripts.learning_candidates import load_candidate, rollback_candidate
 from scripts.learning_observations import save_completed_turn, save_protected_cases, write_observation
 from scripts.learning_worker import work
-from scripts.utils import tree_hash
+from scripts.utils import frontmatter, parse_frontmatter, tree_hash
 
 
 class BasicPublicationTests(unittest.TestCase):
@@ -562,6 +562,7 @@ class BasicPublicationTests(unittest.TestCase):
 
     def test_basic_publication_uses_owner_words_only(self):
         from scripts.learning_basic import owner_bound_text
+        from scripts.learning_metadata import timestamp_text
 
         config = self.enroll(self.project)
         self.add_lesson(config)
@@ -571,7 +572,11 @@ class BasicPublicationTests(unittest.TestCase):
         with learning.connection(config) as db:
             observations = db.execute('SELECT * FROM observations').fetchall()
         expected, proof = owner_bound_text(observations, record['lesson'], record['name'])
-        self.assertEqual(target.read_text(), expected)
+        published, body = frontmatter(target, required=True)
+        expected_fields, expected_body = parse_frontmatter(expected, required=True)
+        self.assertEqual(published.pop('metadata'), {'provenance': 'skillcraft',
+                                                     'created_at': timestamp_text(record['created_at'])})
+        self.assertEqual((published, body), (expected_fields, expected_body))
         self.assertEqual(proof['instruction'], record['lesson']['rule'])
         self.assertIn('always preserve the owner label for every action.', target.read_text())
         self.assertNotIn('Create action lists from meeting notes.', target.read_text())
@@ -681,6 +686,8 @@ class BasicPublicationTests(unittest.TestCase):
         self.assertEqual(6, self.run_model.call_count)
 
     def test_revision_preserves_resources_and_rolls_back_original_hash(self):
+        from scripts.learning_metadata import timestamp_text
+
         self.revision = True
         for harness, scope in product(('codex', 'opencode', 'hermes'), ('home', 'project')):
             with self.subTest(harness=harness, scope=scope):
@@ -693,7 +700,8 @@ class BasicPublicationTests(unittest.TestCase):
                 resource = source / 'references/example.txt'
                 resource.write_text('A protected resource.\n', encoding='utf-8')
                 (source / 'SKILL.md').write_text(
-                    '---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
+                    '---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n'
+                    'metadata:\n  provenance: skillcraft\n  created_at: "2026-01-01T00:00:00Z"\n---\n\n'
                     f'{self.old_line}\n', encoding='utf-8')
                 with patch.object(Path, 'home', return_value=selected_home):
                     config = self.enroll(root, harness)
@@ -704,6 +712,9 @@ class BasicPublicationTests(unittest.TestCase):
                     self.assertEqual('applied_checked', result['status'], result)
                     self.assertEqual('skipped', result['ab'])
                     self.assertNotEqual(original, tree_hash(source))
+                    metadata = frontmatter(source / 'SKILL.md', required=True)[0]['metadata']
+                    self.assertEqual(metadata['created_at'], '2026-01-01T00:00:00Z')
+                    self.assertEqual(metadata['updated_at'], timestamp_text(result['candidate']['created_at']))
                     self.assertEqual('A protected resource.\n', resource.read_text(encoding='utf-8'))
                     self.assertEqual(harness, result['candidate']['catalog']['native_probes'][0]['harness'])
                     rollback_candidate(candidate_id=result['candidate_id'], state_dir=config['state'])

@@ -27,7 +27,7 @@ from scripts.learning_experience import holdout_resource_guard
 from scripts.runtime import require_model_consent, run_model
 from scripts.run_quality_eval import run_quality
 from scripts.inputs import input_specs, serial_inputs
-from scripts.learning_promotion import write_recovery_record
+from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.utils import digest, frontmatter, load_evals, parse_json_response, read_json, snapshot_fixtures, tree_hash, write_json
 
 REPLACEMENTS = {
@@ -393,14 +393,14 @@ def selected_files(original, patterns, excluded, *, limits=None, protected=None,
 
 
 def apply_replacements(original, candidate, proposal, patterns, *, limits=None, allow_description=False,
-                       protected=None, owner_source=None):
+                       protected=None, owner_source=None, metadata_at=None):
     if not isinstance(proposal, dict) or not isinstance(proposal.get('changes'), list):
         raise ValueError('Expected a list of candidate file replacements')
     if len(proposal['changes']) > 8:
         raise ValueError('Expected a small skill patch')
     shutil.copytree(original, candidate)
     seen = set()
-    diff = []
+    diff = {}
     line_count = 0
     for edit in proposal['changes']:
         if not isinstance(edit, dict) or set(edit) != {'path', 'content'} or not isinstance(edit['content'], str):
@@ -424,7 +424,7 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
                           SequenceMatcher(None, old_lines, new_lines).get_opcodes() if tag != 'equal')
         if line_count > 250:
             raise ValueError('Candidate exceeded the small-patch line budget')
-        diff.extend(unified_diff(old_lines, new_lines, fromfile=f'a/{name}', tofile=f'b/{name}'))
+        diff[name] = ''.join(unified_diff(old_lines, new_lines, fromfile=f'a/{name}', tofile=f'b/{name}'))
         path.parent.mkdir(parents=True, exist_ok=True)
         # The copy inherits snapshot modes. Open it for editing without changing its final mode.
         read_only = mode is not None and not (mode & stat.S_IWUSR)
@@ -435,7 +435,7 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
         finally:
             if read_only:
                 path.chmod(mode)
-    if not diff:
+    if not any(diff.values()):
         return None
     source_metadata, _ = frontmatter(original / 'SKILL.md', required=True)
     target_metadata, _ = frontmatter(candidate / 'SKILL.md', required=True)
@@ -444,8 +444,18 @@ def apply_replacements(original, candidate, proposal, patterns, *, limits=None, 
         target_metadata = {key: value for key, value in target_metadata.items() if key != 'description'}
     if source_metadata != target_metadata:
         raise ValueError('The experience worker edits the skill body and resources; frontmatter is fixed')
+    if metadata_at is not None and diff.get('SKILL.md') and not requires_code_verification(original, candidate):
+        from scripts.learning_metadata import write_stamp
+
+        source_skill = original / 'SKILL.md'
+        stamped = write_stamp(candidate / 'SKILL.md', metadata_at, original=source_skill)
+        if stamped:
+            diff['SKILL.md'] = ''.join(unified_diff(
+                source_skill.read_text(encoding='utf-8').splitlines(keepends=True), stamped.splitlines(keepends=True),
+                fromfile='a/SKILL.md', tofile='b/SKILL.md',
+            ))
     require_standard(candidate)
-    return ''.join(diff)
+    return ''.join(diff.values())
 
 
 def grade_matrix(workspace, rows, repeats):
@@ -906,7 +916,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
     try:
         source, is_linked = source_identity(config, settings)
         report.update(source_canonical=str(source), linked_source=is_linked)
-        from scripts.learning_promotion import promote, requires_code_verification, tree_modes, verify_code
+        from scripts.learning_promotion import promote, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):
             runtime_dir = tempfile.TemporaryDirectory(prefix='skillcraft-codex-', dir=config['state'])
@@ -1052,7 +1062,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         candidate = attempt / 'candidate' / name
         candidate.parent.mkdir()
         patch = apply_replacements(original, candidate, proposed, patterns, limits=limits,
-                                   protected=protected, owner_source=source)
+                                   protected=protected, owner_source=source, metadata_at=time.time())
         if patch is None:
             report['status'] = 'no_change'
             return report

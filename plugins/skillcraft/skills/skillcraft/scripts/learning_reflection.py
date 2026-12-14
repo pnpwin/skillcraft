@@ -1279,7 +1279,8 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
                                  collision_roots=collision_roots(config),
                                  requires_manual_apply=bool(checked_scripts or checked_references),
                                  enrolled_source=source if source and (checked_scripts or checked_references) else None)
-    diff = ''.join(unified_diff((original or '').splitlines(keepends=True), text.splitlines(keepends=True),
+    staged_text = (Path(record['candidate_path']) / 'SKILL.md').read_text(encoding='utf-8')
+    diff = ''.join(unified_diff((original or '').splitlines(keepends=True), staged_text.splitlines(keepends=True),
                                 'before/SKILL.md', 'after/SKILL.md'))
     write_recovery_record(state / 'candidates' / candidate_id / 'lesson-diff.json', {'diff': diff})
     return record
