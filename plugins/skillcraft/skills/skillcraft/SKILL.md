@@ -122,20 +122,18 @@ improve mode can prepare eligible revisions under the configured evaluation and
 publication gates. It is independent of `ab_before_apply`.
 
 With `ab_before_apply: false`, background Reflect reviews completed tasks from
-the journal without pre-approved topic train/holdout cases. It checks existing
-coverage, skips one-off observations, duplicates, and unresolved lessons with
-reasons, and clarifies or creates lessons supported by two successes on
-different inputs. A reported repair counts as one example. Verified repairs
-and persistent owner corrections follow their existing paths. Sources and
-versions are retained. Benefit remains unmeasured until a later independent A/B.
-For ordinary tasks, require matching verified results on two distinct inputs
-before automatic publication. Reuse an approved native artifact check or an
-independent check of the final JSON for a supported, unambiguous task. A named
-`unittest` failure and pass, a tool exit alone, or a model claim can support a
-private draft. With `reflect`, `auto_apply` and the applicable
-`create` or `improve` permission, eligible lessons can create a text skill
-or revise SKILL.md, references or scripts. Keep the existing static checks
-and separate diff review. The due batch takes precedence and ranks
+the journal without pre-approved topic train/holdout cases. Consider ordinary corrections
+in context, including short follow-ups. Check existing coverage first.
+A single concrete result shown in a reply may justify a narrow `SKILL.md`
+lesson after independent examination of the work and separate diff review.
+Do not infer success from a link, status claim or exit code. For ordinary
+reference and script changes require matching verified results on different
+inputs from two independent tasks. Keep the existing paths for verified
+repairs and persistent owner corrections. Publication requires `reflect`,
+`auto_apply` and the applicable `create` or `improve` permission. A later
+independent A/B measures benefit. Reflect defaults to daily checks on new
+events with up to two additional batches for accumulated work.
+The due batch takes precedence and ranks
 accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`
 or an omitted flag in an authored policy, early drafts wait for the due batch

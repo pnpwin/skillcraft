@@ -50,7 +50,8 @@ codex plugin marketplace add pnpwin/skillcraft --ref main
 codex plugin add skillcraft@pnpwin
 ```
 
-In Codex CLI, open `/hooks` and review and trust SkillCraft's four hooks.
+In Codex CLI, open `/hooks` and review SkillCraft’s five hooks. Trust
+`SessionStart` to check for gaps when a Desktop session resumes.
 In the desktop app, use the Hooks settings. The first ordinary turn in a
 project then enrolls the project and Home. Use the same review after an update
 changes the hooks.
@@ -230,8 +231,10 @@ scope. Use `selection: "all"` to discover eligible local skills without
 listing each one. A new confirmed lesson can trigger Reflect after a completed
 turn. Each lesson gets at most one early model attempt, with up to 10 attempts per
 scope in a rolling 24-hour window. The worker prioritizes a due batch after a new
-completed turn or accepted evaluation. The default interval is seven days with
-up to three candidates per scope. An empty batch makes zero model calls.
+completed turn or accepted evaluation. Reflect defaults to once per day with up to
+10 candidates per scope. After a full batch, up to two further events
+can drain more of the backlog before the next deadline. Explicit intervals
+and candidate limits take precedence. An empty batch makes zero model calls.
 
 To enroll with the automatic Learning preset, run `learning.py enable` with a
 harness and model. It creates a policy only when one is missing. If a policy
@@ -272,19 +275,17 @@ Reflect searches the used skill and the enrolled catalog before creating a new
 skill. Preflight checks format, scope, collisions, and hashes. With
 `ab_before_apply: false`, background Reflect reviews completed tasks from the
 journal without pre-approved topic train/holdout cases. It checks existing
-coverage and skips one-off observations, duplicates, and unresolved lessons
-with reasons. It may clarify or create lessons supported by two successes on
-different inputs. A reported repair counts as one example. Verified repairs
-and persistent owner corrections follow their existing paths.
+coverage first. The model can recognize an ordinary follow-up correction
+using the preceding exchange. There is no required phrase or topic list.
 
-Reflect can propose a lesson for any topic. For automatic publication from
-ordinary tasks, SkillCraft needs matching verified results on two distinct
-inputs. It can use approved native artifact checks or independently check
-the final JSON for supported tasks without configured cases. With `reflect`,
-`auto_apply` and the applicable `create` or `improve` permission, it can
-create a text skill or revise SKILL.md, references or scripts after review.
-Without independent checks the proposal stays private. Sources and
-versions are retained. Benefit is measured only by a later independent A/B. A protected case can require an explicit
+A single inspectable result can support a narrow `SKILL.md` procedure.
+An independent examiner checks the work against the request, then a separate
+review checks the proposed edit. A link or claim alone cannot prove a result.
+Two independent matching native checks on different inputs can also support
+references or scripts. Verified repairs and persistent owner corrections
+keep their existing paths. Publication needs `reflect`, `auto_apply` and
+the applicable `create` or `improve` permission. A later independent A/B
+measures benefit. A protected case can require an explicit
 `verify-now`. With
 `ab_before_apply: true` or an omitted field in an authored policy, early drafts
 wait for scheduled A/B. The due batch prioritizes reproducible cases and ready
