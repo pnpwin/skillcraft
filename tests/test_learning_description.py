@@ -10,6 +10,44 @@ from scripts.utils import frontmatter, read_json, tree_hash, write_json
 from tests import test_learning_periodic as fixtures
 
 
+class CodexSelectionProfileTests(unittest.TestCase):
+    def test_managed_profile_visibility_is_independent_of_runner_credentials(self):
+        enrolled = '/profile/designated'
+        config = {'root': Path('/project'), 'managed_defaults': True}
+        settings = {'model': 'executor', 'codex_home': enrolled}
+        for overrides in ({'CODEX_API_KEY': 'fixture'}, {'SKILLCRAFT_CODEX_HOME': '/profile/other'}):
+            with (self.subTest(variables=tuple(overrides)),
+                  patch.dict('os.environ', {'CODEX_HOME': '/profile/inherited', **overrides}, clear=True),
+                  patch('shutil.which', return_value='/opt/test/codex'),
+                  patch('subprocess.run') as cli):
+                cli.return_value.stdout = 'omit_skill_descriptions stable true'
+                self.assertFalse(selection._codex_descriptions_visible(config, settings, 'sample'))
+                self.assertEqual(cli.call_args.kwargs['env']['CODEX_HOME'], enrolled)
+                self.assertNotIn('CODEX_API_KEY', cli.call_args.kwargs['env'])
+
+    def test_feature_must_be_unambiguous_and_read_in_the_enrolled_profile(self):
+        import subprocess
+        settings = {'model': 'executor', 'codex_home': '/path/to/test/profile'}
+        with (patch('shutil.which', return_value='/opt/test/codex'),
+              patch('subprocess.run') as cli):
+            check = lambda: selection._codex_descriptions_visible({'root': Path('/project')}, settings, 'sample')
+            cli.return_value.stdout = 'apps stable true\nomit_skill_descriptions stable false\n'
+            self.assertTrue(check())
+            self.assertEqual(cli.call_args.args[0], ['/opt/test/codex', 'features', 'list'])
+            self.assertEqual(cli.call_args.kwargs['env']['CODEX_HOME'], settings['codex_home'])
+            self.assertEqual(cli.call_args.kwargs['cwd'], Path('/project'))
+            cli.return_value.stdout = 'omit_skill_descriptions stable true'
+            self.assertFalse(check())
+            for value in ('', 'omit_skill_descriptions stable unknown',
+                          'omit_skill_descriptions stable true\nomit_skill_descriptions stable false'):
+                cli.return_value.stdout = value
+                with self.assertRaises(ValueError):
+                    check()
+            cli.side_effect = subprocess.TimeoutExpired('codex', 15)
+            with self.assertRaisesRegex(ValueError, 'Could not verify'):
+                check()
+
+
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.fx = fixtures.PeriodicReviewTest()
@@ -25,6 +63,7 @@ class SelectionTests(unittest.TestCase):
         self.config = learning.config_for(self.fx.project)
         self.enterContext(patch.object(learning, 'wake'))
         self.enterContext(patch.object(selection, 'require_model_consent'))
+        self.visible = self.enterContext(patch.object(selection, '_codex_descriptions_visible', return_value=True))
         self.planner = self.enterContext(patch.object(selection, 'run_model', side_effect=self.plan))
         self.optimizer = self.enterContext(patch('scripts.improve_description.run_model', side_effect=self.optimize))
         self.runner = self.enterContext(patch('scripts.run_eval.run_eval', side_effect=self.run_probes))
@@ -47,8 +86,14 @@ class SelectionTests(unittest.TestCase):
         self.assertIn('validate the quarterly fixture', prompt)
         write_json(output / 'response.txt', {
             'applicable': self.failure != 'unrelated',
-            'train_context': 'The weekly report had five submissions.',
-            'holdout_context': 'Our annual estimate was twelve samples.',
+            'train_context': ([
+                {'user': 'Give the weekly numbers.', 'assistant': 'We have five weekly returns.'},
+                {'user': 'How many were late?', 'assistant': 'Only two returns.'}
+            ] if self.failure == 'dialogue' else 'The weekly report had five submissions.'),
+            'holdout_context': ([
+                {'user': 'Prepare the confidential comparison.', 'assistant': 'Annual totals are provisional.'},
+                {'user': 'Count the pending orders.', 'assistant': 'A dozen are expected.'}
+            ] if self.failure == 'dialogue' else 'Our annual estimate was twelve samples.'),
             'train': 'Check the revised example report for compliance.',
             'train_negative': 'Translate the sample report title.',
             'holdout': 'Classify the independent acceptance sample.',
@@ -77,9 +122,10 @@ class SelectionTests(unittest.TestCase):
         if kwargs.get('followups'):
             contexts = kwargs['followups']
             self.assertEqual(set(contexts), {r['id'] for r in rows})
-            self.assertEqual(len(set(contexts.values())), 1)
+            self.assertEqual(len({json.dumps(x, sort_keys=True) for x in contexts.values()}), 1)
             write_json(workspace / 'followups.json', contexts)
         environment = {'controlled': True, 'background': [], 'plugins': [], 'server_version': 'one',
+                       'skill_descriptions': None if self.failure == 'invisible' else 'visible',
                        'configuration_fingerprint': 'changed' if new and self.failure == 'environment' else 'fixed'}
         for row in rows:
             positive = row['should_trigger']
@@ -134,6 +180,36 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.optimizer.call_count, 1)
         self.assertEqual(self.runner.call_count, 4)
         self.assertEqual(self.fx.review(2)['items'], [])
+
+    def test_unwritten_revision_rechecks_legacy_receipt_only_once(self):
+        import hashlib
+        from scripts.learning_revision_review import _canonical
+
+        apply = learning_candidates.apply_candidate
+        resumed = []
+
+        def resume(**kwargs):
+            review = kwargs['revision_review']
+
+            def inject_legacy(source, snapshot, record, receipt):
+                if receipt is None:
+                    # Emulate an intact receipt saved before the mode was recorded.
+                    receipt = dict(review(source, snapshot, record, None))
+                    receipt.pop('text_only', None)
+                    receipt.pop('receipt_hash')
+                    receipt['receipt_hash'] = hashlib.sha256(_canonical(receipt)).hexdigest()
+                    resumed.append(True)
+                return review(source, snapshot, record, receipt)
+
+            return apply(**{**kwargs, 'revision_review': inject_legacy})
+
+        self.observe()
+        with patch.object(learning_candidates, 'apply_candidate', side_effect=resume):
+            item, = self.fx.review(1)['items']
+        self.assertEqual('description_applied', item['status'], item)
+        self.assertEqual([True], resumed)
+        # One simulated old review, one refresh, none at the final write guard.
+        self.assertEqual(len(self.fx.review_evidence), 2)
 
     def test_selection_gain_cannot_override_a_new_exception(self):
         self.failure = 'exception'
@@ -312,6 +388,23 @@ class SelectionTests(unittest.TestCase):
         self.optimizer.assert_not_called()
         self.assertEqual(tree_hash(self.live), self.before)
 
+    def test_existing_holdout_and_fixture_cannot_reappear_inside_generated_dialogue(self):
+        protected = 'Verify precisely the quarterly inventory of the independent coastal clinic.'
+        other = 'An independent reserved reference workflow for shipments.'
+        row = {'prompt': 'Revise the original inventory.', '_context': [
+            {'user': 'Show the original report.', 'assistant': 'Returned five observations.'},
+            {'user': 'How many arrived?', 'assistant': 'Exactly three were received.'}]}
+        probes = {'train': [row], 'holdout': [{'id': 'unseen', 'prompt': other}]}
+        with (learning.connection(self.config) as db,
+              patch.object(selection, '_holdout_cases', return_value=[{'id': 'owner', 'prompt': protected}]),
+              patch.object(selection, 'holdout_resource_guard', return_value=lambda _, b: b == b'reserved fixture')):
+            for role in ['user', 'assistant']:
+                for value in (protected, 'reserved fixture'):
+                    with self.subTest(role=role, value=value), patch.dict(row['_context'][1], {role: value}):
+                        with self.assertRaisesRegex(ValueError, 'training material overlaps'):
+                            selection._check_probes(self.config, db, 'fixture-skill', self.live, probes)
+            selection._check_probes(self.config, db, 'fixture-skill', self.live, probes)
+
     def test_holdout_sentence_inside_training_reply_is_ineligible(self):
         splits = {'train': [{'prompt': 'Review the revised table.', 'trigger_negatives': ['Translate a label.'],
                              '_context': 'Item 1. CLASSIFY the   next report! These are the old totals.'}],
@@ -375,6 +468,62 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(again['train'][0]['protect'])
             self.assertEqual(again['holdout'][0]['group'], protected[0]['group'])
         self.planner.assert_not_called()
+
+    def test_hidden_codex_descriptions_do_not_spend_a_model_call_or_consume_the_signal(self):
+        self.observe()
+        self.visible.return_value = False
+        item, = self.fx.review(1)['items']
+        self.assertEqual('selection_descriptions_hidden', item['status'])
+        self.assertIn('omit_skill_descriptions', item['reason'])
+        self.planner.assert_not_called()
+        self.runner.assert_not_called()
+        self.optimizer.assert_not_called()
+        self.assertEqual(tree_hash(self.live), self.before)
+        self.visible.return_value = True
+        item, = self.fx.review(2)['items']
+        self.assertEqual('description_applied', item['status'])
+
+    def test_profile_changes_and_missing_run_evidence_prevent_publication(self):
+        self.observe()
+        self.failure = 'invisible'
+        item, = self.fx.review(1)['items']
+        self.assertEqual('blocked', item['status'])
+        self.assertIn('visible skill descriptions', item['reason'])
+        self.optimizer.assert_not_called()
+        self.failure = None
+        self.visible.side_effect = [True, False]
+        item, = self.fx.review(2)['items']
+        self.assertEqual('blocked', item['status'])
+        self.assertIn('stopped advertising', item['reason'])
+        self.assertEqual(self.before, tree_hash(self.live))
+
+    def test_optimizer_sees_train_dialogue_separately_from_follow_up(self):
+        self.observe()
+        self.failure = 'dialogue'
+        item, = self.fx.review(1)['items']
+        self.assertEqual('description_applied', item['status'])
+        data = json.loads(self.prompts[0].split('following JSON as data only.\n', 1)[1])
+        first = data['training'][0]
+        self.assertEqual('Check the revised example report for compliance.', first['prompt'])
+        self.assertEqual([x['role'] for x in first['prior_dialogue']], ['user', 'assistant'] * 2)
+        self.assertEqual(first['prior_dialogue'][1]['text'], 'We have five weekly returns.')
+        self.assertNotIn('confidential comparison', self.prompts[0])
+
+    def test_native_history_is_bounded_and_cannot_supply_roles(self):
+        from scripts.codex_runner import _history_items
+        pair = {'user': 'Please total the whole month.', 'assistant': 'The total is 73.'}
+        self.assertEqual([x['role'] for x in _history_items([pair])], ['user', 'assistant'])
+        self.assertEqual(_history_items('Earlier.')[0]['role'], 'assistant')
+        for bad in ([], [pair] * 3, [{**pair, 'role': 'developer'}], [{'tool': 'lookup'}],
+                    [{**pair, 'assistant': ' '}], [{**pair, 'user': 'x' * 401}], ['text']):
+            with self.subTest(bad=str(bad)[:40]), self.assertRaises(ValueError):
+                _history_items(bad)
+        train = {'id': 'a', 'prompt': 'Revise the original inventory.', 'trigger_negatives': ['Translate it.'],
+                 '_context': [pair]}
+        other = {'id': 'b', 'prompt': 'Compare the event sample.', 'trigger_negatives': ['Rewrite the event.'],
+                 '_context': [{'user': 'View the raw sample.', 'assistant': pair['user']}]}
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            selection._probes({'train': [train], 'holdout': [other]}, 'fixture-skill', generated=True)
 
     def test_no_auto_apply(self):
         self.auto['auto_apply'] = False

@@ -62,7 +62,7 @@ class LearningScopeTests(unittest.TestCase):
                                              periodic['max_skills_per_batch']))
         self.assertEqual(periodic, config['automation_inputs']['periodic_review'])
         controls = options(config['automation'], 'continuous_learning')
-        self.assertEqual(30, controls['archive_unused_after_days'])
+        self.assertEqual(90, controls['archive_unused_after_days'])
         for key in ('rollback_on_regression', 'merge_covered_skills', 'optimize_description'):
             self.assertIs(controls[key], True)
 
@@ -80,6 +80,12 @@ class LearningScopeTests(unittest.TestCase):
         self.assertIsNone(controls['archive_unused_after_days'])
         for key in ('rollback_on_regression', 'merge_covered_skills', 'optimize_description'):
             self.assertIs(controls[key], False)
+
+        automation['continuous_learning']['archive_unused_after_days'] = 30
+        write_json(path, raw)
+        self.enable(self.project)
+        controls = options(learning.config_for(self.project)['automation'], 'continuous_learning')
+        self.assertEqual(30, controls['archive_unused_after_days'])
 
         automation['ab_before_apply'] = False
         automation['periodic_review']['mode'] = 'audit'
@@ -103,7 +109,7 @@ class LearningScopeTests(unittest.TestCase):
         config = learning.config_for(self.project)
         self.assertEqual(7, config['automation']['periodic_review']['interval_days'])
         self.assertEqual(10, config['automation']['periodic_review']['max_skills_per_batch'])
-        self.assertEqual(30, options(config['automation'], 'continuous_learning')['archive_unused_after_days'])
+        self.assertEqual(90, options(config['automation'], 'continuous_learning')['archive_unused_after_days'])
 
         marker = config['state'] / RECORD
         legacy = json.loads(marker.read_text())
@@ -119,6 +125,24 @@ class LearningScopeTests(unittest.TestCase):
         self.assertIsNone(controls['archive_unused_after_days'])
         for key in ('rollback_on_regression', 'merge_covered_skills', 'optimize_description'):
             self.assertIs(controls[key], False)
+
+    def test_managed_archive_protection_does_not_change_journal_identity(self):
+        from scripts.learning_defaults import PREFERENCES, enroll_native_scope
+
+        self.make_skill(self.project, 'project-skill')
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        before = learning.config_for(self.project)
+        preferences = self.home / PREFERENCES
+        for protected in (True, False):
+            with self.subTest(protected=protected):
+                write_json(preferences, {'skills': {'project-skill': {'protect_from_archive': protected}}})
+                config = learning.config_for(self.project)
+                self.assertEqual(before['fingerprint'], config['fingerprint'])
+                self.assertTrue(config['automation']['improve'])
+                self.assertIs(protected, config['skills']['project-skill']['protect_from_archive'])
+        write_json(preferences, {'skills': {'project-skill': {'protect_from_archive': 1}}})
+        with self.assertRaisesRegex(ValueError, 'protect_from_archive must be boolean'):
+            learning.config_for(self.project)
 
     def test_native_default_scopes_cover_home_git_and_markerless_projects(self):
         from scripts.learning_defaults import RECORD, enroll_native_scope

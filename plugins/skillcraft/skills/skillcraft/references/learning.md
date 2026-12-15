@@ -735,12 +735,30 @@ without a previous SkillCraft publication. A skill read and a related request
 without a recorded read in the same conversation suggest a possible miss.
 The worker checks the source version and excludes protected turns. Without
 approved cases and with routine pre-apply A/B disabled, it can ask a text-only
-planner to create fictional follow-ups with an earlier reply. Codex receives the
-reply as a prior assistant message. Other runners see it as context in the prompt.
+planner to create fictional follow-ups with two preceding exchanges. Codex
+receives the prior user and assistant messages in order. Other runners see the
+dialogue as labelled text. The optimizer receives the current request separately
+from its synthetic training dialogue. Held-out dialogue is excluded.
 Both the positive request and its close negative get the same background.
 Each isolated native catalog exposes the skill header with a fixed message
 after it. This measures the decision to open a skill without giving that
 runner the procedure or the package's scripts.
+
+For Codex, run `codex features list` in the project using the same profile.
+If `omit_skill_descriptions` is true, the client can list a skill's complete
+description through `skills/list` while omitting it from the model's context.
+The worker reports `selection_descriptions_hidden`, skips model calls for this
+opportunity and keeps it eligible for the next scheduled pass. If you want
+descriptions visible, use `omit_skill_descriptions = false` under `[features]`
+in that profile's `config.toml` and start a fresh session. This setting affects
+the catalog as a whole and can increase context usage. SkillCraft leaves the
+client profile unchanged. Missing or ambiguous feature information blocks
+publication. The worker rechecks visibility before publishing.
+
+The controlled Codex evaluation uses the same description visibility in every
+arm and checks it before scoring. The isolated catalog is small. A real session
+with a large catalog can still have different discovery limits. Confirm a change
+on representative tasks using actual skill reads and answers.
 
 With approved inputs, include `trigger_negatives` in both independent splits.
 Strict mode requires these inputs, deterministic checks and matching expectations.
@@ -763,8 +781,13 @@ cases stay in the approved training set. Before the swap, the worker stores
 each protected holdout under the verified version, including cases with a
 shared or omitted group. Generated probes measure selection only.
 
+When resuming a pending write, SkillCraft verifies the saved review against
+the same policy and snapshots. A valid older review without a text-only
+marker gets a fresh text-only review before the swap. Recovery of a swap
+that already happened verifies its existing evidence.
+
 The periodic report includes per-arm counts and resource usage. Publishing
-requires current write approval, an independent review of the diff and native
+requires current write approval, an independent text-only review of the diff and native
 catalog confirmation. Pin a package or set `optimize_description` to `false`
 to stop automatic description edits. See [Curator](continuous-outcomes.md) for
 the separate mandatory checks before duplicate archival or consolidation.

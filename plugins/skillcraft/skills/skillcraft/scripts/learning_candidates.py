@@ -1183,8 +1183,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             if record["basic_checks"].get("code_verification") != "static_review":
                 raise ValueError("static_review_required: new scripts have no matching independent review")
             record["code_verification"] = "static_review"
-        needs_review = (source is not None and not manual and basic_review is None
-                        and (not pending or (pending.get("pending") and not source_written)))
+        automatic_revision = source is not None and not manual and basic_review is None
+        needs_review = automatic_revision and (not pending or (pending.get("pending") and not source_written))
         if not pending or needs_review:
             if not (static_script_review or new_script_review):
                 code_checked = learning_promotion.verify_code(
@@ -1232,7 +1232,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 
         def verify_interrupted_revision(promotion):
             stamp = isinstance(record.get("metadata_stamp"), dict)
-            if not (static_script_review or stamp):
+            if not (automatic_revision or stamp):
                 return
             backup = Path(promotion.get("backup", ""))
             snapshots = state / "snapshots"
@@ -1242,10 +1242,12 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                                                             promotion.get("before_modes"))):
                 raise ValueError("candidate_recovery_record_mismatch: interrupted revision has no valid backup")
             verify_stamp(backup, candidate)
-            if static_script_review:
+            if automatic_revision:
                 receipt = record.get("revision_review")
-                if not receipt:
-                    raise ValueError("static_review_required: interrupted script publication has no matching review")
+                if not receipt or revision_review is None:
+                    if static_script_review:
+                        raise ValueError("static_review_required: interrupted script publication has no matching review")
+                    raise ValueError("revision_review_required: interrupted revision has no matching review")
                 revision_review(backup, candidate, record, receipt)
 
         if pending and record["kind"] == "new":

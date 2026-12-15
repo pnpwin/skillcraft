@@ -24,7 +24,7 @@ CONTINUOUS_DEFAULTS = {
 
 AUTOMATIC_CONTINUOUS = {
     **CONTINUOUS_DEFAULTS['continuous_learning'],
-    'archive_unused_after_days': 30,
+    'archive_unused_after_days': 90,
     'merge_covered_skills': True,
     'rollback_on_regression': True,
     'optimize_description': True,

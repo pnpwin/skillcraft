@@ -145,11 +145,13 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     model_config = model_ref(model, harness)
     selection = harness_metadata(harness)
     harness = selection['harness']
-    if trigger_context is not None and (mode != 'trigger' or attach or not skill or operation != 'run'
-                                        or profile or additional_instructions or output_schema
-                                        or not isinstance(trigger_context, str)
-                                        or not 1 <= len(trigger_context.strip()) <= 1600):
-        raise ValueError('Prior task summaries require a bounded implicit trigger evaluation')
+    if trigger_context is not None:
+        from scripts.utils import selection_history
+
+        if (mode != 'trigger' or attach or not skill or operation != 'run'
+                or profile or additional_instructions or output_schema):
+            raise ValueError('Prior task summaries require a bounded implicit trigger evaluation')
+        history = selection_history(trigger_context)
     if text_only and (mode not in {'optimizer', 'judge'} or operation != 'run' or output_schema is None
                       or skill or attach or files or preparation or profile):
         raise ValueError('Text-only Learning needs an isolated, structured model request')
@@ -260,7 +262,9 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         if harness == 'codex':
             request['trigger_context'] = trigger_context
         else:
-            request['prompt'] = trigger_context + '\n\n' + prompt
+            previous = trigger_context if isinstance(trigger_context, str) else '\n'.join(
+                f'{role}: {text}' for role, text in history)
+            request['prompt'] = previous + '\n\n' + prompt
     if harness in {'codex', 'hermes'}:
         request['instructions'] = system
     if output_schema is not None:

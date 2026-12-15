@@ -65,10 +65,33 @@ and version-bound corrections or failures that warrant an instruction review.
 Missing loads alone leave the reason for non-selection uncertain.
 
 The automatic Learning preset sets `automation.continuous_learning.archive_unused_after_days`
-to 30 and enables `merge_covered_skills`. Set the days to `null` to disable automatic
+to 90 and enables `merge_covered_skills`. An explicit number of days in an
+approved policy takes precedence. Set the days to `null` to disable automatic
 archival. Set `merge_covered_skills: false` to limit automatic archival to exact
 duplicates. These settings require project improve mode and approved automatic
 improvement and publication for both enrolled skills.
+
+Add a `skills` entry to protect a specific skill. For an authored policy, merge
+this example into `.skillcraft/learning.json` and re-run
+`learning.py enable PROJECT`. With explicit selection, keep the skill's existing
+`source`. With `selection: all`, a skill can override
+`defaults.protect_from_archive` with `true` or `false`. For built-in managed
+enrollments, add the same `skills` entries to
+`~/.config/skillcraft/learning-defaults.json`.
+
+```json
+{
+  "skills": {
+    "release-checklist": {"protect_from_archive": true},
+    "report-format": {"protect_from_archive": false}
+  }
+}
+```
+
+Protection covers both the explicit `archive` command and automatic removal
+during consolidation. Curator reports a `protected_from_archive` blocker
+and checks current protection immediately before moving the package.
+Learning updates and retention as the replacement remain available.
 
 Curator can archive an unused, unpinned SkillCraft-created package after the
 observation window for its catalog-verified, automatically published current

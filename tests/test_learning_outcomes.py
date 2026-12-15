@@ -282,6 +282,14 @@ class PeriodicLibraryTests(JournalFixture):
         learning_reflection._persist(self.db, 'case', 'test', [row], {'inferred_instruction_use': uses})
         self.assertEqual([], self.maintain()['consolidations'])
         self.approve(self.original, self.replacement)
+        self.config['skills'][self.original.name]['protect_from_archive'] = True
+        blocked = self.maintain()
+        self.assertEqual([], blocked['consolidations'])
+        self.assertEqual([], blocked['merge_evaluations'])
+        self.quality_calls.assert_not_called()
+        self.assertTrue(self.original.is_dir())
+        self.config['skills'][self.original.name]['protect_from_archive'] = False
+        self.config['skills'][self.replacement.name]['protect_from_archive'] = True
         report = self.maintain()
         receipt, = report['consolidations']
         self.assertEqual('covered_procedure', receipt['reason'])
@@ -400,6 +408,32 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertIn('dataset changed', report['merge_evaluations'][0]['blocked_reason'])
         self.assertEqual([], report['automatic_archives'])
         self.assertTrue(self.original.exists())
+
+    def test_protected_duplicate_can_still_be_selected_for_learning(self):
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement)
+        self.config['skills'][self.original.name]['protect_from_archive'] = True
+        report = self.maintain()
+        self.assertEqual([], report['merge_evaluations'])
+        self.assertEqual([], report['automatic_archives'])
+        self.quality_calls.assert_not_called()
+        source = next(item for item in report['inventory'] if item['source'] == self.source)
+        self.assertTrue(source['selected_for_learning'])
+        self.assertIn('protected_from_archive', source['archive_blockers'])
+        self.assertTrue(self.original.is_dir())
+
+    def test_automatic_observation_window_includes_boundary(self):
+        from scripts.learning_automation import AUTOMATIC_CONTINUOUS
+
+        self.policy['archive_unused_after_days'] = AUTOMATIC_CONTINUOUS['archive_unused_after_days']
+        self.approve(self.original, self.replacement)
+        cutoff = 10 + 90 * 86400
+        before = learning_library.maintain(self.config, self.db, guard=lambda: None, now=cutoff - 1)
+        self.assertEqual([], before['merge_evaluations'])
+        self.quality_calls.assert_not_called()
+        self.assertTrue(self.original.is_dir())
+        at_boundary = learning_library.maintain(self.config, self.db, guard=lambda: None, now=cutoff)
+        self.assertEqual(1, len(at_boundary['automatic_archives']))
 
     def test_individual_opt_out_blocks_exact_duplicate_archival(self):
         self.policy['archive_unused_after_days'] = 1

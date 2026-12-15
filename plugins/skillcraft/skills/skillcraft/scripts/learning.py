@@ -200,6 +200,13 @@ def skill_source(config, settings):
     return target
 
 
+def archive_protection(settings):
+    value = settings.get('protect_from_archive', False)
+    if type(value) is not bool:
+        raise ValueError('protect_from_archive must be boolean')
+    return value
+
+
 def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home=None):
     from scripts.learning_linked_publication import AUTO_APPLY, validate_policy
 
@@ -209,6 +216,7 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
     for name, settings in overrides.items():
         if name != safe_id(name) or not isinstance(settings, dict):
             raise ValueError('Expected a skill ID and settings object')
+        archive_protection(settings)
         if 'linked_target' in settings:
             raise ValueError('linked_target is resolved from an approved directory')
         if 'linked_publication' in settings:
@@ -245,6 +253,7 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
     defaults = raw.get('defaults', {})
     if not isinstance(defaults, dict) or {'source', 'linked_target', 'linked_publication'} & defaults.keys():
         raise ValueError('defaults must be a skills settings object without a source')
+    archive_protection(defaults)
     pins = {name: relative_path(settings['source']).as_posix() for name, settings in overrides.items()
             if 'source' in settings}
     result = {}
@@ -421,6 +430,8 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         linked_publication_approval = None
         auto_import = False
         if managed:
+            # Keep archive-only preferences outside the managed journal fingerprint.
+            raw['skills'] = preferences().get('skills', {})
             # Use current defaults after verifying the managed v1 fingerprint.
             raw['automation'].pop('interval_days', None)
             raw['automation'].pop('max_candidates_per_batch', None)

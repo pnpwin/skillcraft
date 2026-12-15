@@ -294,6 +294,7 @@ def _validate_verdict(verdict: Any, changes: list[dict[str, Any]]) -> dict[str, 
 def review_revision(source: str | os.PathLike[str], candidate: str | os.PathLike[str], *,
                     source_hash: str, candidate_hash: str, policy_hash: str,
                     reviewer: Callable[[dict[str, Any]], Mapping[str, Any]],
+                    text_only: bool = False,
                     metadata_stamp: dict[str, Any] | bool | None = None) -> dict[str, Any]:
     """Review two file trees and return a content-bound, JSON-safe receipt.
 
@@ -340,6 +341,8 @@ def review_revision(source: str | os.PathLike[str], candidate: str | os.PathLike
         "change_ids": [change["change_id"] for change in changes],
         "review": review,
     }
+    if text_only:
+        body["text_only"] = True
     body["receipt_hash"] = hashlib.sha256(_canonical(body)).hexdigest()
     return body
 

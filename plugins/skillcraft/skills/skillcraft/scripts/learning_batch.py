@@ -312,23 +312,28 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
             raise ValueError('The skill is no longer enrolled for automatic revision')
         stamp = {'metadata_stamp': record.get('metadata_stamp'),
                  'intended_skill_mode': record['candidate_modes_map']['SKILL.md']}
-        if receipt is None:
-            reviews = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
-            if reviews.is_symlink():
-                raise ValueError('Revision review artifacts cannot be written through a symlink')
-            reviews.mkdir(mode=0o700, exist_ok=True)
-            parent = Path(tempfile.mkdtemp(prefix='attempt-', dir=reviews))
-            limits = ['SKILL.md'] if record.get('lesson') else SCHEDULED_EDITABLE
-            from scripts.learning_experience import holdout_resource_guard
+        if receipt is not None:
+            verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
+            # For a completed swap the caller checks the backup, not a pending write.
+            # Only refresh a valid older approval while the original is still live.
+            if receipt.get('text_only') is True or source != Path(record['source_path']):
+                return receipt
+        reviews = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
+        if reviews.is_symlink():
+            raise ValueError('Revision review artifacts cannot be written through a symlink')
+        reviews.mkdir(mode=0o700, exist_ok=True)
+        parent = Path(tempfile.mkdtemp(prefix='attempt-', dir=reviews))
+        limits = ['SKILL.md'] if record.get('lesson') else SCHEDULED_EDITABLE
+        from scripts.learning_experience import holdout_resource_guard
 
-            supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits,
-                                      protected=holdout_resource_guard(latest))
-            lesson = record.get('lesson') or {}
-            evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
-                                            if isinstance(lesson.get(key), str))]
-            receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
-                                     parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence,
-                                     **stamp)
+        supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits,
+                                  protected=holdout_resource_guard(latest))
+        lesson = record.get('lesson') or {}
+        evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
+                                        if isinstance(lesson.get(key), str))]
+        receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
+                                 parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence,
+                                 text_only=True, **stamp)
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
         return receipt
 

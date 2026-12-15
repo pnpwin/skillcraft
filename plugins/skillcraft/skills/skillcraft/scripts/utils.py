@@ -14,6 +14,26 @@ EXCLUDED = {'.git', 'node_modules', '.venv', '__pycache__', '.DS_Store'}
 FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)', re.S)
 
 
+def selection_history(context):
+    """Bound implicit selection to plain dialogue. The caller cannot supply roles or tools."""
+    if isinstance(context, str):
+        if context.strip() and len(context) <= 1600:
+            return [('assistant', context)]
+    elif isinstance(context, list) and 1 <= len(context) <= 2:
+        history = []
+        for pair in context:
+            if not isinstance(pair, dict) or set(pair) != {'user', 'assistant'}:
+                break
+            for role, limit in [('user', 400), ('assistant', 1600)]:
+                text = pair[role]
+                if not isinstance(text, str) or not text.strip() or len(text) > limit:
+                    raise ValueError('Invalid native trigger context message')
+                history.append((role, text))
+        else:
+            return history
+    raise ValueError('Invalid native trigger context')
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 

@@ -74,15 +74,23 @@ def _owner_file(path, *, owner_root=None):
 def preferences():
     snapshot = _owner_file(Path.home().resolve() / PREFERENCES)
     value = json.loads(snapshot[0]) if snapshot else {}
-    if not isinstance(value, dict) or set(value) - {'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning'}:
+    if not isinstance(value, dict) or set(value) - {
+            'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'skills'}:
         raise ValueError('Unsupported default Learning preferences')
     if any(type(value[key]) is not bool for key in ('enabled', 'ab_before_apply', 'continuous_learning') if key in value):
         raise ValueError('Default Learning preferences must use boolean flags')
     excluded = value.get('exclude', [])
     if not isinstance(excluded, list) or any(not isinstance(name, str) or name != safe_id(name) for name in excluded):
         raise ValueError('Default Learning exclude must contain exact skill IDs')
-    from scripts.learning import configured_linked_roots
+    from scripts.learning import archive_protection, configured_linked_roots
 
+    skills = value.get('skills', {})
+    if not isinstance(skills, dict):
+        raise ValueError('Default Learning skills must be a settings object')
+    for name, settings in skills.items():
+        if name != safe_id(name) or not isinstance(settings, dict) or settings.keys() - {'protect_from_archive'}:
+            raise ValueError('Default Learning skills must map exact skill IDs to archive protection settings')
+        archive_protection(settings)
     configured_linked_roots(value, 'all')
     return value
 

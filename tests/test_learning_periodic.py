@@ -146,6 +146,7 @@ class PeriodicReviewTest(unittest.TestCase):
             return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
 
         def revision_review(prompt, output, *_args, **_kwargs):
+            self.assertIs(_kwargs.get('text_only'), True, 'Automated revision review must use only the supplied diff')
             self.review_evidence.append(json.loads(prompt.split('\n', 1)[1])['task_evidence'])
             result = approved_review_response(prompt, output)
             write_json(output / 'run.json', {'status': 'completed', 'harness': 'codex'})

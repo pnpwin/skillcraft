@@ -173,6 +173,22 @@ def _learning_config(root: Path) -> dict | None:
         return None
 
 
+def _archive_protection_policy(root: Path) -> dict:
+    from scripts.learning import read_learning_config
+    from scripts.learning_defaults import preferences
+
+    snapshot = read_learning_config(root)
+    return json.loads(snapshot[0]) if snapshot is not None else preferences()
+
+
+def _protected_from_archive(policy: dict, skill: str) -> bool:
+    from scripts.learning import archive_protection
+
+    defaults = policy.get('defaults', {})
+    overrides = policy.get('skills', {}).get(skill, {})
+    return archive_protection({**defaults, **overrides})
+
+
 def _local_inventory(root: Path) -> dict[str, list[str]]:
     """Return full local discovery, excluding plugin-owned, repository, and linked paths."""
     from scripts.learning_selection import discover_local_skills
@@ -419,6 +435,7 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
     usage = _usage(root, state_dir, inventory)
     versions = {key: item["version"] for key, item in usage.items() if item.get("version")}
     revisions = _revision_evidence(state_dir, versions)
+    archive_policy = _archive_protection_policy(root)
     provenance_by_source = {}
     for item in provenance:
         provenance_by_source.setdefault(item["source"], []).append(item)
@@ -429,6 +446,7 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
             candidates = provenance_by_source.get(source, [])
             pinned = data["pins"].get(name) == source
             selected = source in authorized.get(name, [])
+            protected = _protected_from_archive(archive_policy, name)
             eligible = any(item.get("lineage_eligible")
                            for item in candidates)
             skills.append({"name": name, "source": source, "pinned": pinned,
@@ -436,8 +454,9 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
                 "version": evidence.get("version"), "usage": evidence,
                 "revision_evidence": revisions.get((name, source), []),
                 "provenance": candidates,
-                "archive_eligible": bool(eligible and not pinned and selected),
+                "archive_eligible": bool(eligible and not pinned and not protected and selected),
                 "archive_blockers": (["pinned"] if pinned else []) +
+                    (["protected_from_archive"] if protected else []) +
                     ([] if selected else ["not_selected_for_learning"]) +
                     ([] if eligible else ["no_applied_skillcraft_created_package_evidence"])})
     return {"status": "ok", "inventory": skills, "duplicates": _duplicates(root, inventory),
@@ -478,7 +497,7 @@ def _package_hash(path: Path) -> str:
 def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = None,
             expected: tuple[str, str] | None = None, reason: str | None = None,
             replacement: tuple[str, str] | None = None, replacement_modes: str | None = None,
-            verification: dict | None = None) -> dict:
+            verification: dict | None = None, guard=None) -> dict:
     root = _root(root)
     inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
@@ -533,6 +552,10 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
     data["archives"][archive_id] = entry
     _atomic_json(data_path, data)
     try:
+        if guard is not None:
+            guard()
+        if _protected_from_archive(_archive_protection_policy(root), skill):
+            raise ValueError("curator_protected_from_archive")
         _rename_noreplace(package, target)
     except Exception:
         data["archives"].pop(archive_id, None)

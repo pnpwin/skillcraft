@@ -254,7 +254,7 @@ leaves the separate periodic review off.
     "track_reuse_after_patch": true,
     "detect_regressions": true,
     "curator": true,
-    "archive_unused_after_days": 30,
+    "archive_unused_after_days": 90,
     "merge_covered_skills": true,
     "rollback_on_regression": true,
     "optimize_description": true
@@ -366,6 +366,7 @@ belongs in `skills` only.
 | `harnesses.hermes.python` | Optional absolute Python path | Native hook runs reuse the active Hermes interpreter. Set this for manual workers invoked through a shell-wrapper installation. Use an interpreter from a trusted local installation. |
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
 | `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources default to false. |
+| `protect_from_archive` | Boolean. Default `false` | `true` blocks Curator from archiving this skill, including when a broader skill covers its procedure. A protected skill can still receive Learning updates and serve as the retained replacement. |
 | `linked_publication` | Object per linked skill | See [linked publication](linked-publication.md) for exact target, mode and patch root. |
 | `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Automatic static script publication requires approved effective patterns covering each changed path. |
 | `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests during explicit apply of an executable change. |
@@ -498,6 +499,13 @@ are supported only with OpenCode. Codex and Hermes reject them.
 | Natural trigger evaluation and trigger-based optimization loop | Yes | Yes | macOS, native skill loading |
 | Schema-checked description proposal with `improve_description.py` | Yes | Yes | Yes, with the configured Hermes runner |
 | Model-judged grading and blind comparison | Yes | Yes | Unavailable |
+
+Controlled Codex comparisons use an isolated profile with web search, apps and
+plugins disabled. The runner checks the effective feature flags and MCP server
+list before evaluating a task. It makes descriptions visible to compare the
+actual wording. [Automatic description learning](learning.md#learning-when-to-select-a-skill)
+also checks the selected Codex client's `omit_skill_descriptions` setting and
+does not edit the profile.
 
 Deterministic grading of an existing artifact can also run locally without a
 judge model. For Learning in Hermes, see the

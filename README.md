@@ -263,7 +263,12 @@ and remaining checks in `status` and `preview`.
 
 New automatic enrollments review up to 10 skills daily, or every seven days with
 pre-apply A/B enabled. They enable description optimization, protected rollback
-and reversible consolidation of eligible unused skills after 30 days.
+and reversible consolidation of eligible unused skills after 90 days by default.
+Set `skills.<id>.protect_from_archive: true` to keep a skill in the library
+while Learning continues to improve it.
+For Codex, check [skill description visibility](plugins/skillcraft/skills/skillcraft/references/learning.md#learning-when-to-select-a-skill)
+before enabling automatic description improvements. A catalog entry alone does
+not establish which text the model can use.
 For a custom policy, add
 `periodic_review` inside `automation`, re-run `enable` to approve the policy, and
 choose `"mode": "audit"` for reports or `"mode": "improve"` to allow eligible

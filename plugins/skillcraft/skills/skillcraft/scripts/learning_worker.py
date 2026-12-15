@@ -396,7 +396,8 @@ def judge_revision(config, name, settings, options, original, candidate, output,
         return parse_json_response((output / 'response.txt').read_text(encoding='utf-8'))
 
     return review_revision(original, candidate, source_hash=tree_hash(original), candidate_hash=tree_hash(candidate),
-                           policy_hash=config['fingerprint'], reviewer=review, metadata_stamp=metadata_stamp)
+                           policy_hash=config['fingerprint'], reviewer=review, text_only=text_only,
+                           metadata_stamp=metadata_stamp)
 
 
 def verify_revision_receipt(config, settings, source, candidate, receipt, *, scheduled,

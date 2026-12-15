@@ -184,7 +184,7 @@ flowchart TD
     MERGE -->|Complete training loss| ALT["Consider one independent alternate replacement"]
     MERGE -->|Pass| HELD["Test quality and selection on both holdouts"]
     ALT -->|Training passes| HELD
-    HELD -->|All checks pass| ARCHIVE["Recheck evidence, pins and approval before reversible archival"]
+    HELD -->|All checks pass| ARCHIVE["Recheck evidence, pins, archive protection and approval before reversible archival"]
     CHOOSE -->|Personal| OWNER_CHECK
     COVERAGE -->|Personal skill| OWNER_CHECK{"Current approvals and version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
@@ -314,7 +314,9 @@ flowchart TD
     T["Completed turn or periodic-review-now"] --> D{"Periodic deadline due or forced?"}
     D -->|No| W["Keep the deadline"]
     D -->|Yes| P["Group pending SkillCraft publications by target"]
-    D -->|Eligible selection signal| TRIGGER{"Repeated misses on training positives?"}
+    D -->|Eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
+    VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
+    VISIBLE -->|Yes| TRIGGER{"Repeated misses on training positives?"}
     TRIGGER -->|No| END
     TRIGGER -->|Yes| DESC["Optimize only the description with one training retry"]
     DESC -->|Training passes| CHOICE["Check new positives and close negatives on holdout"]
@@ -401,7 +403,7 @@ from the existing Learning worker may need to be staged with `--source` to get
 an ID for manual verification or apply. Reflected drafts already have an ID.
 
 Curator operations are separate from Learning publication: `curate` reports
-local skills, duplicate signals, pins, and archive eligibility. Use `pin` and
+local skills, duplicate signals, pins, and archive protection and eligibility. Use `pin` and
 `unpin` to manage archive eligibility. `archive` requires an explicit command and
 an unpinned, non-symlinked skill created and applied by SkillCraft in a
 supported local skill root. `restore` names the resulting archive ID.

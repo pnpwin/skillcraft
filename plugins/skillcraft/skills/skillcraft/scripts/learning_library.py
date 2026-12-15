@@ -165,6 +165,9 @@ def maintain(config, db, *, guard, now=None, directory=None):
             reasons.append('inspect_version_bound_failures_or_corrections')
             recommendations.append({'action': 'review_instructions', 'sources': [item['source']],
                                     'reason': reasons[-1]})
+        if settings.get('protect_from_archive') is True and 'protected_from_archive' not in item['archive_blockers']:
+            item['archive_eligible'] = False
+            item['archive_blockers'].append('protected_from_archive')
         item['usage_reasons'] = reasons
     now = time.time() if now is None else now
     for left, right, reason, equivalent in _relationships(root, report['inventory'],
@@ -295,9 +298,9 @@ def _commit(config, db, item, replacement, reason, evaluation):
             raise ValueError('Curator source was restored during evaluation')
         if (curator._package_hash(left), tree_modes(left)) != expected:
             raise ValueError('Curator source changed during evaluation')
-        evaluation.guard()
         return curator.archive(root=root, skill=item['name'], source=item['source'], state_dir=state,
                                expected=expected, replacement=(replacement['source'], replacement['version']),
                                replacement_modes=replacement['modes'], verification=verification,
+                               guard=evaluation.guard,
                                reason=('procedure_in_checked_broader_skill' if covered
                                        else 'unused_exact_duplicate_with_checked_replacement'))
