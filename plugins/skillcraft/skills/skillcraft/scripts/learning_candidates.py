@@ -7,7 +7,7 @@ Callers provide a skill directory and the scope in which it may be published.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -1085,7 +1085,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     origin: str | None = None, enrolled_source: Path | None = None,
                     static_script_review: bool = False, new_script_review: bool = False,
                     experience_review: Callable | None = None,
-                    write_consent: Callable | None = None) -> dict:
+                    write_consent: Callable | None = None,
+                    confirmation_guard: Callable | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     lesson = record.get("lesson")
@@ -1372,54 +1373,59 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         record["status"] = "applying"
         record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
         record_revision = record["record_revision"]
-    if catalog_probe is not None and harness:
-        try:
-            if write_consent is not None:
-                write_consent(record)
-            catalog = verify_catalog(target, harness=harness, catalog_probe=catalog_probe)
-            if write_consent is not None:
-                write_consent(record)
-        except Exception as exc:
-            record["catalog"] = {"verified": False, "reason": f"catalog_probe_error:{type(exc).__name__}",
-                                 "harness": harness}
+    with ExitStack() as confirmation:
+        if catalog_probe is not None and harness:
+            try:
+                if write_consent is not None:
+                    write_consent(record)
+                catalog = verify_catalog(target, harness=harness, catalog_probe=catalog_probe)
+                # Do not keep enrollments locked during a slow probe. Reacquire them
+                # before the final policy check and keep them through durable confirmation.
+                if confirmation_guard is not None:
+                    confirmation.enter_context(confirmation_guard())
+                if write_consent is not None:
+                    write_consent(record)
+            except Exception as exc:
+                record["catalog"] = {"verified": False, "reason": f"catalog_probe_error:{type(exc).__name__}",
+                                     "harness": harness}
+                record = _save_candidate(state_dir, candidate_id, record, record_revision)
+                record_revision = record["record_revision"]
+                _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+                raise ValueError("catalog_verification_failed: promotion rolled back") from exc
+            if catalog["target_hash"] != record["candidate_hash"]:
+                catalog.update(verified=False, reason="published_candidate_hash_mismatch")
+            record["catalog"] = catalog
             record = _save_candidate(state_dir, candidate_id, record, record_revision)
             record_revision = record["record_revision"]
+            if not catalog["verified"]:
+                _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+                raise ValueError("catalog_verification_failed: promotion rolled back")
+        else:
+            record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
+        record["status"] = ("applied_checked" if basic_review is not None or static_script_review else
+                            "applied_verified" if verified else
+                            "applied_manual" if record["catalog"].get("verified") else
+                            "applied_manual_unverified")
+        try:
+            if experience:
+                experience_review(record)
+            learning_publications.record_publication(
+                Path(state_dir), record,
+                origin=origin or ("manual" if manual else "scheduled"),
+            )
+        except Exception:
+            # Do not leave a promoted tree in the crash-recovery `applying` state if
+            # the required history snapshot cannot be made durable.
             _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
-            raise ValueError("catalog_verification_failed: promotion rolled back") from exc
-        if catalog["target_hash"] != record["candidate_hash"]:
-            catalog.update(verified=False, reason="published_candidate_hash_mismatch")
-        record["catalog"] = catalog
-        record = _save_candidate(state_dir, candidate_id, record, record_revision)
-        record_revision = record["record_revision"]
-        if not catalog["verified"]:
+            raise
+        try:
+            record = _save_candidate(state_dir, candidate_id, record, record_revision)
+        except ValueError:
+            # A concurrent verify/retry may have updated state while the native
+            # catalog was being queried. Restore the live tree instead of clobbering it.
             _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
-            raise ValueError("catalog_verification_failed: promotion rolled back")
-    else:
-        record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
-    record["status"] = ("applied_checked" if basic_review is not None or static_script_review else
-                        "applied_verified" if verified else
-                        "applied_manual" if record["catalog"].get("verified") else
-                        "applied_manual_unverified")
-    try:
-        if experience:
-            experience_review(record)
-        learning_publications.record_publication(
-            Path(state_dir), record,
-            origin=origin or ("manual" if manual else "scheduled"),
-        )
-    except Exception:
-        # Do not leave a promoted tree in the crash-recovery `applying` state if
-        # the required history snapshot cannot be made durable.
-        _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
-        raise
-    try:
-        record = _save_candidate(state_dir, candidate_id, record, record_revision)
-    except ValueError:
-        # A concurrent verify/retry may have updated state while the native
-        # catalog was being queried. Restore the live tree instead of clobbering it.
-        _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
-        raise
-    return record
+            raise
+        return record
 
 
 def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,

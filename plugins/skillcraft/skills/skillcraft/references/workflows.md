@@ -145,6 +145,9 @@ flowchart TD
     EXPERIENCE_DRAFT -->|Yes| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
     EXPERIENCE_CHECK -->|Pass with current authority and evidence| EXISTING
     EXPERIENCE_CHECK -->|Fail| PREVIEW
+    RETRY["work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
+    ELIGIBLE -->|Yes, first retry| REFLECT
+    ELIGIBLE -->|No or already retried| WAIT
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
@@ -159,6 +162,15 @@ flowchart TD
     REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
+    COVERAGE -->|Several matches| CHOOSE{"One owner after a focused comparison?"}
+    CHOOSE -->|Unclear| PREVIEW
+    CHOOSE -->|Local| TASK_CHECK
+    CHOOSE -->|Personal| OWNER_CHECK
+    COVERAGE -->|Personal skill| OWNER_CHECK{"Current approvals and version, portable rule and independent project approval?"}
+    OWNER_CHECK -->|No| PREVIEW
+    OWNER_CHECK -->|Yes| HANDOFF["Release the project lock and wait for Home if busy"]
+    HANDOFF --> HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
+    HOME_TASK --> PREFLIGHT
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]
     TASK_CHECK -->|Yes| DRAFT

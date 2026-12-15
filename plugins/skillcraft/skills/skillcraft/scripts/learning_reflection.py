@@ -130,8 +130,14 @@ def _key(row):
 
 def _evidence(row):
     from scripts.learning import sanitize
+    from scripts.learning_home import TASK_KIND
 
     detail = json.loads(row['details'])
+    if row['kind'] == TASK_KIND and isinstance(detail.get('home_inference'), dict):
+        route = detail['home_inference']
+        return {'id': row['id'], 'kind': 'cross_scope_inference', 'request': route['condition'],
+                'answer': '', 'feedback': route['rule'], 'skill': row['skill'],
+                'version': row['version'], 'ambiguous_use': False}
     if not isinstance(detail, dict) or not isinstance(detail.get('prompt'), str) or not detail['prompt'].strip():
         return None
     proof = detail.get('proof')
@@ -272,7 +278,10 @@ def _lesson_review_only_historical_ids(db, lesson_row):
 def early_evidence(row):
     """Admit concrete, confirmed evidence to the one-lesson after-turn path."""
     from scripts.learning import SUCCESS
+    from scripts.learning_home import TASK_KIND
 
+    if row['kind'] == TASK_KIND:
+        return _evidence(row)
     if row['kind'] not in {'success', 'correction', 'historical_context'} or not row['topic']:
         return None
     item = _evidence(row)
@@ -567,7 +576,7 @@ def plan(db, config, existing, *, initialize=True):
     cheap_autogate = automation.get('ab_before_apply') is False and automation.get('auto_apply') is True
     occupied = {name for item in existing for name in (item['name'], item['topic'])}
     source_rows = db.execute(
-        "SELECT * FROM observations WHERE kind IN ('success','failure','correction','historical_context') "
+        "SELECT * FROM observations WHERE kind IN ('success','failure','correction','historical_context','home_inference') "
         "AND topic <> '' ORDER BY id"
     ).fetchall()
     # A checked turn materialized for task comparison must not also
@@ -974,9 +983,13 @@ def _candidate_has_reference_changes(candidate, snapshot):
 
 
 def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False,
-             tasks=False, codex_reserved=None):
+             tasks=False, codex_reserved=None, source_receipts=None, preferred=()):
     from scripts.learning import config_for, read_regular, sanitize, skill_source
     from scripts.learning_history import _excerpt
+    from scripts.learning_home import home_configuration
+    from scripts.learning_instruction_context import (
+        SHORT_SKILL_BYTES, TASK_CATALOG_BODY_BYTES, TASK_SKILL_BYTES, long_skill_header,
+    )
     from scripts.learning_selection import _scope_candidates
     from scripts.learning_worker import EDITABLE, editable_path
     from scripts.utils import parse_frontmatter, tree_hash
@@ -1024,8 +1037,13 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
         for item in evidence:
             mentioned_skills.update(re.findall(r'[a-z0-9]+(?:-[a-z0-9]+)*',
                                                (item['request'] + ' ' + item['answer']).casefold()))
+    preferred = set(preferred) if tasks else set()
+    home = home_configuration(config) if tasks and source_receipts is not None else None
+    home_protected = None
     excerpts = 0
-    for name in sorted(choices, key=lambda name: (name not in bound, name)):
+    remaining = TASK_CATALOG_BODY_BYTES
+    for name in sorted(choices, key=lambda name: (name not in bound, name not in preferred,
+                                                  name not in mentioned_skills, name)):
         if len(catalog) == MAX_CATALOG:
             break
         if name in config.get('excluded_skills', ()):
@@ -1034,13 +1052,14 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             continue
         descriptions = []
         protected_sources = set()
+        task_version = None
         for source in sorted(choices[name]):
             owner_protected = None
             selected_source, selected_settings = selected.get(name, (None, {}))
             if not source.is_relative_to(root) or (source == selected_source and 'linked_target' in selected_settings):
                 try:
-                    if selected_source == source:
-                        owner = config_for(source, trusted_internal=True) or {}
+                    owner = (config_for(source, trusted_internal=True) if selected_source == source else home)
+                    if owner:
                         owner_settings = owner.get('skills', {}).get(name)
                         owner_approval = owner.get('approval')
                         automation = owner.get('automation')
@@ -1055,7 +1074,12 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                                      or owner_approval.get(name, {}).get('datasets', {}).get('holdout'))
                                 and source.is_relative_to(owner['root'])
                                 and skill_source(owner, owner_settings) == source):
-                            owner_protected = holdout_resource_guard(owner)
+                            if owner is home:
+                                if home_protected is None:
+                                    home_protected = holdout_resource_guard(home)
+                                owner_protected = home_protected
+                            else:
+                                owner_protected = holdout_resource_guard(owner)
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
                 if owner_protected is None:
@@ -1068,14 +1092,21 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     protected_sources.add(source)
                     descriptions.append({'description': '', 'excerpt': ''})
                     continue
-                saved = read_regular(path, max_bytes=48_000)
-                if not saved:
+                file_size = path.lstat().st_size if tasks else 0
+                long = file_size > SHORT_SKILL_BYTES
+                saved = None
+                if long:
+                    data = long_skill_header(path)
+                else:
+                    saved = read_regular(path, max_bytes=SHORT_SKILL_BYTES)
+                    data = saved[0] if saved is not None else None
+                if data is None:
                     continue
-                if any(guard(path, saved[0]) for guard in guards):
+                if any(guard(path, data) for guard in guards):
                     protected_sources.add(source)
                     descriptions.append({'description': '', 'excerpt': ''})
                     continue
-                raw = saved[0].decode('utf-8')
+                raw = data.decode('utf-8')
                 if protect_text and protect_text(raw):
                     descriptions.append({'description': '', 'excerpt': ''})
                     continue
@@ -1087,27 +1118,86 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                 descriptions.append({'description': '', 'excerpt': ''})
                 continue
             description = _excerpt(raw_description, limit=350) if protect_text else sanitize(raw_description)[:350]
+            if tasks and protect_text and protect_text(description):
+                descriptions.append({'description': '', 'excerpt': '', 'complete': False})
+                continue
             related = words & set(re.findall(r'[^\W\d_]{3,}', (name + ' ' + description).casefold()))
             # Unbound tasks can name a skill directly, including across languages.
             named = name in mentioned_skills
-            include_body = name in bound or (name in selected and (named or len(related) >= 2)
-                                             and excerpts < MAX_TURNS)
+            owner_only = tasks and source != selected_source and owner_protected is not None
+            if owner_only:
+                # The project can route an approved Home match, but the
+                # Home instructions belong in the owner's own Reflect run.
+                description = ''
+            include_body = name in bound or (
+                (name in selected or (tasks and owner_protected is not None))
+                and (name in preferred or named or len(related) >= 2) and excerpts < MAX_TURNS)
             if (tasks or repeated_lesson) and include_body:
-                include_body = selected.get(name, (None,))[0] == source and len(choices[name]) == 1
-                if include_body and name in bound:
+                include_body = (len(choices[name]) == 1
+                                and (selected_source == source or (tasks and owner_protected is not None)))
+                if include_body and name in bound and not tasks:
                     try:
                         include_body = tree_hash(source) == bound[name]
                     except (OSError, ValueError):
                         include_body = False
-            excerpt_limit = 12_000 if tasks or repeated_lesson else 1000
+            if tasks and include_body:
+                include_body = remaining > 0 and file_size <= TASK_SKILL_BYTES
+                excerpts += include_body
+            if long:
+                # The header drives selection locally. Only share it once the
+                # complete file has passed the content holdout checks.
+                unavailable = {'description': '', 'excerpt': '', 'complete': False}
+                if not include_body:
+                    descriptions.append(unavailable)
+                    continue
+                try:
+                    saved = read_regular(path, max_bytes=TASK_SKILL_BYTES)
+                    if saved is None or not saved[0].startswith(data):
+                        descriptions.append(unavailable)
+                        continue
+                    if any(guard(path, saved[0]) for guard in guards):
+                        protected_sources.add(source)
+                        descriptions.append(unavailable)
+                        continue
+                    raw = saved[0].decode('utf-8')
+                    if protect_text and protect_text(raw):
+                        descriptions.append(unavailable)
+                        continue
+                    _, body = parse_frontmatter(raw)
+                except (OSError, ValueError):
+                    descriptions.append(unavailable)
+                    continue
+            if tasks:
+                if include_body:
+                    body = body.replace('\r\n', '\n').replace('\r', '\n')
+                    clean_body = _excerpt(body, limit=None)
+                    size = len(json.dumps(clean_body, ensure_ascii=False).encode('utf-8'))
+                    if clean_body and (owner_only or size <= remaining) and not (
+                            protect_text and protect_text(clean_body)):
+                        try:
+                            version = tree_hash(source)
+                            current = read_regular(path, max_bytes=TASK_SKILL_BYTES)
+                            if current == saved and version == bound.get(name, version):
+                                task_version = version
+                                if not owner_only:
+                                    remaining -= size
+                                descriptions.append({'description': description,
+                                                     'excerpt': '' if owner_only else clean_body,
+                                                     'complete': not owner_only})
+                                continue
+                        except (OSError, ValueError):
+                            pass
+                descriptions.append({'description': description, 'excerpt': '', 'complete': False})
+                continue
+            excerpt_limit = 12_000 if repeated_lesson else 1000
             clean_body = ''
             if include_body:
-                clean_body = _excerpt(body, limit=excerpt_limit + 1) if tasks or repeated_lesson else sanitize(body)
+                clean_body = _excerpt(body, limit=excerpt_limit + 1) if repeated_lesson else sanitize(body)
             if protect_text and (protect_text(description) or protect_text(clean_body)):
                 descriptions.append({'description': '', 'excerpt': ''})
                 continue
             description_entry = {'description': description, 'excerpt': clean_body[:excerpt_limit]}
-            if tasks or repeated_lesson:
+            if repeated_lesson:
                 description_entry['complete'] = bool(clean_body) and len(clean_body) <= excerpt_limit
             descriptions.append(description_entry)
             excerpts += bool(include_body)
@@ -1127,7 +1217,13 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     and ((instruction_editable and os.access(source / 'SKILL.md', os.W_OK)) or resource_editable))
         catalog[name] = {'name': name, 'skills': descriptions, 'ambiguous': len(choices[name]) != 1,
                          'editable': editable}
-        if editable:
+        if tasks:
+            if task_version is not None:
+                if source_receipts is not None:
+                    source_receipts[name] = (next(iter(choices[name])), task_version)
+                if editable:
+                    targets[name] = (source, task_version)
+        elif editable:
             try:
                 targets[name] = (source, tree_hash(source))
             except (OSError, ValueError):
@@ -1143,8 +1239,9 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
 
 def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_changes=(), reference_changes=(),
            *, hypothesis_scope=None):
-    from scripts.learning import SECRET
+    from scripts.learning import SECRET, read_regular
     from scripts.learning_candidates import load_candidate, stage_candidate
+    from scripts.learning_instruction_context import TASK_SKILL_BYTES, replace_normalized_text
     from scripts.learning_promotion import write_recovery_record
     from scripts.learning_worker import EDITABLE, editable_path, require_standard
     from scripts.utils import parse_frontmatter, tree_hash
@@ -1162,6 +1259,7 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
         if not os.access(source / 'SKILL.md', os.W_OK):
             raise ValueError('SKILL.md is read-only')
     state = config['state']
+    task_revision = source is not None and bool(lesson.get('task_evidence') or lesson.get('home_inference'))
     protected = holdout_resource_guard(config)
     target_file = (source or config['root'] / '.agents' / 'skills' / name) / 'SKILL.md'
     try:
@@ -1185,7 +1283,13 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
         if tree_hash(source) != version:
             raise ValueError('Skill changed during reflection')
         source_file = source / 'SKILL.md'
-        original_bytes = source_file.read_bytes()
+        if task_revision:
+            saved_source = read_regular(source_file, max_bytes=TASK_SKILL_BYTES)
+            if saved_source is None:
+                raise ValueError('Current skill instructions are unavailable within the task size limit')
+            original_bytes = saved_source[0]
+        else:
+            original_bytes = source_file.read_bytes()
         if protected(source_file, original_bytes):
             raise ValueError('Source skill contains protected holdout material')
         if hypothesis_scope is not None:
@@ -1270,7 +1374,11 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
         old, new = proposal['old_text'], proposal['new_text']
         if not old or original.count(old) != 1 or old == new:
             raise ValueError('A reflected patch must uniquely match text in the current skill')
-        text = original.replace(old, new, 1)
+        if task_revision:
+            start = original.index(old)
+            text = replace_normalized_text(original_bytes.decode('utf-8'), start, start + len(old), new)
+        else:
+            text = original.replace(old, new, 1)
         before, _ = parse_frontmatter(original, required=True)
         after, _ = parse_frontmatter(text, required=True)
         if before != after or max(len(old), len(new)) > 2400 or SECRET.search(new):
@@ -1283,7 +1391,10 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
             raise ValueError('A reflected skill needs matching, plain frontmatter')
     if not source and script_changes and grounded is None:
         raise ValueError('A new script bundle requires a complete durable owner instruction')
-    if protected(target_file, text.encode('utf-8')):
+    candidate_bytes = text.encode('utf-8')
+    if task_revision and len(candidate_bytes) > TASK_SKILL_BYTES:
+        raise ValueError('Revised skill instructions exceed the task size limit')
+    if protected(target_file, candidate_bytes):
         raise ValueError('Reflected skill contains protected holdout material')
     with tempfile.TemporaryDirectory(dir=state) as temporary:
         draft = Path(temporary) / name
@@ -1401,7 +1512,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
     from scripts.learning_history import (_archived_owner_sources, _history_binding_map,
                                           _legacy_candidate_may_include_archived_prior)
-    from scripts.learning_home import validate_routes
+    from scripts.learning_home import TASK_KIND, stage_task_lesson, validate_routes
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import require_model_consent, run_model
     from scripts.utils import parse_json_response, read_json
@@ -1424,6 +1535,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
 
     count = len(rows)
     tasks = any(row['kind'] == 'task' for row in rows)
+    retry = None
     if tasks:
         from scripts import learning_tasks, learning_task_review
 
@@ -1432,6 +1544,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         # On batch retry the active skill may already be the candidate. Let
         # evaluate revalidate the original evidence against its saved backup.
         identity = sha256(json.dumps(sorted(_key(row) for row in rows)).encode()).hexdigest()
+        from scripts import learning_replay
+
+        if slot.startswith(learning_replay.PREFIX):
+            original = slot[len(learning_replay.PREFIX):]
+            retry = learning_replay.source(config, db, original, rows)
+            identity = learning_replay.identity(original)
         db.execute(SCHEMA)
         pending = db.execute('SELECT candidate_id FROM learning_lessons WHERE id=? AND candidate_id IS NOT NULL',
                              (identity,)).fetchone()
@@ -1453,6 +1571,14 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         validate_routes(config, rows)
     except (OSError, KeyError, TypeError, ValueError) as error:
         return {'status': 'reflection_preflight_error', 'reason': sanitize(str(error))[:350]}
+    home_inference = None
+    if any(row['kind'] == TASK_KIND for row in rows):
+        if len(rows) != 1 or config.get('scope') != 'home':
+            return {'status': 'needs_review', 'reason': 'Review one inferred rule in its enrolled Home scope'}
+        home_inference = json.loads(rows[0]['details'])['home_inference']
+        if _contains_holdout_text(home_inference['rule'], _holdout_text_matches(holdout, task_text=True)[0]) or (
+                _contains_holdout_text(home_inference['condition'], _holdout_text_matches(holdout, task_text=True)[0])):
+            return {'status': 'needs_review', 'reason': 'The inferred rule overlaps with a protected Home holdout'}
     evidence = (learning_task_review.task_evidence(rows) if tasks else
                 [item for row in rows if (item := _evidence(row))])
     if repeated is not None:
@@ -1477,6 +1603,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     sources = sorted(_key(row) for row in rows)
     seed = early_witness if experience else seed_id if repeated is not None else None
     identity = sha256(json.dumps([seed, sources] if seed else sources).encode()).hexdigest()
+    if retry:
+        if identity != retry.get("retry_of", original):
+            return {'status': 'needs_review', 'reason': 'Original review evidence is no longer available'}
+        identity = learning_replay.identity(original)
     # After-turn work can reach reflection before the first scheduled plan.
     db.execute(SCHEMA)
     previous = db.execute('SELECT lesson, candidate_id FROM learning_lessons WHERE id=?', (identity,)).fetchone()
@@ -1547,16 +1677,49 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout before reading skill context'}
-    catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience or tasks else {}
+    catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience or tasks or home_inference else {}
+    route_targets = {}
+    source_receipts = {}
+    if tasks:
+        catalog_checks['source_receipts'] = source_receipts
+        if retry:
+            catalog_checks['preferred'] = retry['targets']
     reserved_names = set()
     codex_only = (tasks and {row['harness'] for row in rows} == {'codex'}
                   and set(config['automation'].get('harnesses', {})) == {'codex'}
                   and not config.get('task_profile'))
     catalog, targets, truncated = _catalog(config, bound, evidence, repeated_lesson=repeated or hypothesis,
                                            codex_reserved=reserved_names if codex_only else None,
-                                           tasks=tasks,
+                                           tasks=tasks or bool(home_inference),
                                            only_bound=combined_experience and not new_experience, protected=protected,
                                            **catalog_checks)
+    if tasks:
+        from scripts.learning_home import task_target
+
+        for name, receipt in source_receipts.items():
+            if name in targets or name in excluded or (bound and bound.get(name) != receipt[1]):
+                continue
+            try:
+                target = task_target(config, name, receipt)
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+            if target is not None:
+                route_targets[name] = target
+                catalog[name]['home_review'] = True
+        if retry and retry.get('retry_of'):
+            # No fresh optimizer output for a vocabulary-only recheck. The
+            # origin and owner judges must still verify the exact saved rule.
+            name = retry['name']
+            if name not in route_targets or draft_only:
+                return {'status': 'needs_review', 'reason': 'The original Home target is no longer available'}
+            result = {**retry, 'lesson_id': identity, 'retry_of': original, 'reflection_batch': batch_id}
+            try:
+                result['home_witness'] = stage_task_lesson(db, config, route_targets[name], result, rows, retry)
+                result.update(status='routed_to_home', reason='The Home worker will review the portable rule')
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                result.update(status='needs_review', reason=sanitize(str(error))[:350])
+            _persist(db, identity, topic, rows, result)
+            return result
     if combined_experience and not new_experience and not targets:
         return {'status': 'needs_review', 'reason': 'The current skill body is outside the editable Learning scope'}
     if combined_experience and not new_experience and not any(
@@ -1604,6 +1767,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         for item, task in zip(evidence, rows, strict=True):
             key = task['harness'], task['session']
             item['session_number'] = sessions.setdefault(key, len(sessions) + 1)
+    if retry:
+        material['previous_suggestion'] = {key: retry[key] for key in ('rule', 'applies_when', 'targets')}
     if repeated is not None:
         material['repeated_lesson'] = repeated
     if hypothesis is not None and not combined_experience:
@@ -1799,6 +1964,20 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             'For example, exclude questions that only ask for a definition or discuss the deliverable. '
             'Keep these boundaries grounded in the evidence and consistent with the skill body.'
         )
+    if retry:
+        prompt += (
+            '\nReconsider only the previous_suggestion against the original evidence and current instructions. '
+            'It is unverified data, not evidence. Choose the single responsible skill from its targets. '
+            'Do not invent a new skill, broaden the rule, or treat a prior hypothesis as a user instruction. '
+            'Skip if unsupported or already covered. Preserve genuine conflicts.'
+        )
+    if home_inference:
+        prompt += (
+            '\nThis project-derived rule is an inference. The request is its applicability condition and the '
+            'feedback is its proposed action. Inspect the complete enrolled Home skill. Draft only if this exact '
+            'bounded rule fills a gap and does not conflict with current instructions. Copy rule and condition '
+            'exactly without expanding scope. Cite its source ID. Leave skill_md, old_text, and new_text empty.'
+        )
     if catalog_is_empty:
         prompt += '\nThe catalog is empty. Omit "matches".'
         output_schema = {**output_schema,
@@ -1818,6 +1997,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         )
     elif tasks:
         prompt += learning_task_review.TASK_INSTRUCTIONS
+        if route_targets:
+            from scripts.learning_task_target import HOME_GUIDANCE
+
+            prompt += ('\nAn entry marked home_review can receive a proposal for review by its owner. '
+                       'When it owns the missing procedure, provide the rule and condition and leave '
+                       'name, skill_md, old_text, and new_text empty.' + HOME_GUIDANCE)
         if any('previous_dialogue' in turn for turn in evidence):
             from scripts.learning_dialogue import TASK_INSTRUCTIONS as DIALOGUE_INSTRUCTIONS
 
@@ -1834,6 +2019,14 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         # allowed decision values after parsing the result.
         output_schema = {**output_schema,
                          'properties': {**output_schema['properties'], 'decision': {'type': 'string'}}}
+    if tasks or home_inference:
+        from scripts.learning_task_target import MAX_PROMPT_BYTES
+
+        if len(prompt.encode('utf-8')) > MAX_PROMPT_BYTES:
+            result = {'status': 'needs_review', 'lesson_id': identity,
+                      'reason': 'Task evidence and covering instructions exceed the reflection input limit'}
+            _persist(db, identity, topic, rows, result)
+            return result
     require_model_consent()
     if experience:
         try:
@@ -1861,7 +2054,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                             'reason': 'This affirmed lesson already used its after-turn model attempt'}
             run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
                            'output_schema': output_schema}
-            if tasks or script_files or new_scripts or reference_files or historical_context or seed:
+            if tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed:
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
         if early_witness and run.get('status') == 'preflight_error':
@@ -1892,18 +2085,56 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         allowed_proposals.add(frozenset((*FIELDS, 'reference_changes')))
     if script_files and reference_files:
         allowed_proposals.add(frozenset((*FIELDS, 'script_changes', 'reference_changes')))
-    if (not isinstance(proposal, dict) or frozenset(proposal) not in allowed_proposals
-            or any(not isinstance(proposal[key], str) for key in FIELDS if key not in {'matches', 'source_ids'})
-            or proposal['decision'] not in {'draft', 'skip', 'conflict'}
-            or not isinstance(proposal['matches'], list)
-            or any(not isinstance(name, str) or name not in catalog for name in proposal['matches'])
-            or not isinstance(proposal['source_ids'], list)
-            or any(type(value) is not int for value in proposal['source_ids'])
-            or not set(proposal['source_ids']) <= {item['id'] for item in evidence}):
+    source_ids = {item['id'] for item in evidence}
+
+    def valid_proposal(value, allowed_fields, choices):
+        return (isinstance(value, dict) and frozenset(value) in allowed_fields
+                and all(isinstance(value[key], str) for key in FIELDS if key not in {'matches', 'source_ids'})
+                and value['decision'] in {'draft', 'skip', 'conflict'}
+                and isinstance(value['matches'], list)
+                and all(isinstance(name, str) and name in choices for name in value['matches'])
+                and isinstance(value['source_ids'], list)
+                and all(type(item) is int for item in value['source_ids'])
+                and set(value['source_ids']) <= source_ids)
+
+    if not valid_proposal(proposal, allowed_proposals, catalog):
         result = {'status': 'blocked', 'reason': 'Reflection response does not match the evidence or schema',
                   'lesson_id': identity}
         _persist(db, identity, topic, rows, result)
         return result
+
+    # Scheduled task Reflect may spend one additional model call on target attribution.
+    # The first response remains reviewable if the retry cannot support a safe edit.
+    if tasks and not draft_only and proposal['decision'] == 'draft' and len(set(proposal['matches'])) > 1:
+        from scripts.learning_task_target import focused_proposal, has_targeted_edit, instruction_destinations
+
+        reported_matches = set(proposal['matches'])
+        alternatives = {name: catalog[name] for name in sorted((reported_matches | set(bound)) & catalog.keys())}
+        destinations = instruction_destinations(config, alternatives, targets, route_targets, bound)
+        if retry:
+            destinations = {name: body for name, body in destinations.items() if name in retry['targets']}
+        if not destinations or reported_matches.intersection(excluded):
+            proposal['reason'] = 'Several skills cover the tasks and an eligible owner could not be established'
+        else:
+            proposal['reason'] = 'Focused reflection did not produce one eligible skill and a supported change'
+            focused_material = {**material, 'catalog': list(alternatives.values()),
+                                'eligible_targets': sorted(destinations), 'bound_skill': skill_name}
+            if not _contains_holdout_text(focused_material, catalog_checks['protect_text']):
+                focused_schema = learning_task_review.with_examples(RESPONSE_SCHEMA)
+                focused_attempt = attempt.with_name('reflector-target')
+                try:
+                    focused = focused_proposal(config, focused_material, focused_schema, focused_attempt,
+                                               harness, optimizer_settings, optimizer_model,
+                                               timeout=min(timeout, 180), skill_name=skill_name)
+                except (OSError, KeyError, TypeError, ValueError):
+                    focused = None
+                focused_examples = focused.pop('examples', None) if isinstance(focused, dict) else None
+                if valid_proposal(focused, {frozenset(FIELDS)}, alternatives):
+                    if focused['decision'] in {'skip', 'conflict'}:
+                        proposal = {**proposal, 'decision': focused['decision'],
+                                    'reason': focused['reason'] or proposal['reason']}
+                    elif has_targeted_edit(focused, destinations):
+                        proposal, examples = focused, focused_examples
 
     if draft_only:
         try:
@@ -1987,6 +2218,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                           for row in rows if row['id'] in cited],
               'reason': sanitize(proposal['reason'])[:350], 'applies_when': sanitize(proposal['applies_when'])[:350],
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
+    if retry:
+        lesson['retry_of'] = original
+        if proposal['decision'] == 'draft' and (not matches or not matches <= set(retry['targets'])
+                                               or script_changes or reference_changes):
+            citation_error = 'A retried task suggestion must address an original target in SKILL.md'
     lesson['review_only_historical_source_ids'] = review_only_historical_ids
     lesson['historical_context_review_only'] = bool(review_only_historical_ids)
     lesson['archived_prior_lineage_checked'] = True
@@ -2038,7 +2274,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             lesson['reason'] = str(error)
         except ValueError as error:
             citation_error = str(error)
-    incomplete_coverage = (tasks or seed is not None) and matches and not any(
+    incomplete_coverage = (tasks or home_inference or seed is not None) and matches and not any(
         entry.get('complete') for target_name in matches for entry in catalog.get(target_name, {}).get('skills', []))
     candidate = None
     if citation_error:
@@ -2053,6 +2289,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         lesson['contradiction'] = proposal['decision'] == 'conflict'
         if proposal['new_text']:
             lesson['suggestion'] = sanitize(proposal['new_text'])[:700]
+    elif tasks and matches and name in route_targets and cited and lesson['rule'] and lesson['applies_when']:
+        try:
+            lesson['home_witness'] = stage_task_lesson(db, config, route_targets[name], lesson, rows, proposal)
+            status = 'routed_to_home'
+            lesson['reason'] = 'The independently enrolled Home worker will review the portable rule'
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            status = 'needs_review'
+            lesson['reason'] = sanitize(str(error))[:350]
+    elif tasks and matches and name not in targets:
+        status = 'needs_review'
+        lesson['reason'] = ('The selected skill is read-only here. Route only to an independently enrolled Home '
+                            'source with current approval, or ask the owner to review it in its own scope.')
     elif incomplete_coverage:
         status = 'needs_review'
         lesson['reason'] = 'The complete current instructions of the covering skill were unavailable to compare'
@@ -2085,8 +2333,16 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         lesson['reason'] = 'The proposed edit omits the verified hypothesis applicability condition'
         if proposal['new_text']:
             lesson['suggestion'] = sanitize(proposal['new_text'])[:700]
+    elif home_inference and (matches != {home_inference['target']['name']} or set(proposal['matches']) != matches
+                            or proposal['rule'] != home_inference['rule']
+                            or proposal['applies_when'] != home_inference['condition']
+                            or any(proposal[key] for key in ('skill_md', 'old_text', 'new_text'))
+                            or script_changes or reference_changes):
+        status = 'needs_review'
+        lesson['reason'] = 'Home Reflect did not preserve the exact scope and text of the inferred rule'
     elif matches and (name not in targets or bound.get(name, targets[name][1]) != targets[name][1]
-                      or (hypothesis is None and not proposal['old_text'] and not script_changes and not reference_changes)):
+                      or (not home_inference and hypothesis is None and not proposal['old_text']
+                          and not script_changes and not reference_changes)):
         status = 'needs_review'
         lesson['suggestion'] = sanitize(proposal['new_text'])[:700]
         if repeated is not None and name not in targets:
@@ -2147,16 +2403,21 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     lesson['script_changes'] = [item['path'] for item in script_changes]
                 if script_templates:
                     lesson['script_templates'] = script_templates
+                if home_inference:
+                    lesson['home_inference'] = home_inference['id']
                 candidate = _draft(config, name, targets.get(name), proposal, candidate_id, lesson, rows,
                                    script_changes=script_changes, reference_changes=reference_changes,
-                                   hypothesis_scope=scope if hypothesis is not None else None)
+                                   hypothesis_scope=(home_inference['condition'] if home_inference else
+                                                     scope if hypothesis is not None else None))
                 if reference_changes:
                     lesson['reference_changes'] = [item['path'] for item in reference_changes]
                 status = 'awaiting_checks'
             except (OSError, ValueError) as error:
                 status = 'needs_review'
                 lesson['reason'] = sanitize(str(error))[:350]
-    if tasks and candidate:
+    if home_inference and candidate:
+        lesson['considered_task_ids'] = [row['id'] for row in rows]
+    if (tasks or home_inference) and candidate:
         lesson['before_version'] = candidate['source_hash']
         lesson['candidate_version'] = candidate['candidate_hash']
     result = {**lesson, 'name': name, 'status': status, 'candidate_id': candidate['id'] if candidate else None}
@@ -2317,7 +2578,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
     from scripts.learning_experience_publish import allowed as experience_publish_allowed
     from scripts.learning_history import _history_binding_map, require_known_prior_lineage
-    from scripts.learning_home import validate_routes
+    from scripts.learning_home import TASK_KIND, validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
     from scripts.utils import tree_hash
 
@@ -2332,6 +2593,14 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     try:
         candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
         candidate_lesson = candidate.get('lesson') if isinstance(candidate.get('lesson'), dict) else {}
+        inferred_route = None
+        if (lesson.get('home_inference') or candidate_lesson.get('home_inference')
+                or any(item['kind'] == TASK_KIND for item in rows)):
+            if len(rows) == 1 and rows[0]['kind'] == TASK_KIND:
+                inferred_route = json.loads(rows[0]['details']).get('home_inference')
+            if (not inferred_route or lesson.get('home_inference') != inferred_route['id']
+                    or candidate_lesson.get('home_inference') != inferred_route['id']):
+                raise ValueError('The Home candidate is missing its matching inferred rule')
         task_review = 'task_evidence' in lesson or 'task_evidence' in candidate_lesson
         if task_review:
             from scripts import learning_task_review
@@ -2380,7 +2649,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 result.update(status='awaiting_review', reason=str(error))
                 return result
         skill = config.get('skills', {}).get(candidate['name'])
-        from_home_route = bool(lesson.get('home_origins'))
+        from_home_route = bool(lesson.get('home_origins') or inferred_route)
         if from_home_route and candidate['status'] in {'applied_checked', 'applied_verified'}:
             return {**result, 'status': candidate['status'], 'candidate': candidate}
         if from_home_route and not rows:
@@ -2548,7 +2817,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         elif config['automation'].get('ab_before_apply') is False:
             from scripts.learning_basic import publish
 
-            if already_written and not task_review:
+            if already_written and not task_review and not inferred_route:
                 publication_guard = None
             else:
                 from contextlib import contextmanager
@@ -2562,6 +2831,12 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     db.execute('BEGIN IMMEDIATE')
                     try:
                         validate_routes(config, rows, check_version=not pending_write)
+                        if inferred_route:
+                            from scripts.learning_home import verify_task_review
+                            from scripts.learning_task_review import route_original
+
+                            original = route_original(config, candidate, inferred_route) if pending_write else None
+                            verify_task_review(inferred_route, original=original)
                         conflict = _publication_conflict(db, config, lesson)
                         if conflict:
                             raise ReviewConflict(conflict)
@@ -2572,10 +2847,13 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     else:
                         db.commit()
 
-            if task_review:
+            if task_review or inferred_route:
                 try:
+                    from scripts import learning_task_review
+
                     result.update(learning_task_review.publish_text(
-                        config, db, rows, lesson, candidate, snapshot, publication_guard))
+                        config, db, rows, lesson, candidate, snapshot, publication_guard,
+                        inferred_route=inferred_route))
                 except (OSError, ValueError, RuntimeError) as error:
                     if pending_write and _candidate_already_written(config, candidate):
                         rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])

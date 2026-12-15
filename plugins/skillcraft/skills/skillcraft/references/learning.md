@@ -252,6 +252,27 @@ and applies the home editable list and publication policy. Review project
 `home_lessons` in `status` or `preview` for routed corrections and the reasons
 other corrections were held.
 
+Ordinary task Reflect can also identify an enrolled personal skill as the
+owner of a transferable suggestion. The project keeps the task conversation
+and files local. The project cannot edit the personal skill. The Home worker checks
+both enrollments, the exact source version and the originating decision.
+The proposal must use ordinary words or vocabulary already in the owner's
+instructions. A local project reviewer must confirm the exact rule against
+verified results. For dialogue evidence, a separate examiner first checks
+the actual work without seeing the proposed rule. An unsupported or private
+proposal stays in the project. Only a bounded rule, its condition and
+provenance go to the enrolled owner. Home reassesses the rule, the exact
+diff and both policies. Before intake and publication the local validator
+rebuilds the originating evidence in the project without forwarding that
+material to the Home model or journal. Inferred rules cannot count as direct
+user instructions.
+A linked source without its own verified enrollment remains read-only.
+
+If Home is busy, the project worker releases its own lock and waits for
+Home before handing off the pending rule. A manual `work` invocation can
+therefore wait for another review to finish. Capture hooks return without
+waiting for that handoff. A targeted retry passes only the selected rule.
+
 A combined or ambiguous skill read, a project-bound instruction, a stale skill
 version, or a stale approval keeps a correction from publishing. A route is
 rechecked before review and publication. A replay of the same lesson for the
@@ -757,6 +778,20 @@ OpenCode directories under Home does not establish coverage in Codex.
 It remains reserved against name collisions. Used skills, enrolled sources
 and visible aliases keep their normal coverage checks.
 
+When multiple skills cover a proposed task revision, Reflect can run one
+additional comparison. It asks which single skill owns the missing procedure.
+A direct revision needs a unique exact passage from an eligible skill.
+Related tools can remain context. A genuine conflict or unresolved choice
+stays under review. An inferred Home rule goes to its owner for assessment.
+
+For ordinary tasks the catalog can read a relevant SKILL.md up to 160,000
+bytes. A long file needs a closed metadata header within its first 8,192
+bytes. Complete sanitized bodies share a 192,000-byte JSON budget. Exceeding
+either budget leaves the full instructions unavailable. Independent text
+review of a long skill can receive the complete source and an exact
+replacement with character offsets, within a 256,000-byte request. The
+review still covers the full change. These limits do not grant edit rights.
+
 For directly inspectable work, one example can support a narrow procedure
 in `SKILL.md`. A separate model request sees the task and selected result
 without the proposed skill. It checks the work against the inputs or constraints,
@@ -783,7 +818,8 @@ Reflect uses only paired messages. Older incomplete previews still need a
 captured requirement or checked result and cannot be restored from a preview.
 For checked files the verified condition determines what can be learned.
 If the full independent review exceeds its input budget, publication stops.
-Previously reviewed examples need new evidence to trigger review.
+Automatic review of previously reviewed examples requires new evidence.
+For an explicit retry of a saved suggestion, see the command below.
 
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
@@ -917,6 +953,30 @@ not move the persisted weekly due time. It applies only when `auto_apply` is
 enabled and the lesson qualifies for the checked path. Under a strict policy it
 saves the draft for the scheduled A/B or a separate `verify-now` request.
 Find available topics and action history in `status`.
+
+To reconsider one unresolved ordinary task suggestion after a coverage fix,
+supply its original full `lesson_id` from the saved batch report.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" work "$PWD" --retry-lesson ID
+```
+
+The original lesson must have `needs_review`, a supported rule, task evidence
+and existing targets. Existing candidates, contradictory rules, private test
+diagnostics and changes in approval or source eligibility stop this command.
+The worker checks the same original task group under the current policy.
+It treats the previous suggestion as an unverified hint. Only an existing
+target in that suggestion can receive a text edit. The original decision
+stays in the journal. A separate result records `retry_of` when Reflect
+extracts a lesson. A completed retry uses the same identity on subsequent
+calls and leaves the regular deadline unchanged.
+
+If a retry stopped at the local portable-text filter before a project review,
+its own ID can be used once to recheck the identical rule and condition after
+a vocabulary fix. This requires an exact match to the original single-target
+model response, including the evidence. It keeps both prior decisions and requires the same
+project and Home checks. A rejected project or Home review cannot be retried
+this way. The term IP is allowed, but addresses and numeric literals are not.
 
 Review curator recommendations before changing the active skill set. `curate`
 reports local inventory, duplicate signals, pins, and archive eligibility.

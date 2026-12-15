@@ -846,7 +846,7 @@ def private_worker_file(path):
     return os.fdopen(descriptor, 'ab')
 
 
-def wake(config):
+def wake(config, *, home_lesson_origin=None, home_lesson_witness=None):
     if config.get('automation_needs_approval'):
         return
     # Hand the lock to the child before returning, so repeated delivery while a
@@ -855,14 +855,25 @@ def wake(config):
     command = [sys.executable, '-B', str(Path(__file__).resolve())]
     if profile := config.get('task_profile'):
         command.extend(('--hermes-home', str(profile)))
+    args = ['work', str(config['root'])]
+    if home_lesson_origin is not None:
+        args.extend(('--home-lesson-origin', str(home_lesson_origin)))
+        if home_lesson_witness is not None:
+            args.extend(('--home-lesson-witness', home_lesson_witness))
     with private_worker_file(config['state'] / 'worker.lock') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            if home_lesson_origin is None:
+                return
+            # Ordinary hooks can coalesce. A routed wake carries an origin
+            # (and sometimes one witness) that the active Home worker cannot
+            # discover. Only the project worker sends this, after releasing
+            # its own lock. Wait here so the child starts with fresh policy.
+            fcntl.flock(lock, fcntl.LOCK_EX)
         with private_worker_file(config['state'] / 'worker.log') as log:
             subprocess.Popen(
-                [*command, 'work', str(config['root']), '--lock-fd', str(lock.fileno())],
+                [*command, *args, '--lock-fd', str(lock.fileno())],
                 cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
             )
@@ -2381,9 +2392,13 @@ def main(argv=None):
             mode = parser.add_mutually_exclusive_group()
             mode.add_argument('--retry-blocked', action='store_true',
                               help='Queue one validation-only retry for checkpoint-based Learning')
+            mode.add_argument('--retry-lesson', metavar='ID',
+                              help='Reconsider one unresolved ordinary Reflect lesson by its full ID')
             mode.add_argument('--reflect-topic', help='Review one pending topic without advancing the schedule')
             mode.add_argument('--periodic-review-now', action='store_true',
                               help='Run one periodic review now without changing its deadline')
+            mode.add_argument('--home-lesson-origin', type=Path, help=argparse.SUPPRESS)
+            parser.add_argument('--home-lesson-witness', help=argparse.SUPPRESS)
     for verb in ('curate', 'pin', 'unpin', 'archive', 'restore'):
         parser = sub.add_parser(verb, help='Review or explicitly maintain local SkillCraft skills')
         parser.add_argument('project', type=Path)
@@ -2450,7 +2465,8 @@ def main(argv=None):
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
         if args.command == 'work' and home is not None:
-            if args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None or args.periodic_review_now:
+            if (args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None
+                    or args.periodic_review_now or args.retry_lesson is not None):
                 raise ValueError('Profile task work requires the inherited Hermes hook lock')
             from scripts.learning_worker import work_profile
 
@@ -2616,15 +2632,38 @@ def main(argv=None):
                              ensure_ascii=False))
         elif args.command == 'work':
             from scripts.learning_worker import work
+            from scripts.learning_home import process_task_lessons, wake_task_destination
+
+            if args.home_lesson_witness is not None and args.home_lesson_origin is None:
+                raise ValueError('A Home lesson witness needs its exact origin scope')
+            if args.home_lesson_origin is not None:
+                if home is not None or config['scope'] != 'home' or config['root'] != args.project.resolve():
+                    raise ValueError('Only the enrolled Home worker may review routed project rules')
+                report = process_task_lessons(config, args.home_lesson_origin.resolve(), lock_fd=args.lock_fd,
+                                              witness=args.home_lesson_witness)
+                print(json.dumps(report, ensure_ascii=False))
+                return 0
             if args.retry_blocked:
                 if config.get('automation') is not None or config.get('automation_needs_approval'):
                     raise ValueError('--retry-blocked requires checkpoint-based Learning. '
                                      'For scheduled Learning, use work without this flag to check or resume the batch.')
                 with connection(config) as db:
                     queue(db, f'manual-retry:{secrets.token_hex(16)}')
+            if args.retry_lesson is not None and args.lock_fd is not None:
+                raise ValueError('Retry one lesson directly without a hook lock')
             report = work(config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic,
+                          **({'retry_lesson': args.retry_lesson} if args.retry_lesson is not None else {}),
                           periodic_review_now=args.periodic_review_now,
                           retry_blocked=args.retry_blocked)
+            if config['scope'] == 'project':
+                if args.retry_lesson is None:
+                    wake_task_destination(config)
+                elif report:
+                    for item in report.get('items', []):
+                        outcome = item.get('result') or {}
+                        witness = (outcome.get('candidate') or {}).get('home_witness')
+                        if outcome.get('status') == 'routed_to_home' and witness:
+                            wake_task_destination(config, witness=witness)
             if report is not None and args.lock_fd is None:
                 print(json.dumps(report, ensure_ascii=False))
         elif args.command == 'repair-exchanges':

@@ -246,7 +246,7 @@ def approved_catalog_probe(config, harnesses, skill_name):
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
                      promotion_guard=None, origin=None, review_evidence=(), new_script_review=False,
-                     experience_db=None):
+                     experience_db=None, route_consent=None, route_confirmation=None):
     from scripts.learning import learning_state
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
@@ -331,13 +331,20 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
         return receipt
 
+    write_consent = require_publication_policy(config)
+    if (candidate.get('lesson') or {}).get('home_inference'):
+        if (route_consent is None or route_confirmation is None or write_consent is not None
+                or config.get('scope') != 'home'):
+            raise ValueError('Inferred publication requires both original enrollment checks')
+        write_consent = route_consent
+        approval['confirmation_guard'] = route_confirmation
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
                            catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
                            harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
                            promotion_guard=promotion_guard, revision_review=review_revision,
                            new_script_review=new_script_review,
-                           write_consent=require_publication_policy(config),
+                           write_consent=write_consent,
                            publication_state=learning_state(config['root']), **approval)
 
 
@@ -1358,7 +1365,7 @@ def _report(batch, items, config=None, db=None):
 
 
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
-              after_turn_id=None):
+              after_turn_id=None, retry_lesson=None):
     """Run or resume one scheduled batch; `update` performs approved model work.
 
     `update(name, settings, observations, batch_id)` receives only eligible,
@@ -1372,6 +1379,10 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     automation = config.get("automation", {})
     profile_tasks = config.get('task_profile') is not None
     _ensure_schema(db)
+    if retry_lesson is not None:
+        if reflect_topic is not None or after_turn_id is not None:
+            raise ValueError('Retry a saved lesson separately from other work')
+        reflect_topic = 'retry-lesson:' + retry_lesson
     if after_turn_id is not None:
         from scripts.learning_after_turn import ensure_schema
         ensure_schema(db)
@@ -1434,7 +1445,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                                            "WHERE schedule_kind IN ('scheduled','catchup')").fetchone()[0]
             current_cycle = db.execute("SELECT last_started_at FROM learning_automation_schedule WHERE id=1").fetchone()
             defer_since = current_cycle[0] if current_cycle and catchup_only else None
-            if after_turn_id is not None:
+            if retry_lesson is not None:
+                from scripts.learning_replay import plan as retry_plan
+
+                planned = retry_plan(config, db, retry_lesson)
+                if not planned:
+                    return {'status': 'already_reflected', 'items': []}
+            elif after_turn_id is not None:
                 queued = db.execute('SELECT * FROM after_turn_queue WHERE id=?', (after_turn_id,)).fetchone()
                 row_ids = json.loads(queued['row_ids']) if queued else []
                 rows = _rows_for_item(db, {'row_ids': _json(row_ids), 'source_table': 'observations'})
