@@ -1,9 +1,11 @@
 """Exercise ordinary work through the actual Reflect, staging and publication path."""
+from contextlib import redirect_stdout
+import io
 import json
 import unittest
 
-from scripts import learning, learning_deliverables
-from scripts.utils import write_json
+from scripts import learning, learning_deliverables, learning_replay
+from scripts.utils import tree_hash, write_json
 from tests import test_learning_task_review as fixtures
 
 
@@ -20,16 +22,28 @@ class DeliverableTests(unittest.TestCase):
     basis = 'delivered'
     supported = True
     broken_quote = False
+    split_requests = 0
     stale = False
     previous = ''
+    rotate_source = False
+    mutate_rebase = None
+    current_instruction = 'Report each owner with the account identifier.'
 
     def capture(self, harness='codex'):
         learning.observe(self.project, harness, 'session', 'delivery', 'user', self.request, [])
-        learning.observe(self.project, harness, 'session', 'delivery', 'assistant', self.answer, [])
+        inventory = learning.source_inventory(self.config) if self.skill.is_dir() else []
+        learning.observe(self.project, harness, 'session', 'delivery', 'assistant', self.answer, inventory)
 
     def propose(self, prompt, output, model, **kwargs):
         self.calls.append('reflect')
         self.assertIn('directly inspectable', prompt)
+        self.assertIn('may change only SKILL.md', prompt)
+        self.assertIn('limit of 350 characters', prompt)
+        properties = kwargs['output_schema']['properties']
+        self.assertNotIn('reference_changes', properties)
+        self.assertNotIn('script_changes', properties)
+        self.assertIn('keep its original requirement intact', prompt)
+        self.assertIn('single short span for each example field', prompt)
         evidence, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
         task = next(item for item in evidence['turns'] if self.request == item['request'])
         self.task_id = task['id']
@@ -41,6 +55,15 @@ class DeliverableTests(unittest.TestCase):
                     'old_text': '', 'new_text': '',
                     'examples': [{'id': task['id'], 'input': self.request, 'result': self.answer,
                                   'failure': self.previous, 'basis': self.basis}]}
+        if self.skill.is_dir():
+            old = self.old if self.rotate_source else self.current_instruction
+            self.assertIn(old, prompt)
+            proposal.update(matches=['report-owners'], name='', skill_md='', old_text=old,
+                            new_text=old + ' Show both counts alongside the percentage.')
+            if self.rotate_source:
+                self.rotate_source = False
+                path = self.skill / 'SKILL.md'
+                path.write_text(path.read_text().replace(self.old, self.current_instruction))
         output.mkdir(parents=True)
         write_json(output / 'response.txt', proposal)
         return {'status': 'completed'}
@@ -55,12 +78,24 @@ class DeliverableTests(unittest.TestCase):
         if self.stale:
             self.db.execute("UPDATE observed_turns SET answer='no longer available' WHERE turn='delivery'")
             self.db.commit()
+        if self.mutate_rebase == 'source':
+            path = self.skill / 'SKILL.md'
+            path.write_text(path.read_text() + 'A later manual edit.\n')
+        elif self.mutate_rebase == 'dialogue':
+            self.db.execute("UPDATE learning_lessons SET lesson=json_set(lesson, '$.dialogue_digest', 'damaged') "
+                            "WHERE json_extract(lesson, '$.recovery')='rebase'")
+            self.db.commit()
         check = {'id': self.task_id, 'verdict': 'supported' if self.supported else 'insufficient',
                  'request': self.request, 'previous': self.previous,
                  'result': 'invented text' if self.broken_quote else self.answer,
                  'check': '9 divided by 12 is 0.75; both counts are visible.'}
+        if self.split_requests:
+            self.split_requests -= 1
+            check['request'] = 'Summarize the result\nwith the denominator.'
         output.mkdir(parents=True)
         write_json(output / 'response.txt', {'checks': [check]})
+        write_json(output / 'run.json', {'status': 'completed', 'harness': 'codex'})
+        write_json(output / 'usage.json', {'executor': {'total_tokens': 17}})
         return {'status': 'completed'}
 
     def test_one_delivered_result_publishes_only_after_two_reviews(self):
@@ -74,10 +109,113 @@ class DeliverableTests(unittest.TestCase):
         self.assertIn('both counts', (self.skill / 'SKILL.md').read_text())
         self.assertEqual(self.batch(3)['items'], [])
 
+    def stage_original_rebase(self):
+        self.enable(existing=True, native=False)
+        self.rotate_source = True
+        historical_hash = tree_hash(self.skill)
+        self.capture()
+        self.batch()
+        original = self.lesson()
+        self.assertEqual(original['recovery'], 'rebase')
+        fresh_hash = tree_hash(self.skill)
+        self.assertNotEqual(historical_hash, fresh_hash)
+
+        self.retry_args = ['work', str(self.project), '--retry-lesson', original['lesson_id']]
+        return original, historical_hash, fresh_hash
+
+    def retry(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(learning.main(self.retry_args), 0)
+        return json.loads(output.getvalue())
+
+    def test_rebase_preserves_original_dialogue_and_reviews_the_new_diff(self):
+        original, historical_hash, fresh_hash = self.stage_original_rebase()
+        self.retry()
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review', 'catalog'])
+        lessons = {row['id']: json.loads(row['lesson']) for row in self.db.execute('SELECT id,lesson FROM learning_lessons')}
+        self.assertEqual(lessons[original['lesson_id']], original)
+        retry = lessons[learning_replay.identity(original['lesson_id'])]
+        self.assertEqual(retry['retry_of'], original['lesson_id'])
+        self.assertEqual(retry['before_version'], fresh_hash)
+        self.assertEqual(retry['verification_status'], 'applied_checked')
+        observation, = self.db.execute("SELECT version FROM observations WHERE kind='task'").fetchall()
+        self.assertEqual(observation['version'], historical_hash)
+        candidate, = learning.staged_candidates(self.config['state'])
+        self.assertEqual(candidate['source_hash'], fresh_hash)
+        self.assertEqual(candidate['candidate_hash'], tree_hash(self.skill))
+        self.assertEqual(candidate['basic_checks']['rebase_source'], {
+            'path': str(self.skill), 'dialogue_version': historical_hash, 'current_version': fresh_hash,
+            'original_dialogue': original['dialogue_digest'],
+        })
+        self.assertIn(self.current_instruction + ' Show both counts', (self.skill / 'SKILL.md').read_text())
+        self.assertEqual(self.retry()['status'], 'already_reflected')
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review', 'catalog'])
+
+    def test_rebase_refuses_later_manual_edit(self):
+        self.stage_original_rebase()
+        self.mutate_rebase = 'source'
+        self.retry()
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome'])
+        current = (self.skill / 'SKILL.md').read_text()
+        self.assertIn('A later manual edit.', current)
+        self.assertNotIn('Show both counts', current)
+
+    def test_rebase_rechecks_historical_dialogue_after_independent_outcome_review(self):
+        _, _, fresh_hash = self.stage_original_rebase()
+        self.mutate_rebase = 'dialogue'
+        self.retry()
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome'])
+        self.assertEqual(tree_hash(self.skill), fresh_hash)
+
+    def test_rebased_candidate_still_requires_approval_of_the_diff(self):
+        _, _, fresh_hash = self.stage_original_rebase()
+        self.verdict = 'reject'
+        self.retry()
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review'])
+        self.assertEqual(tree_hash(self.skill), fresh_hash)
+
     def test_unrelated_or_uninspectable_result_never_reaches_diff_review(self):
         self.enable(native=False)
         self.supported = False
         self.answer = 'I made the requested presentation and checked it.'
+        self.capture()
+        self.batch()
+        self.assertEqual(self.calls, ['reflect', 'outcome'])
+        self.assertFalse(self.skill.exists())
+
+    def test_spliced_request_is_examined_again_and_both_calls_are_counted(self):
+        self.enable(native=False)
+        self.split_requests = 1
+        self.capture()
+        report = self.batch()
+        self.assertEqual(self.calls, ['reflect', 'outcome', 'outcome', 'review', 'catalog'])
+        self.assertEqual(self.lesson()['verification_status'], 'applied_checked')
+        self.assertEqual(report['resources']['summary']['tokens']['known_sum'], 34)
+        candidate, = learning.staged_candidates(self.config['state'])
+        self.assertEqual(candidate['basic_checks']['dialogue_review']['checks'][0]['request'], self.request)
+
+    def test_bad_request_quote_is_never_accepted_or_retried_twice(self):
+        self.enable(native=False)
+        self.split_requests = 2
+        self.capture()
+        self.batch()
+        self.assertEqual(self.calls, ['reflect', 'outcome', 'outcome'])
+        self.assertFalse(self.skill.exists())
+
+    def test_bad_request_quote_cannot_retry_after_source_changed(self):
+        self.enable(native=False)
+        self.split_requests = 1
+        self.stale = True
+        self.capture()
+        self.batch()
+        self.assertEqual(self.calls, ['reflect', 'outcome'])
+        self.assertFalse(self.skill.exists())
+
+    def test_request_quote_retry_is_optional(self):
+        self.policy['automation']['continuous_learning'] = {'reconsider_on_new_evidence': False}
+        self.enable(native=False)
+        self.split_requests = 1
         self.capture()
         self.batch()
         self.assertEqual(self.calls, ['reflect', 'outcome'])

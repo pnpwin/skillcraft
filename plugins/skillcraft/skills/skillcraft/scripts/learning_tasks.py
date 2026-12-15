@@ -212,11 +212,11 @@ def _entries(db, config, *, original=None):
             bindings = json.loads(row['bindings'])
         except (TypeError, ValueError):
             continue
-        if (not isinstance(bindings, dict) or len(bindings) > 1
+        if (not isinstance(bindings, dict)
                 or any(name in excluded or name not in skills or not isinstance(version, str) or not version
                        for name, version in bindings.items())):
             continue
-        skill, version = next(iter(bindings.items()), (None, None))
+        skill, version = next(iter(bindings.items())) if len(bindings) == 1 else (None, None)
         if evidence and (evidence['skill'], evidence['version']) != (skill, version):
             continue
         topic = evidence['topic'] if evidence else skill or topic_for(prompt) or f'conversation-{key[:16]}'
@@ -264,6 +264,7 @@ def _entries(db, config, *, original=None):
         entries.append(dict(zip(_TURN_FIELDS, _turn_key(row))) | {
             'witness': json.dumps([*_turn_key(row), event, 'task']), 'kind': 'task', 'topic': topic,
             'skill': skill, 'version': version, 'independent': independent, 'excerpt': '',
+            'multiple': bindings if len(bindings) > 1 else None,
             'case_id': case[1] if case else None,
             'details': json.dumps(details, ensure_ascii=False),
         })
@@ -308,6 +309,12 @@ def _details(db, entry):
         status = tool.get('status')
         counts[status if isinstance(status, str) and status in OUTCOMES else 'unknown'] += 1
     details['tools'] = dict(sorted(counts.items()))
+    from scripts.learning_turn_facts import turn_facts
+
+    facts = turn_facts(db, *_turn_key(entry))
+    # Do not change old materialized witnesses that have no new facts.
+    if facts['actions'] or facts['review_signals'] or any(facts['skills'].values()):
+        details['turn_facts'] = facts
     return details
 
 
@@ -321,7 +328,7 @@ def _words(text):
 def _match_strength(first, other):
     anchor, topic, lead, request, answer = first
     candidate, other_topic, other_lead, other_request, other_answer = other
-    if anchor['draft_only'] or candidate['draft_only']:
+    if anchor['draft_only'] or candidate['draft_only'] or anchor.get('multiple') != candidate.get('multiple'):
         return 0
     if (anchor['skill'], anchor['version']) != (candidate['skill'], candidate['version']):
         return 0
@@ -342,7 +349,7 @@ def _match_strength(first, other):
     return 0
 
 
-def _groups(entries, reviewed, limit, *, recent_first=None):
+def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic_pairs=None):
     candidates = []
     for entry in entries:
         details = json.loads(entry['details'])
@@ -353,7 +360,8 @@ def _groups(entries, reviewed, limit, *, recent_first=None):
         candidates.append((entry, topic_for(prompt), _words(lead), _words(prompt), _words(details['answer'])))
 
     groups, assigned, awaiting_pair = [], set(), 0
-    anchors = deque(index for index, anchor in enumerate(candidates) if anchor[0]['id'] not in reviewed)
+    anchors = deque(index for index, anchor in enumerate(candidates) if anchor[0]['id'] not in reviewed
+                    and (focus is None or _turn_key(anchor[0]) == focus))
     while anchors:
         newest = recent_first is not None and bool(len(groups) % 2) != recent_first
         index = anchors.pop() if newest else anchors.popleft()
@@ -364,7 +372,9 @@ def _groups(entries, reviewed, limit, *, recent_first=None):
         for other_index, other in enumerate(candidates):
             if other_index == index or other_index in assigned:
                 continue
-            if strength := _match_strength(anchor, other):
+            if semantic_pairs and frozenset((anchor[0]['witness'], other[0]['witness'])) in semantic_pairs:
+                scores.append((-5, other[0]['id'] in reviewed, other_index))
+            elif strength := _match_strength(anchor, other):
                 scores.append((-strength, other[0]['id'] in reviewed, other_index))
         if not scores and anchor[0].get('family'):
             # Reserve this checked outcome for comparison when a second input arrives.
@@ -389,8 +399,11 @@ def _groups(entries, reviewed, limit, *, recent_first=None):
 
 
 def _same_source(db, row, entry):
-    return (all(entry[key] == row[key] for key in _ROW_FIELDS)
-            and _details(db, entry) == json.loads(row['details']))
+    current = _details(db, entry)
+    saved = json.loads(row['details'])
+    if 'turn_facts' not in saved and len(current.get('turn_facts', {}).get('skills', {}).get('loaded', {})) < 2:
+        current.pop('turn_facts', None)
+    return all(entry[key] == row[key] for key in _ROW_FIELDS) and current == saved
 
 
 def reserved_results(db):
@@ -445,7 +458,7 @@ def _attempted(db, scope_hash, defer_since):
 
 
 def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
-         queue_view=False, scope_hash=None, defer_since=None):
+         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None):
     """Plan ordinary comparisons, or count them without materializing task evidence."""
     empty = {'ready_groups': 0, 'ready_tasks': 0, 'waiting_for_pair': 0,
              'deferred_tasks': 0} if queue_view else []
@@ -462,13 +475,17 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     used = set()
     has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
     lessons = db.execute('SELECT source_rows, lesson FROM learning_lessons') if has_lessons else ()
+    from scripts.learning_replay import reconsiderable
+    from scripts.learning_automation import options
+    reconsider = options(config.get('automation') or {}, 'continuous_learning')['reconsider_on_new_evidence']
     for lesson in lessons:
         identifiers = json.loads(lesson['source_rows'])
         decision = json.loads(lesson['lesson'])
         # A draft can cite just part of a group. The rest were seen but can
         # still support a future request on a different input.
         reviewed.update(decision.get('considered_task_ids', ()))
-        target = reviewed if decision.get('status') == 'nothing_to_save' else used
+        target = reviewed if (decision.get('status') == 'nothing_to_save'
+                              or (reconsider and reconsiderable(decision))) else used
         target.update(identifiers)
     def materialize(entry):
         row = saved.get(entry['witness'])
@@ -481,13 +498,23 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
             saved[entry['witness']] = row
         return row
 
+    from scripts.learning_activity import ACK
+
     eligible = []
     for entry in entries:
         if reserve_topic is not None and entry['topic'] != reserve_topic:
             continue
         current = saved.get(entry['witness'])
         entry['id'] = current['id'] if current is not None else None
-        result = json.loads(entry['details']).get('native_result')
+        details = json.loads(entry['details'])
+        result = details.get('native_result')
+        # An acknowledgement by itself has no procedure to compare. Keep
+        # short requests, repairs, executed work and independently checked rows.
+        if (not result and not details.get('test_diagnostic') and not entry['skill']
+                and ACK.fullmatch(details['prompt'].strip()) and not db.execute(
+                    "SELECT 1 FROM observations WHERE harness=? AND session=? AND turn=? "
+                    "AND kind IN ('tool','turn_facts','correction','failure') LIMIT 1", _turn_key(entry)).fetchone()):
+            continue
         if result:
             if result['id'] in used:
                 continue
@@ -511,7 +538,9 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     if recent_first is None:
         eligible.sort(key=lambda row: not row['independent'].startswith('native:'))
     available = [entry for entry in eligible if entry['id'] not in deferred]
-    groups, awaiting_pair = _groups(available, reviewed, limit, recent_first=recent_first)
+    pairs = semantic(available, reviewed) if semantic and not queue_view else None
+    groups, awaiting_pair = _groups(available, reviewed, limit, recent_first=recent_first,
+                                   focus=focus, semantic_pairs=pairs)
     if queue_view:
         return {'ready_groups': len(groups), 'waiting_for_pair': awaiting_pair,
                 'ready_tasks': sum(entry['id'] not in reviewed for group in groups for entry in group),

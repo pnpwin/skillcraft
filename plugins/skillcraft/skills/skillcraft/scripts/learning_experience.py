@@ -80,16 +80,24 @@ def enqueue(db, config, *, after_id):
     for family, topic, cohort in _eligible(db, config):
         if not any(max(episode_sources(item)) > after_id for item in cohort):
             continue
-        active = db.execute(
-            "SELECT 1 FROM after_turn_queue WHERE instr(witness,?)=1 AND status IN ('pending','running')",
-            (family,),
+        # Coalesce only unreserved work. A running or interrupted attempt keeps
+        # its immutable evidence, and a distinct later example gets a successor.
+        pending = db.execute(
+            "SELECT id FROM after_turn_queue WHERE instr(witness,?)=1 AND status='pending' "
+            "AND attempt_batch_id IS NULL ORDER BY id LIMIT 1", (family,),
         ).fetchone()
-        if active:
-            continue
         cohort = cohort[-MAX_EPISODES:]
         witness = _witness(family, cohort)
         row_ids = _ids(cohort)
         first = db.execute('SELECT harness,session,turn FROM observations WHERE id=?', (row_ids[0],)).fetchone()
+        if pending:
+            updated = db.execute(
+                "UPDATE OR IGNORE after_turn_queue SET witness=?,row_ids=?,source_harness=?,source_session=?,"
+                "source_turn=?,updated_at=? WHERE id=? AND witness<>? AND status='pending' AND attempt_batch_id IS NULL",
+                (witness, json.dumps(row_ids), first['harness'], first['session'], first['turn'], stamp,
+                 pending['id'], witness))
+            queued |= bool(updated.rowcount)
+            continue
         inserted = db.execute(
             "INSERT OR IGNORE INTO after_turn_queue"
             "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "

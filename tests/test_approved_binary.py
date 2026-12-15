@@ -87,6 +87,28 @@ class ApprovedBinaryTests(unittest.TestCase):
             direct = approved_binary.describe(native)
             self.assertEqual(direct['launch_path'], native.relative_to(cli).as_posix())
 
+    def test_desktop_v1_without_sidecar_keeps_package_approval_and_rejects_bad_declarations(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / 'codex-cli'
+            exe = self.native(root / 'bin/codex', approved_binary.CHATGPT_CODEX_WRAPPER)
+            self.native(root / 'CodexCLI.app/Contents/MacOS/codex')
+            (root / 'codex-resources').mkdir()
+            (root / 'codex-path').mkdir()
+            path = root / 'codex-package.json'
+            manifest = {'layoutVersion': 1, 'variant': 'codex', 'entrypoint': 'bin/codex',
+                        'resourcesDir': 'codex-resources', 'pathDir': 'codex-path'}
+            path.write_text(json.dumps(manifest))
+            approval = approved_binary.describe(exe)
+            self.assertEqual('package', approval['kind'])
+            staged = approved_binary.stage(approval, root.parent / 'staged')
+            self.assertEqual(approval['package_sha256'], approved_binary._bundle_digest(staged.parents[3]))
+            for value in (None, '', '../x', 'bin/missing'):
+                path.write_text(json.dumps({**manifest, 'execServer': value}))
+                with self.assertRaises(ValueError):
+                    approved_binary.describe(exe)
+            with self.assertRaises(ValueError):
+                approved_binary.stage(approval, root.parent / 'changed')
+
     def test_package_sidecar_change_invalidates_owner_approval(self):
         with TemporaryDirectory() as directory:
             root = Path(directory) / 'codex-package'

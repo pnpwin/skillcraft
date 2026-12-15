@@ -109,6 +109,12 @@ def _package_manifest(root):
         raise ValueError('Unsupported Codex package layout')
     fields = {}
     for field in ('entrypoint', 'execServer', 'resourcesDir', 'pathDir'):
+        # The macOS Desktop v1 bundle can ship the server in CodexCLI.app.
+        # A declared sidecar always requires the original path and file checks.
+        if (field == 'execServer' and field not in manifest and manifest.get('variant') == 'codex'
+                and manifest.get('entrypoint') == 'bin/codex'
+                and (Path(root) / 'CodexCLI.app/Contents/MacOS/codex').is_file()):
+            continue
         relative = _safe_package_path(manifest.get(field), field)
         target = Path(root) / relative
         cursor = target
@@ -119,7 +125,8 @@ def _package_manifest(root):
         if not target.exists() or target.is_symlink():
             raise ValueError(f'Codex package is missing its declared {field}')
         fields[field] = relative
-    if not (Path(root) / fields['entrypoint']).is_file() or not (Path(root) / fields['execServer']).is_file():
+    if (not (Path(root) / fields['entrypoint']).is_file()
+            or ('execServer' in fields and not (Path(root) / fields['execServer']).is_file())):
         raise ValueError('Codex package entrypoint and exec server must be regular files')
     if not (Path(root) / fields['resourcesDir']).is_dir() or not (Path(root) / fields['pathDir']).is_dir():
         raise ValueError('Codex package resources and path directories must be directories')

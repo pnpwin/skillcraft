@@ -604,7 +604,7 @@ def verify_catalog(target_path: Path, *, harness: str, catalog_probe: Callable) 
             "loaded_hash": loaded_hash, "verified": matched}
 
 
-def native_catalog_probe(root: Path, harness: str, models: dict | None = None) -> Callable:
+def native_catalog_probe(root: Path, harness: str, models: dict | None = None, *, linked_alias=None) -> Callable:
     """Build a real native catalog probe for a supported harness.
 
     The returned callback is suitable for ``apply_candidate(catalog_probe=...)``.
@@ -627,7 +627,8 @@ def native_catalog_probe(root: Path, harness: str, models: dict | None = None) -
             model_config = models if "codex" in models else {**models, "codex": models.get("chatgpt")}
             evidence = _probe_codex(root, target, model_config)
         elif harness == "opencode":
-            evidence = _probe_opencode(root, target, models)
+            evidence = (_probe_opencode(root, target, models) if linked_alias is None else
+                        _probe_opencode(root, target, models, linked_alias=linked_alias))
         else:
             evidence = _probe_hermes(root, target)
         return {"harness": harness,
@@ -682,17 +683,30 @@ def _probe_codex(root: Path, target: Path, models: dict) -> dict:
                 "enabled": candidate.get("autoinvoke")}
 
 
-def _probe_opencode(root: Path, target: Path, models: dict) -> dict:
+def _opencode_relative_target(root, target, linked_alias=None):
+    if linked_alias is not None:
+        relative = Path(linked_alias)
+        alias = root / relative
+        if (relative.is_absolute() or len(relative.parts) != 3 or '..' in relative.parts
+                or relative.parts[:2] not in {('.agents', 'skills'), ('.opencode', 'skills')}
+                or alias.parent.resolve(strict=True) != alias.parent or not alias.is_symlink()
+                or alias.resolve(strict=True) != target.resolve(strict=True)):
+            raise ValueError('OpenCode linked catalog alias no longer resolves to the approved source')
+        return relative
+    try:
+        return target.resolve().relative_to(root.resolve())
+    except ValueError as exc:
+        raise RuntimeError("opencode_native_catalog_probe_unsupported_target: target is outside the project root") from exc
+
+
+def _probe_opencode(root: Path, target: Path, models: dict, *, linked_alias=None) -> dict:
     import subprocess
     from scripts.runtime import opencode_runner_executable
 
     script_root = Path(__file__).resolve().parent
     runner = script_root / "opencode-runner"
     skill_file = target / "SKILL.md"
-    try:
-        relative_target = target.resolve().relative_to(root.resolve())
-    except ValueError as exc:
-        raise RuntimeError("opencode_native_catalog_probe_unsupported_target: target is outside the project root") from exc
+    relative_target = _opencode_relative_target(root, target, linked_alias)
     source_prefix = relative_target.parts[:2]
     if source_prefix not in {(".agents", "skills"), (".opencode", "skills")}:
         raise RuntimeError("opencode_native_catalog_probe_unsupported_target: expected project .agents/skills or .opencode/skills")

@@ -1,6 +1,6 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { OpenCode } from '@opencode/client';
@@ -209,6 +209,8 @@ async function captureProjection(ctx, { session, messages }, state,
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
       text: messageText(turn.final), loaded, diagnostic,
       tool_events: toolEvents,
+      capture_facts: { available: (bound ?? []).slice(0, 128)
+        .map((entry) => basename(dirname(entry.path))) },
       model_steps: completedModelSteps(nativeTimeline),
     }, scopeRoot));
     if (assistantRecorded) state.baselines.delete(turn.user.id);

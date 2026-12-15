@@ -103,11 +103,32 @@ def _local_image_id(runtime: str) -> str:
     return image_id
 
 
+def _validate_test_commands(commands: list[list[str]]) -> None:
+    if not isinstance(commands, list) or not commands or any(
+        not isinstance(command, list) or not command
+        or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in command)
+        for command in commands
+    ):
+        raise ValueError("verification_required: tests must be nonempty command vectors")
+
+
+def macos_verification_fingerprint(allowed_tests: list[list[str]]) -> dict:
+    if allowed_tests == []:
+        return {}
+    from scripts.learning_macos_verification import fingerprint
+
+    _validate_test_commands(allowed_tests)
+    return fingerprint(allowed_tests)
+
+
 def _run_isolated_tests(candidate: Path, frozen_source: Path, allowed_tests: list[list[str]]) -> None:
-    """Run configured command vectors in a no-network, read-only local container."""
-    for command in allowed_tests:
-        if not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg for arg in command):
-            raise ValueError("verification_required: tests must be nonempty command vectors")
+    """Run configured vectors with no network and read-only input snapshots."""
+    _validate_test_commands(allowed_tests)
+    if sys_platform() == "darwin":
+        from scripts.learning_macos_verification import run
+
+        run(candidate, frozen_source, allowed_tests)
+        return
     runtime = _container_runtime()
     image_id = _local_image_id(runtime)  # Pin the local immutable ID; never pull a tag.
     args = [runtime, "run", "--rm", "--pull=never", "--network=none", "--read-only",
@@ -149,7 +170,7 @@ def verify_code(original: Path | None, candidate: Path, allowed_tests: list[list
         raise ValueError("verification_required: executable changes need configured tests")
     output = Path(out)
     output.mkdir(parents=True, exist_ok=True)
-    # The baseline is copied before tests, then mounted read-only as frozen verification input.
+    # Copy both snapshots before exposing them as read-only verification inputs.
     with tempfile.TemporaryDirectory(prefix="skillcraft-verify-") as temp:
         frozen = Path(temp) / "verification"
         if original is None:

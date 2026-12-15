@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS after_turn_attempts (
 CREATE INDEX IF NOT EXISTS after_turn_attempts_reserved_at ON after_turn_attempts(reserved_at);
 """
 
-MAX_ATTEMPTS_PER_WINDOW = 10
+MAX_ATTEMPTS_PER_WINDOW = 100
 WINDOW_SECONDS = 24 * 60 * 60
 REPEATED_WITNESS_PREFIX = 'repeated-history:'
 EXPERIENCE_WITNESS_PREFIX = 'verified-experience:'

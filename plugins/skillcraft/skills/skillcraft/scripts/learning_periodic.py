@@ -13,6 +13,7 @@ from scripts.learning_automation import automation_approval
 from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
+from scripts.learning_outcomes import continuous_controls, publication_outcomes
 from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
@@ -33,6 +34,8 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
     policy = (current or {}).get('automation') or {}
     review = policy.get('periodic_review') or {}
     if (not current or not review or current['fingerprint'] != config['fingerprint']
+            or (config.get('continuous_v1') and not current.get('continuous_v1'))
+            or current.get('approval') != config.get('approval')
             or current.get('automation_inputs') != config.get('automation_inputs')
             or automation_approval(current) != config.get('automation_inputs')):
         raise ValueError('Periodic review approval changed; re-enable Learning')
@@ -468,6 +471,11 @@ def _plans(config, db, policy):
     seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
     legacy_starts = None
     ranked = []
+    continuous = continuous_controls(config)
+    from scripts.learning_description import opportunities
+
+    descriptions = opportunities(config, db, seen)
+    outcomes_for = publication_outcomes(db, config)
     for group in list_pending_publications(config['state']):
         events = group['events']
         latest = events[-1]
@@ -475,7 +483,9 @@ def _plans(config, db, policy):
         if name not in config.get('skills', {}) or name in config.get('excluded_skills', ()):
             continue
         evidence = _evidence(db, config, name, latest['after_hash'])
-        evidence_hash = fingerprint(evidence)
+        previous_hash = latest['before_hash']
+        outcomes = outcomes_for(name, latest['after_hash'], previous_hash)
+        evidence_hash = fingerprint([evidence, outcomes]) if outcomes else fingerprint(evidence)
         last_seen = seen.get(latest['event_id'])
         pending = [event for event in events
                    if event['event_id'] not in seen or not seen[event['event_id']]['completed']]
@@ -483,15 +493,20 @@ def _plans(config, db, policy):
         # reviewed again when new, version-bound evidence arrives.
         if latest['origin'] == 'periodic':
             pending = []
-        new_signal = evidence and (last_seen is None or last_seen['evidence_hash'] != evidence_hash)
+        version_activity = (outcomes.get('active') or {}).get('loaded_turns', 0)
+        changed = last_seen is None or last_seen['evidence_hash'] != evidence_hash
+        reconsider = continuous.get('reconsider_on_new_evidence', True)
+        new_signal = reconsider and changed and bool(evidence or version_activity)
+        outcome_only = bool(new_signal and not evidence and not outcomes.get('risk'))
         audited = latest
         if last_seen is None and latest['origin'] != 'periodic':
             audited = next((event for event in reversed(events[:-1]) if event['event_id'] in seen), latest)
         audited_state = seen.get(audited['event_id'])
         unaddressed_regression = (audited_state and audited_state['regressed']
                                   and not audited_state['considered_improvement'])
-        if not pending and (policy['mode'] != 'improve' or not config['automation']['improve']
-                            or not (new_signal or unaddressed_regression)):
+        improve = policy['mode'] == 'improve' and config['automation']['improve']
+        if not pending and not ((improve and unaddressed_regression) or
+                                (new_signal and (improve or outcomes))):
             continue
         start = pending[0] if pending else latest
         blocked_reason = None
@@ -515,28 +530,62 @@ def _plans(config, db, policy):
                 start = original
         approved = (config.get('automation_inputs') or {}).get('cases', {})
         selectable = name in approved or {'train', 'holdout'} <= config['skills'][name].keys()
-        priority = (blocked_reason is not None, not selectable, not bool(unaddressed_regression), not evidence,
-                    start['created_at'], group['target'])
+        # A publication without approved cases cannot run a quality audit.
+        # Let its eligible selection test run without consuming that audit.
+        if (name in descriptions and not selectable and not unaddressed_regression
+                and not outcomes.get('risk') and not blocked_reason
+                and latest['after_hash'] == descriptions[name]['after_hash'] and not evidence):
+            continue
+        priority = (blocked_reason is not None, not selectable, not bool(unaddressed_regression),
+                    not outcomes.get('risk'), not evidence, start['created_at'], group['target'])
         ranked.append((priority, {'target': group['target'], 'name': name, 'latest': latest, 'start': start,
                                   'events': [event['event_id'] for event in pending] or [latest['event_id']],
                                   'blocked_reason': blocked_reason,
+                                  'outcomes': outcomes, 'outcome_only': outcome_only and not pending,
                                   'evidence': evidence, 'evidence_hash': evidence_hash}))
-    return [plan for _, plan in sorted(ranked, key=lambda row: row[0])[:policy['max_skills_per_batch']]]
+    limit = policy['max_skills_per_batch']
+    selected = [plan for _, plan in sorted(ranked, key=lambda row: row[0])[:limit]]
+    if len(selected) < limit:
+        planned = {plan['name'] for plan in selected}
+        for name, signal in sorted(descriptions.items()):
+            if name in planned:
+                continue
+            # Keep selection-only evidence separate from the publication history.
+            event = {**signal, 'before_hash': None, 'origin': 'description'}
+            selected.append({'name': name, 'target': signal['target'], 'description': signal,
+                             'events': [signal['event_id']], 'evidence_hash': signal['event_id'],
+                             'latest': event, 'start': event, 'evidence': []})
+            if len(selected) == limit:
+                break
+    return selected
 
 
 def _write_report(directory, report):
     sections = []
     samples = []
     state = directory.parent.parent
+    if report.get('curator'):
+        from scripts.learning_merge_evaluation import resource_attempts
+
+        samples.extend(resource_attempts(report['curator'], state))
     for entry in report['items']:
         item = directory / sha256(entry['target'].encode()).hexdigest()[:16]
         samples.extend(_attempts(item / 'optimizer', state, 'optimizer', None))
         samples.extend(_revision_review_attempts(entry.get('candidate_id'), state))
         samples.extend(_script_ab_attempts(entry.get('candidate_id'), state))
-        for workspace in sorted(item.iterdir()):
+        workspaces = list(item.iterdir())
+        for folder in sorted(item.glob('selection-*')):
+            samples.extend(_attempts(folder / 'planner', state, 'selection-planner', None))
+            samples.extend(_attempts(folder / 'optimizer', state, 'description-optimizer', None))
+            samples.extend(_attempts(folder / 'retry' / 'optimizer', state, 'description-retry', None))
+            workspaces.extend(folder.iterdir())
+        for workspace in sorted(workspaces):
             phase, _, name = workspace.name.partition('-')
             harness = name.split('-', maxsplit=1)[0]
             if phase in {'audit', 'verify', 'trigger'} and harness in {'codex', 'opencode', 'hermes'}:
+                for marker in (workspace / 'runs').glob('*/*/*/run.json'):
+                    if '.retry-' not in marker.parent.name:
+                        samples.extend(_attempts(marker.parent, state, f'{phase}.main_ab', harness))
                 samples.extend({**row, 'stage': f"{phase}.{row['stage']}"}
                                for row in _eval_attempts(workspace, state, harness, trigger=phase == 'trigger'))
         header = f"<h2>{escape(entry['name'])}</h2><p>{escape(entry['status'])}</p>"
@@ -547,6 +596,12 @@ def _write_report(directory, report):
             details += (f"<p>Managed evidence review · {entry.get('signal_count', 0)} signals · "
                         f"A/B calls {entry.get('ab_calls', 0)} · Reflect queue {escape(str(queue.get('status', 'unknown')))} "
                         f"({queue.get('enqueued', 0)} enqueued, {queue.get('duplicates', 0)} duplicates)</p>")
+        outcomes = entry.get('outcomes') or {}
+        if outcomes:
+            active = outcomes['active']
+            details += (f"<p>Observed version · {active['loaded_turns']} loaded turns · "
+                        f"{active['repeated_first_pass']}/{active['repeated_tasks']} measured repeat tasks "
+                        "successful on the first attempt</p>")
         optimizer = entry.get('optimizer')
         if optimizer:
             usage = optimizer['resources']
@@ -554,6 +609,10 @@ def _write_report(directory, report):
             details += (f"<p>Optimizer · {escape(optimizer['harness'])} · {escape(optimizer['model'])} · "
                         f"{usage['model_runs']} model runs · {tokens if tokens is not None else 'unknown'} tokens</p>")
         links = []
+        selection = entry.get('selection') or {}
+        for label, scores in sorted(selection.get('reports', {}).items()):
+            details += (f"<p>Natural selection · {escape(label)} · "
+                        f"{sum(scores.values())}/{selection['repeats'] * len(scores)} correct</p>")
         for phase in ('audit', 'verification'):
             for harness, result in entry.get(phase, {}).items():
                 label = escape(f'{phase} · {harness}')
@@ -588,10 +647,67 @@ def _write_report(directory, report):
         tokens = 0
     usage = (f"<p>This window: {summary['model_runs']} model runs · "
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
+    curator = report.get('curator') or {}
+    if curator:
+        summary_text = (f"Curator · {len(curator.get('inventory', []))} skills · "
+                        f"{len(curator.get('recommendations', []))} recommendations · "
+                        f"{len(curator.get('automatic_archives', []))} archived")
+        sections.append(f"<h2>Library</h2><p>{escape(summary_text)}</p>")
     (directory / 'report.html').write_text(
         '<!doctype html><meta charset="utf-8"><title>Periodic SkillCraft review</title>'
         '<h1>Periodic SkillCraft review</h1>' + usage + ''.join(sections), encoding='utf-8')
     write_json(directory / 'report.json', report)
+
+
+def _regression_rollback(config, plan, entry, live, repeats, guard):
+    """Use the audited predecessor only when the protected loss is reproducible."""
+    continuous = continuous_controls(config)
+    latest, start = plan['latest'], plan['start']
+    if (not continuous or not continuous.get('detect_regressions', True)
+            or not start['before_path']):
+        return False
+    comparisons = [audit['comparisons'].get('previous_skill', {}).get('checks', [])
+                   for audit in entry['audit'].values()]
+    checks = [check for group in comparisons for check in group]
+    protected_loss = any(check['protected'] and check['deterministic']
+                         and check['baseline_passes'] == repeats and check['active_passes'] == 0
+                         for check in checks)
+    if (not protected_loss or not all(comparisons)
+            or any(check['active_passes'] > check['baseline_passes'] for check in checks)):
+        return False
+    entry['regression_action'] = 'rollback_recommended'
+    if (not continuous.get('rollback_on_regression') or start['event_id'] != latest['event_id']
+            or latest['origin'] == 'manual' or config.get('scope') != 'project'
+            or (config.get('skills') or {}).get(plan['name'], {}).get('auto_apply') is False
+            or latest['event_id'].startswith('legacy:')):
+        return False
+    root = config['root']
+    if not live.is_relative_to(root):
+        return False
+
+    from scripts.learning_candidates import rollback_candidate
+    from scripts.learning_curator import _manifest, _mutation_lock
+    candidate_id, _, version = latest['event_id'].partition(':')
+    if version != latest['after_hash']:
+        return False
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
+    promotion = record.get('promotion') or {}
+    if (record.get('kind') != 'revision' or record.get('status') not in {'applied_checked', 'applied_verified'}
+            or record.get('target_path') != str(live) or promotion.get('created')
+            or promotion.get('after_hash') != latest['after_hash']
+            or promotion.get('before_hash') != latest['before_hash']):
+        return False
+    with _mutation_lock(root):
+        _, curator = _manifest(root)
+        if curator['pins'].get(plan['name']) == live.relative_to(root).as_posix():
+            return False
+        guard()
+        restored = rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                      enrolled_source=live, expected_revision=record.get('record_revision', 0))
+    if restored.get('status') != 'rolled_back' or tree_hash(live) != latest['before_hash']:
+        raise ValueError('Periodic rollback did not restore the audited predecessor')
+    entry.update(status='rolled_back', regression_action='rolled_back', restored_hash=latest['before_hash'])
+    return True
 
 
 def _review_item(config, db, plan, entry, directory, policy, report_ready, reload_config):
@@ -691,6 +807,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     entry['status'] = 'audited'
     report_ready()
     if policy['mode'] != 'improve' or not config['automation']['improve']:
+        return False
+    if _regression_rollback(config, plan, entry, live, repeats, publication_guard):
         return False
     signals = _training_signals(entry['audit'], splits['train'], plan['evidence'], repeats)
     if not signals:
@@ -800,6 +918,19 @@ def _review_managed_default(config, db, plan, entry, reload_config):
     return False
 
 
+def _static_review(config, policy, plan):
+    if plan.get('outcome_only'):
+        return True
+    if not _managed_default_review(config, policy):
+        return False
+    outcomes = plan.get('outcomes') or {}
+    name = plan['name']
+    approved_cases = (config.get('automation_inputs') or {}).get('cases') or {}
+    settings = config['skills'].get(name, {})
+    harnesses = policy.get('harnesses') or settings.get('harnesses') or config['automation'].get('harnesses')
+    return not (outcomes.get('risk') and harnesses and name in approved_cases)
+
+
 def run_review(config, db, review_id, *, reload_config=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
     policy = config['automation']['periodic_review']
@@ -832,10 +963,15 @@ def run_review(config, db, review_id, *, reload_config=None):
         entry = {'name': plan['name'], 'target': plan['target'], 'active_hash': latest['after_hash'],
                  'previous_hash': None if plan.get('blocked_reason') else start['before_hash'],
                  'publications': plan['events'],
+                 'outcomes': plan.get('outcomes') or {},
                  'status': 'checking', 'audit': {}}
         report['items'][index:index + 1] = [entry]
+        static = _static_review(config, policy, plan)
         try:
-            if _managed_default_review(config, policy):
+            if plan.get('description'):
+                from scripts.learning_description import review as review_description
+                retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
+            elif static:
                 retry = _review_managed_default(config, db, plan, entry, reload_config)
             else:
                 retry = _review_item(config, db, plan, entry, item_directory, policy,
@@ -845,7 +981,7 @@ def run_review(config, db, review_id, *, reload_config=None):
             retry = True
         if not retry or entry.get('regressions'):
             considered = (policy['mode'] == 'improve' and config['automation']['improve'] and not retry
-                          and not _managed_default_review(config, policy))
+                          and not static)
             regressed = bool(entry.get('regressions'))
             db.executemany(
                 '''INSERT OR REPLACE INTO learning_periodic_seen
@@ -857,6 +993,18 @@ def run_review(config, db, review_id, *, reload_config=None):
         db.commit()
         entry['finished'] = True
         _write_report(directory, report)
+    continuous = continuous_controls(config)
+    if continuous.get('curator') and 'curator' not in report:
+        from scripts.learning_library import maintain
+
+        def curator_guard():
+            _require_current(config, reload_config=reload_config)
+
+        try:
+            curator_guard()
+            report['curator'] = maintain(config, db, guard=curator_guard, directory=directory)
+        except ERRORS as error:
+            report['curator'] = {'status': 'blocked', 'reason': sanitize(str(error))[:350]}
     report['status'] = 'done' if plans else 'empty'
     _write_report(directory, report)
     return report

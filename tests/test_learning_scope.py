@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -48,6 +49,76 @@ class LearningScopeTests(unittest.TestCase):
         self.configure(self.project, selection='all', automation={'create': True, 'max_candidates_per_batch': 3})
         self.enable(self.project)
         self.assertEqual(learning.config_for(self.project)['automation']['max_candidates_per_batch'], 3)
+
+    def test_new_automatic_policy_uses_adaptive_review_and_respects_explicit_controls(self):
+        from scripts.learning_automation import options
+
+        learning.enroll_automatic_policy(self.project, 'codex', 'test-model')
+        path = self.project / learning.CONFIG
+        raw = json.loads(path.read_text())
+        config = learning.config_for(self.project)
+        periodic = config['automation']['periodic_review']
+        self.assertEqual(('improve', 1, 10), (periodic['mode'], periodic['interval_days'],
+                                             periodic['max_skills_per_batch']))
+        self.assertEqual(periodic, config['automation_inputs']['periodic_review'])
+        controls = options(config['automation'], 'continuous_learning')
+        self.assertEqual(30, controls['archive_unused_after_days'])
+        for key in ('rollback_on_regression', 'merge_covered_skills', 'optimize_description'):
+            self.assertIs(controls[key], True)
+
+        automation = raw['automation']
+        automation['ab_before_apply'] = True
+        automation['continuous_learning'].update(
+            archive_unused_after_days=None, rollback_on_regression=False,
+            merge_covered_skills=False, optimize_description=False)
+        write_json(path, raw)
+        self.assertIsNone(learning.config_for(self.project))
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        self.assertEqual(7, config['automation']['periodic_review']['interval_days'])
+        controls = options(config['automation'], 'continuous_learning')
+        self.assertIsNone(controls['archive_unused_after_days'])
+        for key in ('rollback_on_regression', 'merge_covered_skills', 'optimize_description'):
+            self.assertIs(controls[key], False)
+
+        automation['ab_before_apply'] = False
+        automation['periodic_review']['mode'] = 'audit'
+        write_json(path, raw)
+        self.enable(self.project)
+        self.assertEqual(7, learning.config_for(self.project)['automation']['periodic_review']['interval_days'])
+        automation['periodic_review'].update(mode='improve', interval_days=5, max_skills_per_batch=4)
+        write_json(path, raw)
+        self.enable(self.project)
+        periodic = learning.config_for(self.project)['automation']['periodic_review']
+        self.assertEqual((5, 4), (periodic['interval_days'], periodic['max_skills_per_batch']))
+
+    def test_existing_managed_enrollment_keeps_prior_mutation_permissions(self):
+        from scripts.learning_automation import options
+        from scripts.learning_defaults import PREFERENCES, RECORD, enroll_native_scope
+
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        config = learning.config_for(self.project)
+        self.assertEqual(1, config['automation']['periodic_review']['interval_days'])
+        write_json(self.home / PREFERENCES, {'ab_before_apply': True})
+        config = learning.config_for(self.project)
+        self.assertEqual(7, config['automation']['periodic_review']['interval_days'])
+        self.assertEqual(10, config['automation']['periodic_review']['max_skills_per_batch'])
+        self.assertEqual(30, options(config['automation'], 'continuous_learning')['archive_unused_after_days'])
+
+        marker = config['state'] / RECORD
+        legacy = json.loads(marker.read_text())
+        self.assertIs(legacy.pop('continuous_mutations_v1'), True)
+        write_json(marker, legacy)
+        write_json(self.home / PREFERENCES, {'ab_before_apply': False, 'continuous_learning': True})
+        enroll_native_scope(self.project, 'codex', 'test-model')
+        self.assertEqual(legacy, json.loads(marker.read_text()))
+        config = learning.config_for(self.project)
+        self.assertTrue(config['continuous_v1'])
+        self.assertEqual(7, config['automation']['periodic_review']['interval_days'])
+        controls = options(config['automation'], 'continuous_learning')
+        self.assertIsNone(controls['archive_unused_after_days'])
+        for key in ('rollback_on_regression', 'merge_covered_skills', 'optimize_description'):
+            self.assertIs(controls[key], False)
 
     def test_native_default_scopes_cover_home_git_and_markerless_projects(self):
         from scripts.learning_defaults import RECORD, enroll_native_scope

@@ -277,7 +277,7 @@ test('OpenCode shell parts use saved content, exit, and ran/completed metadata p
       command: 'python3 -c "fail"', output: 'synthetic diagnostic', exit_code: 1,
       start: 100, end: 110, cwd: '/workspace/project/python-work', cwd_explicit: true,
     } },
-    { id: 'read-call', tool: 'read', status: 'ok', completed: true },
+    { id: 'read-call', tool: 'read', status: 'ok', completed: true, target: ['/workspace/project/evals/a.json'] },
     { id: 'jq-call', tool: 'shell', status: 'ok', completed: true, native_command: {
       command: 'jq . evals/a.json > outputs/a.json', output: 'written', exit_code: 0,
       start: 120, end: 130, cwd: project, cwd_explicit: false,

@@ -966,6 +966,21 @@ class LearningExperienceTests(unittest.TestCase):
         with learning.connection(self.config) as db:
             self.assertEqual(len(self.queued(db)), 1)
 
+    def test_independent_repair_during_work_is_not_lost(self):
+        inventory = learning.source_inventory(self.config)
+        for case in ('case-a', 'case-b'):
+            self.capture(case, case, inventory)
+        with learning.connection(self.config) as db:
+            first, = self.queued(db)
+            db.execute("UPDATE after_turn_queue SET status='running',attempt_batch_id=1 WHERE id=?", (first['id'],))
+        self.capture('case-c', 'new-chat', inventory)
+        self.capture('case-c', 'same-input', inventory)
+        with learning.connection(self.config) as db:
+            active, successor = self.queued(db)
+            self.assertEqual(first['witness'], active['witness'])
+            self.assertNotEqual(first['witness'], successor['witness'])
+            self.assertEqual('pending', successor['status'])
+
     def test_a_later_independent_repair_can_start_a_new_cohort(self):
         inventory = learning.source_inventory(self.config)
         for case in ('case-a', 'case-b'):

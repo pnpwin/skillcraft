@@ -363,3 +363,13 @@ def checked_diagnostics(db, config, *, original=None):
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             continue
     return result
+
+
+def turn_verified_facts(db, config, harness, session, turn):
+    """Use the receipt validators for outcome proof. Tool completion alone is activity."""
+    from scripts.learning_experience_evidence import task_successes
+
+    key = (harness, session, turn)
+    result = task_successes(db, config).get(key) or checked_tasks(db, config).get(key)
+    diagnostic = checked_diagnostics(db, config).get(key) if result is None else None
+    return {'result': result, 'repair_diagnostic': diagnostic}

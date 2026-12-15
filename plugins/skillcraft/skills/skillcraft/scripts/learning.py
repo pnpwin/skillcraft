@@ -201,6 +201,8 @@ def skill_source(config, settings):
 
 
 def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home=None):
+    from scripts.learning_linked_publication import AUTO_APPLY, validate_policy
+
     overrides = raw.get('skills', {})
     if selection not in ('explicit', 'all') or not isinstance(overrides, dict):
         raise ValueError('Expected selection explicit or all and a skills object')
@@ -209,6 +211,10 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
             raise ValueError('Expected a skill ID and settings object')
         if 'linked_target' in settings:
             raise ValueError('linked_target is resolved from an approved directory')
+        if 'linked_publication' in settings:
+            if selection != 'all' or scope != 'project':
+                raise ValueError('linked_publication requires project scope and selection all')
+            validate_policy(settings['linked_publication'])
     if selection == 'explicit':
         if not overrides:
             raise ValueError('Learning requires explicitly selected skills')
@@ -237,7 +243,7 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
     if not isinstance(exclude, list) or any(not isinstance(name, str) or name != safe_id(name) for name in exclude):
         raise ValueError('exclude must contain exact skill IDs')
     defaults = raw.get('defaults', {})
-    if not isinstance(defaults, dict) or {'source', 'linked_target'} & defaults.keys():
+    if not isinstance(defaults, dict) or {'source', 'linked_target', 'linked_publication'} & defaults.keys():
         raise ValueError('defaults must be a skills settings object without a source')
     pins = {name: relative_path(settings['source']).as_posix() for name, settings in overrides.items()
             if 'source' in settings}
@@ -265,8 +271,13 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
             continue
         target, (source, linked) = next(iter(candidates.items()))
         settings = {**defaults, **override, 'source': source}
+        publication = settings.get('linked_publication')
+        if publication and (not linked or publication['target'] != str(target)):
+            continue
         if linked:
-            settings.update(linked_target=str(target), auto_apply=False)
+            settings['linked_target'] = str(target)
+            if not publication or publication['mode'] != AUTO_APPLY:
+                settings['auto_apply'] = False
         for field in ('train', 'holdout'):
             if field in defaults and field not in override:
                 pattern = defaults[field]
@@ -406,12 +417,23 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         approval = None
         automation_inputs = None
         activity_v1 = None
+        continuous_v1 = False
+        linked_publication_approval = None
         auto_import = False
         if managed:
             # Use current defaults after verifying the managed v1 fingerprint.
             raw['automation'].pop('interval_days', None)
             raw['automation'].pop('max_candidates_per_batch', None)
-            from scripts.learning_automation import automation_approval, parse_automation
+            continuous_v1 = raw.get('_continuous_v1') is True
+            from scripts.learning_automation import (
+                AUTOMATIC_CONTINUOUS, AUTOMATIC_PERIODIC, automation_approval, parse_automation,
+            )
+
+            if raw.get('_continuous_mutations_v1') is True:
+                raw['automation']['continuous_learning'] = dict(AUTOMATIC_CONTINUOUS)
+                raw['automation']['periodic_review'] = dict(AUTOMATIC_PERIODIC)
+            elif continuous_v1:
+                raw['automation']['periodic_review'].update(interval_days=7, max_skills_per_batch=10)
 
             approval = {}
             automation_inputs = automation_approval({'root': root, 'automation': parse_automation(raw)})
@@ -427,6 +449,8 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 return None
             approval = marker.get('validation')
             automation_inputs = marker.get('automation')
+            linked_publication_approval = marker.get('linked_publication')
+            continuous_v1 = marker.get('continuous_v1') is True
             activity_v1 = True if marker.get('activity_v1') is True else None
             auto_import = hermes_home is not None and marker.get('auto_import') is True
             editable_defaults_approved = (
@@ -472,10 +496,12 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         return {'root': root, 'state': state, 'skills': skills, 'sources': sources,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
+                'linked_publication_approval': linked_publication_approval,
                 'authored_fingerprint': authored_hash if not managed else None,
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
                 'automation': automation, 'automation_inputs': automation_inputs,
                 'activity_v1': activity_v1, 'managed_defaults': managed,
+                'continuous_v1': continuous_v1 and bool(activity_v1),
                 'default_reflect_interval': bool((automation or {}).get('reflect')
                                                  and 'interval_days' not in raw['automation']),
                 'default_candidate_limit': bool(automation and 'max_candidates_per_batch' not in raw['automation']),
@@ -543,8 +569,13 @@ def _reject_out_of_project_fixtures(items, base, root):
 
 
 def approval_record(config):
+    from scripts.learning_linked_publication import source_grant
+
     record = {'config_sha256': config['fingerprint'], 'validation': approval_inputs(config),
               'editable_defaults': EDITABLE_DEFAULTS_APPROVAL_VERSION}
+    grants = {name: grant for name, settings in config['skills'].items() if (grant := source_grant(settings))}
+    if grants:
+        record['linked_publication'] = grants
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
@@ -552,6 +583,7 @@ def approval_record(config):
             with connection(config) as db:
                 db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')
             record['activity_v1'] = True
+            record['continuous_v1'] = True
     return record
 
 
@@ -1036,7 +1068,7 @@ def retain_task_content(automation):
 
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
-            model_steps=0, defer_feedback=False, tool_events=None, artifact_snapshot=True, scope_root=None):
+            model_steps=0, defer_feedback=False, tool_events=None, capture_facts=None, artifact_snapshot=True, scope_root=None):
     recover_on_completion = (role == 'assistant' and hermes_home is None and harness in {'codex', 'opencode'}
                              and (scope_root is None or str(Path(project).resolve()) == scope_root))
     try:
@@ -1179,11 +1211,11 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             experience_enabled = (auto and paired and hermes_home is None
                                   and config['automation'].get('reflect') is True)
             observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
-                                 if activity_enabled or experience_enabled else 0)
+                                 if activity_enabled or hermes_activity_enabled or experience_enabled else 0)
             tool_calls_added = 0
             if auto:
                 tool_calls_added = save_completed_turn(db, harness, session, turn, text, labels, tool_events,
-                                                      config=config) or 0
+                                                      config=config, capture_facts=capture_facts) or 0
             if activity_enabled:
                 activity_checkpoint(db, harness, session, turn, message_added=True,
                                     turn_added=paired, tool_calls_added=tool_calls_added)
@@ -1229,10 +1261,31 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                     from scripts.learning_after_turn import enqueue_observations
                     fresh = db.execute("SELECT * FROM observations WHERE id>? AND harness=? AND session=? "
                                        "ORDER BY id", (observation_start, harness, session)).fetchall()
-                    queued = enqueue_observations(db, fresh)
+                    from scripts.learning_automation import options
+                    from scripts import learning_activity
+
+                    triggers = options(automation, 'after_turn')
+                    queued = []
+                    if triggers['enabled']:
+                        eligible = [r for r in fresh if triggers['on_correction'] or r['kind'] != 'correction']
+                        queued = enqueue_observations(db, eligible)
+                        if not queued:
+                            queued = learning_activity.enqueue(
+                                db, config, harness, session, turn, fresh=fresh, prompt=user['excerpt'],
+                                previous=target_turn, bindings=labels, feedback=kind if feedback else None)
                     if queued:
                         from scripts.learning_after_turn import budget_available
                         after_turn_pending = budget_available(db)
+            if paired and hermes_activity_enabled and retain_task_text and config.get('scope') == 'project':
+                from scripts import learning_activity
+
+                fresh = db.execute("SELECT * FROM observations WHERE id>? AND harness=? AND session=? AND turn=? "
+                                   "ORDER BY id", (observation_start, harness, session, turn)).fetchall()
+                # Profile work can only review ordinary tasks. Explicit feedback
+                # is handled in the jointly approved import path.
+                if not feedback:
+                    learning_activity.enqueue(db, config, harness, session, turn, fresh=fresh, prompt=user['excerpt'],
+                                              previous=target_turn, bindings=labels, feedback=None)
             if experience_enabled:
                 from scripts.learning_after_turn import budget_available
                 from scripts import learning_experience
@@ -1536,7 +1589,12 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     imported_rows = db.execute("SELECT * FROM observations WHERE id>? AND harness='hermes' "
                                                "AND session=? ORDER BY id",
                                                (new_observation_start, completed_session)).fetchall()
-                    queued = enqueue_observations(db, imported_rows, allowed_hermes_turns=allowed_turns)
+                    from scripts.learning_automation import options
+
+                    triggers = options(target['automation'], 'after_turn')
+                    eligible = [r for r in imported_rows if triggers['on_correction'] or r['kind'] != 'correction']
+                    queued = (enqueue_observations(db, eligible, allowed_hermes_turns=allowed_turns)
+                              if triggers['enabled'] else [])
                     if queued:
                         from scripts.learning_after_turn import budget_available
                         checkpoint |= budget_available(db)
@@ -2104,12 +2162,14 @@ def enable_learning(args, home):
                     and config.get('automation') is not None
                     and config['automation'].get('reflect') is True):
                 approval['activity_v1'] = True
+                approval['continuous_v1'] = bool(shared.get('continuous_v1'))
         if home is None:
             changes.append((marker, read_regular(marker), (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
         else:
             profile_approval = {'config_sha256': config['fingerprint'], 'auto_import': args.auto_import}
             if args.auto_import and approval.get('activity_v1') is True:
                 profile_approval['activity_v1'] = True
+                profile_approval['continuous_v1'] = bool(approval.get('continuous_v1'))
             changes.append((marker, profile_original if refresh_profile else read_regular(marker),
                             (json.dumps(profile_approval, ensure_ascii=False) + '\n').encode()))
 
@@ -2345,6 +2405,9 @@ def main(argv=None):
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
+    timer = sub.add_parser('idle-timer', help=argparse.SUPPRESS)
+    timer.add_argument('project', type=Path)
+    timer.add_argument('descriptor', type=int)
     activate = sub.add_parser('native-inventory', help=argparse.SUPPRESS)
     activate.add_argument('project', type=Path)
     activate.add_argument('harness', choices=HARNESSES)
@@ -2387,6 +2450,7 @@ def main(argv=None):
         if verb == 'rollback':
             parser.add_argument('revision', nargs='?', type=int)
             parser.add_argument('--candidate', help='Undo a staged candidate that has been applied')
+            parser.add_argument('--linked', help='Undo an automatically published linked Reflect lesson by ID')
         if verb == 'work':
             parser.add_argument('--lock-fd', type=int, help=argparse.SUPPRESS)
             mode = parser.add_mutually_exclusive_group()
@@ -2461,9 +2525,13 @@ def main(argv=None):
         home = args.hermes_home
         if home is not None:
             journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
-                                'recover-hermes', 'periodic-turn', 'work'}
+                                'recover-hermes', 'periodic-turn', 'work', 'idle-timer'}
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
+        if args.command == 'idle-timer':
+            from scripts.learning_scheduler import serve
+            serve(args.project, home, args.descriptor)
+            return 0
         if args.command == 'work' and home is not None:
             if (args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None
                     or args.periodic_review_now or args.retry_lesson is not None):
@@ -2491,6 +2559,9 @@ def main(argv=None):
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot)
+            if inserted and payload.get('role') == 'assistant':
+                from scripts.learning_scheduler import arm
+                arm(payload['project'], home)
             if home is not None or receipt:
                 print(json.dumps({'inserted': inserted}))
             return 0
@@ -2581,8 +2652,9 @@ def main(argv=None):
 
                 recover_revoked_scope(args.project, args.lock_fd)
             raise
-        if args.command == 'rollback' and (args.revision is None) == (args.candidate is None):
-            raise ValueError('Choose a numeric revision or --candidate ID')
+        if args.command == 'rollback' and sum(
+                value is not None for value in (args.revision, args.candidate, args.linked)) != 1:
+            raise ValueError('Choose a numeric revision, --candidate ID or --linked ID')
         if args.command in {'stage', 'verify-now', 'apply'} or (args.command == 'rollback' and args.candidate):
             print(json.dumps(candidate_action(args, config or candidate_config(args.project)), ensure_ascii=False))
             return 0
@@ -2670,8 +2742,13 @@ def main(argv=None):
             from scripts.learning_worker import repair_legacy_exchanges
             print(json.dumps(repair_legacy_exchanges(config), ensure_ascii=False))
         elif args.command == 'rollback':
-            from scripts.learning_worker import rollback_revision
-            print(json.dumps(rollback_revision(config, args.revision), ensure_ascii=False))
+            if args.linked:
+                from scripts.learning_linked_publication import rollback_reflect
+
+                print(json.dumps(rollback_reflect(config, args.linked), ensure_ascii=False))
+            else:
+                from scripts.learning_worker import rollback_revision
+                print(json.dumps(rollback_revision(config, args.revision), ensure_ascii=False))
         else:
             with connection(config) as db:
                 summary = {
@@ -2722,6 +2799,12 @@ def main(argv=None):
                     if config['automation'].get('reflect'):
                         from scripts.learning_reflection import lesson_view
                         summary['lessons'] = lesson_view(config, db)
+                        from scripts.learning_outcomes import status as outcome_status
+                        from scripts.learning_automation import CONTINUOUS_DEFAULTS, options
+                        summary['outcomes'] = outcome_status(db, config)
+                        summary['automation']['settings'] = {
+                            key: options(config['automation'], key) for key in CONTINUOUS_DEFAULTS
+                        }
             if home is None:
                 if args.command == 'status':
                     from scripts.learning_desktop import diagnostics as codex_diagnostics

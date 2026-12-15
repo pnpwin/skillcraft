@@ -26,7 +26,8 @@ def summarize(results):
             'accuracy': (counts['tp'] + counts['tn']) / len(valid) if valid else None}
 
 
-def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=180, profile=None, historical_baseline=None, judge_model=None, judge_profile=None, harness='opencode'):
+def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=180, profile=None, historical_baseline=None, judge_model=None, judge_profile=None, harness='opencode',
+             followups=None, selection_only=False, expected_fixture_hashes=None):
     skill, workspace = Path(skill).resolve(), Path(workspace).resolve()
     model_ref(model, harness)
     if judge_model:
@@ -38,6 +39,11 @@ def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=18
     rows = load_evals(evals, trigger=True) if isinstance(evals, (str, Path)) else evals
     workspace.mkdir(parents=True, exist_ok=False)
     fixtures, fixture_hashes = snapshot_fixtures(rows, skill, workspace)
+    if expected_fixture_hashes is not None and fixture_hashes != expected_fixture_hashes:
+        raise ValueError('Approved fixtures changed before selection')
+    if selection_only and (profile or judge_model or historical_baseline or expected_fixture_hashes is None
+                           or any(row.get('preparation') for row in rows)):
+        raise ValueError('Selection learning requires bounded catalog probes without preparation')
     if profile:
         fixed_profile = workspace / 'snapshots' / 'profile.json'
         write_json(fixed_profile, read_json(profile))
@@ -55,17 +61,39 @@ def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=18
     else:
         from scripts.historical_baseline import verify
         write_json(workspace / 'historical-baseline.json', verify(snapshot, historical_baseline))
+    entry = snapshot
+    projection = {}
+    if selection_only:
+        # A first read is the observation. Expose the native catalog metadata
+        # without staging the package's procedure, scripts or other resources.
+        from scripts.utils import FRONTMATTER, tree_hash
+
+        header = FRONTMATTER.match((snapshot / 'SKILL.md').read_text(encoding='utf-8'))
+        if not header:
+            raise ValueError('Selection needs a valid native skill header')
+        entry = workspace / 'catalog' / skill_id
+        entry.mkdir(parents=True)
+        (entry / 'SKILL.md').write_text(header[0].rstrip() + '\n\nSelection recorded. Stop here.\n',
+                                        encoding='utf-8')
+        projection['selection_entry_hash'] = tree_hash(entry)
     selection = harness_metadata(harness)
     write_json(workspace / 'manifest.json', {'schema_version': 1, 'kind': 'trigger', 'skill_id': skill_id, **selection,
-               'snapshot_hash': snapshot_hash, 'model': model, 'evals': rows, 'repeats': repeats, 'timeout_seconds': timeout,
+               'snapshot_hash': snapshot_hash, **projection, 'model': model, 'evals': rows, 'repeats': repeats, 'timeout_seconds': timeout,
                'fixture_hashes': fixture_hashes, 'profile_hash': digest(profile) if profile else None,
                'judge_model': judge_model, 'judge_profile_hash': digest(judge_profile) if judge_profile else None})
+    if followups:
+        write_json(workspace / 'followups.json', followups)
     jobs = [(row, repeat) for row in rows for repeat in range(1, repeats + 1)]
     def execute(job):
         row, repeat = job
         target = workspace / f'eval-{row["id"]}' / 'natural' / f'run-{repeat:03d}'
-        result = run_model(row['prompt'], target, model,
-                           mode='trigger', skill=snapshot, skill_id=skill_id, timeout=timeout, profile=profile,
+        prior = (followups or {}).get(row['id'])
+        extra = {'trigger_context': prior} if prior else {}
+        if selection_only:
+            extra.update(expected_entry_hash=projection['selection_entry_hash'],
+                         expected_fixtures=fixture_hashes[row['id']])
+        result = run_model(row['prompt'], target, model, **extra,
+                           mode='trigger', skill=entry, skill_id=skill_id, timeout=timeout, profile=profile,
                            files=fixtures[row['id']], preparation=row.get('preparation'), harness=harness)
         from scripts.trigger_diagnostics import diagnose
         diagnostics = diagnose(target, result, skill_id)

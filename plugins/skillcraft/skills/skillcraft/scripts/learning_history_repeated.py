@@ -174,7 +174,7 @@ def _validate_response(response, by_id):
     return result
 
 
-def review_repeated(config, evidence, attempt) -> list[dict]:
+def review_repeated(config, evidence, attempt, *, skill_name=None) -> list[dict]:
     """Return grounded repeated lessons from paired selected owner requests.
 
     Raises ValueError for invalid inputs, unavailable approved routing, model
@@ -239,7 +239,7 @@ def review_repeated(config, evidence, attempt) -> list[dict]:
     try:
         require_model_consent()
         timeout = automation.get('new_skill', {}).get('timeout', 180)
-        with approved_runner(config, harness, optimizer_settings):
+        with approved_runner(config, harness, optimizer_settings, **({'skill_name': skill_name} if skill_name else {})):
             run = run_model(prompt, attempt, optimizer_model, mode='optimizer', harness=harness,
                             timeout=timeout, output_schema=output_schema,
                             text_only=True)

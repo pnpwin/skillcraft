@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -23,8 +24,8 @@ from scripts.learning import (AUTOMATION_APPROVAL_REQUIRED, CONFIG, INTERNAL, SE
                               connection, dataset_snapshot, local_path, skill_source,
                               prompt_key, read_regular, require_model_approval, sanitize, wake)
 from scripts.learning_editable import DEFAULT_EDITABLE
-from scripts.learning_experience import holdout_resource_guard
-from scripts.runtime import require_model_consent, run_model
+from scripts.learning_linked_publication import revision_guard
+from scripts.runtime import model_inputs, require_model_consent, run_model
 from scripts.run_quality_eval import run_quality
 from scripts.inputs import input_specs, serial_inputs
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
@@ -322,6 +323,7 @@ def verify_revision_paths(settings, source, candidate, *, scheduled, supplied_pa
             raise ValueError('Revision changed an existing file outside the approved optimizer inputs')
 
 
+@model_inputs()
 def judge_revision(config, name, settings, options, original, candidate, output, *, scheduled,
                    supplied_paths, evidence=(), text_only=False, new_skill=False, task_lesson=False, dialogue_lesson=False,
                    inferred_task_lesson=False, metadata_stamp=None, intended_skill_mode=None):
@@ -334,8 +336,8 @@ def judge_revision(config, name, settings, options, original, candidate, output,
                           metadata_stamp=metadata_stamp, intended_skill_mode=intended_skill_mode)
     harness, models = next(iter(options.items()))
     model = models.get('judge_model') or models['model']
-    protected = holdout_resource_guard(config)
     owner_source = skill_source(config, settings) if 'source' in settings else original
+    protected = revision_guard(config, name, settings, owner_source)
 
     def review(payload):
         if any(protected(owner_source / path, content.encode('utf-8'))
@@ -530,7 +532,7 @@ def compare(matrix, repeats, protected=()):
 def record_revision_outcome(db, revision, status, report):
     """Persist the revision state and terminal evidence consumption together."""
     db.execute('UPDATE revisions SET status=? WHERE id=?', (status, revision))
-    if status in {'no_change', 'rejected', 'qualified', 'applied'}:
+    if status in {'no_change', 'rejected', 'qualified', 'applied', 'linked_patch_ready'}:
         optimizer = report.get('optimizer', {})
         db.executemany('UPDATE evidence SET consumed=1 WHERE id=? AND skill=? AND version=?', [
             (evidence_id, report.get('skill'), report.get('before'))
@@ -612,12 +614,20 @@ def validation_fingerprint(config, settings, approved_inputs):
                 env: models.get(key, os.environ.get(env)) for key, env in RUNNER_ENV[harness].items()
             },
         }
+    if sys.platform == 'darwin':
+        from scripts.learning_promotion import macos_verification_fingerprint
+        tests = settings.get('tests', [])
+        verifier = {'macos_verification': macos_verification_fingerprint(tests) if tests else None}
+    else:
+        verifier = {
+            'test_image': os.environ.get('SKILLCRAFT_TEST_IMAGE'),
+            'container_runtimes': {name: shutil.which(name) for name in ('docker', 'podman')},
+        }
     return fingerprint({
         'tests': settings.get('tests', []), 'editable': settings.get('editable', EDITABLE),
         'repeats': settings.get('repeats', 3), 'timeout': settings.get('timeout', 180),
         'approved_inputs': approved_inputs, 'harnesses': runtime,
-        'test_image': os.environ.get('SKILLCRAFT_TEST_IMAGE'),
-        'container_runtimes': {name: shutil.which(name) for name in ('docker', 'podman')},
+        **verifier,
     })
 
 
@@ -936,6 +946,7 @@ def finish_scheduled_script_publication(config, settings, candidate, report, *, 
     report.pop('reason', None)
 
 
+@model_inputs()
 def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_only=False,
            manual_retry=False, session_inputs=None, scheduled=False):
     attempt.mkdir(parents=True, exist_ok=False)
@@ -1012,7 +1023,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         } for row in usable]
         training_checks = [{'id': row['id'], 'prompt': row['prompt'], 'checks': row.get('checks', [])}
                            for row in train] if scheduled else []
-        protected = holdout_resource_guard(config)
+        protected = revision_guard(config, name, settings, source)
         supplied_files = selected_files(original, patterns, excluded, limits=limits,
                                         protected=protected, owner_source=source)
         prompt = (
@@ -1292,8 +1303,44 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             report['promotion'] = {'status': 'manual_required',
                                    'reason': 'Executable changes require explicit apply'}
         elif is_linked:
-            report['promotion'] = {'status': 'manual_required',
-                                   'reason': 'Linked skill sources are read-only to automatic learning'}
+            from scripts.learning_linked_publication import current_source, publish, source_grant
+
+            if not source_grant(settings):
+                report['promotion'] = {'status': 'manual_required',
+                                       'reason': 'Linked skill sources are read-only without owner publication approval'}
+            else:
+                current, live, _ = current_source(config, name, settings)
+                if live != source or not approval_still_current(current, approved, name=name):
+                    raise ValueError('Linked source or approved datasets changed during qualification')
+                receipt = judge_revision(
+                    current, name, settings, settings['harnesses'], original, candidate,
+                    attempt / 'revision-review', scheduled=scheduled, supplied_paths=supplied_files,
+                    evidence=[row['evidence'] for row in training], metadata_stamp=metadata_stamp,
+                    text_only=True,
+                )
+                report['revision_review'] = receipt
+                write_recovery_record(attempt / 'report.json', report)
+
+                def verify_linked_review(fresh, prior, staged, receipt):
+                    from scripts.learning_candidates import require_revision_stamp
+
+                    if not approval_still_current(fresh, approved, name=name):
+                        raise ValueError('Approved datasets changed before linked publication')
+                    require_revision_stamp(prior, staged, metadata_stamp, candidate_modes=candidate_modes,
+                                           prepared_at=prepared_at)
+                    verify_revision_receipt(fresh, settings, prior, staged, receipt, scheduled=scheduled,
+                                            metadata_stamp=metadata_stamp)
+
+                linked_result = publish(
+                    config, name, settings, original, candidate, attempt, version=version,
+                    candidate_hash=candidate_hash, receipt=receipt, harnesses=settings['harnesses'],
+                    verify_review=verify_linked_review, rationale=report['rationale'],
+                )
+                report['linked_publication'] = linked_result
+                report['promotion'] = linked_result.get('promotion', linked_result)
+                report['status'] = linked_result['status']
+                if linked_result['status'] == 'applied' and scheduled:
+                    _commit_activation_cases(db, name, candidate_hash, attempt, report['promotion'])
         elif automatic:
             def before_write(live, staged):
                 from scripts.learning_candidates import require_revision_stamp
@@ -1428,9 +1475,22 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
             write_recovery_record(path, report)
             return 'blocked'
         if linked:
-            report.update(status='blocked', reason='Cannot recover promotion onto a linked skill source')
+            from scripts.learning_linked_publication import resume, source_grant
+
+            try:
+                if not config or not settings or not source_grant(settings):
+                    raise ValueError('Cannot recover promotion onto an unapproved linked skill source')
+                recovered = resume(config, name or report['skill'], settings, attempt)
+                report.update(status=recovered['status'], linked_publication=recovered, recovered=True)
+                if recovered['status'] == 'applied':
+                    report['promotion'] = recovered['promotion']
+                    if report.get('scheduled'):
+                        _commit_activation_cases(db, name or report['skill'], recovered['promotion']['after_hash'],
+                                                 attempt, recovered['promotion'])
+            except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+                report.update(status='blocked', reason=sanitize(str(error)))
             write_recovery_record(path, report)
-            return 'blocked'
+            return report['status']
         if config is not None and settings is not None:
             try:
                 current_source, current_linked = source_identity(config, settings)
@@ -1635,8 +1695,12 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
     source, is_linked = source_identity(config, settings)
     version = tree_hash(source)
     options = settings.get('harnesses') or config['automation']['harnesses']
-    settings = {**settings, 'harnesses': options, 'auto_apply': config['automation']['auto_apply'] and not is_linked,
-                'tests': []}
+    from scripts.learning_linked_publication import AUTO_APPLY, source_grant
+
+    linked_auto = source_grant(settings) or {}
+    auto_apply = config['automation']['auto_apply'] and (
+        not is_linked or (linked_auto.get('mode') == AUTO_APPLY and settings.get('auto_apply') is not False))
+    settings = {**settings, 'harnesses': options, 'auto_apply': auto_apply, 'tests': []}
     witness = f'automation:{batch_id}:{name}'
     db.execute("INSERT OR IGNORE INTO checkpoints(witness,status) VALUES (?,'done')", (witness,))
     job_id = db.execute('SELECT id FROM checkpoints WHERE witness=?', (witness,)).fetchone()['id']
@@ -1698,6 +1762,8 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
                'validations': report.get('validations', {}), 'optimizer': report.get('optimizer', {})}
     if report.get('candidate_id'):
         summary['candidate_id'] = report['candidate_id']
+    if report.get('linked_publication'):
+        summary['linked_publication'] = report['linked_publication']
     if 'ab' in report:
         summary['ab'] = report['ab']
         if reason := report.get('reason'):
@@ -1744,7 +1810,18 @@ def work_profile(project, profile, lock_fd):
             with connection(config) as db:
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
-                run_batch(config, db, reload_config=reload_config)
+                from scripts.learning_activity import PREFIX
+                from scripts.learning_scheduler import queued
+                report = run_batch(config, db, reload_config=reload_config)
+                if report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
+                    task = db.execute("SELECT id FROM after_turn_queue WHERE status!='done' AND instr(witness,?)=1 "
+                                      "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
+                                      (PREFIX,)).fetchone()
+                    if task and report.get('status') == 'no_evidence':
+                        # An empty scheduled pass on a profile has no batch and no deadline.
+                        db.execute("UPDATE after_turn_queue SET status='done' WHERE id=?", (task[0],))
+                    elif task:
+                        run_batch(config, db, reload_config=reload_config, after_turn_id=task[0])
     finally:
         if previous is None:
             os.environ.pop(INTERNAL, None)
@@ -1790,7 +1867,8 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             def run_periodic(*, force=False):
                 from scripts.learning_periodic_schedule import mark_handled, mark_running, prepare
                 from scripts.learning import config_for
-                from scripts.learning_periodic import run_review
+                from scripts.learning_periodic import _require_current, run_review
+                from scripts.runtime import model_consent
 
                 periodic_batch = prepare(db, config, force=force)
                 if periodic_batch is None:
@@ -1799,7 +1877,12 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 mark_running(db, review_id)
                 db.commit()
                 reload_config = lambda: config_for(config['root'], trusted_internal=True)
-                periodic_report = run_review(config, db, review_id, reload_config=reload_config)
+                from scripts.learning_retries import retry_policy
+                def consent():
+                    _require_current(config, reload_config=reload_config)
+
+                with model_consent(consent), retry_policy(config, db, review_id):
+                    periodic_report = run_review(config, db, review_id, reload_config=reload_config)
                 mark_handled(db, review_id, config, periodic_report)
                 db.commit()
                 return periodic_report
@@ -1836,6 +1919,15 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
 
                             enqueue(db, config, after_id=max(json.loads(queued['row_ids'])))
                             db.commit()
+                if (reflect_topic is None and report.get('status') == 'not_due'
+                        and not retry_blocked and config.get('activity_v1')):
+                    from scripts.learning_replay import automatic_lesson
+                    from scripts.learning_scheduler import policy
+                    if (policy(config) or {}).get('drain_queue'):
+                        lesson = automatic_lesson(config, db)
+                        if lesson:
+                            report = run_batch(config, db, retry_lesson=lesson, automatic_retry=True,
+                                               reload_config=reload_config, update=update)
             # Keep the existing Learning batch first in a normal worker pass.
             # An explicit reflection/retry owns the pass; periodic review waits
             # for a later ordinary completion turn instead of delaying it.
@@ -1844,7 +1936,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 periodic_report = run_periodic()
                 if periodic_report is not None:
                     report = ({'periodic_review': periodic_report} if report is None else
-                              {'learning': report, 'periodic_review': periodic_report})
+                              {**report, 'learning': report, 'periodic_review': periodic_report})
             while True:
                 if report is not None:
                     break
@@ -1876,7 +1968,9 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
                 (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None)
             if config.get('activity_v1') is True:
-                pending = pending or due(db, config['automation'])
+                from scripts.learning_scheduler import policy
+                drain_queue = (policy(config) or {}).get('drain_queue', False)
+                pending = pending or due(db, config['automation'], include_catchup=drain_queue)
     if pending:
         wake(config)
     if report is not None:
@@ -1985,7 +2079,17 @@ def rollback_revision(config, revision):
         settings = config['skills'][row['skill']]
         source, is_linked = source_identity(config, settings)
         if is_linked:
-            raise ValueError('Linked skill sources are read-only to promotion rollback')
+            from scripts.learning import enrollment_lock
+            from scripts.learning_linked_publication import _rollback_record, source_grant
+
+            if not source_grant(settings) or not report.get('linked_publication'):
+                raise ValueError('Linked skill sources are read-only to promotion rollback')
+            with enrollment_lock(config['root']):
+                value = _rollback_record(config, path.parent)
+            report.update(status='rolled_back', rollback=value)
+            write_recovery_record(path, report)
+            db.execute("UPDATE revisions SET status='rolled_back' WHERE id=?", (revision,))
+            return value
         if not source_matches_report(source, report):
             raise ValueError('Discovered skill source changed since this revision was applied')
         current_source, current_linked = source_identity(config, settings)

@@ -149,7 +149,7 @@ class LearningAfterTurnTests(unittest.TestCase):
     def test_due_batch_processes_overflow_without_consuming_early_budget(self):
         row = self.add_observation()
         queued = enqueue_observations(self.db, [row], now=self.now)[0]
-        for index in range(10):
+        for index in range(100):
             self.assertEqual("reserved", reserve_attempt(self.db, f"earlier-{index}", 1, now=self.now))
         self.db.execute(
             "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) VALUES(1,?,?,?)",
@@ -171,19 +171,21 @@ class LearningAfterTurnTests(unittest.TestCase):
 
         self.assertEqual("done", report["status"])
         self.assertEqual([None], reflection_calls)
-        self.assertEqual(10, status(self.db, now=self.now)["attempts_24h"])
+        self.assertEqual(100, status(self.db, now=self.now)["attempts_24h"])
         self.assertEqual("pending", self.db.execute(
             "SELECT status FROM after_turn_queue WHERE id=?", (queued["id"],)).fetchone()[0])
 
     def test_budget_counts_started_attempts_and_expires_at_24_hours(self):
         ensure_schema(self.db)
-        for index in range(10):
+        for index in range(100):
             self.assertEqual("reserved", reserve_attempt(self.db, f"witness-{index}", 1, now=self.now))
-        self.assertEqual("limit", reserve_attempt(self.db, "witness-10", 2, now=self.now))
+        self.assertEqual("limit", reserve_attempt(self.db, "overflow", 2, now=self.now))
         self.assertFalse(budget_available(self.db, now=self.now))
-        self.assertEqual(10, status(self.db, now=self.now)["attempts_24h"])
-        later = self.now + timedelta(hours=24, seconds=1)
-        self.assertEqual("reserved", reserve_attempt(self.db, "witness-10", 2, now=later))
+        self.assertEqual(100, status(self.db, now=self.now)["attempts_24h"])
+        self.assertEqual(100, status(self.db, now=self.now)["attempt_limit_24h"])
+        later = self.now + timedelta(hours=24)
+        self.assertFalse(budget_available(self.db, now=later - timedelta(seconds=1)))
+        self.assertEqual("reserved", reserve_attempt(self.db, "overflow", 2, now=later))
         self.assertEqual(1, status(self.db, now=later)["attempts_24h"])
 
     def test_duplicate_concurrent_reservations_consume_one_attempt(self):

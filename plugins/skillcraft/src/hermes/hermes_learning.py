@@ -448,6 +448,8 @@ class Turn:
     finished: bool = False
     abandoned: bool = False
     prior_turn_ids: set = field(default_factory=set)
+    task_id: str = None
+    lifecycle_loads: dict = field(default_factory=dict)
 
 
 class Learning:
@@ -483,7 +485,7 @@ class Learning:
         return (self.get_home().resolve(), session_id)
 
     def record(self, key, turn_id, project, role, text, *, loaded=(), target=None, uid=None,
-               model_steps=0, tool_events=(), scope_root=None):
+               model_steps=0, tool_events=(), scope_root=None, capture_facts=None):
         payload = {
             'harness': 'hermes', 'session': key[1], 'turn': turn_id,
             'project': str(project), 'role': role, 'text': text,
@@ -492,6 +494,8 @@ class Learning:
         }
         if role == 'assistant':
             payload['tool_events'] = list(tool_events)
+            if capture_facts is not None:
+                payload['capture_facts'] = capture_facts
         if scope_root is not None:
             payload['scope_root'] = str(scope_root)
         return run_learning(key[0], 'observe', payload=payload)['inserted']
@@ -507,7 +511,7 @@ class Learning:
         return True
 
     def start(self, *, session_id=None, turn_id=None, user_message=None,
-              parent_session_id=None, conversation_history=None, **kwargs):
+              parent_session_id=None, conversation_history=None, task_id=None, **kwargs):
         key = self.key(session_id, turn_id)
         if not key or parent_session_id:
             return
@@ -557,7 +561,8 @@ class Learning:
                                       managed_defaults=managed,
                                       model_missing=(managed and 'hermes' not in enrollment.get('models', [])),
                                       prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts),
-                                      prior_turn_ids=prior_turn_ids)
+                                      prior_turn_ids=prior_turn_ids,
+                                      task_id=_native_call_id(task_id))
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
                 self.sessions.popitem(last=False)
@@ -570,6 +575,24 @@ class Learning:
             turn = self.sessions.get(key)
             if turn and turn.id == turn_id and not (turn.finished or turn.abandoned):
                 self.abandon(key, turn)
+
+    def skill_lifecycle(self, *, session_id=None, task_id=None, action=None, skill_name=None,
+                        reuse_after_patch=False, **kwargs):
+        # Hermes emits lifecycle events with task_id but no turn_id.
+        # Require the task recorded in pre_llm_call as well as the session.
+        task_id = _native_call_id(task_id)
+        if (action != 'loaded' or task_id is None or not isinstance(skill_name, str)
+                or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', skill_name) or len(skill_name) > 64):
+            return
+        key = self.key(session_id, task_id)
+        if not key:
+            return
+        with self.lock:
+            turn = self.sessions.get(key)
+            if turn and turn.task_id == task_id and not (turn.finished or turn.abandoned) \
+                    and len(turn.lifecycle_loads) < 128:
+                turn.lifecycle_loads[skill_name] = (turn.lifecycle_loads.get(skill_name, False)
+                                                     or reuse_after_patch is True)
 
     def tool(self, *, session_id=None, turn_id=None, tool_name=None, args=None,
              result=None, status=None, **kwargs):
@@ -585,6 +608,8 @@ class Learning:
         # native ID is positive completion evidence even if a future
         # terminal outcome is not recognized here.
         event = {'id': event_id, 'tool': tool, 'status': outcome, 'completed': stable_id is not None}
+        if status == 'blocked':
+            event['countable'] = False
         if stable_id and tool in {'terminal', 'execute_code'} and status == 'blocked':
             # Hermes' pre-dispatch guard denied this call before the tool ran.
             event.update(status='denied', task_file={'not_run': True})
@@ -596,6 +621,26 @@ class Learning:
                 event['native_command'] = command
             elif command := _session_file_command(args, result, status, kwargs.get('task_id')):
                 event['task_command'] = command
+            elif status in ('ok', 'error') and isinstance(args, dict):
+                # The session cwd is optional in native terminal calls. A
+                # reported exit alone is useful as an observation.
+                try:
+                    envelope = json.loads(result) if isinstance(result, str) and len(result) <= 8192 else {}
+                    source = args.get('command')
+                    code = envelope.get('exit_code') if isinstance(envelope, dict) else None
+                    if type(code) is int and isinstance(source, str) and len(source) <= 8192:
+                        event['command_sample'] = {'command': source, 'exit_code': code}
+                except ValueError:
+                    pass
+        elif stable_id and tool.startswith('mcp') and isinstance(args, dict):
+            if isinstance(result, str) and len(result) <= 8192:
+                event['result_sample'] = result
+            for field in ('page_id', 'issue_id', 'issue_key', 'presentation_id'):
+                if isinstance(value := args.get(field), (str, int)) and len(str(value)) <= 512:
+                    service = tool.rpartition('__')[0]
+                    if service:
+                        event['target'] = [service, str(value)]
+                    break
         view = (_skill_view(result) if tool_name == 'skill_view' and status == 'ok'
                 and isinstance(args, dict) and not args.get('file_path') else None)
         with self.lock:
@@ -604,8 +649,8 @@ class Learning:
                 return
             if (stable_id in turn.prior_ids
                     or stable_id and sha256(stable_id.encode()).hexdigest() in turn.prior_call_hashes):
-                event.update(tool='tool', status='unknown')
-                turn.tool_events[event_id] = event
+                turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
+                                              'completed': event['completed'], 'countable': False}
                 return
             entry = source_id = None
             if view:
@@ -625,7 +670,8 @@ class Learning:
             previous = turn.tool_events.get(event_id)
             if previous and previous != event:
                 turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
-                                              'completed': bool(previous.get('completed') or event['completed'])}
+                                              'completed': bool(previous.get('completed') or event['completed']),
+                                              'countable': False}
                 turn.verified_views.pop(event_id, None)
                 return
             turn.tool_events[event_id] = event
@@ -655,7 +701,7 @@ class Learning:
                         turn.runtime_model_conflict = True
 
     def finish(self, *, session_id=None, turn_id=None, assistant_response=None,
-               conversation_history=None, **kwargs):
+               conversation_history=None, review_signals=None, **kwargs):
         key = self.key(session_id, turn_id)
         if not key or not isinstance(assistant_response, str) or not assistant_response.strip():
             return
@@ -710,8 +756,9 @@ class Learning:
                 tool_events = []
                 for existing in turn.tool_events.values():
                     event = dict(existing)
-                    existing.pop('task_file', None)
-                    if not file_calls:
+                    for field in ('task_file', 'command_sample', 'result_sample', 'target'):
+                        existing.pop(field, None)
+                    if not file_calls and not event.get('task_file', {}).get('not_run'):
                         event.pop('task_file', None)
                     # Raw command/output evidence lives only until this
                     # publication attempt. Removing it from the in-memory
@@ -720,6 +767,10 @@ class Learning:
                     session_command = existing.pop('task_command', None)
                     event.pop('task_command', None)
                     position = positions.get(event.get('id'))
+                    if not position and (command_sample := command or session_command):
+                        event['command_sample'] = {
+                            key: command_sample[key] for key in ('command', 'cwd', 'exit_code', 'output')
+                        }
                     if session_command and position and event.get('tool') == 'terminal' and event.get('completed'):
                         event['task_command'] = {**session_command, 'start': position[0], 'end': position[1]}
                     if command is not None and position and event.get('tool') == 'terminal' \
@@ -733,6 +784,17 @@ class Learning:
                                             uid=uid if isinstance(uid, str) and uid else None,
                                             model_steps=len(turn.model_steps),
                                             tool_events=tool_events,
+                                            capture_facts={
+                                                'available': [Path(path).parent.name for path in list(turn.inventory)[:128]],
+                                                'native_loaded': list(turn.lifecycle_loads),
+                                                'reused_after_patch': [name for name, reused in turn.lifecycle_loads.items()
+                                                                       if reused],
+                                                'review_signals': {key: review_signals[key] for key in (
+                                                    'tool_iterations_since_skill_review', 'skill_nudge_interval',
+                                                    'skill_review_due', 'background_review_enabled')
+                                                    if key in review_signals and type(review_signals[key]) in (int, bool)}
+                                                if isinstance(review_signals, dict) else {},
+                                            },
                                             scope_root=turn.project if turn.managed_defaults else None)
             except (OSError, RuntimeError, ValueError, KeyError):
                 LOG.debug('Could not record the Hermes reply in SkillCraft', exc_info=True)

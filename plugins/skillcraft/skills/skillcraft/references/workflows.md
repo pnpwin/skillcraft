@@ -145,18 +145,24 @@ flowchart TD
     EXPERIENCE_DRAFT -->|Yes| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
     EXPERIENCE_CHECK -->|Pass with current authority and evidence| EXISTING
     EXPERIENCE_CHECK -->|Fail| PREVIEW
-    RETRY["work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
+    JOURNAL --> SIGNAL{"Complex work, follow-up, checked result or skill gap?"}
+    SIGNAL -->|Yes| QUEUE["Persist turn or correction once"]
+    QUEUE --> DUE
+    TIMER["Idle timer with current approval"] --> DUE
+    TIMER --> RETRY
+    RETRY["Automatic recovery or work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
     ELIGIBLE -->|Yes, first retry| REFLECT
     ELIGIBLE -->|No or already retried| WAIT
     TOPIC["work --reflect-topic TOPIC"] --> FOCUS["Review one pending topic and stage its draft"]
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
     AUTO -->|Yes| DUE{"Daily or configured interval due, catch-up available, checked pair ready, or resuming?"}
-    DUE -->|No| EARLY{"New confirmed lesson and early budget available?"}
+    DUE -->|No| EARLY{"Pending signal or lesson and early budget available?"}
     EARLY -->|No| WAIT["Keep the evidence and schedule"]
     EARLY -->|Yes| REFLECT
     DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
-    SCAN --> ANY{"Any eligible batch items?"}
+    SCAN --> PAIRS["Compare eligible cross-session procedures with grounded quotes"]
+    PAIRS --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
@@ -165,6 +171,20 @@ flowchart TD
     COVERAGE -->|Several matches| CHOOSE{"One owner after a focused comparison?"}
     CHOOSE -->|Unclear| PREVIEW
     CHOOSE -->|Local| TASK_CHECK
+    COVERAGE -->|Linked| LINKED["Verify source grant, patch and independent review"]
+    LINKED -->|Proposal| PREVIEW
+    LINKED -->|Explicit write grant and all checks| RECHECK
+    REFLECT -->|Transient runner error| BACKOFF["Recheck consent and retry up to twice"]
+    BACKOFF --> REFLECT
+    TIMER --> AUDIT["Periodic version review and Curator"]
+    AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]
+    REUSE -->|New evidence| QUEUE
+    REUSE -->|Protected regression| MAINTAIN["Recheck approval, hashes and pins before rollback"]
+    AUDIT -->|Eligible unused skill| MERGE["Compare both roles on approved training inputs at least three times"]
+    MERGE -->|Complete training loss| ALT["Consider one independent alternate replacement"]
+    MERGE -->|Pass| HELD["Test quality and selection on both holdouts"]
+    ALT -->|Training passes| HELD
+    HELD -->|All checks pass| ARCHIVE["Recheck evidence, pins and approval before reversible archival"]
     CHOOSE -->|Personal| OWNER_CHECK
     COVERAGE -->|Personal skill| OWNER_CHECK{"Current approvals and version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
@@ -294,6 +314,12 @@ flowchart TD
     T["Completed turn or periodic-review-now"] --> D{"Periodic deadline due or forced?"}
     D -->|No| W["Keep the deadline"]
     D -->|Yes| P["Group pending SkillCraft publications by target"]
+    D -->|Eligible selection signal| TRIGGER{"Repeated misses on training positives?"}
+    TRIGGER -->|No| END
+    TRIGGER -->|Yes| DESC["Optimize only the description with one training retry"]
+    DESC -->|Training passes| CHOICE["Check new positives and close negatives on holdout"]
+    CHOICE -->|Gain with no regression| QUALITY["Preserve approved quality checks when available"]
+    QUALITY --> G
     P --> KIND{"Built-in review with A/B disabled?"}
     KIND -->|Yes| EVIDENCE["Check the live version, snapshot, and new evidence"]
     EVIDENCE --> QUEUE["Queue eligible corrections for Reflect and report zero A/B calls"]

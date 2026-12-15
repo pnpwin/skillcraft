@@ -64,6 +64,7 @@ def profile_policy(scope):
     # Preserve the shared target selection and approval hashes. Only the journal,
     # artifacts, runner profile and discovery of read-only skills are local.
     return {**shared, **scope, 'hermes': True, 'hermes_skill_home': profile,
+            'continuous_v1': shared.get('continuous_v1') and local.get('continuous_v1'),
             'profile_harnesses': local['automation']['harnesses'], 'profile_skills': local['skills']}
 
 
@@ -234,8 +235,9 @@ def wake_profile(project, profile, *, after_message=None, recovery_only=False):
             "ON a.harness=u.harness AND a.session=u.session AND a.turn=u.turn "
             "WHERE a.harness='hermes' AND a.role='assistant' AND u.role='user'"
         ).fetchone()
-        pending = ((after_message is None or completions[1] > after_message)
-                   and completions[0] >= 2 and due(db, config['automation'], include_catchup=True))
+        from scripts.learning_scheduler import queued
+        pending = (queued(db, config) or ((after_message is None or completions[1] > after_message)
+                   and completions[0] >= 2 and due(db, config['automation'], include_catchup=True)))
     if pending:
         wake(config)
 

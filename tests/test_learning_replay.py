@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_learning_task_review as fixtures
-from scripts import learning, learning_reflection, learning_replay
+from scripts import learning, learning_reflection, learning_replay, learning_task_review
 
 
 class RetryTaskLessonTests(unittest.TestCase):
@@ -71,6 +71,19 @@ class RetryTaskLessonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 learning_replay.plan(case.config, case.db, self.ident)
         self.assertEqual(case.calls, ['reflect'])
+
+    def test_native_result_cannot_use_an_old_source_hash(self):
+        lesson = {'task_results': {'1': 'result-one', '2': 'result-two'},
+                  'rebase_source': {'dialogue_version': 'existing-snapshot', 'current_version': 'new-snapshot'}}
+        candidate = {'kind': 'revision', 'name': 'report-owners', 'source_hash': 'existing-snapshot'}
+        rows = [{'id': idx, 'details': json.dumps({'native_result': {
+            'input': idx, 'events': [idx], 'checks': ['Checked result'], 'topic': 'report-owners',
+            'family': 'report', 'skill': 'report-owners', 'version': 'existing-snapshot',
+            'proof_hash': outcome,
+        }})} for idx, outcome in ((1, 'result-one'), (2, 'result-two'))]
+        learning_task_review.validate_native(rows, lesson, candidate)
+        with self.assertRaisesRegex(ValueError, 'native checks no longer support'):
+            learning_task_review.validate_native(rows, lesson, {**candidate, 'source_hash': 'new-snapshot'})
 
     def test_no_new_skill_when_replay_tries_to_change_target(self):
         case = self.case

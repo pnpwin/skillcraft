@@ -116,10 +116,12 @@ separate apply action when the user requests publication. Read
 [scheduled Learning](references/learning.md#scheduled-learning) before enabling
 automatic creation, updates, or session reflection.
 
-Optional [periodic review](references/learning.md#periodic-review) audits
-SkillCraft publications on a separate schedule. Audit mode reports results;
-improve mode can prepare eligible revisions under the configured evaluation and
-publication gates. It is independent of `ab_before_apply`.
+[Periodic review](references/learning.md#periodic-review) checks up to ten skills
+daily in the automatic preset, weekly with pre-apply A/B. Audit mode reports results.
+Improve mode can revise a description after repeated missed selections and a
+held-out gain. Check [Curator](references/continuous-outcomes.md) for rollback
+and reversible archival. Consolidation always requires repeated quality and
+selection checks on both skills.
 
 With `ab_before_apply: false`, background Reflect reviews completed tasks from
 the journal without pre-approved topic train/holdout cases. Consider ordinary corrections
@@ -131,8 +133,9 @@ reference and script changes require matching verified results on different
 inputs from two independent tasks. Keep the existing paths for verified
 repairs and persistent owner corrections. Publication requires `reflect`,
 `auto_apply` and the applicable `create` or `improve` permission. A later
-independent A/B measures benefit. Reflect defaults to daily checks on new
-events with up to two additional batches for accumulated work.
+independent A/B measures benefit. [Continuous Learning](references/configuration.md#continuous-learning)
+queues complex tasks and possible corrections after completion. An idle timer
+drains eligible work. Use status to check reuse and measured first-pass results.
 The due batch takes precedence and ranks
 accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`

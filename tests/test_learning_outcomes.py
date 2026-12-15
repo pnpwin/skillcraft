@@ -1,0 +1,442 @@
+"""Synthetic journal and package fixtures for continuous outcomes."""
+
+from contextlib import closing, nullcontext
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from scripts import learning, learning_curator, learning_library, learning_periodic
+from scripts import learning_merge_evaluation, learning_script_ab, learning_worker, run_eval
+from scripts.learning_automation import automation_approval
+from scripts.learning_observations import SCHEMA, write_observation
+from scripts.learning_outcomes import continuous_controls, publication_outcomes, status
+from scripts.learning_promotion import tree_modes
+from scripts.utils import tree_hash, write_json
+
+
+OLD = 'a' * 64
+NEW = 'b' * 64
+
+
+class JournalFixture(unittest.TestCase):
+    def setUp(self):
+        self.db = self.enterContext(closing(sqlite3.connect(':memory:')))
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(learning.SCHEMA + SCHEMA)
+        self.policy = {'track_reuse_after_patch': True, 'detect_regressions': True}
+        self.config = {'automation': {'continuous_learning': self.policy}}
+
+    def turn(self, session, version, name='fixture', *, bindings=None, key='same-prompt'):
+        pair = ('codex', session, 'first')
+        self.db.executemany(
+            'INSERT INTO messages(harness,session,turn,role,bindings,case_key) VALUES (?,?,?,?,?,?)',
+            [(*pair, 'user', '{}', key),
+             (*pair, 'assistant', json.dumps({name: version} if bindings is None else bindings), None)],
+        )
+        return pair
+
+    def feedback(self, pair, version, kind, event='followup'):
+        write_observation(self.db, *pair, event, kind, 'fixture', 'group',
+                          bindings={'fixture': version}, excerpt='Explicit feedback about the first result.',
+                          details={'review_turn': event})
+
+    def checked(self, pair, version, name='fixture', *, value='one', corrected=False):
+        receipt = {'bindings': {name: version}, 'tools': 'proof', 'writer': 'write-event',
+                   'events': ['write-event'], 'corrected': corrected,
+                   'result': {'family': 'file-output', 'input': value, 'checks': ['verified']}}
+        self.db.execute('INSERT INTO task_checks VALUES (?,?,?,?,?,?,?)',
+                        (*pair, 'policy', '{}', 'verified', json.dumps(receipt)))
+
+class OutcomesTests(JournalFixture):
+    def test_existing_reflect_policy_gets_observation_defaults_without_mutation_permissions(self):
+        config = {'automation': {'reflect': True}}
+        actual = continuous_controls(config)
+        self.assertTrue(actual['track_reuse_after_patch'])
+        self.assertTrue(actual['detect_regressions'])
+        self.assertTrue(actual['curator'])
+        self.assertIsNone(actual['archive_unused_after_days'])
+        self.assertFalse(actual['rollback_on_regression'])
+        self.assertNotIn('continuous_learning', config['automation'])
+
+    def test_exact_loads_measurement_and_later_user_correction(self):
+        self.feedback(self.turn('previous-pass', OLD), OLD, 'success')
+        bad = self.turn('active-late-correction', NEW)
+        self.feedback(bad, NEW, 'success')
+        self.feedback(bad, NEW, 'correction', 'later-comment')
+        self.feedback(self.turn('active-pass', NEW), NEW, 'success')
+        self.turn('active-no-verdict', NEW)
+        self.turn('ambiguous', NEW, bindings={'fixture': NEW, 'other': OLD})
+        report = status(self.db, self.config)
+        versions = {(row['name'], row['version']): row for row in report['versions']}
+        sample = versions['fixture', NEW]
+        self.assertEqual((sample['loaded_turns'], sample['unmeasured_loads']), (4, 2))
+        self.assertEqual((sample['repeated_first_pass'], sample['repeated_tasks']), (1, 2))
+        self.assertEqual(sample['repeated_first_pass_rate'], .5)
+        compared = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(compared['observed_trend'], 'lower_observed_first_pass')
+        self.assertEqual(compared['signals'], ['correction_or_failure_in_previously_passing_family'])
+        self.assertFalse(compared['risk'])
+
+    def test_checked_retries_are_deduplicated_and_prior_attempt_is_not_first_pass(self):
+        self.checked(self.turn('checked-1', NEW), NEW, value='input-a')
+        self.checked(self.turn('checked-replay', NEW), NEW, value='input-a')
+        self.checked(self.turn('checked-corrected', NEW), NEW, value='input-b', corrected=True)
+        version, = status(self.db, self.config)['versions']
+        self.assertEqual((version['loaded_turns'], version['measured_tasks']), (3, 2))
+        self.assertEqual((version['repeated_first_pass'], version['repeated_tasks']), (1, 2))
+        self.assertEqual(version['independently_checked_first_pass'], 1)
+        self.policy['track_reuse_after_patch'] = False
+        self.assertEqual(status(self.db, self.config), {'status': 'disabled'})
+
+    def test_new_regression_reopens_an_audited_publication(self):
+        old = self.turn('old', OLD)
+        self.feedback(old, OLD, 'success')
+        for session in ('new-failure-a', 'new-failure-b'):
+            self.feedback(self.turn(session, NEW), NEW, 'failure')
+        self.config.update(state=Path('/unused'), skills={'fixture': {}})
+        self.config['automation']['improve'] = True
+        periodic = {'mode': 'improve', 'max_skills_per_batch': 1}
+        event = {'event_id': 'candidate', 'created_at': 10, 'origin': 'scheduled',
+                 'name': 'fixture', 'after_hash': NEW, 'before_hash': OLD, 'before_path': '/unused'}
+        learning_periodic._ensure_review_state(self.db)
+        self.db.execute("INSERT INTO learning_periodic_seen(event_id,evidence_hash,regressed) VALUES ('candidate','old',0)")
+        group = {'target': '/unused/fixture', 'events': [event]}
+        with patch.object(learning_periodic, 'list_pending_publications', return_value=[group]), \
+                patch.object(learning_periodic, '_evidence', return_value=[]):
+            plan, = learning_periodic._plans(self.config, self.db, periodic)
+            self.assertTrue(plan['outcomes']['risk'])
+            self.assertFalse(plan['outcome_only'])
+            self.policy['reconsider_on_new_evidence'] = False
+            self.assertEqual(learning_periodic._plans(self.config, self.db, periodic), [])
+
+    def test_rollback_evidence_requires_a_protected_loss_without_active_advantage(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        live = root / 'fixture'
+        live.mkdir()
+        (live / 'SKILL.md').write_text('before', encoding='utf-8')
+        before = tree_hash(live)
+        latest = {'event_id': f'candidate:{NEW}', 'before_path': str(live),
+                  'before_hash': before, 'after_hash': NEW, 'origin': 'scheduled'}
+        self.policy['rollback_on_regression'] = True
+        self.config.update(root=root, state=root / 'state', scope='project')
+        plan = {'latest': latest, 'start': latest, 'name': 'fixture'}
+        check = {'protected': True, 'deterministic': True, 'baseline_passes': 3, 'active_passes': 0}
+        different_gain = {**check, 'baseline_passes': 0, 'active_passes': 3}
+        comparisons = {'previous_skill': {'checks': [check, different_gain]}}
+        entry = {'audit': {'codex': {'comparisons': comparisons}}}
+        with patch('scripts.learning_candidates.rollback_candidate') as rollback:
+            self.assertFalse(learning_periodic._regression_rollback(self.config, plan, entry, live, 3, lambda: None))
+            rollback.assert_not_called()
+        comparisons['previous_skill']['checks'] = [check]
+        record = {'kind': 'revision', 'status': 'applied_checked', 'record_revision': 4,
+                  'target_path': str(live), 'promotion': {'after_hash': NEW, 'before_hash': before}}
+        with patch.object(learning_periodic, 'load_candidate', return_value=(record, live)), \
+                patch('scripts.learning_candidates.rollback_candidate', return_value={'status': 'rolled_back'}) as rollback:
+            self.config['skills'] = {'fixture': {'auto_apply': False}}
+            self.assertFalse(learning_periodic._regression_rollback(self.config, plan, entry, live, 3, lambda: None))
+            rollback.assert_not_called()
+            self.config['skills']['fixture'].pop('auto_apply')
+            self.assertTrue(learning_periodic._regression_rollback(self.config, plan, entry, live, 3, lambda: None))
+            rollback.assert_called_once_with(candidate_id='candidate', state_dir=self.config['state'],
+                                             enrolled_source=live, expected_revision=4)
+        self.assertEqual(entry['restored_hash'], before)
+
+
+class PeriodicLibraryTests(JournalFixture):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.state = self.root / 'state'
+        self.config.update(root=self.root, state=self.state, scope='project', skills={})
+        self.config.update(continuous_v1=True)
+        self.config['automation'].update(periodic_review={'mode': 'improve'}, improve=True, auto_apply=True,
+                                         cases={}, harnesses={'codex': {'model': 'test-model'}})
+        self.policy.update(semantic_grouping=True, merge_covered_skills=False)
+        self.environment = {'server_version': 'test-runtime', 'background': False, 'plugins': [],
+                            'configuration_fingerprint': 'fixture', 'controlled': True}
+        self.fail_quality = lambda prompt: False
+        self.fail_selection = lambda prompt, skill: False
+        self.on_selection = lambda prompt: None
+        self.quality_calls = self.enterContext(patch.object(learning_script_ab, 'run_model',
+                                                           side_effect=self.run_quality_model))
+        self.selection_calls = self.enterContext(patch.object(run_eval, 'run_model',
+                                                             side_effect=self.run_selection_model))
+        self.enterContext(patch.object(learning_worker, 'approved_runner', return_value=nullcontext()))
+        self.enterContext(patch.object(learning_merge_evaluation, 'approved_runner', return_value=nullcontext()))
+        self.original = self.skill('unused-duplicate')
+        self.replacement = self.skill('checked-alternative')
+        self.source = self.original.relative_to(self.root).as_posix()
+        self.replacement_version = tree_hash(self.replacement)
+        self.checked(self.turn('alternative', self.replacement_version, self.replacement.name),
+                     self.replacement_version, self.replacement.name)
+        write_json(self.state / 'candidates' / 'automatic' / 'candidate.json', {
+            'id': 'automatic', 'name': self.original.name, 'kind': 'new',
+            'status': 'applied_checked', 'candidate_hash': tree_hash(self.original),
+            'candidate_modes': tree_modes(self.original), 'target_path': str(self.original), 'created_at': 10,
+            'catalog': {'verified': True}, 'publication': {'origin': 'scheduled', 'created_at': 10},
+            'promotion': {'created': True, 'source': str(self.original)},
+        })
+
+    def skill(self, name):
+        path = self.root / '.agents' / 'skills' / name
+        path.mkdir(parents=True)
+        (path / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: Check synthetic records.\n---\n'
+                                     '\nRead the input and verify its output using the local project check.\n',
+                                     encoding='utf-8')
+        self.config['skills'][name] = {'source': path.relative_to(self.root).as_posix()}
+        return path
+
+    def approve(self, *skills, shared_prompt=None, close_negatives=True):
+        cases = self.config['automation']['cases']
+        for skill in skills:
+            choices = cases[skill.name] = {}
+            for phase in ('train', 'holdout'):
+                path = self.root / 'approved' / f'{skill.name}-{phase}.json'
+                prompt = f'Create a report for {skill.name} on the {phase} input.'
+                if shared_prompt and (skill.name, phase) in shared_prompt:
+                    prompt = shared_prompt[skill.name, phase]
+                entry = {'id': f'{skill.name}-{phase}', 'prompt': prompt,
+                         'expectations': ['Complete report'],
+                         'checks': [{'text': 'Complete report', 'type': 'contains', 'file': '_response.txt',
+                                     'value': 'approved report'}]}
+                if close_negatives:
+                    entry['trigger_negatives'] = [f'Define reporting vocabulary for {skill.name} in {phase}.']
+                write_json(path, {'evals': [entry]})
+                choices[phase] = path.relative_to(self.root).as_posix()
+        self.config['automation_inputs'] = automation_approval(self.config)
+
+    def run_quality_model(self, prompt, output, model, **kwargs):
+        output.mkdir(parents=True)
+        write_json(output / 'request.json', {'mode': kwargs['mode'], 'operation': kwargs['operation'],
+                                            'text_only': kwargs['text_only'], 'attach_skill': kwargs['attach'],
+                                            'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}]})
+        write_json(output / 'messages.json', [])
+        write_json(output / 'response.txt', {'answer': 'failed' if self.fail_quality(prompt) else 'approved report',
+                                             'artifacts': []})
+        return {'status': 'completed', 'attached': False, 'environment': self.environment}
+
+    def run_selection_model(self, prompt, output, model, **kwargs):
+        self.on_selection(prompt)
+        entry = kwargs['skill']
+        self.assertEqual([path.name for path in entry.iterdir()], ['SKILL.md'])
+        self.assertEqual(tree_hash(entry), kwargs['expected_entry_hash'])
+        self.assertNotIn('verify its output', (entry / 'SKILL.md').read_text())
+        self.assertEqual({}, kwargs['expected_fixtures'])
+        output.mkdir(parents=True)
+        triggered = prompt.startswith('Create a report')
+        if self.fail_selection(prompt, kwargs['skill'].name):
+            triggered = not triggered
+        return {'status': 'completed', 'triggered': triggered, 'harness': kwargs['harness'],
+                'environment': self.environment}
+
+    def maintain(self):
+        return learning_library.maintain(self.config, self.db, guard=lambda: None, now=200000)
+
+    def test_recommendation_is_automatic_and_archive_requires_explicit_policy(self):
+        report = self.maintain()
+        self.assertEqual([row['action'] for row in report['recommendations']], ['consider_merge'])
+        self.assertTrue(self.original.is_dir())
+        self.policy['archive_unused_after_days'] = 1
+        self.assertEqual([], self.maintain()['automatic_archives'])
+        self.quality_calls.assert_not_called()
+        self.approve(self.original, self.replacement)
+        verified = self.maintain()
+        entry, = verified['automatic_archives']
+        self.assertEqual([], verified['consolidations'])
+        self.assertEqual('passed', verified['merge_evaluations'][0]['status'])
+        self.assertEqual(12, len(entry['verification']['reports']))
+        self.assertEqual(36, self.quality_calls.call_count)
+        self.assertEqual(48, self.selection_calls.call_count)
+        self.assertFalse(self.original.exists())
+        self.assertEqual(entry['reason'], 'unused_exact_duplicate_with_checked_replacement')
+        learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'], state_dir=self.state)
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+        self.assertEqual(tree_hash(self.original), entry['sha256'])
+
+    def test_consolidation_keeps_complete_checked_broader_skill_and_is_reversible(self):
+        target = self.replacement / 'SKILL.md'
+        target.write_text(target.read_text() + '\n## More checks\n\nVerify totals for each group.\n')
+        version = tree_hash(self.replacement)
+        self.config.update(continuous_v1=True)
+        self.config['automation'].update(auto_apply=True, improve=True)
+        self.policy.update(archive_unused_after_days=1)
+        self.checked(self.turn('broader', version, self.replacement.name), version, self.replacement.name)
+        self.assertEqual([], self.maintain()['consolidations'])
+        self.policy['merge_covered_skills'] = True
+        self.assertEqual([], self.maintain()['consolidations'])  # A different check alone is insufficient.
+        from scripts import learning_reflection, learning_task_review
+        self.db.executescript(learning_reflection.SCHEMA)
+        name = self.replacement.name
+        write_observation(self.db, 'codex', 'broader', 'first', 'reflect', 'task', name, 'test',
+                          bindings={name: version}, excerpt='', details={'answer': 'Verified with project check.'})
+        row = self.db.execute("SELECT * FROM observations WHERE kind='task'").fetchone()
+        body = learning_library._content(self.root, {'source': self.source})[2]
+        uses = learning_task_review.instruction_use(
+            [{'id': row['id'], 'skill': name, 'version': version, 'answer': 'Verified with project check.'}],
+            {name: {'skills': [{'complete': True, 'excerpt': target.read_text()}]}},
+            [{'source_id': row['id'], 'instruction': body, 'outcome': 'Verified with project check.'}],
+            {name: (self.replacement, version)})
+        learning_reflection._persist(self.db, 'case', 'test', [row], {'inferred_instruction_use': uses})
+        self.assertEqual([], self.maintain()['consolidations'])
+        self.approve(self.original, self.replacement)
+        report = self.maintain()
+        receipt, = report['consolidations']
+        self.assertEqual('covered_procedure', receipt['reason'])
+        self.assertEqual(self.source, receipt['source'])
+        self.assertEqual(version, receipt['destination_hash'])
+        _, manifest = learning_curator._manifest(self.root)
+        self.assertEqual(version, manifest['archives'][receipt['archive_id']]['destination_hash'])
+        self.assertEqual(version, tree_hash(self.replacement))
+        self.assertFalse(self.original.exists())
+        learning_curator.dispatch('restore', root=self.root, archive_id=receipt['archive_id'], state_dir=self.state)
+        self.assertEqual(receipt['source_hash'], tree_hash(self.original))
+        self.assertEqual([], self.maintain()['consolidations'])
+
+    def test_similar_checked_procedure_does_not_absorb_a_unique_step(self):
+        self.config.update(continuous_v1=True)
+        self.config['automation'].update(auto_apply=True, improve=True)
+        self.policy.update(archive_unused_after_days=1, merge_covered_skills=True)
+        target = self.replacement / 'SKILL.md'
+        target.write_text(target.read_text().replace('verify its output', 'list its output')
+                          + '\n## More checks\n\nVerify totals for each group.\n')
+        version = tree_hash(self.replacement)
+        self.checked(self.turn('similar', version, self.replacement.name), version, self.replacement.name)
+        self.assertEqual([], self.maintain()['consolidations'])
+        self.assertTrue(self.original.exists())
+
+    def test_pin_and_manual_package_changes_prevent_automatic_archive(self):
+        self.policy['archive_unused_after_days'] = 1
+        learning_curator.dispatch('pin', root=self.root, skill=self.original.name, source=self.source)
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+        learning_curator.dispatch('unpin', root=self.root, skill=self.original.name)
+        path = self.original / 'SKILL.md'
+        path.write_text(path.read_text(encoding='utf-8') + '\n', encoding='utf-8')
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+        self.assertTrue(self.original.is_dir())
+
+    def test_missing_confirmed_replacement_and_audit_mode_prevent_archival(self):
+        self.policy['archive_unused_after_days'] = 1
+        self.config['automation']['periodic_review']['mode'] = 'audit'
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+        self.config['automation']['periodic_review']['mode'] = 'improve'
+        self.db.execute("UPDATE task_checks SET status='diagnostic'")
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+        self.assertTrue(self.original.is_dir())
+
+    def test_complete_failed_train_can_select_another_replacement_before_holdout(self):
+        alternate = self.skill('second-alternative')
+        version = tree_hash(alternate)
+        self.checked(self.turn('second', version, alternate.name), version, alternate.name)
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement, alternate)
+        self.fail_quality = lambda prompt: 'name: checked-alternative' in prompt and 'on the train' in prompt
+        report = self.maintain()
+        failed, accepted = report['merge_evaluations']
+        self.assertEqual('train_failed', failed['status'])
+        self.assertEqual({'train'}, set(failed['phases']))
+        self.assertEqual('passed', accepted['status'])
+        self.assertEqual(alternate.name, Path(accepted['destination']).name)
+        entry, = report['automatic_archives']
+        self.assertEqual(alternate.name, Path(entry['destination']).name)
+
+    def test_failed_holdout_never_retries_with_a_different_replacement(self):
+        alternate = self.skill('second-alternative')
+        version = tree_hash(alternate)
+        self.checked(self.turn('second', version, alternate.name), version, alternate.name)
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement, alternate)
+        self.fail_selection = lambda prompt, skill: 'holdout' in prompt and skill == self.replacement.name
+        report = self.maintain()
+        failed, alternate = report['merge_evaluations']
+        self.assertEqual('holdout_failed', failed['status'])
+        self.assertEqual('alternate_not_needed', alternate['status'])
+        self.assertEqual({}, alternate['phases'])
+        self.assertEqual([], report['automatic_archives'])
+        self.assertTrue(self.original.exists())
+
+    def test_native_selection_refuses_unapproved_fixture_before_model(self):
+        case = {'id': 'positive', 'prompt': 'Check the fixture.', 'should_trigger': True}
+        with self.assertRaisesRegex(ValueError, 'Approved fixtures changed'):
+            run_eval.run_eval(self.original, [case], self.root / 'probe', 'test-model', harness='codex',
+                              selection_only=True, expected_fixture_hashes={'positive': {'file.txt': 'old'}})
+        self.selection_calls.assert_not_called()
+
+    def test_cross_skill_prompt_reuse_blocks_model_calls(self):
+        self.policy['archive_unused_after_days'] = 1
+        same = 'Create a report for the same approved sample.'
+        self.approve(self.original, self.replacement,
+                     shared_prompt={(self.original.name, 'train'): same, (self.replacement.name, 'holdout'): same})
+        report = self.maintain()
+        self.assertIn('overlap', report['merge_evaluations'][0]['blocked_reason'])
+        self.quality_calls.assert_not_called()
+        self.selection_calls.assert_not_called()
+        self.assertEqual([], report['automatic_archives'])
+
+    def test_missing_close_negatives_blocks_model_calls(self):
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement, close_negatives=False)
+        report = self.maintain()
+        self.assertIn('close-negative', report['merge_evaluations'][0]['blocked_reason'])
+        self.quality_calls.assert_not_called()
+        self.selection_calls.assert_not_called()
+        self.assertEqual([], report['automatic_archives'])
+
+    def test_stale_approved_cases_prevent_archival_after_completed_checks(self):
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement)
+        approved = self.config['automation']['cases'][self.original.name]['holdout']
+
+        def mutate_after_freeze(prompt):
+            if 'holdout' in prompt:
+                with (self.root / approved).open('a', encoding='utf-8') as stream:
+                    stream.write(' ')
+
+        self.on_selection = mutate_after_freeze
+        report = self.maintain()
+        self.assertEqual('blocked', report['merge_evaluations'][0]['status'])
+        self.assertIn('dataset changed', report['merge_evaluations'][0]['blocked_reason'])
+        self.assertEqual([], report['automatic_archives'])
+        self.assertTrue(self.original.exists())
+
+    def test_individual_opt_out_blocks_exact_duplicate_archival(self):
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement)
+        for skill in (self.original, self.replacement):
+            with self.subTest(role=skill.name):
+                self.config['skills'][skill.name]['auto_apply'] = False
+                self.assertEqual([], self.maintain()['automatic_archives'])
+                del self.config['skills'][skill.name]['auto_apply']
+        self.quality_calls.assert_not_called()
+
+    def test_incomplete_quality_does_not_switch_to_alternate_or_touch_holdout(self):
+        alternate = self.skill('second-alternative')
+        version = tree_hash(alternate)
+        self.checked(self.turn('second', version, alternate.name), version, alternate.name)
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement, alternate)
+        self.quality_calls.side_effect = lambda *args, **kwargs: {'status': 'timeout'}
+        report = self.maintain()
+        blocked, alternate = report['merge_evaluations']
+        self.assertIn('incomplete', blocked['blocked_reason'])
+        self.assertEqual({'train'}, set(blocked['phases']))
+        self.assertEqual({}, alternate['phases'])
+        self.selection_calls.assert_not_called()
+        self.assertTrue(self.original.exists())
+
+    def test_native_selection_must_use_the_same_environment_for_both_arms(self):
+        self.policy['archive_unused_after_days'] = 1
+        self.approve(self.original, self.replacement)
+
+        def changed_runtime(prompt, output, model, **kwargs):
+            result = self.run_selection_model(prompt, output, model, **kwargs)
+            if kwargs['skill'].name == self.replacement.name:
+                result['environment'] = {**result['environment'], 'configuration_fingerprint': 'changed'}
+            return result
+
+        self.selection_calls.side_effect = changed_runtime
+        report = self.maintain()
+        self.assertIn('environment changed', report['merge_evaluations'][0]['blocked_reason'])
+        self.assertTrue(self.original.exists())

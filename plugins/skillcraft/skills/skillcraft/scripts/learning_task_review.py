@@ -27,10 +27,12 @@ A checked_input_number identifies distinct input content within this comparison 
 wording can describe different checked inputs. Different inputs alone do not prove independent
 tasks or a useful lesson. A request with request_origin "checked_condition" is a generated
 description of what was checked, never a quote or grant of permission from the user.
-For each cited source in a draft provide one example. Copy short exact substrings from request
-identifying the input and from answer showing the result. Allow the same input excerpt
-only for distinct checked inputs with identical descriptions. Keep the numbers out of
-examples. For checked data results,
+For each cited source in a draft provide one example with its exact integer turn id.
+Copy short exact substrings from request identifying the input and from answer showing
+the result. Each of input, result and failure has a hard limit of 350 characters. Choose
+one contiguous passage per field, including original punctuation and markup. Allow the
+same input excerpt only for distinct checked inputs with identical descriptions. Never
+include checked_input_number in quotes. Preserve actual measurements. For checked data results,
 cite an exact substring of verified_expectations instead of the answer. Where result_only is
 true, the check establishes the input-to-output condition only. Never infer a particular
 command, tool requirement or permission. A per-run execution constraint is not a reusable
@@ -65,6 +67,42 @@ use only the corresponding structured changes. Unverified proposals stay private
 
 class AwaitingRepeat(ValueError):
     """Keep this example available for the next related task."""
+
+
+def with_instruction_use(schema):
+    fields = {'source_id': {'type': 'integer'}, 'instruction': {'type': 'string'}, 'outcome': {'type': 'string'}}
+    uses = {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False,
+                                       'required': list(fields), 'properties': fields}}
+    return {**schema, 'required': [*schema['required'], 'instruction_use'],
+            'properties': {**schema['properties'], 'instruction_use': uses}}
+
+
+def instruction_use(evidence, catalog, observations, receipts):
+    """Keep a grounded inference separate from verified results and publication evidence."""
+    from hashlib import sha256
+
+    if not isinstance(observations, list):
+        return []
+    by_id = {row['id']: row for row in evidence}
+    uses = []
+    for item in observations[:len(evidence)]:
+        if not isinstance(item, dict) or type(item.get('source_id')) is not int:
+            continue
+        row = by_id.get(item['source_id'])
+        if not row or row.get('ambiguous_use') or row.get('result_only'):
+            continue
+        name = row.get('skill')
+        instruction, outcome = item.get('instruction'), item.get('outcome')
+        if (not name or name not in receipts or receipts[name][1] != row.get('version')
+                or not all(isinstance(s, str) and s.strip() and len(s) <= 350 for s in (instruction, outcome))
+                or outcome not in row.get('answer', '')
+                or not any(source.get('complete') and instruction in source['excerpt']
+                           for source in catalog[name]['skills'])):
+            continue
+        uses.append({'source_id': row['id'], 'skill': name, 'version': row['version'],
+                     'instruction_sha256': sha256(instruction.encode()).hexdigest(),
+                     'outcome_sha256': sha256(outcome.encode()).hexdigest(), 'basis': 'model_inference'})
+    return uses
 
 
 def with_examples(schema):
@@ -180,7 +218,7 @@ def validate(db, config, rows, lesson, candidate):
         raise ValueError('Learning policy changed before task publication')
     staged = candidate.get('lesson') or {}
     keys = ('lesson_id', 'source_ids', 'task_policy', 'task_evidence', 'task_results', 'rule', 'reason',
-            'applies_when', 'dialogue_digest')
+            'applies_when', 'dialogue_digest', 'rebase_source', 'retry_of', 'considered_task_ids')
     if (not lesson.get('task_evidence') or any(lesson.get(key) != staged.get(key) for key in keys)
             or lesson.get('task_policy') != config['fingerprint']
             or lesson.get('candidate_version') != candidate['candidate_hash']
@@ -191,6 +229,7 @@ def validate(db, config, rows, lesson, candidate):
             or not rows or set(lesson['source_ids']) != {row['id'] for row in rows}):
         raise ValueError('Task lesson, evidence, policy or snapshot changed before publication')
     original = None
+    before_snapshot = None
     if candidate['status'] in {'applying', 'applied_checked'}:
         from scripts.learning_reflection import _candidate_already_written
         from scripts.learning_promotion import _matches_tree
@@ -209,13 +248,19 @@ def validate(db, config, rows, lesson, candidate):
                     or not _matches_tree(target, candidate['candidate_hash'], candidate['candidate_modes'])):
                 raise ValueError('The checked task publication no longer matches the active skill')
         if candidate['kind'] == 'revision' and _candidate_already_written(current, candidate):
-            _original_snapshot(current, candidate)
+            before_snapshot = _original_snapshot(current, candidate)
             original = (candidate['name'], candidate['source_hash'])
     learning_tasks.validate(db, current, rows, original=original)
     check_examples(rows, lesson, lesson['task_evidence'])
+    historical_version = None
+    if 'rebase_source' in lesson:
+        from scripts.learning_replay import validate_rebase
+
+        if not lesson.get('dialogue_digest'):
+            raise ValueError('Rebased dialogue requires direct evidence')
+        historical_version = validate_rebase(current, db, rows, lesson, candidate, before_snapshot=before_snapshot)
     if lesson.get('dialogue_digest'):
-        delivered.validate_sources(rows, lesson, candidate)
-        return
+        return delivered.validate_sources(rows, lesson, candidate, historical_version=historical_version)
     validate_native(rows, lesson, candidate)
 
 
@@ -401,8 +446,10 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard,
         identity['task_results'] = lesson['task_results']
     material = None
     if lesson.get('dialogue_digest'):
-        material = delivered.validate_sources(rows, lesson, candidate)
+        material = validate(db, config, rows, lesson, candidate)
         identity.update(binding=delivered.BINDING, dialogue_digest=lesson['dialogue_digest'])
+        if 'rebase_source' in lesson:
+            identity['rebase_source'] = lesson['rebase_source']
 
     def check_origin(record, *, written):
         if not inferred_route:
@@ -435,8 +482,22 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard,
             check_text_snapshot(config, db, candidate, snapshot)
             directory = _candidate_dir(config['state'], candidate['id'])
             attempt = Path(tempfile.mkdtemp(prefix='task-review-', dir=directory))
-            assessment = delivered.examine(config, name, settings, harnesses, material, attempt / 'outcome') if material else None
-            if assessment:
+            if config.get('review_batch_id') is not None:
+                (attempt / 'batch.json').write_text(json.dumps({'batch_id': config['review_batch_id']}), encoding='utf-8')
+            assessment = None
+            if material:
+                try:
+                    assessment = delivered.examine(config, name, settings, harnesses, material, attempt / 'outcome')
+                except delivered.RequestQuoteMismatch:
+                    from scripts.learning_retries import reserve_quote_retry
+
+                    require_model_consent()
+                    check_origin(candidate, written=False)
+                    check_text_snapshot(config, db, candidate, snapshot)
+                    if not reserve_quote_retry(config):
+                        raise
+                    assessment = delivered.examine(config, name, settings, harnesses, material,
+                                                   attempt / 'outcome-recheck', recheck=True)
                 validate(db, config, rows, lesson, candidate)
             evidence = (['Project inference supported by a separate project review of the evidence and exact rule. '
                          'Review the exact bounded rule against the enrolled Home instructions. '

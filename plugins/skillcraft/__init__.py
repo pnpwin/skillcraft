@@ -86,3 +86,8 @@ def register(ctx):
     ctx.register_hook('post_api_request', learning.model_finished)
     ctx.register_hook('post_llm_call', learning.finish)
     ctx.register_hook('on_session_end', learning.end)
+    try:
+        ctx.register_hook('on_skill_lifecycle', learning.skill_lifecycle)
+    except ValueError:
+        # Older Hermes versions do not recognize this optional hook.
+        pass

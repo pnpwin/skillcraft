@@ -352,6 +352,11 @@ def _validate_request(r):
     skill_path = r.get("skill_path")
     if skill_path and not Path(skill_path).is_absolute():
         raise ValueError("skill_path must be absolute")
+    if "trigger_context" in r and (r["mode"] != "trigger" or r.get("operation", "run") != "run"
+                                   or r.get("attach_skill") or not skill_path or not r.get("controlled")
+                                   or not isinstance(r["trigger_context"], str)
+                                   or not 1 <= len(r["trigger_context"].strip()) <= 1600):
+        raise ValueError("Invalid native trigger context")
     if r.get("attach_skill") and not skill_path:
         raise ValueError("attach_skill requires skill_path")
 
@@ -576,6 +581,12 @@ def run_request(r):
             thread_id = thread_obj.get("id")
             if not thread_id:
                 raise RuntimeError("Codex did not return a thread id")
+            if "trigger_context" in r:
+                # A single bounded fictional prior reply. Neither tools nor roles
+                # come from the planner. A host without injection fails the probe.
+                rpc.request("thread/inject_items", {"threadId": thread_id, "items": [
+                    {"type": "message", "role": "assistant", "content": [
+                        {"type": "output_text", "text": r["trigger_context"]}]}]})
             prompt = r.get("prompt", "")
             user_input = [{"type": "text", "text": prompt}]
             if r.get("attach_skill"):

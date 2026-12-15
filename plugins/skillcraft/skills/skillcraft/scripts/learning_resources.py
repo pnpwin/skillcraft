@@ -52,6 +52,11 @@ def _usage(values):
 
 
 def _attempts(folder, state, phase, harness):
+    if '.retry-' not in folder.name:
+        for index in (1, 2):
+            prior = folder.with_name(f'{folder.name}.retry-{index}')
+            if _inside_state(prior, state) == prior:
+                yield from _attempts(prior, state, phase + '.retry', harness)
     run = _read(folder / 'run.json', state)
     request = _read(folder / 'request.json', state)
     usage = _read(folder / 'usage.json', state)
@@ -118,6 +123,23 @@ def _revision_review_attempts(candidate_id, state):
             yield from _attempts(review, state, 'revision-review', None)
 
 
+def _task_review_attempts(candidate_id, state, batch_id):
+    if (not isinstance(candidate_id, str) or not candidate_id or candidate_id in {'.', '..'}
+            or Path(candidate_id).name != candidate_id):
+        return
+    root = state / 'candidates' / candidate_id
+    if _inside_state(root, state) != root:
+        return
+    for folder in sorted(root.glob('task-review-*')):
+        if _inside_state(folder, state) != folder:
+            continue
+        owner = _read(folder / 'batch.json', state).get('batch_id')
+        if owner is not None and owner != batch_id:
+            continue
+        for phase in ('outcome', 'outcome-recheck', 'review'):
+            yield from _attempts(folder / phase, state, 'task-' + phase, None)
+
+
 def _script_ab_attempts(candidate_id, state):
     if (not isinstance(candidate_id, str) or not candidate_id or candidate_id in {'.', '..'}
             or Path(candidate_id).name != candidate_id):
@@ -139,6 +161,7 @@ def _item_attempts(item, state, batch_id, db=None):
     while not isinstance(candidate_id, str) and isinstance(candidate, dict):
         candidate_id = candidate.get('candidate_id') or candidate.get('id')
         candidate = candidate.get('candidate')
+    yield from _task_review_attempts(candidate_id, state, batch_id)
     yield from _revision_review_attempts(candidate_id, state)
     yield from _script_ab_attempts(candidate_id, state)
     operation, name = item['operation'], item['name']
@@ -146,6 +169,20 @@ def _item_attempts(item, state, batch_id, db=None):
     if operation == 'reflect':
         yield from _attempts(batch / name / 'experience', state, 'experience-discovery', None)
         yield from _attempts(batch / name / 'reflector', state, 'reflection', None)
+        yield from _attempts(batch / name / 'reflector-target', state, 'target-selection', None)
+        reviews = batch / name / 'linked-reviews'
+        if _inside_state(reviews, state) == reviews:
+            for folder in sorted(reviews.glob('reflect-*/review')):
+                yield from _attempts(folder, state, 'linked-review', None)
+        # Journals from before batch-owned linked reviews stored the runner
+        # next to the patch. Never borrow those runs for a newer attempt.
+        linked_id = result.get('linked_id')
+        if (not reviews.exists() and isinstance(linked_id, str) and len(linked_id) == 64
+                and all(c in '0123456789abcdef' for c in linked_id)):
+            root = state / 'linked-patches' / linked_id
+            if _inside_state(root, state) == root:
+                for folder in sorted(root.glob('reflect-*/review')):
+                    yield from _attempts(folder, state, 'linked-review', None)
         # Reflection is stored under the topic slot. Evaluation of a draft
         # staged in this batch is stored under the resulting skill name.
         candidate = result.get('candidate')
@@ -242,7 +279,8 @@ def render_html(report):
 
 def aggregate_batch_resources(config, batch_id, items, *, created_at=None, updated_at=None, db=None):
     state = Path(config['state']).resolve()
-    all_samples = []
+    all_samples = list(_attempts(state / 'batches' / str(batch_id) / 'procedure-comparison',
+                                 state, 'procedure-comparison', None))
     candidates = []
     seen = set()
     for item in items:

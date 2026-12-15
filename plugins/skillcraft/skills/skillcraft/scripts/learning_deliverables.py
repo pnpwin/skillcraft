@@ -28,7 +28,10 @@ Use reported for an account of work that is not shown. File links, status report
 tool exits and claims of verification alone do not demonstrate a result.
 For delivered or correction, one directly inspectable example can justify a narrow
 reusable procedure even on its first occurrence. Cite a distinctive, verbatim input
-and the actual visible result. Keep the lesson text-only and scoped to the task.
+and the actual visible result. Such a draft may change only SKILL.md. For an
+existing skill use old_text and new_text in its body. Leave reference_changes
+and script_changes empty even when editable resources are listed. Skip if the
+procedure cannot be taught in SKILL.md. Keep the change scoped to the task.
 Do not infer a standing preference, authority, a command to run, or hidden actions.
 Prefer a demonstrated repair or non-obvious reusable verification step. Skip generic
 advice, a mere request to redo something, and new tasks unrelated to a prior answer.
@@ -49,7 +52,10 @@ A reusable step must be evident from the work. Reject generic or one-off advice.
 Do not infer facts about unseen artifacts or actions. For each id give verdict
 supported or insufficient, exact request and result quotes justifying that verdict,
 and a concise independent check stating how the observable result follows from the
-evidence. A supported result must cover the selected output excerpt. For a correction
+evidence. Each quote must be one contiguous verbatim substring. Never combine
+separate passages, insert line breaks or normalize punctuation. Choose one short
+request span even when other parts of the request also matter to your calculation.
+A supported result must contain the entire selected output excerpt. For a correction
 the request quote may come from the current or immediately preceding request.
 Also quote the previous answer showing the defect. For delivered use only the
 current request and an empty previous string. Return each id exactly once."""
@@ -70,6 +76,17 @@ def digest(value):
                              separators=(',', ':')).encode()).hexdigest()
 
 
+def observed_work(detail):
+    """Supply native observations to Reflect independently of its result proof."""
+    facts = detail.get('turn_facts')
+    if not isinstance(facts, dict):
+        return None
+    return {**facts, 'authority': 'tool_observations',
+            'interpretation': ('Operation status describes tool execution. Read after change '
+                               'does not establish content equality. A loaded skill does not '
+                               'establish that a particular instruction was applied.')}
+
+
 def sources(rows, examples):
     """Only direct observations, never a fallback for another evidence policy."""
     from scripts.learning_task_review import task_evidence
@@ -82,7 +99,7 @@ def sources(rows, examples):
         example = by_id[task['id']]
         kind = example.get('basis')
         if (kind not in BASIS or task['kind'] != 'model_inference' or task.get('result_only')
-                or task.get('draft_only') or not example['result'].strip()
+                or task.get('draft_only') or task.get('ambiguous_use') or not example['result'].strip()
                 or example['result'].strip() not in task['answer']):
             raise ValueError('Direct dialogue review requires inspectable work in every cited answer')
         previous = task.get('previous_dialogue')
@@ -97,15 +114,16 @@ def sources(rows, examples):
     return sorted(material, key=lambda x: x['id'])
 
 
-def validate_sources(rows, lesson, candidate):
+def validate_sources(rows, lesson, candidate, *, historical_version=None):
     material = sources(rows, lesson['task_evidence'])
     if (not material or digest(material) != lesson.get('dialogue_digest')
             or lesson.get('task_results') != {} or lesson.get('script_changes')
             or lesson.get('reference_changes') or candidate.get('requires_manual_apply')
             or candidate.get('kind') not in ('new', 'revision')):
         raise ValueError('Dialogue evidence changed or the proposal exceeds text-only scope')
-    if any(row['skill'] and (row['skill'], row['version']) !=
-           (candidate['name'], candidate['source_hash']) for row in rows):
+    version = candidate['source_hash'] if historical_version is None else historical_version
+    if any((row['skill'] or historical_version is not None)
+           and (row['skill'], row['version']) != (candidate['name'], version) for row in rows):
         raise ValueError('The cited dialogue used a different skill or version')
     return material
 
@@ -115,6 +133,10 @@ def matches_request(source, basis, quote):
     return quote in source['request'] or (basis == 'correction' and quote in previous.get('request', ''))
 
 
+class RequestQuoteMismatch(ValueError):
+    '''A supported assessment has an inexact request span.'''
+
+
 def verify(material, assessment):
     if not isinstance(assessment, dict) or set(assessment) != {'checks'}:
         raise ValueError('Missing independent dialogue review')
@@ -122,6 +144,7 @@ def verify(material, assessment):
     pending = {item['id']: item for item in material}
     if not isinstance(checks, list) or len(checks) != len(pending):
         raise ValueError('Incomplete independent dialogue review')
+    bad_request = False
     for item in checks:
         if (not isinstance(item, dict) or set(item) != set(_FIELDS) or type(item['id']) is not int
                 or item['verdict'] != 'supported'
@@ -131,23 +154,31 @@ def verify(material, assessment):
         before = item['previous'].strip()
         request, result = item['request'].strip(), item['result'].strip()
         if (not source or not item['check'].strip() or not request or not result
-                or not matches_request(source, source['basis'], request) or result not in source['answer']
+                or result not in source['answer']
                 or source['excerpt'] not in result
                 or (source['basis'] == 'correction' and
                     (not before or before not in source['previous_dialogue']['answer']
                      or before == result))
                 or (source['basis'] != 'correction' and before)):
             raise ValueError('Independent dialogue review did not match the cited evidence')
+        if not matches_request(source, source['basis'], request):
+            bad_request = True
+    if bad_request:
+        raise RequestQuoteMismatch('Independent dialogue review did not match the cited evidence')
     return assessment
 
 
-def examine(config, name, settings, harnesses, material, directory):
+def examine(config, name, settings, harnesses, material, directory, *, recheck=False):
     """Review delivered content without showing the proposed skill or optimizer rationale."""
     from scripts.learning_worker import approved_runner, parse_json_response, run_model
     from scripts.runtime import require_model_consent
 
     harness, models = next(iter(harnesses.items()))
-    prompt = _REVIEW + '\n' + json.dumps(material, ensure_ascii=False)
+    instruction = _REVIEW
+    if recheck:
+        instruction += ('\nReassess from scratch. A previous request quote failed exact matching. '
+                        'Copy one continuous phrase from the request. If support is insufficient, say so.')
+    prompt = instruction + '\n' + json.dumps(material, ensure_ascii=False)
     if harness == 'hermes':
         prompt += '\nReturn only JSON matching this schema: ' + json.dumps(_SCHEMA)
     if len(prompt.encode()) > 128_000:

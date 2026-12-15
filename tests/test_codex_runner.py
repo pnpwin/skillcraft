@@ -21,6 +21,17 @@ class CodexRunnerTests(unittest.TestCase):
             codex_runner._validate_request({**request, "directory": "relative"})
         self.assertIsNone(codex_runner._validate_request({**request, "mode": "optimizer"}))
 
+    def test_followup_requires_controlled_implicit_trigger(self):
+        request = {"schema_version": 1, "harness": "codex", "operation": "run", "mode": "trigger",
+                   "directory": "/tmp/eval", "output": "/tmp/out", "model": {"id": "test-model"},
+                   "skill_path": "/tmp/fixture", "controlled": True, "trigger_context": "Earlier result"}
+        codex_runner._validate_request(request)
+        for override in ({"mode": "optimizer"}, {"controlled": False}, {"operation": "probe"},
+                         {"skill_path": None}, {"attach_skill": True}, {"trigger_context": " "},
+                         {"trigger_context": ["wrong role"]}, {"trigger_context": "a" * 1601}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "trigger context"):
+                codex_runner._validate_request({**request, **override})
+
     def test_native_attachment_input_is_structured_and_bound_to_candidate(self):
         request = {"prompt": "Do the evaluation", "attach_skill": True, "skill_id": "demo",
                    "skill_path": "/tmp/skills/demo/SKILL.md", "directory": "/tmp/skills"}

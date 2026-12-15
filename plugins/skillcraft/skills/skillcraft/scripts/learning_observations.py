@@ -238,7 +238,9 @@ def write_observation(db, harness, session, turn, event, kind, topic, independen
     ).rowcount
 
 
-def save_completed_turn(db, harness, session, turn, answer, bindings, tool_events, config=None):
+def save_completed_turn(db, harness, session, turn, answer, bindings, tool_events, config=None, *, capture_facts=None):
+    from scripts.learning_turn_facts import MAX_EVENTS, capture_summary, real_call
+
     user = db.execute('SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role=?',
                       (harness, session, turn, 'user')).fetchone()
     if not user or user['excerpt'] is None:
@@ -248,7 +250,7 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
                (harness, session, turn, prompt, retained_text(answer)))
     observed = []
     completed_calls = 0
-    events = tool_events[:128] if isinstance(tool_events, list) else []
+    events = tool_events[:MAX_EVENTS] if isinstance(tool_events, list) else []
     valid_events = []
     for event in events:
         if not isinstance(event, dict):
@@ -262,6 +264,12 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
     # observations, but do not use partial event lists to infer a recovery.
     complete_event_set = (isinstance(tool_events, list)
                           and len(tool_events) == len(valid_events) == len({event['id'] for event in valid_events}))
+    unique_events = {}
+    conflicts = set()
+    for event in valid_events:
+        identity = event['id']
+        if unique_events.setdefault(identity, event) != event:
+            conflicts.add(identity)
     observe_commands = (config is not None and complete_event_set
                         and any('native_command' in event for event in valid_events)
                         and db.execute(
@@ -278,6 +286,9 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
         if harness == 'hermes' and event_id.startswith('unknown:'):
             completed = False
         details = {'tool': tool, 'status': status, 'completed': completed}
+        if (event_id in conflicts or event.get('native_conflict') is True
+                or not real_call({**event, **details})):
+            details['countable'] = False
         if completed and observe_commands and status in {'ok', 'error', 'unknown'}:
             from scripts.learning_tool_recovery import command_observation
 
@@ -287,10 +298,17 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
             db, harness, session, turn, sha256(event_id.encode()).hexdigest(), 'tool',
             topic_for(prompt), f'prompt:{prompt_key(prompt)}', bindings=bindings, details=details,
         )
-        if inserted and completed:
+        if inserted and real_call(details):
             completed_calls += 1
-        observed.append(event)
+        observed.append({**event, 'completed': completed})
     if config is not None:
+        summary = capture_summary(observed, bindings, capture_facts, harness)
+        for field in ('available', 'native_loaded'):
+            if field in summary:
+                summary[field] = [name for name in summary[field] if name in config.get('skills', {})]
+        if summary:
+            write_observation(db, harness, session, turn, 'native-turn-facts-v1', 'turn_facts',
+                              topic_for(prompt), f'prompt:{prompt_key(prompt)}', details=summary)
         verify_artifact_turn(db, harness, session, turn, prompt, bindings,
                              observed if completed_calls else [], config=config, allow_inspection=complete_event_set)
     return completed_calls
@@ -1101,7 +1119,8 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             elif 'skill' in proof or 'version' in proof:
                 continue
         values = dict(row)
-        if source_profile and row['scoped_artifact'] and (isinstance(proof, dict) or row['kind'] == 'tool'):
+        if source_profile and (row['kind'] == 'turn_facts'
+                               or row['scoped_artifact'] and (isinstance(proof, dict) or row['kind'] == 'tool')):
             try:
                 witness = json.loads(row['witness'])
             except (TypeError, ValueError):
