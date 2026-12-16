@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import time_ns
+from time import monotonic, sleep, time_ns
 import unittest
 from unittest.mock import patch
 
@@ -48,11 +48,25 @@ class NativeTestObservationTests(unittest.TestCase):
                 'native_command': {'command': args, 'cwd': str(self.root), 'cwd_explicit': True, 'start': start,
                                    'end': end, 'exit_code': result.returncode, 'output': result.stderr[:512]}}
 
+    def repair_after(self, failure):
+        # The filesystem clock can lag time_ns() by a tick on Linux. Keep
+        # the real edit strictly between the two native command receipts.
+        end = failure['native_command']['end']
+        deadline = monotonic() + 2
+        while True:
+            self.source.write_text('def total():\n    return 7\n', encoding='utf-8')
+            changed = self.source.stat().st_ctime_ns
+            if end < changed < time_ns():
+                return
+            if monotonic() >= deadline:
+                self.fail(f'No distinct edit timestamp after {end}, last ctime {changed}')
+            sleep(0.01)
+
     def sequence(self):
         snapshot = native.capture(self.config, REQUEST)
         self.assertIsNotNone(snapshot)
         failure = self.native_run('failed-1', 1)
-        self.source.write_text('def total():\n    return 7\n', encoding='utf-8')
+        self.repair_after(failure)
         passed = self.native_run('passed-1', 0)
         return json.loads(json.dumps(snapshot)), [failure, passed]
 
@@ -65,6 +79,9 @@ class NativeTestObservationTests(unittest.TestCase):
         self.assertIn('FAIL: test_total (test_calculator.CalculatorTests.test_total)', failure)
         expected = sha256(b'passed-1').hexdigest()
         self.assertEqual(native.outcome_events(events, snapshot, self.root), expected)
+        # An edit timestamp equal to the failure boundary is ambiguous.
+        boundary = events[0]['native_command']['end']
+        self.assertIsNone(native._outcome_events(events, snapshot, self.root, boundary))
         result, event = native.diagnostic(self.config, snapshot, events)
         self.assertEqual(event, expected)
         self.assertEqual(result['output'], facts['output'])
@@ -134,7 +151,7 @@ class NativeTestObservationTests(unittest.TestCase):
         learning.observe(self.root, *turn, 'user', REQUEST, [])
         self.assertEqual(db.execute('SELECT status FROM task_checks').fetchone()[0], 'pending')
         failure = self.native_run('in-turn-failure', 1)
-        self.source.write_text('def total():\n    return 7\n', encoding='utf-8')
+        self.repair_after(failure)
         passed = self.native_run('in-turn-pass', 0)
         learning.observe(self.root, *turn, 'assistant', 'UNSUBSTANTIATED REPAIR METHOD', [],
                          tool_events=[failure, passed])
