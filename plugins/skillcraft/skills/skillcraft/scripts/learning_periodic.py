@@ -466,15 +466,9 @@ def _legacy_audit_starts(state, seen):
 
 
 def _active_sources(config):
-    for name, settings in config.get('skills', {}).items():
-        if name in config.get('excluded_skills', ()) or not settings.get('source'):
-            continue
-        try:
-            live, linked = source_identity(config, settings)
-            if not linked and live.is_dir() and (live / 'SKILL.md').is_file():
-                yield name, (str(live), tree_hash(live))
-        except (OSError, ValueError):
-            continue
+    from scripts.learning import approved_skill_sources
+
+    yield from approved_skill_sources(config)
 
 
 def _record_target(db, target, kind, review_id, evidence_hash=None):

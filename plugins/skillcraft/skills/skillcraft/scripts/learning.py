@@ -200,6 +200,32 @@ def skill_source(config, settings):
     return target
 
 
+def approved_skill_sources(config):
+    """Yield current local Learning targets independently of A/B dataset approval."""
+    for name, settings in config.get('skills', {}).items():
+        if name in config.get('excluded_skills', ()) or 'linked_target' in settings:
+            continue
+        try:
+            source = skill_source(config, settings)
+            manifest = source / 'SKILL.md'
+            if not manifest.is_symlink() and manifest.is_file():
+                # tree_hash rejects links anywhere inside a package too.
+                yield name, (str(source), tree_hash(source))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            continue
+
+
+def scheduled_source_allowed(config, name, settings):
+    """Linked discovery alone never authorizes scheduled revisions."""
+    if 'linked_target' not in settings:
+        return True
+    from scripts.learning_linked_publication import source_grant
+
+    grant = source_grant(settings)
+    approvals = config.get('linked_publication_approval')
+    return bool(grant and isinstance(approvals, dict) and approvals.get(name) == grant)
+
+
 def archive_protection(settings):
     value = settings.get('protect_from_archive', False)
     if type(value) is not bool:
@@ -474,7 +500,9 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
             )
         else:
             editable_defaults_approved = False
-        selection = raw.get('selection', 'explicit')
+        from scripts.learning_automation import selection_mode
+
+        selection = selection_mode(raw)
         linked_roots = configured_linked_roots(raw, selection)
         discovery_home = discovery_hermes_home(root, raw, scope, selection, hermes_home)
         if managed and raw.get('_managed_hermes_profile') is not None:
@@ -808,10 +836,13 @@ def learning_view(config):
             selected = db.execute('SELECT * FROM evidence WHERE skill=? AND version=? AND consumed=0 ORDER BY id',
                                   (name, version)).fetchall()
             if policy.get('reflect') and policy.get('ab_before_apply') is False:
-                improve = policy.get('improve') is True
+                allowed = scheduled_source_allowed(config, name, settings)
+                improve = policy.get('improve') is True and allowed
+                reason = 'Eligible lessons use scheduled reflection' if improve else 'Automatic improvement is disabled'
+                if not allowed:
+                    reason = 'Linked source approved for observation only'
                 preview.append({'skill': name, 'version': version, 'state': 'scheduled' if improve else 'capture_only',
-                                'reason': ('Eligible lessons use scheduled reflection' if improve
-                                           else 'Automatic improvement is disabled'),
+                                'reason': reason,
                                 'next_action': 'review_learning_status',
                                 'evidence_count': len(selected),
                                 'independent_cases': len({row['independent'] for row in selected}),
@@ -2774,6 +2805,7 @@ def main(argv=None):
                     'scope': config['scope'],
                     'selection': config['selection'],
                     'skills': sorted(config['skills']),
+                    'approved_skills': sorted(name for name, _ in approved_skill_sources(config)),
                     'messages': db.execute('SELECT COUNT(*) FROM messages').fetchone()[0],
                     'model_steps': db.execute('SELECT COALESCE(SUM(steps),0) FROM model_steps').fetchone()[0],
                     **({'auto_import': config['auto_import']} if home is not None else {}),

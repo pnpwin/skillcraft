@@ -61,11 +61,11 @@ flowchart TD
 The [native session location](learning.md#automatic-learning-after-activation)
 selects the journal for a built-in policy. Authored project configuration
 takes precedence. Home collection stops at project boundaries.
-With `selection: explicit`, only enrolled skills are observed. With `selection:
-all`, eligible skills are discovered on each call, but discovery alone grants no
-model-work approval. Linked sources can contribute evidence and receive
-candidate reports. Their source files are read-only to Learning promotion and
-rollback.
+The default `selection: all` discovers local skills on each call. Status lists
+these targets under `approved_skills`. Explicit lists and legacy source lists
+stay closed. Model work follows the scope's automation approval. Root-approved
+links can contribute evidence. Scheduled changes to a linked source require
+a [separate grant](linked-publication.md) for that exact source.
 
 On the local OpenCode service, the first eligible project turn can activate
 Home independently of the project journal.
@@ -95,10 +95,11 @@ flowchart TD
     HB -->|No| B["Skip Learning"]
     PJ --> SEL{"Selection mode"}
     HJ --> SEL
-    SEL -->|explicit| D["Use the enrolled skill list"]
-    SEL -->|all| E["Discover eligible skills; apply exclusions and approved linked roots"]
+    SEL -->|explicit or legacy sources| D["Use the enrolled skill list"]
+    SEL -->|all by default| E["Discover local skills and apply exclusions"]
+    E --> LINKS["Keep approved links separate from local automation"]
+    LINKS --> P{"Home scope with an active or configured Hermes profile?"}
     D --> P
-    E --> P{"Home scope with an active or configured Hermes profile?"}
     P -->|Yes| Q["Use that profile's Hermes skills directory"]
     P -->|No| F
     Q --> F
@@ -296,8 +297,10 @@ calls. The no-A/B path additionally checks that the snapshot exactly matches
 the owner instruction, that revisions add it to the bound version, and that
 the candidate preserves the required details, valid file shape, metadata and
 mode preservation, current policy and source hashes, and the native catalog
-path/hash. Failure restores the prior content atomically. Existing authored
-policies that omit the field keep mandatory A/B before automatic publication.
+path/hash. Failure restores the prior content atomically. If the A/B flag
+is absent, implicit local discovery uses the automatic preset's A/B default
+of `false`. A policy with a specified selection mode or legacy source list
+keeps mandatory A/B when the flag is absent.
 Strict A/B uses approved independent cases and configured natural-selection
 checks on the same frozen candidate snapshot, then rechecks policy and hashes
 before publication. The optimizer sees approved training evidence only. A/B

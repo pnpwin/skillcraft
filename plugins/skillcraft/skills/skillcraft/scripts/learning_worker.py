@@ -700,7 +700,7 @@ def automatic_selection(config):
 
 
 def model_eligible(config, name, settings, *, harnesses_ready=False):
-    """Automatic discovery is observational until this skill has approved inputs."""
+    """Only the dataset-based worker requires per-skill validation inputs."""
     if not automatic_selection(config):
         return True
     if not all(key in settings for key in ('train', 'holdout')):
@@ -1693,14 +1693,17 @@ def drain(config, db):
 
 
 def scheduled_revision(config, db, name, settings, rows, batch_id):
+    from scripts.learning import scheduled_source_allowed
+    from scripts.learning_linked_publication import AUTO_APPLY, source_grant
+
+    if not scheduled_source_allowed(config, name, settings):
+        return {'status': 'blocked', 'reason': 'Linked source approved for observation only'}
     source, is_linked = source_identity(config, settings)
     version = tree_hash(source)
     options = settings.get('harnesses') or config['automation']['harnesses']
-    from scripts.learning_linked_publication import AUTO_APPLY, source_grant
-
     linked_auto = source_grant(settings) or {}
-    auto_apply = config['automation']['auto_apply'] and (
-        not is_linked or (linked_auto.get('mode') == AUTO_APPLY and settings.get('auto_apply') is not False))
+    auto_apply = (config['automation']['auto_apply'] and settings.get('auto_apply') is not False
+                  and (not is_linked or linked_auto.get('mode') == AUTO_APPLY))
     settings = {**settings, 'harnesses': options, 'auto_apply': auto_apply, 'tests': []}
     witness = f'automation:{batch_id}:{name}'
     db.execute("INSERT OR IGNORE INTO checkpoints(witness,status) VALUES (?,'done')", (witness,))

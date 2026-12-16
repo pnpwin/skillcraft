@@ -229,8 +229,11 @@ and publication in the chosen scope. See
 [session candidates](plugins/skillcraft/skills/skillcraft/references/learning.md#session-candidates).
 
 Learning collects feedback as turns finish in the enrolled project or home
-scope. Use `selection: "all"` to discover eligible local skills without
-listing each one. A completed task with 10 tool calls, a correction or a repair
+scope. By default, `selection: "all"` discovers eligible local skills on
+each call. A legacy list of explicit sources stays closed. Check
+`approved_skills` in Learning status for the current local targets.
+Symlinks require separate permissions and never join this list.
+A completed task with 10 tool calls, a correction or a repair
 can trigger Reflect immediately. Each scope has 100 early reservations per rolling
 24 hours. An idle timer can drain the queue after the chat closes. Daily Reflect
 reviews up to 10 candidates per batch with up to two catch-up batches. Existing
@@ -305,7 +308,7 @@ keep their existing paths. Publication needs `reflect`, `auto_apply` and
 the applicable `create` or `improve` permission. Confirmed reuse alone leaves
 benefit unmeasured. A protected case can require an explicit
 `verify-now`. With
-`ab_before_apply: true` or an omitted field in an authored policy, early drafts
+`ab_before_apply: true` (including the [legacy fallback](plugins/skillcraft/skills/skillcraft/references/configuration.md#scheduled-automation)), early drafts
 wait for scheduled A/B. The due batch prioritizes reproducible cases and ready
 independent holdouts and checks the same snapshot with native selection probes.
 Publication verifies the native path and hash and rolls back a failed check.

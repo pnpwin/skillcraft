@@ -139,7 +139,7 @@ drains eligible work. Use status to check reuse and measured first-pass results.
 The due batch takes precedence and ranks
 accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`
-or an omitted flag in an authored policy, early drafts wait for the due batch
+or its legacy fallback, early drafts wait for the due batch
 and its approved independent cases and native selection checks. After automatic
 publication, the worker verifies the native path and hash and rolls back a
 failed check. See the [Learning workflow](references/learning.md#scheduled-learning).
