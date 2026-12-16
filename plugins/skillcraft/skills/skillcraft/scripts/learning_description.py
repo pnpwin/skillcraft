@@ -1,8 +1,8 @@
 """Learn the selection boundary separately from the contents of a skill.
 
-An unbound follow-up is a lead, never a negative invocation receipt. Reproduce
-the miss with the native evaluator before handing training results to the
-description optimizer. The evaluator alone sees the independent probes.
+Reproduce misses on approved training cases with the native evaluator before
+handing results to the description optimizer. The evaluator alone sees the
+independent probes.
 """
 from contextlib import contextmanager
 import json
@@ -28,7 +28,8 @@ from scripts.yaml_dependency import yaml
 
 def enabled(config):
     auto = config.get('automation') or {}
-    return (config.get('continuous_v1') and auto.get('reflect') and auto.get('improve')
+    return (auto.get('ab_before_apply') is True and config.get('continuous_v1')
+            and auto.get('reflect') and auto.get('improve')
             and (auto.get('periodic_review') or {}).get('mode') == 'improve'
             and continuous_controls(config).get('optimize_description'))
 
@@ -58,48 +59,16 @@ def _codex_descriptions_visible(config, settings, name):
     return matches[0][-1] == 'false'
 
 
-def _requests(db, config):
-    """Reuse the same local-only, holdout-filtered completed turns as Reflect."""
-    from scripts.learning_tasks import _entries, _words
-    from scripts.learning_activity import ACK
-
-    previous = {}
-    for row in _entries(db, config):
-        key = row['harness'], row['session']
-        prior = previous.get(key)
-        previous[key] = row
-        if not prior or row.get('multiple') or prior.get('multiple'):
-            continue
-        if bool(row['skill']) == bool(prior['skill']):
-            continue
-        loaded, unbound = (row, prior) if row['skill'] else (prior, row)
-        name = loaded['skill']
-        task = json.loads(unbound['details'])['prompt'].strip()
-        anchor = json.loads(loaded['details'])['prompt']
-        if (not 12 <= len(task) <= 1200 or name.casefold() in task.casefold()
-                or ACK.fullmatch(task) or SECRET.search(task) or '[redacted]' in task
-                or len(anchor) > 1200 or SECRET.search(anchor) or '[redacted]' in anchor
-                or not (_words(task) & _words(anchor))):
-            continue
-        yield name, loaded['version'], {'request': task, 'related_task': anchor.replace(name, '')}
-
-
-def opportunities(config, db, seen):
+def opportunities(config, _db, seen):
     """Consider active enrolled packages, including ones not authored by SkillCraft."""
     if not enabled(config):
         return {}
     approved = (config.get('automation_inputs') or {}).get('cases', {})
-    pending = {}
-    if config['automation']['ab_before_apply'] is False:
-        for name, version, prompt in _requests(db, config):
-            pending[name] = version, prompt
     found = {}
     for name, settings in config['skills'].items():
-        if (name in config.get('excluded_skills', ()) or 'linked_target' in settings
-                or settings.get('auto_apply') is False):
+        if name in config.get('excluded_skills', ()) or 'linked_target' in settings:
             continue
-        has_cases = name in approved or {'train', 'holdout'} <= settings.keys()
-        if not has_cases and name not in pending:
+        if name not in approved and not {'train', 'holdout'} <= settings.keys():
             continue
         try:
             live, linked = source_identity(config, settings)
@@ -108,17 +77,13 @@ def opportunities(config, db, seen):
             version = tree_hash(live)
         except (ValueError, OSError):
             continue
-        prompt = None
-        if not has_cases:
-            bound, prompt = pending[name]
-            if version != bound:
-                continue
-        key = fingerprint([str(live), version, config['fingerprint'], config['automation_inputs'], prompt])
+        # Keep the event identity of previously approved comparisons.
+        key = fingerprint([str(live), version, config['fingerprint'], config['automation_inputs'], None])
         event = 'description:' + key
         if event in seen and seen[event]['completed']:
             continue
         found[name] = {'event_id': event, 'after_hash': version, 'target': str(live),
-                       'name': name, 'approved_cases': has_cases}
+                       'name': name, 'approved_cases': True}
     return found
 
 
@@ -364,17 +329,21 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     from scripts.improve_description import improve_description
     from scripts.learning_batch import publish_creation
     from scripts.learning_curator import _manifest
-    from scripts.learning_observations import protected_session_cases
-    from scripts.learning_worker import protected_success_cases
+    from scripts.learning_merge_evaluation import guard_independent_inputs
+    from scripts.learning_worker import families
     from scripts.learning_periodic import _optimizer, _require_current
     from scripts.learning_periodic_evaluation import review_inputs
     from scripts.learning_profile import reload_policy
 
+    if not enabled(config):
+        raise ValueError('Automatic description A/B is outside the approved policy')
     signal = plan['description']
+    if signal.get('approved_cases') is not True:
+        raise ValueError('Automatic description A/B requires approved train and holdout')
     name, version = signal['name'], signal['after_hash']
     settings = config['skills'][name]
     live, linked = source_identity(config, settings)
-    if linked or str(live) != signal['target'] or not enabled(config):
+    if linked or str(live) != signal['target']:
         raise ValueError('Description target is no longer an enrolled local skill')
     options = policy.get('harnesses') or settings.get('harnesses') or config['automation']['harnesses']
     if not options:
@@ -402,8 +371,6 @@ def review(config, db, plan, entry, directory, policy, reload_config):
         # Do not consume the opportunity. The client setting can change without a new task.
         return True
     state = config['state']
-    if settings.get('auto_apply') is False:
-        raise ValueError('Automatic description changes are disabled for this skill')
     directory = Path(mkdtemp(prefix='selection-', dir=directory))
     current = directory / 'source' / name
     if copy_tree(live, current) != version:
@@ -417,37 +384,12 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     harness, route, model = _optimizer(options, settings, policy)
     repeats, timeout = max(3, settings.get('repeats', 3)), settings.get('timeout', 180)
     selection = entry['selection'] = {'repeats': repeats, 'reports': {}, 'source_hash': version,
-                                      'cases': 'approved' if signal['approved_cases'] else 'generated'}
-    fixtures = {}
-    if signal['approved_cases']:
-        splits, fixtures = review_inputs(config, db, name, live, version, directory)
-    else:
-        if config['automation']['ab_before_apply'] is not False:
-            raise ValueError('Strict description learning requires approved train and holdout')
-        if protected_session_cases(db, name, version) or protected_success_cases(db, name, version):
-            entry.update(status='selection_requires_protected_cases')
-            return False
-        task = next((q for n, v, q in _requests(db, config) if (n, v) == (name, version)
-                     and 'description:' + fingerprint([str(live), v, config['fingerprint'],
-                                                       config['automation_inputs'], q]) == signal['event_id']), None)
-        if not task:
-            raise ValueError('The unbound training turn is no longer eligible')
-        if _holdout_text_matches(_holdout_cases(config, db), task_text=True)[0](text):
-            raise ValueError('Protected skill text cannot be used to design probes')
-        guard()
-        with approved_runner(config, harness, route, skill_name=name):
-            splits = _generated_cases(text, task, directory / 'planner', harness, model, timeout)
-        if not splits:
-            entry.update(status='unrelated_followup')
-            return False
-    probes = _probes(splits, name, generated=not signal['approved_cases'])
-    if signal['approved_cases']:
-        from scripts.learning_merge_evaluation import guard_independent_inputs
-        from scripts.learning_worker import families
-
-        held_out = {value for kind, value in families(probes['holdout']) if kind == 'prompt'}
-        guard_independent_inputs(config, [{'live': live, 'snapshot': current, 'splits': splits,
-                                           'fixtures': fixtures}], held_out)
+                                      'cases': 'approved'}
+    splits, fixtures = review_inputs(config, db, name, live, version, directory)
+    probes = _probes(splits, name)
+    held_out = {value for kind, value in families(probes['holdout']) if kind == 'prompt'}
+    guard_independent_inputs(config, [{'live': live, 'snapshot': current, 'splits': splits,
+                                       'fixtures': fixtures}], held_out)
     _check_probes(config, db, name, current, probes)
     write_json(directory / 'probes.json', probes)
     files = {directory / 'probes.json': digest(directory / 'probes.json')}
@@ -456,7 +398,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     def measure(arm, part, runtime, pkg):
         path = directory / f'trigger-{runtime}-{part}-{arm}'
         cases = iter(splits[part])
-        expected = {row['id']: fixtures[next(cases)['id']] if row['should_trigger'] and signal['approved_cases'] else {}
+        expected = {row['id']: fixtures[next(cases)['id']] if row['should_trigger'] else {}
                     for row in probes[part]}
         report, counts = _measure(config, name, pkg, probes[part], path, runtime, options[runtime],
                                   repeats, timeout, guard, expected)
@@ -465,27 +407,17 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                                                         'background', 'plugins', 'controlled')}
         if signature != signatures.setdefault(runtime, signature):
             raise ValueError('Native selection environment changed across arms')
-        if not signal['approved_cases']:
-            files[path / 'followups.json'] = digest(path / 'followups.json')
         for f in ('trigger-results.json', 'manifest.json'):
             files[path / f] = digest(path / f)
         selection['reports'][path.name] = counts
         return report, counts
-
-    def training_rows(report):
-        # The optimizer sees the same fictional context as the training executor.
-        # Keep the query and observation intact in the native execution receipt.
-        contexts = {row['id']: row.get('_context') for row in probes['train']}
-        for row in report['results']:
-            prior = contexts[row['eval_id']]
-            yield dict(row, training_context=prior) if prior else row
 
     training = {'results': []}
     initial = {}
     miss = False
     for runtime in options:
         report, initial[runtime] = measure('before', 'train', runtime, current)
-        training['results'].extend(training_rows(report))
+        training['results'].extend(report['results'])
         miss |= any(r['should_trigger'] and initial[runtime][r['id']] * 2 < repeats for r in probes['train'])
     if not miss:
         entry.update(status='selection_no_repeated_miss')
@@ -520,7 +452,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
         passed = True
         for runtime in options:
             report, after = measure('retry' if attempt else 'after', 'train', runtime, candidate)
-            observed.extend(training_rows(report))
+            observed.extend(report['results'])
             passed &= _passes(probes['train'], initial[runtime], after, repeats, require_gain=False)
         if passed:
             break
@@ -543,21 +475,20 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     if not improved:
         entry.update(status='selection_no_holdout_gain')
         return False
-    if signal['approved_cases']:
-        entry['verification'] = _check_quality(config, name, candidate, current, splits, fixtures, directory,
-                                                options, repeats, timeout, guard)
-        selection['protected_inputs'] = _protected_inputs(splits)
-        for result in entry['verification'].values():
-            files[Path(result['report'])] = result['report_hash']
+    entry['verification'] = _check_quality(config, name, candidate, current, splits, fixtures, directory,
+                                            options, repeats, timeout, guard)
+    selection['protected_inputs'] = _protected_inputs(splits)
+    for result in entry['verification'].values():
+        files[Path(result['report'])] = result['report_hash']
     selection['trigger_validation'] = 'passed'
     selection['reports_sha256'] = {str(f.relative_to(directory)): h for f, h in files.items()}
     path = directory / 'selection.json'
     write_json(path, selection)
     record['verification'] = {'report': str(path), 'report_hash': digest(path), 'trusted_pass': True,
                               'source_hash': version, 'candidate_hash': record['candidate_hash'],
-                              'reason': 'native_selection_gain', 'quality_measured': signal['approved_cases']}
+                              'reason': 'native_selection_gain', 'quality_measured': True}
     record['status'] = 'verified'
-    auto_apply = config['automation']['auto_apply']
+    auto_apply = config['automation']['auto_apply'] and settings.get('auto_apply') is not False
 
     def check_receipts(active, *, publish=True):
         # The catalog probe runs after the swap. Recheck policy and evidence
@@ -578,8 +509,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
 
     # Qualification is durable even when publication needs a separate owner action.
     check_receipts(record, publish=auto_apply)
-    if signal['approved_cases']:
-        _checkpoint_holdout(db, name, record['candidate_hash'], splits, selection['protected_inputs'])
+    _checkpoint_holdout(db, name, record['candidate_hash'], splits, selection['protected_inputs'])
     record = _save_candidate(state, record['id'], record, record['record_revision'])
     if not auto_apply:
         entry.update(status='selection_qualified')

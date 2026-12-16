@@ -1871,13 +1871,13 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 from scripts.learning_periodic import _require_current, run_review
                 from scripts.runtime import model_consent
 
+                reload_config = lambda: config_for(config['root'], trusted_internal=True)
                 periodic_batch = prepare(db, config, force=force)
                 if periodic_batch is None:
                     return None
                 review_id = int(periodic_batch['id'])
                 mark_running(db, review_id)
                 db.commit()
-                reload_config = lambda: config_for(config['root'], trusted_internal=True)
                 from scripts.learning_retries import retry_policy
                 def consent():
                     _require_current(config, reload_config=reload_config)
@@ -1934,6 +1934,13 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             # for a later ordinary completion turn instead of delaying it.
             if (periodic_policy is not None and not periodic_review_now
                     and reflect_topic is None and not retry_blocked):
+                # A revocation during the first batch must preserve its result.
+                # Leave pending work for a worker with a current grant.
+                from scripts.learning_periodic import _require_current
+                try:
+                    _require_current(config)
+                except ValueError:
+                    return report
                 periodic_report = run_periodic()
                 if periodic_report is not None:
                     report = ({'periodic_review': periodic_report} if report is None else

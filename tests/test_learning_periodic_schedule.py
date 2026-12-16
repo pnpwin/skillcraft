@@ -121,11 +121,32 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
             return {'status': 'empty', 'report_html': '/tmp/report.html'}
         from unittest.mock import patch
         with patch('scripts.learning_batch.run_batch', side_effect=learning_batch), \
+             patch('scripts.learning_periodic._require_current'), \
              patch('scripts.learning_periodic.run_review', side_effect=periodic_review):
             report = work(config)
         self.assertEqual(['learning', 'periodic'], calls)
         self.assertEqual('done', report['learning']['status'])
         self.assertEqual('empty', report['periodic_review']['status'])
+
+    def test_worker_preserves_learning_result_when_periodic_approval_is_stale(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        config = {**self.config, 'root': root, 'state': root / 'journal', 'automation_needs_approval': False}
+        from scripts.learning import connection
+        from unittest.mock import patch
+
+        with connection(config) as db:
+            self.assertTrue(enqueue_completed_turn(db, config, 'codex', 's', 't', now=self.now))
+        with (patch('scripts.learning_batch.run_batch', return_value={'status': 'done'}),
+              patch('scripts.learning_periodic._require_current', side_effect=ValueError('approval stale')),
+              patch('scripts.learning_periodic.run_review') as periodic,
+              patch('scripts.learning_worker.wake') as wake):
+            self.assertEqual({'status': 'done'}, work(config))
+        periodic.assert_not_called()
+        wake.assert_not_called()
+        with connection(config) as db:
+            self.assertEqual('pending', active_batch(db)['status'])
 
     def test_worker_wakes_and_dispatches_reflect_queued_by_periodic_review(self):
         temporary = tempfile.TemporaryDirectory()
@@ -168,12 +189,14 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
 
         from unittest.mock import patch
         with patch('scripts.learning_batch.run_batch', side_effect=batch), \
+             patch('scripts.learning_periodic._require_current'), \
              patch('scripts.learning_periodic.run_review', side_effect=periodic_review), \
              patch('scripts.learning_worker.wake') as wake:
             first = work(config)
         self.assertIn('periodic_review', first)
         wake.assert_called_once_with(config)
         with patch('scripts.learning_batch.run_batch', side_effect=batch), \
+             patch('scripts.learning_periodic._require_current'), \
              patch('scripts.learning_periodic.run_review') as periodic, \
              patch('scripts.learning_worker.wake'):
             work(config)

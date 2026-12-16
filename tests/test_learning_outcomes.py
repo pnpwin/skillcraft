@@ -97,14 +97,15 @@ class OutcomesTests(JournalFixture):
         for session in ('new-failure-a', 'new-failure-b'):
             self.feedback(self.turn(session, NEW), NEW, 'failure')
         self.config.update(state=Path('/unused'), skills={'fixture': {}})
-        self.config['automation']['improve'] = True
+        self.config['automation'].update(improve=True, ab_before_apply=True)
         periodic = {'mode': 'improve', 'max_skills_per_batch': 1}
         event = {'event_id': 'candidate', 'created_at': 10, 'origin': 'scheduled',
                  'name': 'fixture', 'after_hash': NEW, 'before_hash': OLD, 'before_path': '/unused'}
         learning_periodic._ensure_review_state(self.db)
         self.db.execute("INSERT INTO learning_periodic_seen(event_id,evidence_hash,regressed) VALUES ('candidate','old',0)")
         group = {'target': '/unused/fixture', 'events': [event]}
-        with patch.object(learning_periodic, 'list_pending_publications', return_value=[group]), \
+        with patch.object(learning_periodic, '_active_sources', return_value={'fixture': (group['target'], NEW)}), \
+                patch.object(learning_periodic, 'list_pending_publications', return_value=[group]), \
                 patch.object(learning_periodic, '_evidence', return_value=[]):
             plan, = learning_periodic._plans(self.config, self.db, periodic)
             self.assertTrue(plan['outcomes']['risk'])
@@ -153,6 +154,7 @@ class PeriodicLibraryTests(JournalFixture):
         self.config.update(root=self.root, state=self.state, scope='project', skills={})
         self.config.update(continuous_v1=True)
         self.config['automation'].update(periodic_review={'mode': 'improve'}, improve=True, auto_apply=True,
+                                         ab_before_apply=True,
                                          cases={}, harnesses={'codex': {'model': 'test-model'}})
         self.policy.update(semantic_grouping=True, merge_covered_skills=False)
         self.environment = {'server_version': 'test-runtime', 'background': False, 'plugins': [],
@@ -237,6 +239,17 @@ class PeriodicLibraryTests(JournalFixture):
 
     def maintain(self):
         return learning_library.maintain(self.config, self.db, guard=lambda: None, now=200000)
+
+    def test_no_background_comparisons_or_archival_when_ab_is_off(self):
+        self.approve(self.original, self.replacement)
+        self.policy.update(archive_unused_after_days=1, merge_covered_skills=True)
+        self.config['automation']['ab_before_apply'] = False
+        report = self.maintain()
+        self.assertFalse(report['automatic_archives'])
+        self.assertFalse(report['consolidations'])
+        self.assertTrue(self.original.is_dir())
+        self.quality_calls.assert_not_called()
+        self.selection_calls.assert_not_called()
 
     def test_recommendation_is_automatic_and_archive_requires_explicit_policy(self):
         report = self.maintain()

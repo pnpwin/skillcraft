@@ -709,7 +709,7 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                   collision_roots=collisions, target=Path(candidate['target_path']))
         except (OSError, ValueError) as error:
             return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
-    if (config.get('automation') or {}).get('ab_before_apply') is False and not experience:
+    if (config.get('automation') or {}).get('ab_before_apply') is False:
         return {'status': 'awaiting_checks', 'candidate': candidate, 'ab': 'skipped',
                 'reason': 'Automatic A/B is disabled. The staged draft is available for manual verification.'}
     if not splits["holdout"]:
@@ -968,6 +968,10 @@ def _scope_hash(config):
         # Legacy policies implicitly required A/B, so omit that default as well.
         automation = {key: value for key, value in automation.items()
                       if key != 'new_skill' and not (key == 'ab_before_apply' and value is True)}
+        if config.get('periodic_inherited'):
+            # Periodic Review owns a separate schedule. Do not replay old
+            # Learning batches when the implicit schedule first appears.
+            automation.pop('periodic_review', None)
         if config.get('default_reflect_interval'):
             # The cadence changed without any change to the authorized work.
             automation['interval_days'] = 7

@@ -60,7 +60,7 @@ def _witness(family, cohort):
     return family + sha256(json.dumps(groups).encode()).hexdigest()
 
 
-def enqueue(db, config, *, after_id):
+def enqueue(db, config, *, after_id, source_ids=()):
     """Schedule new verified cohorts without calling a model in a native hook."""
     automation = config.get('automation') or {}
     if (config.get('automation_needs_approval') or automation.get('reflect') is not True
@@ -77,13 +77,13 @@ def enqueue(db, config, *, after_id):
     ensure_schema(db)
     stamp = _stamp()
     queued = False
-    for family, topic, cohort in _eligible(db, config):
+    for family, topic, cohort in _eligible(db, config, source_ids=source_ids):
         if not any(max(episode_sources(item)) > after_id for item in cohort):
             continue
         # Coalesce only unreserved work. A running or interrupted attempt keeps
         # its immutable evidence, and a distinct later example gets a successor.
         pending = db.execute(
-            "SELECT id FROM after_turn_queue WHERE instr(witness,?)=1 AND status='pending' "
+            "SELECT id,row_ids FROM after_turn_queue WHERE instr(witness,?)=1 AND status='pending' "
             "AND attempt_batch_id IS NULL ORDER BY id LIMIT 1", (family,),
         ).fetchone()
         cohort = cohort[-MAX_EPISODES:]
@@ -91,6 +91,8 @@ def enqueue(db, config, *, after_id):
         row_ids = _ids(cohort)
         first = db.execute('SELECT harness,session,turn FROM observations WHERE id=?', (row_ids[0],)).fetchone()
         if pending:
+            if source_ids and max(row_ids) <= max(json.loads(pending['row_ids'])):
+                continue
             updated = db.execute(
                 "UPDATE OR IGNORE after_turn_queue SET witness=?,row_ids=?,source_harness=?,source_session=?,"
                 "source_turn=?,updated_at=? WHERE id=? AND witness<>? AND status='pending' AND attempt_batch_id IS NULL",

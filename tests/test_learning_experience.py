@@ -85,6 +85,29 @@ class LearningExperienceTests(unittest.TestCase):
             learning.observe(self.project, harness, session, turn, 'assistant', answer, helpers,
                              hermes_home=hermes_home, tool_events=events)
 
+    def test_periodic_improve_backfills_verified_experience_from_a_manual_skill(self):
+        from scripts.learning_periodic import run_review
+
+        inventory = learning.source_inventory(self.config)
+        with patch('scripts.learning_experience.enqueue', return_value=False):
+            self.capture('case-a', 'first', inventory)
+            self.capture('case-b', 'second', inventory)
+            self.capture('holdout', 'protected', inventory)
+        with learning.connection(self.config) as db:
+            self.assertEqual([], self.queued(db))
+            item, = run_review(self.config, db, 1)['items']
+            self.assertEqual('active_evidence', item['review_kind'])
+            self.assertEqual(4, item['experience_observations'])
+            self.assertEqual(1, item['reflect_queue']['enqueued'])
+            queued, = self.queued(db)
+            rows = db.execute(
+                'SELECT case_id FROM observations WHERE id IN (SELECT value FROM json_each(?))',
+                (queued['row_ids'],),
+            ).fetchall()
+            self.assertEqual(['case-a', 'case-a', 'case-b', 'case-b'], sorted(row['case_id'] for row in rows))
+            self.assertEqual('empty', run_review(self.config, db, 2)['status'])
+            self.assertEqual(1, len(self.queued(db)))
+
     def test_exact_case_background_writes_cannot_supply_a_repair_hypothesis(self):
         helpers = learning.source_inventory(self.config)
         self.capture('case-a', 'verified', helpers)
@@ -699,7 +722,10 @@ class LearningExperienceTests(unittest.TestCase):
                    'lesson-test-scope', lesson, [], hypothesis_scope=scope)
         self.assertEqual(self.original, (self.skill / 'SKILL.md').read_text())
 
-    def approve_experience(self):
+    def approve_experience(self, *, ab=True):
+        policy = json.loads((self.project / learning.CONFIG).read_bytes())
+        policy['automation']['ab_before_apply'] = ab
+        write_json(self.project / learning.CONFIG, policy)
         holdout = self.project / 'evals/holdout.json'
         document = json.loads(holdout.read_bytes())
         document['experience_auto_apply'] = True
@@ -707,6 +733,13 @@ class LearningExperienceTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(learning.main(['enable', str(self.project)]), 0)
         self.config = learning.config_for(self.project)
+
+    def test_holdout_grant_does_not_override_disabled_background_ab(self):
+        from scripts.learning_experience_publish import allowed
+
+        self.approve_experience(ab=False)
+        self.assertFalse(allowed(self.config, 'report-rows', 'report-rows', kind='new'))
+        self.assertFalse(allowed(self.config, 'report-rows', 'report-rows', kind='update'))
 
     def test_unbound_experience_reaches_behavior_checks_only_under_current_topic_approval(self):
         from scripts.learning_experience_publish import allowed
@@ -756,7 +789,7 @@ class LearningExperienceTests(unittest.TestCase):
             holdout.write_bytes(holdout.read_bytes() + b'\n')
             self.assertFalse(allowed(self.config, 'report-rows', 'report-rows', kind='new'))
             self.assertFalse(any(item['operation'] == 'reflect-verify' for item in plan(db, self.config, [])))
-        self.assertFalse(self.config['automation']['ab_before_apply'])
+        self.assertTrue(self.config['automation']['ab_before_apply'])
 
     def interrupt_experience_rename(self):
         from scripts import learning_candidates

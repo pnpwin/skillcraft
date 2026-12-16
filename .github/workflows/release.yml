@@ -1,0 +1,50 @@
+name: Release SkillCraft
+run-name: Release SkillCraft v0.1.${{ github.run_number }} from ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.event.deleted == false
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Use only the GitHub App token for main and tag writes. Its pushes
+      # do not start another Actions run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Publish the versioned main commit
+        env:
+          BEFORE: ${{ github.event.before }}
+          RUN_NUMBER: ${{ github.run_number }}
+          AFTER: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py publish "$BEFORE" "$AFTER" "$GITHUB_REPOSITORY" "$RUN_NUMBER"
+
+  latest:
+    needs: publish
+    # A pending Latest job can be replaced. Every job reads main again, and
+    # publication runs independently for every push.
+    concurrency:
+      group: skillcraft-latest
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Mark the release of the current main tip as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py latest "$GITHUB_REPOSITORY"

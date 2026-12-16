@@ -44,7 +44,8 @@ prioritize an approved A/B audit. Existing separately configured audits run acco
 to their approved policy. Managed reviews otherwise use the local evidence report
 and can pass eligible corrections to the Reflect queue. A/B stages use the existing
 consent and runner checks against approved train and independent holdout inputs.
-A local signal can prioritize analysis. Publication still needs the applicable
+Automatic A/B stages, including audits and consolidation, require
+`ab_before_apply: true`. A local signal can prioritize analysis. Publication still needs the applicable
 qualification and publication checks.
 
 The automatic Learning preset enables `automation.continuous_learning.rollback_on_regression`.
@@ -104,7 +105,7 @@ Markdown section. A checked first pass must coincide with an instruction-use
 receipt covering that procedure on the same turn and version. Partial overlap
 or different activation metadata produces a recommendation.
 
-Before either automatic action, Curator requires approved independent train and
+Before either automatic action, Curator requires `ab_before_apply: true` and approved independent train and
 holdout cases for both skills. Each split needs deterministic quality checks and
 approved close-negative selection prompts. Run quality A/B on the retained
 snapshot, each original role's snapshot, and a clean no-skill baseline, with at

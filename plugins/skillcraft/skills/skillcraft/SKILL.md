@@ -118,8 +118,8 @@ automatic creation, updates, or session reflection.
 
 [Periodic review](references/learning.md#periodic-review) checks up to ten skills
 daily in the automatic preset, weekly with pre-apply A/B. Audit mode reports results.
-Improve mode can revise a description after repeated missed selections and a
-held-out gain. Check [Curator](references/continuous-outcomes.md) for rollback
+With `ab_before_apply: true`, Improve mode can revise a description after
+repeated missed selections and a held-out gain. Check [Curator](references/continuous-outcomes.md) for rollback
 and reversible archival. Consolidation always requires repeated quality and
 selection checks on both skills.
 

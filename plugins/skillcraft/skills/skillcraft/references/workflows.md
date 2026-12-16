@@ -142,7 +142,7 @@ flowchart TD
     EXPERIENCE --> REFLECT
     REFLECT -->|Verified-repair hypothesis| EXPERIENCE_DRAFT{"experience_auto_apply enabled for this topic and skill?"}
     EXPERIENCE_DRAFT -->|No| PREVIEW
-    EXPERIENCE_DRAFT -->|Yes| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
+    EXPERIENCE_DRAFT -->|Yes and ab_before_apply true| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
     EXPERIENCE_CHECK -->|Pass with current authority and evidence| EXISTING
     EXPERIENCE_CHECK -->|Fail| PREVIEW
     JOURNAL --> CONTINUOUS{"Continuous Learning approved and enabled by the owner?"}
@@ -183,7 +183,7 @@ flowchart TD
     AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]
     REUSE -->|New evidence| QUEUE
     REUSE -->|Protected regression| MAINTAIN["Recheck approval, hashes and pins before rollback"]
-    AUDIT -->|Eligible unused skill| MERGE["Compare both roles on approved training inputs at least three times"]
+    AUDIT -->|Eligible unused skill and ab_before_apply true| MERGE["Compare both roles on approved training inputs at least three times"]
     MERGE -->|Complete training loss| ALT["Consider one independent alternate replacement"]
     MERGE -->|Pass| HELD["Test quality and selection on both holdouts"]
     ALT -->|Training passes| HELD
@@ -281,7 +281,10 @@ approval. A named `unittest` failure and pass can support a private draft.
 Sources and versions are retained. Benefit remains unmeasured until a later
 independent A/B. Verified-repair hypotheses retain the separate
 `experience_auto_apply` approval and require reproducible independent holdout
-gain, protected-case checks, and natural-selection checks. Ordinary drafts remain
+gain, protected-case checks, and natural-selection checks with `ab_before_apply: true`.
+Automatic A/B stages, including audit, post-publication review, selection,
+description and Curator consolidation, require that flag. When required A/B is
+disabled, candidates remain drafts. Ordinary drafts remain
 available for explicit verification with zero automatic A/B calls. A focused
 review in strict mode keeps a
 draft for scheduled or explicit evaluation. Revisions with existing protected

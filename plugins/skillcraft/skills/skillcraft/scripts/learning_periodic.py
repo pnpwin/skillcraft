@@ -33,16 +33,25 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
     current = reload_config() if reload_config else config_for(config['root'], trusted_internal=True)
     policy = (current or {}).get('automation') or {}
     review = policy.get('periodic_review') or {}
-    if (not current or not review or current['fingerprint'] != config['fingerprint']
+    if (not current or not review or not review.get('enabled', True)
+            or current['fingerprint'] != config['fingerprint']
+            or review != config['automation']['periodic_review']
+            or policy.get('ab_before_apply') != config['automation'].get('ab_before_apply')
             or (config.get('continuous_v1') and not current.get('continuous_v1'))
             or (current.get('continuous_disabled') and not config.get('continuous_disabled'))
             or current.get('approval') != config.get('approval')
             or current.get('automation_inputs') != config.get('automation_inputs')
             or automation_approval(current) != config.get('automation_inputs')):
         raise ValueError('Periodic review approval changed; re-enable Learning')
-    if skill_name is not None and skill_name in current.get('excluded_skills', ()):
-        raise ValueError('Periodic review skill is excluded')
-    if publish and not (policy.get('improve') and policy.get('auto_apply') and review.get('mode') == 'improve'):
+    settings = {}
+    if skill_name is not None:
+        if skill_name in current.get('excluded_skills', ()):
+            raise ValueError('Periodic review skill is excluded')
+        settings = current.get('skills', {}).get(skill_name)
+        if not settings or settings != config.get('skills', {}).get(skill_name):
+            raise ValueError('Periodic review source is outside the current enrolled selection')
+    if publish and not (policy.get('improve') and policy.get('auto_apply') and review.get('mode') == 'improve'
+                        and settings.get('auto_apply') is not False):
         raise ValueError('Periodic publication is outside the approved policy')
 
 
@@ -54,12 +63,14 @@ def _snapshot(path, version, root):
     return location
 
 
-def _evidence(db, config, name, version):
+def _evidence(db, config, name, version, *, active_review=False):
+    from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
+
     observations = db.execute(
-        "SELECT * FROM observations WHERE skill=? AND version=? AND kind IN ('correction','failure') ORDER BY id",
-        (name, version),
+        "SELECT * FROM observations WHERE skill=? AND version=? "
+        "AND (kind IN ('correction','failure') OR (? AND kind='success')) ORDER BY id",
+        (name, version, active_review),
     ).fetchall()
-    from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns
 
     withheld = _holdout_cases(config, db)
     relation_turns = _holdout_relation_turns(db, config) if withheld else {}
@@ -67,7 +78,8 @@ def _evidence(db, config, name, version):
     result = []
     for row in approved:
         evidence = reflected_evidence(row)
-        if evidence and row['case_id']:
+        if evidence and (row['kind'] != 'success' or early_evidence(row)) and (
+                row['case_id'] or (active_review and early_evidence(row))):
             result.append({'id': f"observation:{row['id']}", 'case_id': row['case_id'],
                            'note': sanitize(row['excerpt'])[:500]})
     cases = db.execute(
@@ -251,31 +263,9 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
     entry['candidate_id'] = candidate['id']
     if candidate.get('requires_manual_apply'):
         if (_script_changes(current, snapshot)
-                and (config.get('automation') or {}).get('ab_before_apply') is False):
-            from scripts.learning_script_apply import publish_script_draft
-
-            write_json(item_dir / 'qualification.json', {'candidate_id': candidate['id'],
-                                                          'script_publication': True})
-            evidence = [f"{case['prompt']}\n{signals[case['id']]}"
-                        for case in splits['train'] if case['id'] in signals]
-
-            try:
-                publication = publish_script_draft(config, candidate, settings, origin='periodic',
-                                                   promotion_guard=guard_promotion, review_evidence=evidence)
-            except ERRORS as error:
-                entry['reason'] = sanitize(str(error))
-                return 'awaiting_checks', False
-            if publication.get('status') == 'applied_checked':
-                if tree_hash(live) != candidate['candidate_hash']:
-                    raise ValueError('Live skill hash does not match the statically reviewed periodic candidate')
-                entry['published_hash'] = candidate['candidate_hash']
-                entry['script_publication'] = publication
-                return 'applied', False
-            entry['reason'] = 'Script publication did not complete its static review'
-        elif (_script_changes(current, snapshot)
-              and (config.get('automation') or {}).get('auto_apply')
-              and (config.get('automation') or {}).get('ab_before_apply') is True
-              and settings.get('auto_apply') is not False):
+                and config['automation']['auto_apply']
+                and config['automation'].get('ab_before_apply') is True
+                and settings.get('auto_apply') is not False):
             from scripts.learning_script_apply import publish_script_draft
 
             write_json(item_dir / 'qualification.json', {'candidate_id': candidate['id'],
@@ -402,7 +392,8 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
         candidate['status'] = 'verified'
         _save_candidate(state, candidate['id'], candidate, candidate['record_revision'])
         write_json(receipt, {key: entry[key] for key in ('candidate_id', 'verification', 'selection') if key in entry})
-    if not (config['automation']['auto_apply'] and config['automation']['improve']):
+    if not (config['automation']['auto_apply'] and config['automation']['improve']
+            and settings.get('auto_apply') is not False):
         return 'qualified', False
     for proved in entry['verification'].values():
         report_path = Path(proved['report']).resolve(strict=True)
@@ -427,6 +418,10 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
 
 
 def _ensure_review_state(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS learning_periodic_targets (
+        target TEXT NOT NULL, kind TEXT NOT NULL, review_id INTEGER NOT NULL,
+        evidence_hash TEXT, PRIMARY KEY (target, kind)
+    )''')
     db.execute('''CREATE TABLE IF NOT EXISTS learning_periodic_seen (
         event_id TEXT PRIMARY KEY, evidence_hash TEXT NOT NULL, regressed INTEGER NOT NULL,
         completed INTEGER NOT NULL DEFAULT 1, considered_improvement INTEGER NOT NULL DEFAULT 0,
@@ -453,7 +448,9 @@ def _legacy_audit_starts(state, seen):
             continue
         try:
             for plan, item in zip(read_json(path)['plans'], read_json(report)['items']):
-                latest, start = plan['latest'], plan['start']
+                latest, start = plan.get('latest'), plan.get('start')
+                if not latest or not start:
+                    continue
                 event_id = latest['event_id']
                 if (event_id in unresolved and item.get('regressions')
                         and item.get('target') == plan['target']
@@ -468,21 +465,121 @@ def _legacy_audit_starts(state, seen):
     return starts
 
 
+def _active_sources(config):
+    for name, settings in config.get('skills', {}).items():
+        if name in config.get('excluded_skills', ()) or not settings.get('source'):
+            continue
+        try:
+            live, linked = source_identity(config, settings)
+            if not linked and live.is_dir() and (live / 'SKILL.md').is_file():
+                yield name, (str(live), tree_hash(live))
+        except (OSError, ValueError):
+            continue
+
+
+def _record_target(db, target, kind, review_id, evidence_hash=None):
+    db.execute('''INSERT INTO learning_periodic_targets VALUES (?, ?, ?, ?)
+                  ON CONFLICT(target, kind) DO UPDATE SET review_id=excluded.review_id,
+                      evidence_hash=excluded.evidence_hash
+                  WHERE excluded.review_id >= learning_periodic_targets.review_id''',
+               (target, kind, review_id, evidence_hash))
+
+
+def _experience_sources(config, db, name, version):
+    from scripts.learning_experience import _eligible, episode_sources
+    from scripts.learning_experience_evidence import MAX_OBSERVATIONS
+
+    if not (config.get('automation_inputs') or {}).get('cases'):
+        return []
+    rows = db.execute(
+        "SELECT * FROM observations WHERE skill=? AND version=? AND kind IN ('failure','correction','success') "
+        "AND json_extract(details,'$.proof.provenance')='native' ORDER BY id DESC LIMIT ?",
+        (name, version, MAX_OBSERVATIONS),
+    ).fetchall()
+    if not rows:
+        return []
+    allowed = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
+    source_ids = [row['id'] for row in allowed]
+    if not source_ids:
+        return []
+    return sorted({row_id for _, _, cohort in _eligible(db, config, source_ids=source_ids)
+                   for episode in cohort for row_id in episode_sources(episode)})
+
+
 def _plans(config, db, policy):
-    seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
+    from scripts.learning_description import opportunities
+
+    pair = config['automation'].get('ab_before_apply') is True
+    improve = policy['mode'] == 'improve' and config['automation']['improve']
+    active = dict(_active_sources(config))
+    groups = {}
+    for group in list_pending_publications(config['state']):
+        event = group['events'][-1]
+        if active.get(event['name']) == (group['target'], event['after_hash']):
+            groups[event['name']] = group
+
+    rank, seen = {}, {}
+    for row in db.execute('SELECT * FROM learning_periodic_targets'):
+        if row['kind'] == 'visit':
+            rank[row['target']] = row['review_id']
+        elif row['kind'] == policy['mode']:
+            seen[row['target']] = row['evidence_hash']
+    outcomes_for = publication_outcomes(db, config)
+    publication_seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
+    descriptions = opportunities(config, db, publication_seen) if pair else {}
+    ranked = _comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions) if pair else []
+    # Even on the A/B path, Reflect can take well-founded corrections on selected
+    # packages with no publication history. Its own policy governs promotion.
+    covered = {item['name'] for _, item in ranked}
+    include_existing = improve and policy.get('include_existing', True)
+    for name, (target, version) in active.items():
+        group = groups.get(name)
+        if name in covered or (not group and not include_existing) or (group and pair):
+            continue
+        events = group['events'] if group else []
+        latest = events[-1] if events else None
+        evidence = _evidence(db, config, name, version, active_review=True)
+        outcomes = outcomes_for(name, version, latest['before_hash'] if latest else None)
+        experience = (_experience_sources(config, db, name, version)
+                      if improve and config['automation'].get('reflect') else [])
+        evidence_hash = fingerprint([name, version, evidence, outcomes, experience, config['fingerprint'],
+                                     config.get('activity_v1'), config.get('continuous_disabled')])
+        if seen.get(target) == evidence_hash:
+            continue
+        ranked.append(((False, True, True, not outcomes.get('risk'), not (evidence or experience), '', target),
+                       {'name': name, 'target': target, 'active_hash': version, 'latest': latest,
+                        'events': [latest['event_id']] if latest else [], 'evidence': evidence,
+                        'outcomes': outcomes, 'experience_sources': experience,
+                        'evidence_hash': evidence_hash, 'evidence_review': True}))
+
+    for name, signal in descriptions.items():
+        if name in covered or (name not in groups and not include_existing):
+            continue
+        # Selection evidence has its own lifecycle and is not a publication.
+        target = signal['target']
+        event = {**signal, 'before_hash': None, 'origin': 'description'}
+        ranked.append(((False, not signal['approved_cases'], True, True, True, '', target),
+                       {'name': name, 'target': target, 'description': signal,
+                        'events': [signal['event_id']], 'evidence_hash': signal['event_id'],
+                        'latest': event, 'start': event, 'evidence': []}))
+
+    selected = {}
+    candidates = sorted(ranked, key=lambda row: (rank.get(row[1]['target'], -1), row[0]))
+    for _, plan in candidates:
+        selected.setdefault(plan['target'], plan)
+        if len(selected) == policy['max_skills_per_batch']:
+            break
+    return list(selected.values())
+
+
+def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions):
     legacy_starts = None
     ranked = []
     continuous = continuous_controls(config)
-    from scripts.learning_description import opportunities
-
-    descriptions = opportunities(config, db, seen)
-    outcomes_for = publication_outcomes(db, config)
-    for group in list_pending_publications(config['state']):
+    for group in groups.values():
         events = group['events']
         latest = events[-1]
         name = latest['name']
-        if name not in config.get('skills', {}) or name in config.get('excluded_skills', ()):
-            continue
         evidence = _evidence(db, config, name, latest['after_hash'])
         previous_hash = latest['before_hash']
         outcomes = outcomes_for(name, latest['after_hash'], previous_hash)
@@ -544,21 +641,7 @@ def _plans(config, db, policy):
                                   'blocked_reason': blocked_reason,
                                   'outcomes': outcomes, 'outcome_only': outcome_only and not pending,
                                   'evidence': evidence, 'evidence_hash': evidence_hash}))
-    limit = policy['max_skills_per_batch']
-    selected = [plan for _, plan in sorted(ranked, key=lambda row: row[0])[:limit]]
-    if len(selected) < limit:
-        planned = {plan['name'] for plan in selected}
-        for name, signal in sorted(descriptions.items()):
-            if name in planned:
-                continue
-            # Keep selection-only evidence separate from the publication history.
-            event = {**signal, 'before_hash': None, 'origin': 'description'}
-            selected.append({'name': name, 'target': signal['target'], 'description': signal,
-                             'events': [signal['event_id']], 'evidence_hash': signal['event_id'],
-                             'latest': event, 'start': event, 'evidence': []})
-            if len(selected) == limit:
-                break
-    return selected
+    return ranked
 
 
 def _write_report(directory, report):
@@ -592,9 +675,9 @@ def _write_report(directory, report):
         header = f"<h2>{escape(entry['name'])}</h2><p>{escape(entry['status'])}</p>"
         messages = [entry.get('reason'), entry.get('baseline_note'), entry.get('rationale')]
         details = ''.join(f'<p>{escape(message)}</p>' for message in messages if message)
-        if entry.get('review_kind') == 'managed_default_static':
+        if 'reflect_queue' in entry:
             queue = entry.get('reflect_queue') or {}
-            details += (f"<p>Managed evidence review · {entry.get('signal_count', 0)} signals · "
+            details += (f"<p>Evidence review · {entry.get('signal_count', 0)} signals · "
                         f"A/B calls {entry.get('ab_calls', 0)} · Reflect queue {escape(str(queue.get('status', 'unknown')))} "
                         f"({queue.get('enqueued', 0)} enqueued, {queue.get('duplicates', 0)} duplicates)</p>")
         outcomes = entry.get('outcomes') or {}
@@ -721,6 +804,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         _require_current(config, publish=True, reload_config=reload_config, skill_name=name)
 
     guard()
+    if config['automation'].get('ab_before_apply') is not True:
+        raise ValueError('Periodic A/B is disabled')
     if reason := plan.get('blocked_reason'):
         raise ValueError(reason)
     state = config['state']
@@ -840,16 +925,10 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     return retry
 
 
-def _managed_default_review(config, policy):
-    automation = config.get('automation') or {}
-    return (config.get('managed_defaults') is True
-            and automation.get('ab_before_apply') is False
-            and policy.get('mode') == 'improve')
-
-
-def _review_managed_default(config, db, plan, entry, reload_config):
-    """Record version-bound evidence without evaluating or proposing a candidate."""
+def _review_evidence(config, db, plan, entry, reload_config):
+    """Inspect the active version and hand appropriate evidence to scheduled Reflect."""
     name = plan['name']
+    policy = config['automation']['periodic_review']
 
     def guard():
         _require_current(config, reload_config=reload_config, skill_name=name)
@@ -864,10 +943,13 @@ def _review_managed_default(config, db, plan, entry, reload_config):
     if linked or str(live) != plan['target']:
         raise ValueError('Periodic review source changed or is read-only')
     latest = plan['latest']
-    snapshot = _snapshot(latest['after_path'], latest['after_hash'], config['state'])
-    live_hash = tree_hash(live)
-    if live_hash != latest['after_hash']:
-        raise ValueError('Active skill changed since selecting the managed periodic cohort')
+    version = plan['active_hash'] if plan.get('evidence_review') else latest['after_hash']
+    improve = policy['mode'] == 'improve' and config['automation']['improve']
+    if latest is None and not (improve and policy.get('include_existing', True)):
+        raise ValueError('Periodic review of existing skills is disabled')
+    snapshot = _snapshot(latest['after_path'], version, config['state']) if latest else None
+    if tree_hash(live) != version:
+        raise ValueError('Active skill changed since selecting the periodic cohort')
 
     evidence = plan.get('evidence') or []
     observation_ids = {
@@ -879,57 +961,54 @@ def _review_managed_default(config, db, plan, entry, reload_config):
     observations = []
     if observation_ids:
         rows = db.execute(
-            "SELECT * FROM observations WHERE skill=? AND version=? AND kind='correction' ORDER BY id",
-            (name, latest['after_hash']),
+            "SELECT * FROM observations WHERE skill=? AND version=? AND kind IN ('correction','success') "
+            "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
+            (name, version, json.dumps(sorted(observation_ids))),
         ).fetchall()
         # `_evidence` already excludes protected cases. Repeat the check at the
         # queue boundary so a changed holdout or an outdated cohort cannot leak.
         from scripts.learning_reflection import _holdout_cases, _without_holdout, early_evidence
 
-        eligible = _without_holdout(db, [row for row in rows if row['id'] in observation_ids],
-                                    _holdout_cases(config, db), config=config)
+        eligible = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
         observations = [row for row in eligible
                         if row['harness'] != 'hermes' and early_evidence(row)]
 
     guard()
-    if tree_hash(live) != latest['after_hash'] or tree_hash(snapshot) != latest['after_hash']:
-        raise ValueError('Managed periodic source or frozen snapshot changed during review')
+    if tree_hash(live) != version or (snapshot and tree_hash(snapshot) != version):
+        raise ValueError('Periodic source or frozen snapshot changed during review')
 
     queue = {'status': 'no_eligible_signal', 'eligible': len(observations), 'enqueued': 0,
              'duplicates': 0}
     automation = config.get('automation') or {}
-    if observations and config.get('activity_v1') is True and automation.get('reflect') is True:
+    can_queue = improve and automation.get('reflect') is True and settings.get('auto_apply') is not False
+    if observations and can_queue and config.get('activity_v1') is True:
         from scripts.learning_after_turn import enqueue_observations
 
         queued = enqueue_observations(db, observations)
         queue.update(status='enqueued' if queued else 'duplicate', enqueued=len(queued),
                      duplicates=len(observations) - len(queued))
     elif observations:
-        queue.update(status='reflect_unavailable', reason='Scheduled Reflect queue is not enabled')
+        queue.update(status='reflect_unavailable',
+                     reason=('Skill publication disabled' if settings.get('auto_apply') is False
+                             else 'Scheduled Reflect queue is not enabled'))
 
+    experience = plan.get('experience_sources', [])
+    if can_queue and experience:
+        from scripts.learning_experience import enqueue
+
+        if enqueue(db, config, after_id=0, source_ids=experience):
+            queue.update(status='enqueued', enqueued=queue['enqueued'] + 1)
+        elif queue['status'] != 'enqueued':
+            queue['status'] = 'duplicate'
     entry.update(
         status='reviewed_evidence',
-        review_kind='managed_default_static',
+        review_kind='active_evidence' if latest is None else 'published_evidence',
         signal_count=len(evidence),
+        experience_observations=len(experience),
         ab_calls=0,
         reflect_queue=queue,
-        reason=('Version-bound signals were checked; no eligible correction was available'
-                if not evidence else 'Version-bound signals were checked; no A/B or candidate generation was run'),
     )
     return False
-
-
-def _static_review(config, policy, plan):
-    if plan.get('outcome_only'):
-        return True
-    if not _managed_default_review(config, policy):
-        return False
-    outcomes = plan.get('outcomes') or {}
-    name = plan['name']
-    approved_cases = (config.get('automation_inputs') or {}).get('cases') or {}
-    settings = config['skills'].get(name, {})
-    harnesses = policy.get('harnesses') or settings.get('harnesses') or config['automation'].get('harnesses')
-    return not (outcomes.get('risk') and harnesses and name in approved_cases)
 
 
 def run_review(config, db, review_id, *, reload_config=None):
@@ -964,29 +1043,41 @@ def run_review(config, db, review_id, *, reload_config=None):
     for index, plan in enumerate(plans):
         if index < len(report['items']) and report['items'][index].get('finished'):
             continue
-        latest, start = plan['latest'], plan['start']
+        latest, start = plan['latest'], plan.get('start')
         item_directory = directory / sha256(plan['target'].encode()).hexdigest()[:16]
         item_directory.mkdir(exist_ok=True, mode=0o700)
-        entry = {'name': plan['name'], 'target': plan['target'], 'active_hash': latest['after_hash'],
-                 'previous_hash': None if plan.get('blocked_reason') else start['before_hash'],
-                 'publications': plan['events'],
+        entry = {'name': plan['name'], 'target': plan['target'],
+                 'active_hash': plan.get('active_hash') or latest['after_hash'],
+                 'previous_hash': start['before_hash'] if start and not plan.get('blocked_reason') else None,
+                 'publications': [] if plan.get('description') else plan['events'],
                  'outcomes': plan.get('outcomes') or {},
                  'status': 'checking', 'audit': {}}
         report['items'][index:index + 1] = [entry]
-        static = _static_review(config, policy, plan)
+        pair = config['automation'].get('ab_before_apply') is True
+        static = plan.get('evidence_review') or plan.get('outcome_only') or not pair
         try:
-            if plan.get('description'):
+            if static:
+                if plan.get('description'):
+                    raise ValueError('A/B is disabled for this saved selection comparison')
+                retry = _review_evidence(config, db, plan, entry, reload_config)
+            elif plan.get('description'):
+                if not policy.get('include_existing', True) and not any(
+                        group['target'] == plan['target']
+                        and group['events'][-1]['after_hash'] == entry['active_hash']
+                        for group in list_pending_publications(config['state'])):
+                    raise ValueError('Periodic review of existing skills is disabled')
                 from scripts.learning_description import review as review_description
                 retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
-            elif static:
-                retry = _review_managed_default(config, db, plan, entry, reload_config)
             else:
                 retry = _review_item(config, db, plan, entry, item_directory, policy,
                                      lambda: _write_report(directory, report), reload_config)
         except ERRORS as error:
             entry.update(status='blocked', reason=sanitize(str(error))[:350])
             retry = True
-        if not retry or entry.get('regressions'):
+        _record_target(db, plan['target'], 'visit', review_id)
+        if not retry and plan.get('evidence_review'):
+            _record_target(db, plan['target'], policy['mode'], review_id, plan['evidence_hash'])
+        if (not retry or entry.get('regressions')) and not plan.get('evidence_review') and pair:
             considered = (policy['mode'] == 'improve' and config['automation']['improve'] and not retry
                           and not static)
             regressed = bool(entry.get('regressions'))

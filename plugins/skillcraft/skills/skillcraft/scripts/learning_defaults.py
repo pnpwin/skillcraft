@@ -75,10 +75,14 @@ def preferences():
     snapshot = _owner_file(Path.home().resolve() / PREFERENCES)
     value = json.loads(snapshot[0]) if snapshot else {}
     if not isinstance(value, dict) or set(value) - {
-            'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'skills'}:
+            'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'periodic_review', 'skills'}:
         raise ValueError('Unsupported default Learning preferences')
     if any(type(value[key]) is not bool for key in ('enabled', 'ab_before_apply', 'continuous_learning') if key in value):
         raise ValueError('Default Learning preferences must use boolean flags')
+    review = value.get('periodic_review', {})
+    if (not isinstance(review, dict) or review.keys() - {'enabled', 'include_existing'}
+            or any(type(flag) is not bool for flag in review.values())):
+        raise ValueError('Default periodic_review accepts only boolean enabled and include_existing flags')
     excluded = value.get('exclude', [])
     if not isinstance(excluded, list) or any(not isinstance(name, str) or name != safe_id(name) for name in excluded):
         raise ValueError('Default Learning exclude must contain exact skill IDs')
