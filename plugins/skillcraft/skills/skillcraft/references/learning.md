@@ -156,10 +156,20 @@ capture-only project configuration is:
 }
 ```
 
-The existing `skills` map selects sources explicitly when `selection` is absent
-or set to `"explicit"`. Use `"all"` to discover local skills on each call. To opt
-out of specific skills, add their exact IDs to `exclude`. Automatic selection
-works in an empty project and adds eligible new skills without re-enrollment.
+By default, each call discovers all eligible local skills, including those
+added after enrollment. This works in an empty project. Use `exclude` to
+skip exact IDs. Use `selection: explicit` for a closed list. An existing
+`skills` map with any `source` entry keeps that closed behavior when
+`selection` is absent. Set `selection: all` explicitly to combine source
+pins with discovery.
+
+Check `approved_skills` in `learning.py status PATH` for local targets.
+The broader `skills` list can include separately authorized links. A root
+grant by itself allows observation and excludes the linked source from
+scheduled improvement. Automatic Reflect and periodic Improve use the
+enrolled policy. They can review eligible local skills without per-skill
+datasets. Publication still needs sufficient evidence and independent
+checks. Omit `automation` to keep an authored policy free of scheduled work.
 
 Project discovery uses `.agents/skills`, `.codex/skills`, `.hermes/skills`,
 `.opencode/skills`, and `opencode/skills`. Hermes also supports one level of
@@ -182,8 +192,9 @@ grant can authorize a reviewed patch for the source owner. Automatic text
 updates and their rollback require the exact source and the separate
 `linked_auto_apply` grant.
 
-For capture only, omit evaluation settings. To set up model-based revision in
-bulk, set `defaults` with shared `harnesses` and dataset paths such as
+For capture only, omit automation and model-based evaluation settings.
+To enable dataset-based revision in bulk, set `defaults` with shared
+`harnesses` and dataset paths such as
 `"train": "evals/{skill}/train.json"` and
 `"holdout": "evals/{skill}/holdout.json"`. The optional `skills` map overrides
 settings by ID. Run `enable` after preparing a new skill's evaluation data to
@@ -883,8 +894,9 @@ reflection, and automatic publication. It sets `ab_before_apply: false`, a
 one-day interval, and a maximum of 10 candidates per batch. Existing
 enrollments use their current approval for ordinary task Reflect after an
 upgrade. Run `enable` after editing an authored policy to approve its new
-values. Omitting `ab_before_apply` in an authored policy keeps the mandatory
-A/B gate.
+values. If both selection and A/B are omitted, implicit local discovery
+uses `ab_before_apply: false`. An explicit selection mode or a legacy source
+list retains mandatory A/B when the flag is absent.
 
 The Hermes preset enrolls the active profile alongside the shared scope and
 enables automatic import. Select a named profile with `hermes -p PROFILE`
@@ -1054,8 +1066,7 @@ Successful no-A/B publication is recorded as `applied_checked` with A/B skipped.
 Reflect can also propose changes to an enrolled skill's editable scripts and
 publish them through the shared static review path described above.
 
-Strict mode (`ab_before_apply: true`, including authored policies that omit the
-field) stages an early lesson and waits for the due batch. Scheduled evaluation
+Strict mode (`ab_before_apply: true`, including the legacy fallback) stages an early lesson and waits for the due batch. Scheduled evaluation
 requires approved independent cases and configured natural selection checks.
 A/B and selection checks use the same frozen candidate snapshot. Publication
 also requires `auto_apply: true`. Before writing,

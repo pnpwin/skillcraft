@@ -74,6 +74,19 @@ def automatic_policy(scope, harness, model):
     }
 
 
+def selection_mode(raw):
+    """Default to dynamic local discovery, preserving v1 source allowlists."""
+    if 'selection' in raw:
+        return raw['selection']
+    skills = raw.get('skills')
+    # A v1 policy with an explicit source list could already be approved.
+    # Never expand that grant to other directories after an upgrade.
+    if isinstance(skills, dict) and any(isinstance(item, dict) and 'source' in item
+                                        for item in skills.values()):
+        return 'explicit'
+    return 'all'
+
+
 def parse_automation(raw):
     if 'automation' not in raw:
         return None
@@ -89,7 +102,11 @@ def parse_automation(raw):
                 'cases', 'harnesses', 'periodic_review'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')
-    policy = {'create': False, 'improve': False, 'auto_apply': False, 'ab_before_apply': True,
+    selection = selection_mode(raw)
+    # Only an enabled implicit-all scope gets the new default. Standalone
+    # automation fragments and previously valid v1 policies stay strict.
+    implicit_all = raw.get('enabled') is True and 'selection' not in raw and selection == 'all'
+    policy = {'create': False, 'improve': False, 'auto_apply': False, 'ab_before_apply': not implicit_all,
               'interval_days': 1 if value.get('reflect') is True else 7,
               'max_candidates_per_batch': DEFAULT_MAX_CANDIDATES_PER_BATCH,
               'cases': {}, 'harnesses': defaults.get('harnesses', {}),
@@ -101,7 +118,7 @@ def parse_automation(raw):
     if any(type(policy[key]) is not int or policy[key] < 1
            for key in ('interval_days', 'max_candidates_per_batch')):
         raise ValueError('automation interval and candidate limit must be positive integers')
-    if policy['create'] and raw.get('selection') != 'all':
+    if policy['create'] and selection != 'all':
         raise ValueError('Automatic creation requires selection all')
     # Before installation a draft has no per-skill settings to inherit from.
     policy['new_skill'] = {key: defaults[key] for key in ('repeats', 'timeout', 'editable') if key in defaults}

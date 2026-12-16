@@ -108,12 +108,19 @@ This project configuration enables capture for one skill.
 | `scope` | `project` (default) or `home` | `home` is valid only in the home configuration. |
 | `sources` | List of `sessions` and `evals`. Default both. | `["evals"]` collects evaluation evidence only. An empty list collects neither. Hermes enrollment requires `sessions`. |
 | `automation` | Optional Learning automation object. | Approves [early reflection and scheduled batches](#scheduled-automation) for the enrolled scope. |
-| `selection` | `explicit` (default) or `all` | `explicit` requires at least one `skills` entry. `all` discovers eligible local skills on each call. |
+| `selection` | `all` (default) or `explicit` | `all` discovers eligible local skills on each call. If omitted with a `skills` entry containing `source`, the policy keeps the legacy `explicit` allowlist. Explicit selection requires at least one source. |
 | `skills` | Object keyed by exact skill ID. Default `{}` | Pins/overrides settings for IDs. With `selection: explicit`, each entry needs `source`. With `all`, `source` pins a duplicate ID to one discovered path, including an approved symlink. |
 | `exclude` | List of exact skill IDs. Default `[]` | Only valid with `selection: all`. |
 | `defaults` | Skills-settings object. Default `{}` | Only valid with `selection: all`. Merged first, then a matching `skills` entry overrides it. Cannot contain `source` or `linked_target`. |
 | `hermes_skill_home` | Home-relative directory. Default for shared Learning is `.hermes`. | Only valid with `scope: home` and `selection: all`. Selects the Hermes profile whose `skills/` directory shared Learning discovers. The native Hermes plugin uses the active profile. |
 | `linked_skill_roots` | List of absolute source-directory paths. Default `[]`. | Only valid with `selection: all`. Eligible skill links must resolve under an approved root. Snapshot access alone keeps linked sources read-only. See linked_publication for a separate grant. |
+
+`learning.py status PATH` lists the local targets under `approved_skills`.
+The broader `skills` inventory can also include links under approved roots.
+Local membership follows the approved scope and exclusions. Automatic work
+still requires the applicable automation flags, evidence and publication checks.
+A source list without `selection` remains closed. To discover other skills
+alongside pinned sources, set `selection: all` and enable the policy again.
 
 Project discovery checks `.agents/skills`, `.codex/skills`, `.hermes/skills`,
 `.opencode/skills`, and `opencode/skills` relative to the project. Home discovery
@@ -165,7 +172,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
+| `ab_before_apply` | `false` for the automatic preset, built-in policy and implicit local `all`. Authored policies with an explicit selection mode or a legacy source list retain `true` when omitted. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
 | `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -450,9 +457,8 @@ creates the automatic Learning policy. `HARNESS` is `codex`, `opencode`, or
 `selection: all`, enables `create`, `improve`, `reflect`, and `auto_apply`, sets
 `ab_before_apply: false`, and defaults to a one-day interval and up to ten candidates per batch. If a
 policy already exists, edit it explicitly and run plain `enable PATH` to approve
-the new settings. Existing authored
-policies that omit `ab_before_apply` retain mandatory A/B before automatic
-publication.
+the new settings. Set `ab_before_apply: false` explicitly when writing
+`selection: all` by hand to match the automatic preset.
 
 Codex CLI, OpenCode V2, and Hermes use the same policy schema, publication
 checks and scheduling rules. Each runtime captures evidence from completed
