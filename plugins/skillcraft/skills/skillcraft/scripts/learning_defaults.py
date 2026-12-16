@@ -155,7 +155,9 @@ def default_snapshot(root, *, hermes_home=None):
 
     for key in CONTINUOUS_DEFAULTS:
         raw['automation'].pop(key, None)
-    if options.get('continuous_learning', record.get('continuous_v1') is True):
+    # Pausing an existing grant must preserve the identity of ordinary Reflect
+    # evidence, including manual retries. config_for applies the live switch.
+    if record.get('continuous_v1') is True or options.get('continuous_learning') is True:
         raw['_continuous_v1'] = True
         if record.get('continuous_mutations_v1') is True:
             raw['_continuous_mutations_v1'] = True

@@ -145,10 +145,13 @@ flowchart TD
     EXPERIENCE_DRAFT -->|Yes| EXPERIENCE_CHECK["Check gain, protected cases, and natural selection on the exact candidate"]
     EXPERIENCE_CHECK -->|Pass with current authority and evidence| EXISTING
     EXPERIENCE_CHECK -->|Fail| PREVIEW
-    JOURNAL --> SIGNAL{"Complex work, follow-up, checked result or skill gap?"}
+    JOURNAL --> CONTINUOUS{"Continuous Learning approved and enabled by the owner?"}
+    CONTINUOUS -->|Yes| SIGNAL{"Complex work, follow-up, checked result or skill gap?"}
+    CONTINUOUS -->|No| DUE
     SIGNAL -->|Yes| QUEUE["Persist turn or correction once"]
     QUEUE --> DUE
-    TIMER["Idle timer with current approval"] --> DUE
+    CONTINUOUS -->|Yes| TIMER["Idle timer with current approval"]
+    TIMER --> DUE
     TIMER --> RETRY
     RETRY["Automatic recovery or work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
     ELIGIBLE -->|Yes, first retry| REFLECT

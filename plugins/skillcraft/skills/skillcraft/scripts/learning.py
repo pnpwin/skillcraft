@@ -397,7 +397,10 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         root, snapshot, managed = source
         from scripts.learning_defaults import preferences
 
-        owner_options = {} if enrolling or managed else preferences()
+        owner_preferences = {} if enrolling else preferences()
+        # A local opt-out can suspend an existing grant, never create one.
+        continuous_disabled = owner_preferences.get('continuous_learning') is False
+        owner_options = {} if managed else owner_preferences
         if owner_options.get('enabled') is False:
             return None
         contents, _ = snapshot
@@ -431,7 +434,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         auto_import = False
         if managed:
             # Keep archive-only preferences outside the managed journal fingerprint.
-            raw['skills'] = preferences().get('skills', {})
+            raw['skills'] = owner_preferences.get('skills', {})
             # Use current defaults after verifying the managed v1 fingerprint.
             raw['automation'].pop('interval_days', None)
             raw['automation'].pop('max_candidates_per_batch', None)
@@ -512,7 +515,8 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
                 'automation': automation, 'automation_inputs': automation_inputs,
                 'activity_v1': activity_v1, 'managed_defaults': managed,
-                'continuous_v1': continuous_v1 and bool(activity_v1),
+                'continuous_v1': continuous_v1 and bool(activity_v1) and not continuous_disabled,
+                'continuous_disabled': continuous_disabled,
                 'default_reflect_interval': bool((automation or {}).get('reflect')
                                                  and 'interval_days' not in raw['automation']),
                 'default_candidate_limit': bool(automation and 'max_candidates_per_batch' not in raw['automation']),

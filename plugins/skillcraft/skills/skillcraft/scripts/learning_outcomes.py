@@ -25,7 +25,7 @@ def continuous_controls(config):
     from scripts.learning_automation import options
 
     automation = config.get('automation') or {}
-    if not automation.get('reflect') and 'continuous_learning' not in automation:
+    if config.get('continuous_disabled') or (not automation.get('reflect') and 'continuous_learning' not in automation):
         return {}
     return options(automation, 'continuous_learning')
 

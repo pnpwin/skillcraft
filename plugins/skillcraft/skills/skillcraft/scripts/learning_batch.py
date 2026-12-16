@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS learning_batch_items (
     source_table TEXT NOT NULL,
     row_ids TEXT NOT NULL,
     scope_hash TEXT NOT NULL DEFAULT '',
+    requires_continuous INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     result TEXT,
     error TEXT,
@@ -99,6 +100,8 @@ def _ensure_schema(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(learning_batch_items)")}
     if "scope_hash" not in columns:
         db.execute("ALTER TABLE learning_batch_items ADD COLUMN scope_hash TEXT NOT NULL DEFAULT ''")
+    if 'requires_continuous' not in columns:
+        db.execute('ALTER TABLE learning_batch_items ADD COLUMN requires_continuous INTEGER NOT NULL DEFAULT 0')
     if 'manual_topic' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
         db.execute('ALTER TABLE learning_batches ADD COLUMN manual_topic TEXT')
     if 'after_turn_id' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
@@ -1462,7 +1465,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             pair_only = reflect_topic is None and not scheduled and _pair_ready(db, automation)
             catchup_only = reflect_topic is None and not scheduled and not pair_only
             schedule_kind = ('scheduled' if scheduled else 'pair' if pair_only else
-                             'catchup' if catchup_only else None)
+                             'catchup' if catchup_only else 'automatic_retry' if automatic_retry else None)
             schedule_pass = None
             if scheduled or catchup_only:
                 schedule_pass = db.execute("SELECT COUNT(*) FROM learning_batches "
@@ -1511,10 +1514,11 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             for ordinal, item in enumerate(planned):
                 db.execute(
-                    "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,scope_hash,status,result,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,"
+                    "scope_hash,requires_continuous,status,result,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (batch_id, ordinal, item["operation"], item["name"], item["topic"],
                      item["source_table"], _json(_row_ids(item["rows"])), scope_hash,
+                     int(bool(item.get('requires_continuous'))),
                      "done" if item.get("skip_reason") else "pending",
                      _json({"status": item["skip_reason"], "related_skill": item.get("related_skill")})
                      if item.get("skip_reason") else None, stamp),
@@ -1545,6 +1549,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         else:
             batch_id = batch["id"]
         focused_review = batch["manual_topic"] is not None
+        # A recovered retry shares the manual topic format. Older automatic
+        # retries can also be identified by their persisted attempt reservation.
+        requires_continuous = batch['schedule_kind'] == 'automatic_retry'
+        if ((batch['manual_topic'] or '').startswith('retry-lesson:') and not requires_continuous
+                and _table_exists(db, 'after_turn_attempts')):
+            from scripts.learning_replay import PREFIX
+            witness = PREFIX + batch['manual_topic'].removeprefix('retry-lesson:')
+            requires_continuous = db.execute(
+                'SELECT 1 FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
+            ).fetchone() is not None
 
         # Mappings are rebuilt from durable row IDs so interrupted runs resume
         # the same evidence set even if newer observations arrived meanwhile.
@@ -1577,7 +1591,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     if (not current or current["root"] != config["root"]
                             # Keep historical task de-duplication stable across opt-in,
                             # but never authorize a new call with a revoked marker.
-                            or (config.get('continuous_v1') and not current.get('continuous_v1'))
+                            or ((requires_continuous or item_row['requires_continuous'] or config.get('continuous_v1'))
+                                and not current.get('continuous_v1'))
                             or item_row["scope_hash"] != scope_hash or _scope_hash(current) != scope_hash
                             or (current.get("automation") or {}).get(flag) is not True):
                         revoked.set()

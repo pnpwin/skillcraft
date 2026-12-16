@@ -35,6 +35,7 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
     review = policy.get('periodic_review') or {}
     if (not current or not review or current['fingerprint'] != config['fingerprint']
             or (config.get('continuous_v1') and not current.get('continuous_v1'))
+            or (current.get('continuous_disabled') and not config.get('continuous_disabled'))
             or current.get('approval') != config.get('approval')
             or current.get('automation_inputs') != config.get('automation_inputs')
             or automation_approval(current) != config.get('automation_inputs')):
@@ -495,7 +496,7 @@ def _plans(config, db, policy):
             pending = []
         version_activity = (outcomes.get('active') or {}).get('loaded_turns', 0)
         changed = last_seen is None or last_seen['evidence_hash'] != evidence_hash
-        reconsider = continuous.get('reconsider_on_new_evidence', True)
+        reconsider = continuous.get('reconsider_on_new_evidence', not config.get('continuous_disabled'))
         new_signal = reconsider and changed and bool(evidence or version_activity)
         outcome_only = bool(new_signal and not evidence and not outcomes.get('risk'))
         audited = latest
@@ -940,17 +941,23 @@ def run_review(config, db, review_id, *, reload_config=None):
     cohort = directory / 'cohort.json'
     report_path = directory / 'report.json'
     if cohort.is_file():
-        plans = read_json(cohort)['plans']
+        frozen = read_json(cohort)
     else:
         _require_current(config, reload_config=reload_config)
-        plans = _plans(config, db, policy)
-        write_json(cohort, {'plans': plans, 'policy_hash': config['fingerprint']})
+        frozen = {'plans': _plans(config, db, policy), 'policy_hash': config['fingerprint'],
+                  'continuous_v1': bool(config.get('continuous_v1')),
+                  'continuous_disabled': bool(config.get('continuous_disabled'))}
+        write_json(cohort, frozen)
         db.commit()
+    plans = frozen['plans']
     report = read_json(report_path) if report_path.is_file() else {
         'review_id': review_id, 'mode': policy['mode'], 'items': [],
         'report_html': str(directory / 'report.html'),
     }
-    if read_json(cohort).get('policy_hash') != config['fingerprint']:
+    # The owner's switch can change independently of the authored policy hash.
+    if (frozen.get('policy_hash') != config['fingerprint']
+            or (frozen.get('continuous_v1') and not config.get('continuous_v1'))
+            or (config.get('continuous_disabled') and not frozen.get('continuous_disabled'))):
         report['status'] = 'stale_policy'
         _write_report(directory, report)
         return report

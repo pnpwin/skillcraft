@@ -477,16 +477,22 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     lessons = db.execute('SELECT source_rows, lesson FROM learning_lessons') if has_lessons else ()
     from scripts.learning_replay import reconsiderable
     from scripts.learning_automation import options
-    reconsider = options(config.get('automation') or {}, 'continuous_learning')['reconsider_on_new_evidence']
+    reconsidered = set()
+    reconsider = (config.get('continuous_v1')
+                  and options(config.get('automation') or {}, 'continuous_learning')['reconsider_on_new_evidence'])
     for lesson in lessons:
         identifiers = json.loads(lesson['source_rows'])
         decision = json.loads(lesson['lesson'])
         # A draft can cite just part of a group. The rest were seen but can
         # still support a future request on a different input.
         reviewed.update(decision.get('considered_task_ids', ()))
-        target = reviewed if (decision.get('status') == 'nothing_to_save'
-                              or (reconsider and reconsiderable(decision))) else used
-        target.update(identifiers)
+        if decision.get('status') == 'nothing_to_save':
+            reviewed.update(identifiers)
+        elif reconsider and reconsiderable(decision):
+            reviewed.update(identifiers)
+            reconsidered.update(identifiers)
+        else:
+            used.update(identifiers)
     def materialize(entry):
         row = saved.get(entry['witness'])
         if row is None:
@@ -549,7 +555,12 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
         rows = [materialize(entry) for entry in group]
         ids = sorted(row['id'] for row in rows)
         slot = sha256(json.dumps(ids).encode()).hexdigest()[:24]
+        # A resumed batch must not bypass the consent used to select this group.
+        semantic_match = pairs and any(
+            frozenset((group[0]['witness'], other['witness'])) in pairs for other in group[1:])
+        depends_on_continuous = bool(semantic_match or reconsidered.intersection(ids))
         items.append({'operation': 'reflect', 'name': f'task-{slot}', 'topic': rows[0]['topic'],
+                      'requires_continuous': depends_on_continuous,
                       'source_table': 'observations', 'rows': rows})
     return items
 

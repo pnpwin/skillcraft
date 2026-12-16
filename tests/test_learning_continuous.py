@@ -111,6 +111,33 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(1, learning_after_turn.status(case.db)['pending'])
         self.assertEqual([], case.calls)
 
+    def test_owner_opt_out_stops_queued_work_without_revoking_ordinary_reflect(self):
+        from scripts.learning_defaults import PREFERENCES
+        from scripts.learning_outcomes import continuous_controls
+
+        case = self.fixture()
+        case.batch()
+        self.assertTrue(case.config['continuous_v1'])
+        self.send(case, 'complex', 10)
+        queued = case.db.execute("SELECT id FROM after_turn_queue WHERE status='pending'").fetchone()[0]
+        settings = Path.home() / PREFERENCES
+        write_json(settings, {'continuous_learning': False})
+        current = learning.config_for(case.project)
+        self.assertFalse(current['continuous_v1'])
+        self.assertFalse(continuous_controls(current))
+        self.assertFalse(learning_scheduler.policy(current))
+        self.assertTrue(current['activity_v1'])
+        self.assertTrue(current['automation']['reflect'])
+        self.assertEqual(case.config['fingerprint'], current['fingerprint'])
+        report = learning_batch.run_batch(current, case.db, after_turn_id=queued)
+        self.assertEqual('approval_changed', report['status'])
+        self.send(case, 'opted-out', 10)
+        self.assertEqual(0, learning_after_turn.status(case.db)['pending'])
+        self.assertEqual([], case.calls)
+        write_json(settings, {})
+        self.send(case, 'restored', 10)
+        self.assertEqual(1, learning_after_turn.status(case.db)['pending'])
+
     def test_existing_enrollment_keeps_its_original_background_permissions(self):
         case = self.fixture()
         marker = case.config['state'] / 'enabled'
@@ -231,6 +258,39 @@ class ContinuousTests(unittest.TestCase):
                                                 now=datetime.now(timezone.utc) + timedelta(days=1)))
         self.assertFalse(learning_scheduler.policy({**case.config, 'automation_needs_approval': True}))
 
+    def test_opt_out_does_not_resume_an_interrupted_automatic_retry(self):
+        for kind in ('automatic', 'legacy', 'manual'):
+            with self.subTest(kind=kind):
+                self.check_interrupted_retry(kind)
+
+    def check_interrupted_retry(self, kind):
+        from scripts.learning_defaults import PREFERENCES
+
+        case = self.fixture(existing=True, native=True)
+        case.capture('west')
+        case.capture('east')
+        with patch('scripts.learning_reflection._draft', side_effect=ValueError(
+                'The complete current instructions of the covering skill were unavailable to compare')):
+            case.batch()
+        lesson = learning_replay.automatic_lesson(case.config, case.db)
+        self.assertTrue(lesson)
+        with (patch('scripts.learning_reflection.reflect', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            learning_batch.run_batch(case.config, case.db, retry_lesson=lesson, automatic_retry=kind != 'manual',
+                                     update=lambda *_: None)
+        if kind == 'legacy':
+            case.db.execute("UPDATE learning_batches SET schedule_kind=NULL WHERE status='running'")
+            case.db.commit()
+        write_json(Path.home() / PREFERENCES, {'continuous_learning': False})
+        current = learning.config_for(case.project)
+        with patch('scripts.learning_reflection.reflect', return_value={}) as reflect:
+            report = learning_batch.run_batch(current, case.db, update=lambda *_: None)
+            if kind == 'manual':
+                reflect.assert_called_once()
+                return
+            reflect.assert_not_called()
+        self.assertIn('approval_changed', json.dumps(report))
+
     def test_automatic_replay_selects_original_targets_and_retains_history(self):
         case = self.fixture(existing=True, native=True)
         case.capture('west')
@@ -264,6 +324,32 @@ class ContinuousTests(unittest.TestCase):
                 report = learning_worker.work(case.config)
                 self.assertEqual('applied_checked', report['items'][0]['result']['status'], report)
                 self.assertIsNone(learning_replay.automatic_lesson(case.config, case.db))
+
+    def test_interrupted_task_group_observes_owner_opt_out(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        for grouped in (True, False):
+            with self.subTest(grouped=grouped):
+                case = self.fixture()
+                self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+                if grouped:
+                    self.send(case, 'two', 0, session='b', prompt='Собери аварии с вечера')
+
+                def pair(entries, reviewed):
+                    return {frozenset(entry['witness'] for entry in entries)} if grouped else set()
+
+                with (patch('scripts.learning_semantics.comparisons', return_value=pair),
+                      patch('scripts.learning_reflection.reflect', side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    case.batch()
+                write_json(Path.home() / PREFERENCES, {'continuous_learning': False})
+                with patch('scripts.learning_reflection.reflect', return_value={}) as reflect:
+                    report = case.batch()
+                    if grouped:
+                        reflect.assert_not_called()
+                        self.assertIn('approval_changed', json.dumps(report))
+                    else:
+                        reflect.assert_called_once()
 
     def test_semantic_pair_uses_grounded_model_citations_across_sessions(self):
         case = self.fixture()

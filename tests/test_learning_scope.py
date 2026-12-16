@@ -98,6 +98,38 @@ class LearningScopeTests(unittest.TestCase):
         periodic = learning.config_for(self.project)['automation']['periodic_review']
         self.assertEqual((5, 4), (periodic['interval_days'], periodic['max_skills_per_batch']))
 
+    def test_continuous_default_and_global_switch_for_native_and_authored_scopes(self):
+        from scripts.learning_defaults import PREFERENCES, enroll_native_scope
+        from scripts.learning_outcomes import continuous_controls
+
+        profile = self.home / '.hermes'
+        profile.mkdir()
+        managed = self.home / 'native'
+        managed.mkdir()
+        enroll_native_scope(managed, 'opencode', 'provider/model')
+        learning.enroll_automatic_policy(self.project, 'codex', 'test-model')
+        self.configure(self.home, scope='home', selection='all', automation={
+            'create': True, 'reflect': True, 'harnesses': {'codex': {'model': 'test-model'}}})
+        self.enable(self.home)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(0, learning.main(['--hermes-home', str(profile), 'enable', str(self.project),
+                                               '--auto-import']))
+        paths = [(managed, None), (self.home, None), (self.project, None), (self.project, profile)]
+        from scripts.learning_batch import _scope_hash
+        prior = learning.config_for(managed)
+        for preference in (None, False, True):
+            if preference is not None:
+                write_json(self.home / PREFERENCES, {'continuous_learning': preference})
+            for path, client in paths:
+                with self.subTest(path=path, client=client, preference=preference):
+                    config = learning.config_for(path, hermes_home=client)
+                    self.assertTrue(config['automation']['reflect'])
+                    self.assertIs(config['continuous_v1'], preference is not False)
+                    self.assertIs(bool(continuous_controls(config)), preference is not False)
+                    if path == managed:
+                        self.assertEqual(prior['fingerprint'], config['fingerprint'])
+                        self.assertEqual(_scope_hash(prior), _scope_hash(config))
+
     def test_existing_managed_enrollment_keeps_prior_mutation_permissions(self):
         from scripts.learning_automation import options
         from scripts.learning_defaults import PREFERENCES, RECORD, enroll_native_scope

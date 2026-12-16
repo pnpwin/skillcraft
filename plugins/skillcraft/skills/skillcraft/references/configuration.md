@@ -219,16 +219,27 @@ An empty due scan makes zero model calls.
 Use these optional objects inside `automation`. This example shows the automatic
 preset. Existing authored policies keep their explicit values and require
 `learning.py enable PROJECT` after edits. Activity-based work requires a current
-Reflect enrollment. New enrollments include continuous processing. Check
-`continuous_learning_approved` in the automation status. An existing authored
-scope keeps its earlier background permissions until the owner runs
-`learning.py enable PROJECT` again. Reconfirm any participating Hermes
-profile as well. This opt-in allows extra model requests between chats,
-including bounded summaries from different sessions. Existing native default
-enrollments can opt in via `"continuous_learning": true` in
-`~/.config/skillcraft/learning-defaults.json`. Set that preference to false
-to disable this extension for managed scopes. Existing managed enrollments keep
-their previous periodic interval and mutation permissions. To adopt the new
+Reflect enrollment. Continuous Learning is on by default for new native and
+explicit Reflect enrollments. Check `automation.continuous_learning_approved`
+in `learning.py status PROJECT`. This feature allows extra model requests
+between chats, including bounded summaries from different sessions.
+
+To turn it off across Codex, OpenCode and Hermes, set the top-level preference
+`"continuous_learning": false` in `~/.config/skillcraft/learning-defaults.json`.
+This applies to both built-in and authored policies, including home and connected
+Hermes scopes. The worker checks the preference again before new model calls.
+Ordinary Reflect keeps its existing schedule and permissions. Remove the key to
+return to the enrollment default. This boolean is separate from the
+`automation.continuous_learning` object below.
+
+Older authored scopes need `learning.py enable PROJECT` to approve the extra
+work. Reconfirm any participating Hermes profile as well.
+Setting the preference to `true` can opt older native default enrollments into
+continuous processing. It cannot grant an authored policy new permissions.
+Existing managed enrollments keep their previous periodic interval and
+mutation permissions. A native scope first enrolled while the preference was
+off does not acquire new mutation permissions when the key is removed.
+To adopt the new
 settings for an existing scope, author a policy with the desired controls and
 approve it with `enable`. Omitting `periodic_review` in an authored policy
 leaves the separate periodic review off.

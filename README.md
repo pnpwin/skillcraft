@@ -234,8 +234,11 @@ listing each one. A completed task with 10 tool calls, a correction or a repair
 can trigger Reflect immediately. Each scope has 100 early reservations per rolling
 24 hours. An idle timer can drain the queue after the chat closes. Daily Reflect
 reviews up to 10 candidates per batch with up to two catch-up batches. Existing
-policies keep their explicit intervals and limits. Earlier enrollments retain
-their background permissions until the owner enables continuous processing.
+policies keep their explicit intervals and limits. Continuous Learning is on
+by default for new Reflect enrollments. Set `"continuous_learning": false`
+in `~/.config/skillcraft/learning-defaults.json` to turn it off for all
+scopes while keeping ordinary Reflect. Earlier enrollments retain their
+background permissions until the owner enables continuous processing.
 See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/configuration.md#continuous-learning)
 for cross-session grouping, retries, linked proposals and version-level outcomes.
 

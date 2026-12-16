@@ -659,6 +659,11 @@ for new evidence or a changed optimizer request.
 
 ### Continuous review after a task
 
+New Reflect enrollments use continuous review by default. To pause it for all
+scopes while keeping ordinary Reflect, set `"continuous_learning": false` in
+`~/.config/skillcraft/learning-defaults.json`. Remove that key to restore the
+approved enrollment settings.
+
 The native adapters record completed turns locally. The fast path stores a
 turn identifier or an exact correction in SQLite. An eligible turn can wake
 the worker before the next deadline. A scheduled pass takes priority and
