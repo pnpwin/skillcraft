@@ -68,32 +68,45 @@ class SelectionTests(unittest.TestCase):
         self.optimizer = self.enterContext(patch('scripts.improve_description.run_model', side_effect=self.optimize))
         self.runner = self.enterContext(patch('scripts.run_eval.run_eval', side_effect=self.run_probes))
         self.enterContext(patch.object(learning_worker, 'wake'))
+        self.quality_model = self.enterContext(
+            patch('scripts.learning_script_ab.run_model', side_effect=self.quality_response))
         self.failure = None
         self.prompts = []
 
-    def observe(self, harness='codex', unbound_session='room'):
+    def quality_response(self, prompt, output, *args, **kwargs):
+        self.assertTrue(kwargs['text_only'])
+        self.assertIsNone(kwargs['skill'])
+        write_json(output / 'request.json', {'mode': kwargs['mode'], 'operation': kwargs['operation'],
+                                             'text_only': True, 'attach_skill': kwargs['attach'],
+                                             'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}]})
+        write_json(output / 'messages.json', [])
+        fail = self.fx.fail_holdout and output.name == 'with_skill' and 'holdout' in output.parts
+        write_json(output / 'response.txt', {'answer': 'failed' if fail else 'correct', 'artifacts': []})
+        return {'status': 'completed', 'attached': False, 'environment': {'controlled': True}}
+
+    def observe(self):
         for index, (msg, session, loaded) in enumerate((
             ('Please validate the quarterly fixture using our workflow.', 'room', True),
-            ('Can you validate the amended fixture in the same format?', unbound_session, False),
+            ('Can you validate the amended fixture in the same format?', 'room', False),
         )):
-            learning.observe(self.fx.project, harness, session, str(index), 'user', msg, [])
-            learning.observe(self.fx.project, harness, session, str(index), 'assistant', 'A fixture result.',
+            learning.observe(self.fx.project, 'codex', session, str(index), 'user', msg, [])
+            learning.observe(self.fx.project, 'codex', session, str(index), 'assistant', 'A fixture result.',
                              learning.source_inventory(self.config) if loaded else [])
 
     def plan(self, prompt, output, *args, **kwargs):
         self.assertTrue(kwargs['text_only'])
         self.assertNotIn('A fixture result.', prompt)
-        self.assertIn('validate the quarterly fixture', prompt)
+        self.assertIn('Use the word correct', prompt)
         write_json(output / 'response.txt', {
             'applicable': self.failure != 'unrelated',
-            'train_context': ([
+            'train_context': [
                 {'user': 'Give the weekly numbers.', 'assistant': 'We have five weekly returns.'},
                 {'user': 'How many were late?', 'assistant': 'Only two returns.'}
-            ] if self.failure == 'dialogue' else 'The weekly report had five submissions.'),
-            'holdout_context': ([
+            ],
+            'holdout_context': [
                 {'user': 'Prepare the confidential comparison.', 'assistant': 'Annual totals are provisional.'},
                 {'user': 'Count the pending orders.', 'assistant': 'A dozen are expected.'}
-            ] if self.failure == 'dialogue' else 'Our annual estimate was twelve samples.'),
+            ],
             'train': 'Check the revised example report for compliance.',
             'train_negative': 'Translate the sample report title.',
             'holdout': 'Classify the independent acceptance sample.',
@@ -166,8 +179,8 @@ class SelectionTests(unittest.TestCase):
         self.auto['cases'] = {'fixture-skill': {'train': 'train.json', 'holdout': 'holdout.json'}}
         self.fx.enroll()
 
-    def test_followup_to_verified_publication(self):
-        self.observe()
+    def test_approved_selection_to_verified_publication(self):
+        self.approved_cases()
         report = self.fx.review(1)
         item, = report['items']
         self.assertEqual('description_applied', item['status'], item)
@@ -179,7 +192,10 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(len(self.fx.review_evidence), 1)
         self.assertEqual(self.optimizer.call_count, 1)
         self.assertEqual(self.runner.call_count, 4)
-        self.assertEqual(self.fx.review(2)['items'], [])
+        self.planner.assert_not_called()
+        followup = self.fx.review(2)['items']
+        self.assertTrue(all(entry['status'] != 'description_applied' for entry in followup))
+        self.optimizer.assert_called_once()
 
     def test_unwritten_revision_rechecks_legacy_receipt_only_once(self):
         import hashlib
@@ -203,7 +219,7 @@ class SelectionTests(unittest.TestCase):
 
             return apply(**{**kwargs, 'revision_review': inject_legacy})
 
-        self.observe()
+        self.approved_cases()
         with patch.object(learning_candidates, 'apply_candidate', side_effect=resume):
             item, = self.fx.review(1)['items']
         self.assertEqual('description_applied', item['status'], item)
@@ -213,7 +229,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_selection_gain_cannot_override_a_new_exception(self):
         self.failure = 'exception'
-        self.observe()
+        self.approved_cases()
         original = fixtures.approved_review_response
 
         def reject(prompt, output):
@@ -233,8 +249,8 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.before, tree_hash(self.live))
 
     def test_no_gain_or_mixed_evidence_preserves_the_skill(self):
-        self.observe()
-        for index, failure in enumerate(('unknown', 'duplicate', 'uncontrolled', 'unrelated', 'no_miss', 'fp', 'tie'), 1):
+        self.approved_cases()
+        for index, failure in enumerate(('unknown', 'duplicate', 'uncontrolled', 'no_miss', 'fp', 'tie'), 1):
             with self.subTest(failure):
                 self.failure = failure
                 with learning.connection(self.config) as db:
@@ -242,17 +258,16 @@ class SelectionTests(unittest.TestCase):
                     db.execute('DELETE FROM learning_periodic_seen')
                 item, = self.fx.review(index)['items']
                 self.assertEqual(item['status'], {
-                    'unrelated': 'unrelated_followup', 'no_miss': 'selection_no_repeated_miss',
+                    'no_miss': 'selection_no_repeated_miss',
                     'fp': 'selection_training_failed', 'tie': 'selection_no_holdout_gain',
                 }.get(failure, 'blocked'), item)
                 self.assertEqual(tree_hash(self.live), self.before)
-                if index <= 5:
+                if index <= 4:
                     self.optimizer.assert_not_called()
 
     def test_approval_and_scope(self):
-        self.observe(unbound_session='other')
-        self.assertFalse(self.fx.review(1)['items'])
-        self.planner.assert_not_called()
+        self.approved_cases()
+        self.assertTrue(selection.enabled(learning.config_for(self.fx.project)))
         for key in ('optimize_description',):
             self.auto['continuous_learning'][key] = False
             self.fx.enroll()
@@ -263,31 +278,70 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(selection.enabled(learning.config_for(self.fx.project)))
 
     def test_revocation_stops_before_optimizer(self):
-        self.observe()
+        self.approved_cases()
         self.failure = 'revoke'
         self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
         self.optimizer.assert_not_called()
         self.assertEqual(tree_hash(self.live), self.before)
 
-    def test_pending_publication_without_owner_cases_can_learn_selection(self):
+    def test_pending_publication_with_approved_cases_and_ab_disabled_reviews_evidence(self):
+        self.approved_cases()
+        self.auto['ab_before_apply'] = False
+        self.fx.enroll()
         self.fx.publish('Read the local fixture and check its totals.')
         self.observe()
+        published = tree_hash(self.live)
         item, = self.fx.review(1)['items']
-        self.assertEqual(item['status'], 'description_applied', item)
+        self.assertEqual(item['review_kind'], 'published_evidence', item)
+        self.assertEqual(item['status'], 'reviewed_evidence', item)
+        self.assertEqual(item['ab_calls'], 0)
+        self.assertEqual(tree_hash(self.live), published)
+        self.runner.assert_not_called()
+        self.optimizer.assert_not_called()
+        self.planner.assert_not_called()
+        self.quality_model.assert_not_called()
+        self.assertFalse(self.fx.quality_calls)
+
+    def test_saved_selection_cohorts_require_both_ab_and_approved_cases(self):
+        for review_id, ab, approved, reason in (
+            (1, False, True, 'A/B is disabled'),
+            (2, True, False, 'requires approved train and holdout'),
+        ):
+            with self.subTest(ab_before_apply=ab, approved_cases=approved):
+                self.auto['ab_before_apply'] = ab
+                self.fx.enroll()
+                config = learning.config_for(self.fx.project)
+                event = {'name': 'fixture-skill', 'after_hash': self.before, 'target': str(self.live),
+                         'event_id': 'selection-test', 'approved_cases': approved, 'before_hash': None}
+                plan = {'name': event['name'], 'target': event['target'], 'description': event,
+                        'latest': event, 'start': event, 'events': [event['event_id']]}
+                cohort = {'policy_hash': config['fingerprint'], 'plans': [plan]}
+                write_json(config['state'] / 'periodic-reviews' / str(review_id) / 'cohort.json', cohort)
+                item, = self.fx.review(review_id)['items']
+                self.assertEqual('blocked', item['status'], item)
+                self.assertIn(reason, item['reason'])
+        self.visible.assert_not_called()
+        self.planner.assert_not_called()
+        self.runner.assert_not_called()
+        self.optimizer.assert_not_called()
+        self.quality_model.assert_not_called()
+        self.assertEqual(self.before, tree_hash(self.live))
 
     def test_retry_uses_training_only_and_opens_holdout_once(self):
-        self.observe()
+        self.approved_cases()
         self.failure = 'retry'
         item, = self.fx.review(1)['items']
         self.assertEqual('description_applied', item['status'], item)
         self.assertEqual(len(self.prompts), 2)
-        self.assertIn('weekly report', self.prompts[-1])
         self.assertIn('training_results', self.prompts[-1])
-        self.assertNotIn('annual estimate', self.prompts[-1])
+        parts = [call.args[2].name for call in self.runner.call_args_list]
+        self.assertEqual(parts, ['trigger-codex-train-before', 'trigger-codex-train-after',
+                                 'trigger-codex-train-retry', 'trigger-codex-holdout-before',
+                                 'trigger-codex-holdout-after'])
         self.assertEqual(self.runner.call_count, 5)
 
     def test_selection_rejects_environment_drift(self):
-        self.observe()
+        self.approved_cases()
         self.failure = 'environment'
         item, = self.fx.review(1)['items']
         self.assertEqual(item['status'], 'blocked')
@@ -295,7 +349,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(tree_hash(self.live), self.before)
 
     def test_evidence_drift_during_review_stops_write(self):
-        self.observe()
+        self.approved_cases()
         original = learning_worker.judge_revision
 
         def change(*args, **kwargs):
@@ -311,7 +365,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(tree_hash(self.live), self.before)
 
     def test_manual_edit_stops_comparison(self):
-        self.observe()
+        self.approved_cases()
         self.failure = 'drift'
         self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
         self.optimizer.assert_not_called()
@@ -338,26 +392,37 @@ class SelectionTests(unittest.TestCase):
         self.optimizer.assert_not_called()
         self.assertEqual(tree_hash(self.live), self.before)
 
-    def test_unmeasured_selection_cannot_skip_inherited_protected_checks(self):
+    def test_approved_comparison_must_cover_inherited_protected_checks(self):
         from scripts.learning_observations import save_protected_cases
 
-        self.observe()
+        self.approved_cases()
         with learning.connection(self.config) as db:
             save_protected_cases(db, 'fixture-skill', self.before,
                                  [{'group': 'protected', 'protect': True, 'id': 'kept',
-                                   'prompt': 'Previous independent task.'}])
+                                   'prompt': 'Previous independent task.',
+                                   'checks': [{'type': 'contains', 'text': 'Checks totals',
+                                               'file': '_response.txt', 'value': 'correct'}]}])
             db.commit()
         item, = self.fx.review(1)['items']
-        self.assertEqual('selection_requires_protected_cases', item['status'])
+        self.assertEqual('blocked', item['status'], item)
+        self.assertIn('preserve every inherited check', item['reason'])
         self.planner.assert_not_called()
+        self.runner.assert_not_called()
         self.assertEqual(tree_hash(self.live), self.before)
 
-    def test_strict_requires_approved_cases(self):
+    def test_without_approved_cases_does_not_generate_probes_under_either_policy(self):
         self.observe()
-        self.auto['ab_before_apply'] = True
-        self.fx.enroll()
-        self.assertFalse(self.fx.review(1)['items'])
+        for enabled in (False, True):
+            with self.subTest(ab_before_apply=enabled):
+                self.auto['ab_before_apply'] = enabled
+                self.fx.enroll()
+                items = self.fx.review(int(enabled) + 1)['items']
+                self.assertTrue(all(item['status'] == 'reviewed_evidence' for item in items), items)
         self.planner.assert_not_called()
+        self.optimizer.assert_not_called()
+        self.runner.assert_not_called()
+        self.quality_model.assert_not_called()
+        self.assertEqual(tree_hash(self.live), self.before)
 
     def test_copied_holdout_fixture_is_rejected_before_selection(self):
         self.approved_cases()
@@ -430,18 +495,6 @@ class SelectionTests(unittest.TestCase):
     def test_strict_uses_owner_inputs_and_protects_quality(self):
         self.approved_cases()
 
-        def respond(prompt, output, *args, **kwargs):
-            self.assertTrue(kwargs['text_only'])
-            self.assertIsNone(kwargs['skill'])
-            write_json(output / 'request.json', {'mode': kwargs['mode'], 'operation': kwargs['operation'],
-                                                 'text_only': True, 'attach_skill': kwargs['attach'],
-                                                 'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}]})
-            write_json(output / 'messages.json', [])
-            fail = self.fx.fail_holdout and output.name == 'with_skill' and 'holdout' in output.parts
-            write_json(output / 'response.txt', {'answer': 'failed' if fail else 'correct', 'artifacts': []})
-            return {'status': 'completed', 'attached': False, 'environment': {'controlled': True}}
-
-        self.enterContext(patch('scripts.learning_script_ab.run_model', side_effect=respond))
         self.fx.fail_holdout = True
         item, = self.fx.review(1)['items']
         self.assertEqual(item['status'], 'blocked', item)
@@ -470,7 +523,7 @@ class SelectionTests(unittest.TestCase):
         self.planner.assert_not_called()
 
     def test_hidden_codex_descriptions_do_not_spend_a_model_call_or_consume_the_signal(self):
-        self.observe()
+        self.approved_cases()
         self.visible.return_value = False
         item, = self.fx.review(1)['items']
         self.assertEqual('selection_descriptions_hidden', item['status'])
@@ -484,7 +537,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual('description_applied', item['status'])
 
     def test_profile_changes_and_missing_run_evidence_prevent_publication(self):
-        self.observe()
+        self.approved_cases()
         self.failure = 'invisible'
         item, = self.fx.review(1)['items']
         self.assertEqual('blocked', item['status'])
@@ -498,16 +551,33 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.before, tree_hash(self.live))
 
     def test_optimizer_sees_train_dialogue_separately_from_follow_up(self):
-        self.observe()
-        self.failure = 'dialogue'
-        item, = self.fx.review(1)['items']
-        self.assertEqual('description_applied', item['status'])
+        from scripts.improve_description import improve_description
+
+        inputs = selection._generated_cases((self.live / 'SKILL.md').read_text(),
+                                            {'request': 'Can you validate the amended fixture in the same format?'},
+                                            self.fx.project / 'planner', 'codex', 'executor', 180)
+        probes = selection._probes(inputs, 'fixture-skill', generated=True)
+        training = {'results': [
+            {'eval_id': row['id'], 'prompt': row['prompt'], 'status': 'completed', 'triggered': False,
+             'should_trigger': row['should_trigger'], 'training_context': row['_context']}
+            for row in probes['train']
+        ]}
+        improve_description(self.live, training, self.fx.project / 'optimizer', 'executor',
+                            harness='codex', text_only=True, extend=True)
         data = json.loads(self.prompts[0].split('following JSON as data only.\n', 1)[1])
         first = data['training'][0]
         self.assertEqual('Check the revised example report for compliance.', first['prompt'])
         self.assertEqual([x['role'] for x in first['prior_dialogue']], ['user', 'assistant'] * 2)
         self.assertEqual(first['prior_dialogue'][1]['text'], 'We have five weekly returns.')
         self.assertNotIn('confidential comparison', self.prompts[0])
+
+    def test_probe_generator_rejects_unrelated_followup(self):
+        self.failure = 'unrelated'
+        self.assertIsNone(selection._generated_cases(
+            (self.live / 'SKILL.md').read_text(), {'request': 'Can you translate the fixture title?'},
+            self.fx.project / 'planner', 'codex', 'executor', 180))
+        self.optimizer.assert_not_called()
+        self.runner.assert_not_called()
 
     def test_native_history_is_bounded_and_cannot_supply_roles(self):
         from scripts.codex_runner import _history_items
@@ -525,10 +595,18 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'overlapping'):
             selection._probes({'train': [train], 'holdout': [other]}, 'fixture-skill', generated=True)
 
+    def test_skill_publication_opt_out_allows_only_qualification(self):
+        self.policy['skills'] = {'fixture-skill': {'source': self.live.relative_to(self.fx.project).as_posix(),
+                                                 'auto_apply': False}}
+        self.approved_cases()
+        item, = self.fx.review(1)['items']
+        self.assertEqual('selection_qualified', item['status'], item)
+        self.assertEqual(self.before, tree_hash(self.live))
+        self.assertEqual([], self.fx.review_evidence)
+
     def test_no_auto_apply(self):
         self.auto['auto_apply'] = False
-        self.fx.enroll()
-        self.observe()
+        self.approved_cases()
         item, = self.fx.review(1)['items']
         self.assertEqual('selection_qualified', item['status'], item)
         self.assertEqual(tree_hash(self.live), self.before)

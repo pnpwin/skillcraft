@@ -165,7 +165,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
-| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
+| `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
 | `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
@@ -177,9 +177,9 @@ publication of text hypotheses for its same-named skill. Enable `reflect`,
 `auto_apply` and the applicable `create` or `improve` operation. The targeted
 evaluation requires a reproducible gain on the independent holdout, preserves
 protected checks, and checks natural selection and the native catalog.
-This path requires a reproducible gain on the independent holdout even when
-`ab_before_apply: false`; it is separate from ordinary background Reflect
-lessons, which do not use pre-approved topic train/holdout cases.
+This path requires `ab_before_apply: true` and a reproducible gain on the
+independent holdout. Ordinary background Reflect lessons do not use
+pre-approved topic train/holdout cases.
 
 Before A/B dispatch, every staged candidate passes the same deterministic
 preflight: standard skill format, a writable in-scope target with no name
@@ -241,8 +241,8 @@ mutation permissions. A native scope first enrolled while the preference was
 off does not acquire new mutation permissions when the key is removed.
 To adopt the new
 settings for an existing scope, author a policy with the desired controls and
-approve it with `enable`. Omitting `periodic_review` in an authored policy
-leaves the separate periodic review off.
+approve it with `enable`. An explicit automation policy with Reflect and Improve
+inherits periodic Improve when `periodic_review` is omitted.
 
 ```json
 {
@@ -307,9 +307,8 @@ leaves the separate periodic review off.
   the first three objects are positive integers. Set the archive age to `null`
   or the corresponding automatic controls to `false` to opt out. The
   `optimize_description` switch allows [periodic description improvement](learning.md#learning-when-to-select-a-skill)
-  with Reflect and improve mode. Selection tests still consume model calls
-  with `ab_before_apply: false`. Curator always requires independent A/B before
-  automatic archival or consolidation. Authored policies that omit these fields
+  with Reflect and improve mode. Automatic selection tests and Curator consolidation A/B run only with
+  `ab_before_apply: true`. Curator retains its independent checks. Authored policies that omit these fields
   keep automatic archive, consolidation, rollback and description optimization disabled.
 - Use [linked publication](linked-publication.md) to prepare a reviewed
   external patch or to authorize a specific linked source independently.
@@ -319,7 +318,13 @@ leaves the separate periodic review off.
 ### Periodic review
 
 Add an optional `periodic_review` object inside `automation` and re-run `enable`
-to approve the changed policy. Omit the object to disable periodic review.
+to approve the changed policy. Set `enabled: false` to disable periodic review.
+With Reflect and Improve enabled, omitting the object inherits Improve with
+`adaptive_interval: true` and a limit of 10 skills. `include_existing` defaults
+to `true`. Set it to `false` to exclude new manually created targets. Managed
+owner preferences accept `periodic_review.enabled` and `periodic_review.include_existing`.
+An object containing only these switches retains the inherited Improve schedule
+when both Reflect and Improve are enabled.
 
 ```json
 {
@@ -346,9 +351,10 @@ when omitted. An optional `optimizer` selects a separate route with `harness`,
 OpenCode, or `home` and `python` for Hermes. For an on-prem route, use a configured
 provider in the OpenCode server or a supported local endpoint in the Hermes profile.
 See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
-The periodic audit of active versions and regular text candidate A/B run
-independently of `ab_before_apply`. With A/B required, the script publication
-path compares both snapshots as text before static review and application.
+Automatic A/B, including periodic audit, post-publication review, selection,
+description and Curator consolidation, runs only when `ab_before_apply: true`.
+When A/B is required for automatic publication and disabled, the candidate
+remains a draft. Ordinary Reflect checks continue without A/B.
 
 ### Per-skill settings
 

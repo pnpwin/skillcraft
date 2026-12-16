@@ -122,6 +122,7 @@ def maintain(config, db, *, guard, now=None, directory=None):
     days = policy.get('archive_unused_after_days')
     allow_archive = (type(days) is int and days >= 1 and config.get('scope') == 'project'
                      and config.get('continuous_v1') and automation.get('improve') and automation.get('auto_apply')
+                     and automation.get('ab_before_apply') is True
                      and automation['periodic_review']['mode'] == 'improve')
     report = curator.report(root=root, state_dir=state)
     stats = outcome_status(db, config)

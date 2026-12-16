@@ -703,14 +703,22 @@ explains the denominator for first-pass success and reversible maintenance.
 
 ## Periodic review
 
-An optional `automation.periodic_review` policy reviews SkillCraft publications
-in the enrolled project or home scope. It groups pending publications by target.
+Periodic review considers eligible manually created skills and SkillCraft publications
+in the enrolled project or home scope, using signals, confirmation and exclusions.
+Manual targets do not create publication records. An explicit automation with
+Reflect and Improve inherits periodic Improve when this section is omitted.
+The inherited policy uses adaptive intervals and a limit of 10 skills.
+Set `enabled: false` to disable it. `include_existing` defaults to `true`.
+Set it to `false` to exclude new manual targets. Managed owner preferences accept
+`periodic_review.enabled` and `periodic_review.include_existing`. It groups pending publications by target.
 Manual filesystem edits outside SkillCraft publication are not a publication
 history. For a revision, the comparison includes the active version, the version
 before the first pending publication, and a clean no-skill baseline. For a new
 skill it compares the active version with the clean baseline. A missing predecessor
 is recorded rather than silently treated as a successful comparison.
 
+A policy containing only `enabled` or `include_existing` switches keeps the
+inherited schedule when Reflect and Improve are enabled.
 In a custom policy set `mode` to `audit` or `improve`. `interval_days` defaults to 7 and
 `max_skills_per_batch` to 3. The separate deadline is stored in the Learning
 SQLite journal. A completed turn or idle timer can wake the existing worker after the
@@ -727,9 +735,9 @@ before any editing. Improve mode may propose a revision only with a reproduced
 training failure tied to the comparison or a new approved training case witness.
 Holdout cases are withheld from the optimizer. Acceptance requires a holdout gain
 and protected checks across configured targets; publication also requires
-`auto_apply` and the existing publication checks. The audit and text
-candidate A/B run regardless of `ab_before_apply`. For script revisions the
-shared publication path uses text-only A/B when the policy requires it.
+`auto_apply` and the existing publication checks. Automatic audit and candidate A/B run only with `ab_before_apply: true`.
+When publication requires A/B and it is disabled, the candidate remains a draft.
+Ordinary Reflect checks continue without A/B.
 Inspect the review HTML report under
 `state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
 reports for outcomes and incomplete checks.
@@ -738,15 +746,10 @@ reports for outcomes and incomplete checks.
 
 New automatic enrollments enable `automation.continuous_learning.optimize_description`
 with Reflect and periodic improve mode. Local enrolled skills can qualify even
-without a previous SkillCraft publication. A skill read and a related request
-without a recorded read in the same conversation suggest a possible miss.
-The worker checks the source version and excludes protected turns. Without
-approved cases and with routine pre-apply A/B disabled, it can ask a text-only
-planner to create fictional follow-ups with two preceding exchanges. Codex
-receives the prior user and assistant messages in order. Other runners see the
-dialogue as labelled text. The optimizer receives the current request separately
-from its synthetic training dialogue. Held-out dialogue is excluded.
-Both the positive request and its close negative get the same background.
+without a previous SkillCraft publication. This automatic comparison requires
+`ab_before_apply: true`, approved training cases and an independent holdout.
+The worker checks the source version and protects held-out inputs. A skill with
+`auto_apply: false` can qualify for an owner decision without a write.
 Each isolated native catalog exposes the skill header with a fixed message
 after it. This measures the decision to open a skill without giving that
 runner the procedure or the package's scripts.
@@ -786,7 +789,7 @@ protected results against both the previous version and a clean baseline.
 The report binds protected cases to their approved split. Protected training
 cases stay in the approved training set. Before the swap, the worker stores
 each protected holdout under the verified version, including cases with a
-shared or omitted group. Generated probes measure selection only.
+shared or omitted group.
 
 When resuming a pending write, SkillCraft verifies the saved review against
 the same policy and snapshots. A valid older review without a text-only
@@ -1308,9 +1311,7 @@ publication for a single topic and its same-named skill, set
 approve the changed bytes. Also enable `auto_apply` and the applicable
 `create` or `improve` operation. The worker tests the exact candidate on the
 approved independent input, requires a reproducible gain and passing protected
-checks, then confirms the publication in the native catalog. This targeted
-evaluation uses model calls even when the general `ab_before_apply` flag is
-`false`.
+checks, then confirms the publication in the native catalog. This targeted A/B runs only when `ab_before_apply` is `true`.
 
 An owner can settle a specific contradictory interpretation in the topic's
 approved holdout document. Under `experience_resolved_conflicts`, map the

@@ -8,7 +8,10 @@ def allowed(config, topic, name, *, kind):
     """The owner can opt in for the matching skill in its approved holdout file."""
     policy = config.get('automation') or {}
     operation = 'create' if kind == 'new' else 'improve'
-    if (topic != name or name in config.get('excluded_skills', ())
+    # A repair hypothesis always needs independent A/B to publish. The
+    # per-topic grant cannot override the owner's global comparison switch.
+    if (policy.get('ab_before_apply') is not True
+            or topic != name or name in config.get('excluded_skills', ())
             or config.get('automation_needs_approval') or config.get('managed_defaults')
             or not all(policy.get(flag) is True for flag in ('auto_apply', 'reflect', operation))):
         return False

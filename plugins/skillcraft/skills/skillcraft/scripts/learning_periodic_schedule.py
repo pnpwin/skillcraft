@@ -48,7 +48,8 @@ def ensure_schema(db):
 
 def _policy(config):
     automation = config.get('automation') or {}
-    return automation.get('periodic_review') if isinstance(automation, dict) else None
+    review = automation.get('periodic_review') if isinstance(automation, dict) else None
+    return review if isinstance(review, dict) and review.get('enabled', True) else None
 
 
 def active_batch(db):
@@ -199,6 +200,7 @@ def status(db, config, *, now=None):
     return {
         'mode': _policy(config)['mode'],
         'interval_days': _policy(config)['interval_days'],
+        'include_existing': _policy(config).get('include_existing', True),
         'max_skills_per_batch': _policy(config)['max_skills_per_batch'],
         'next_due_at': schedule['next_due_at'],
         'due': schedule['next_due_at'] is None or _utc(schedule['next_due_at']) <= current,

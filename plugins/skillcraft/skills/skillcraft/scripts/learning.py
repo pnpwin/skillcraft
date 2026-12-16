@@ -449,6 +449,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
             elif continuous_v1:
                 raw['automation']['periodic_review'].update(interval_days=7, max_skills_per_batch=10)
 
+            raw['automation']['periodic_review'].update(owner_preferences.get('periodic_review', {}))
             approval = {}
             automation_inputs = automation_approval({'root': root, 'automation': parse_automation(raw)})
             activity_v1 = True
@@ -494,13 +495,15 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         from scripts.learning_automation import parse_automation
         # Profile-local Hermes markers authorize collection only. The shared
         # worker must see the automation section of a current owner approval.
+        explicit_review = raw.get('automation', {}).get('periodic_review') if isinstance(raw.get('automation'), dict) else None
         needs_automation_approval = (
             'automation' in raw and not enrolling and hermes_home is None
             and not (isinstance(automation_inputs, dict)
                      and isinstance(automation_inputs.get('cases'), dict)
                      and 'binary' in automation_inputs
                      and (automation_inputs['binary'] is None or isinstance(automation_inputs['binary'], dict))
-                     and ('periodic_review' not in raw.get('automation', {})
+                     and (explicit_review is None
+                          or (isinstance(explicit_review, dict) and explicit_review.get('enabled') is False)
                           or isinstance(automation_inputs.get('periodic_review'), dict)))
         )
         automation = None if needs_automation_approval else parse_automation(raw)
@@ -517,6 +520,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 'activity_v1': activity_v1, 'managed_defaults': managed,
                 'continuous_v1': continuous_v1 and bool(activity_v1) and not continuous_disabled,
                 'continuous_disabled': continuous_disabled,
+                'periodic_inherited': bool(automation and automation.get('periodic_review') and explicit_review is None),
                 'default_reflect_interval': bool((automation or {}).get('reflect')
                                                  and 'interval_days' not in raw['automation']),
                 'default_candidate_limit': bool(automation and 'max_candidates_per_batch' not in raw['automation']),

@@ -112,17 +112,26 @@ def parse_automation(raw):
     for settings in policy['harnesses'].values():
         if not isinstance(settings, dict) or not isinstance(settings.get('model'), str) or not settings['model']:
             raise ValueError('Each automation harness requires a model')
-    periodic_raw = value.get('periodic_review')
-    periodic = None
-    if 'periodic_review' in value:
+    # Inherit the existing runner, consent and scope. No new runner or
+    # dataset may be supplied by an implicit schedule.
+    inherited = 'periodic_review' not in value and policy.get('reflect') and policy['improve']
+    periodic_raw = AUTOMATIC_PERIODIC if inherited else value.get('periodic_review')
+    if inherited or 'periodic_review' in value:
         if not isinstance(periodic_raw, dict):
             raise ValueError('automation.periodic_review must be an object')
-        periodic_keys = {'mode', 'interval_days', 'adaptive_interval', 'max_skills_per_batch',
+        periodic_keys = {'enabled', 'include_existing', 'mode', 'interval_days', 'adaptive_interval',
+                         'max_skills_per_batch',
                          'harnesses', 'optimizer'}
         if set(periodic_raw) - periodic_keys:
             raise ValueError('Unsupported automation.periodic_review settings')
-        if 'adaptive_interval' in periodic_raw and type(periodic_raw['adaptive_interval']) is not bool:
-            raise ValueError('automation.periodic_review.adaptive_interval must be boolean')
+        for flag in ('enabled', 'include_existing', 'adaptive_interval'):
+            if flag in periodic_raw and type(periodic_raw[flag]) is not bool:
+                raise ValueError(f'automation.periodic_review.{flag} must be boolean')
+        # A switch on its own overrides the inherited Improve preset. Keep
+        # the previous interpretation of custom policies (including {}).
+        if (policy.get('reflect') and policy['improve'] and periodic_raw
+                and periodic_raw.keys() <= {'enabled', 'include_existing'}):
+            periodic_raw = {**AUTOMATIC_PERIODIC, **periodic_raw}
         daily_improve = (periodic_raw.get('adaptive_interval') is True
                          and periodic_raw.get('mode') == 'improve' and not policy['ab_before_apply'])
         periodic = {'mode': 'audit', 'interval_days': 1 if daily_improve else 7,
@@ -188,7 +197,10 @@ def parse_automation(raw):
                     raise ValueError(f'Periodic optimizer {key} must be a nonempty string')
                 if key in {'codex_home', 'home', 'python'} and not Path(setting).expanduser().is_absolute():
                     raise ValueError(f'Periodic optimizer {key} must be absolute')
-        policy['periodic_review'] = periodic
+        if periodic.get('enabled', True):
+            policy['periodic_review'] = periodic
+        else:
+            policy.pop('periodic_review', None)
     cases = policy['cases']
     if not isinstance(cases, dict):
         raise ValueError('automation.cases must map topics to train and holdout paths')
@@ -243,7 +255,9 @@ def automation_approval(config):
     codex = automation['harnesses'].get('codex', {})
     result = {'cases': cases, 'binary': describe(codex['binary']) if 'binary' in codex else None}
     periodic = automation.get('periodic_review')
-    if periodic is not None:
+    # Existing owner approvals bind the authored policy and its runner.
+    # An inherited schedule adds no new runner, optimizer, or case inputs.
+    if periodic is not None and not config.get('periodic_inherited'):
         result['periodic_review'] = periodic
     return result
 
