@@ -39,10 +39,10 @@ discovered. The standard Git installation follows the latest revision of
 `main`. The installed plugin enables Learning for new eligible scopes as
 you use them. Learning can use native model quota for Reflect and review, and
 can publish new skills with built-in template scripts or reviewed custom code.
-**Routine pre-apply A/B is off by default.** Description changes still require
-repeated selection tests. Automatic consolidation and archival always require
-repeated quality and selection A/B. These tests use model quota. Existing
-explicit policies retain their settings. See
+**Background A/B is off by default.** Set `automation.ab_before_apply` to
+`true` for automated comparisons, including after publication. Operations that
+require paired tests, such as selection optimization and consolidation, wait
+while A/B is off. Existing explicit policies retain their settings. See
 [Learning defaults and exclusions](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-learning-after-activation).
 
 **Codex CLI or local Codex in ChatGPT desktop**
@@ -264,22 +264,26 @@ settings approved by both the project and the profile. `work "$PWD" --reflect-to
 TOPIC` reviews one pending lesson without moving the next batch date. Find topics
 and remaining checks in `status` and `preview`.
 
-New automatic enrollments review up to 10 skills daily, or every seven days with
-pre-apply A/B enabled. They enable description optimization, protected rollback
-and reversible consolidation of eligible unused skills after 90 days by default.
-Set `skills.<id>.protect_from_archive: true` to keep a skill in the library
-while Learning continues to improve it.
+With Reflect and Improve enabled, Home and project policies inherit periodic
+Improve when `automation.periodic_review` is absent. This includes earlier
+enrollments. The worker considers up to ten eligible skills daily, or every
+seven days with A/B enabled. It considers hand-written skills too, respects
+exclusions and requires evidence before proposing a change. The first
+completed turn after the deadline wakes the worker.
+
+Set `periodic_review.enabled` to `false` to disable the schedule, or set
+`include_existing` to `false` inside the review policy to restrict its
+improvement targets to SkillCraft publications. For built-in scopes use the
+owner preferences file. For an authored policy edit the object under
+`automation` and re-run `enable`. A policy with only these switches retains
+the inherited schedule. Other custom objects default to audit mode, seven
+days and three skills. Use `work "$PWD" --periodic-review-now` for an extra pass under
+the same policy without moving the regular deadline. See
+[periodic review](plugins/skillcraft/skills/skillcraft/references/learning.md#periodic-review).
+
+Set `skills.<id>.protect_from_archive: true` to protect a skill from archival.
 For Codex, check [skill description visibility](plugins/skillcraft/skills/skillcraft/references/learning.md#learning-when-to-select-a-skill)
-before enabling automatic description improvements. A catalog entry alone does
-not establish which text the model can use.
-For a custom policy, add
-`periodic_review` inside `automation`, re-run `enable` to approve the policy, and
-choose `"mode": "audit"` for reports or `"mode": "improve"` to allow eligible
-improvements. Custom settings without an adaptive interval default to seven days and three skills.
-The first completed turn after the deadline wakes the existing worker; no background
-service is required. `work "$PWD" --periodic-review-now` requests a review now
-without moving the regular deadline. See [periodic review](plugins/skillcraft/skills/skillcraft/references/learning.md#periodic-review)
-for scope, evaluation, reports, and configuration.
+before enabling automatic description improvements.
 
 Use `curate`, `pin`, `unpin`, `archive`, and `restore` to manage eligible skills
 in the enrolled scope. Archive is explicit and only accepts packages that meet
@@ -298,8 +302,8 @@ review checks the proposed edit. A link or claim alone cannot prove a result.
 Two independent matching native checks on different inputs can also support
 references or scripts. Verified repairs and persistent owner corrections
 keep their existing paths. Publication needs `reflect`, `auto_apply` and
-the applicable `create` or `improve` permission. A later independent A/B
-measures benefit. A protected case can require an explicit
+the applicable `create` or `improve` permission. Confirmed reuse alone leaves
+benefit unmeasured. A protected case can require an explicit
 `verify-now`. With
 `ab_before_apply: true` or an omitted field in an authored policy, early drafts
 wait for scheduled A/B. The due batch prioritizes reproducible cases and ready
@@ -418,6 +422,13 @@ For installations migrating from `.opencode/skills/` or the former `skill-creato
 5. Re-run validation and native execution under the new ID. Old compatibility
    evidence does not certify a renamed or modified artifact.
 
+## Releases
+
+Each update to `main` advances the patch version shared by the Codex,
+OpenCode and Hermes manifests. CI checks the proposed merge. The release
+workflow publishes the corresponding Git tag and GitHub Release.
+See [Release policy](RELEASE.md) for the version command and recovery steps.
+
 ## Layout
 
 See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
@@ -426,8 +437,11 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 .
 ├── AGENTS.md
 ├── README.md
+├── RELEASE.md
 ├── .agents/plugins/marketplace.json     # Codex marketplace
 ├── .github/workflows/ci.yml
+├── .github/workflows/release.yml
+├── scripts/release.py
 ├── plugins/skillcraft/
 │   ├── .codex-plugin/plugin.json        # Codex manifest
 │   ├── hooks/

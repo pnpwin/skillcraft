@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  merge_group:
   pull_request:
 
 permissions:
@@ -10,6 +11,21 @@ env:
   SKILLCRAFT: plugins/skillcraft/skills/skillcraft
 
 jobs:
+  version:
+    name: SkillCraft version
+    if: github.base_ref == 'main' || github.event.merge_group.base_ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the next patch version
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: python3 scripts/release.py check "$BASE" HEAD
+
   python:
     name: Python and skill validation
     runs-on: ubuntu-latest
