@@ -47,7 +47,6 @@ class MacOSLearningVerification(unittest.TestCase):
             import socket
             import ssl
             assert ssl.OPENSSL_VERSION
-            import subprocess
             import sys
             import tempfile
 
@@ -60,8 +59,6 @@ class MacOSLearningVerification(unittest.TestCase):
             assert (frozen / "test.py").read_text() == "# original\\n"
             assert (candidate / "test.py").is_file()
             (scratch / "ok").write_text("ok")
-            subprocess.run([sys.executable, "-B", "-c",
-                "import os; assert 'SKILLCRAFT_SAMPLE_PRIVATE_ENV' not in os.environ"], check=True)
 
             def denied(action):
                 try:
@@ -93,6 +90,26 @@ class MacOSLearningVerification(unittest.TestCase):
         self.assertEqual(private_file.read_text(), "synthetic private data")
         self.assertEqual(_tree_hash(self.candidate), before)
 
+    def test_single_process_policy_denies_child_creation(self):
+        (self.candidate / "test.py").write_text(textwrap.dedent("""\
+            import errno
+            import os
+            import subprocess
+            import sys
+
+            argv = [sys.executable, "-B", "-c", "pass"]
+            for launch in (lambda: subprocess.run(argv, check=True),
+                           lambda: os.waitpid(os.posix_spawn(argv[0], argv, os.environ), 0)):
+                try:
+                    launch()
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.EACCES):
+                        raise
+                else:
+                    raise AssertionError("an additional test process was allowed")
+            """))
+        self.assertTrue(self.verify(["python", "-B", "test.py"], ["python", "-B", "-c", "pass"]))
+
     def test_timeout_and_nonzero_fail_the_gate(self):
         (self.candidate / "test.py").write_text("raise SystemExit(7)\n")
         with self.assertRaisesRegex(RuntimeError, "isolated macOS test exited 7"):
@@ -107,5 +124,6 @@ class MacOSLearningVerification(unittest.TestCase):
         fingerprint = macos_verification_fingerprint(commands)
         self.assertEqual(fingerprint, macos_verification_fingerprint(commands))
         self.assertEqual(fingerprint["backend"], "macos-seatbelt")
+        self.assertEqual(fingerprint["policy"], 2)
         self.assertEqual(fingerprint["python"]["launch_path"], sys.executable)
         self.assertTrue(all(len(item["sha256"]) == 64 for item in fingerprint["executables"]))

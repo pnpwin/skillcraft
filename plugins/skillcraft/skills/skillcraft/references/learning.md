@@ -601,8 +601,10 @@ SkillCraft does not look for a container runtime or image on macOS.
 Approve only trusted tests. The sandbox blocks network access and limits
 writes to scratch. Native process and file limits are supplemented by
 sampling the test process group and scratch usage. Sampling can miss short
-spikes. Keep children in the test group. Detached processes inherit the
-sandbox but group cleanup cannot guarantee their termination.
+spikes. Each command runs as a single process. The profile denies child
+creation, including subprocesses launched by a test runner. Run tests in
+process or provide separate command vectors in `tests`. Each command gets
+fresh scratch space. A failed command stops verification.
 
 On other platforms, pre-load a trusted validation image in Docker or Podman
 and set `SKILLCRAFT_TEST_IMAGE` in the worker environment. The container paths

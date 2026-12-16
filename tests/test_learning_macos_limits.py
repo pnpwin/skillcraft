@@ -1,7 +1,6 @@
 from pathlib import Path
 import resource
 import sys
-import time
 import tempfile
 import textwrap
 import unittest
@@ -30,27 +29,18 @@ class DarwinResourceLimits(unittest.TestCase):
         native.run(self.candidate, self.frozen, [["python", "-B", "test.py"]])
 
     def test_group_process_limit(self):
-        # Keep the actual UID hard cap in place with normal headroom so the
-        # deliberately smaller sampled test limit is the one that rejects.
-        fork_limit = limits.Monitor().fork_limit()
-        with patch.object(limits, "_MAX_PROCESSES", 2), \
-                patch.object(limits.Monitor, "fork_limit", return_value=fork_limit):
+        monitor = limits.Monitor()
+        with patch.object(monitor, "_pids", return_value=[1, 2, 3]), patch.object(limits, "_MAX_PROCESSES", 2):
             with self.assertRaisesRegex(RuntimeError, "exceeded process count"):
-                self.verify("""
-                    import subprocess, sys, time
-                    children = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
-                                for _ in range(2)]
-                    time.sleep(20)
-                """)
+                monitor._group(1)
 
     def test_total_resident_memory_limit(self):
-        with patch.object(limits, "_MAX_RSS", 100 * 1024 * 1024):
+        with patch.object(limits, "_MAX_RSS", 64 * 1024 * 1024):
             with self.assertRaisesRegex(RuntimeError, "exceeded resident memory"):
                 self.verify("""
-                    import subprocess, sys, time
-                    program = ("import time; data = bytearray(55 * 1024 * 1024); "
-                               "data[::4096] = b'x' * (len(data) // 4096); time.sleep(20)")
-                    children = [subprocess.Popen([sys.executable, "-c", program]) for _ in range(2)]
+                    import time
+                    data = bytearray(80 * 1024 * 1024)
+                    data[::4096] = b'x' * (len(data) // 4096)
                     time.sleep(20)
                 """)
 
@@ -88,27 +78,25 @@ class DarwinResourceLimits(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "exceeded scratch space"):
                 limits._check_scratch(scratch)
 
-    def test_group_cleanup_with_exited_leader(self):
+    def test_cleanup_on_success_failure_and_timeout(self):
         stop = limits.Monitor.stop
         observed = []
 
         def observe_and_stop(monitor, leader):
-            observed.append((leader, monitor._pids(limits._PROC_PGRP_ONLY, leader, 16)))
+            observed.append(leader)
             stop(monitor, leader)
 
         with patch.object(limits.Monitor, "stop", observe_and_stop):
-            self.verify("""
-                import subprocess, sys
-                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
-            """)
-        (leader, live_group), = observed
-        self.assertTrue(any(pid != leader for pid in live_group))
+            self.verify("pass")
+            with self.assertRaisesRegex(RuntimeError, "exited 7"):
+                self.verify("raise SystemExit(7)")
+            with patch.object(native, "_TIMEOUT", 0.2):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    self.verify("import time; time.sleep(20)")
+        self.assertEqual(len(observed), 3)
         monitor = limits.Monitor()
-        deadline = time.monotonic() + 2
-        while monitor._pids(limits._PROC_PGRP_ONLY, leader, 16):
-            if time.monotonic() >= deadline:
-                self.fail("verification left a process in its group")
-            time.sleep(0.01)
+        for leader in observed:
+            self.assertEqual(monitor._pids(limits._PROC_PGRP_ONLY, leader, 16), [])
 
     def test_uid_fork_limit_applies_only_to_launched_command(self):
         owner_limits = resource.getrlimit(resource.RLIMIT_NPROC)

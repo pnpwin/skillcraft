@@ -390,6 +390,7 @@ first configured harness supplies the optimizer by default.
 
 Executable changes require owner-provided `tests`. On macOS, SkillCraft runs
 them locally with `/usr/bin/sandbox-exec` and ignores `SKILLCRAFT_TEST_IMAGE`.
+Each command runs in one process. List independent commands separately in `tests`.
 See [Learning](learning.md) for runtime and path requirements. Other platforms
 require an existing local Docker or Podman image named by `SKILLCRAFT_TEST_IMAGE`.
 SkillCraft never downloads an image or runs tests without isolation.

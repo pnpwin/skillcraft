@@ -24,10 +24,10 @@ _SYSTEM_READ = (
 )
 _PYTHON_NAMES = {"python", "python3", f"python{sys.version_info.major}.{sys.version_info.minor}"}
 _TIMEOUT = 600
-_POLICY_VERSION = 1
+_POLICY_VERSION = 2
 
 # The launcher runs inside Seatbelt and only executes the approved argv. Hard
-# limits apply to the approved executable and its subprocesses.
+# limits apply across exec. Each command runs as a single session leader.
 _LIMITS = (
     'ulimit -c 0 && ulimit -f 65536 && ulimit -n 128 && ulimit -t 600 && '
     'ulimit -u "$1" && shift && exec "$@"'
@@ -171,7 +171,9 @@ def _profile(candidate: Path, frozen: Path, scratch: Path, executable: Path,
     profile = "\n".join((
         "(version 1)",
         "(deny default)",
-        "(allow process-fork)",
+        # A session leader cannot leave its own group. Do not allow it to
+        # create descendants that could outlive the monitored command.
+        "(deny process-fork)",
         f"(allow process-exec {' '.join(execute)})",
         f"(allow file-read-metadata {' '.join(inspect)})",
         f"(allow file-read* {' '.join(read)})",
