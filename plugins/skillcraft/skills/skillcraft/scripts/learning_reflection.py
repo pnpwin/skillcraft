@@ -2123,9 +2123,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         output_schema = learning_task_review.with_examples(output_schema)
         if bound and config.get('continuous_v1') and source_receipts:
             output_schema = learning_task_review.with_instruction_use(output_schema)
-            prompt += ('\nIn instruction_use identify at most one applied instruction per turn. Quote a short '
-                       'exact instruction from the loaded skill and a short exact outcome from the answer '
-                       'demonstrating that step. A load or a success claim alone is insufficient. Use [] '
+            prompt += ('\nIn instruction_use identify at most one applied instruction or procedure per turn. '
+                       'Quote a short exact instruction from the loaded skill and an exact outcome of at most '
+                       '350 characters from the answer demonstrating its use. If the answer supports use of '
+                       'every step of a contiguous procedure, quote that entire procedure verbatim, including '
+                       'its headings and line breaks. A load or a success claim alone is insufficient. Use [] '
                        'if uncertain. This attribution is an inference only, including for a skip.')
     elif not combined_experience and config['automation'].get('ab_before_apply') is False:
         prompt += ('\nWhen the user gives a durable instruction, copy the complete directive and all its '

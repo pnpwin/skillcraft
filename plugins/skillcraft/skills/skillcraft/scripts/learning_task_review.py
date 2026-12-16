@@ -93,8 +93,10 @@ def instruction_use(evidence, catalog, observations, receipts):
             continue
         name = row.get('skill')
         instruction, outcome = item.get('instruction'), item.get('outcome')
+        # A verbatim match bounds the instruction to the complete catalog excerpt.
         if (not name or name not in receipts or receipts[name][1] != row.get('version')
-                or not all(isinstance(s, str) and s.strip() and len(s) <= 350 for s in (instruction, outcome))
+                or not isinstance(instruction, str) or not instruction.strip()
+                or not isinstance(outcome, str) or not outcome.strip() or len(outcome) > 350
                 or outcome not in row.get('answer', '')
                 or not any(source.get('complete') and instruction in source['excerpt']
                            for source in catalog[name]['skills'])):

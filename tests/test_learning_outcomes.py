@@ -172,6 +172,9 @@ class PeriodicLibraryTests(JournalFixture):
         self.replacement_version = tree_hash(self.replacement)
         self.checked(self.turn('alternative', self.replacement_version, self.replacement.name),
                      self.replacement_version, self.replacement.name)
+        self.record_publication()
+
+    def record_publication(self):
         write_json(self.state / 'candidates' / 'automatic' / 'candidate.json', {
             'id': 'automatic', 'name': self.original.name, 'kind': 'new',
             'status': 'applied_checked', 'candidate_hash': tree_hash(self.original),
@@ -257,31 +260,58 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual(tree_hash(self.original), entry['sha256'])
 
     def test_consolidation_keeps_complete_checked_broader_skill_and_is_reversible(self):
+        from scripts import learning_reflection, learning_task_review
+
+        source = self.original / 'SKILL.md'
+        source.write_text(source.read_text() + (
+            '\n1. Group the records by category and sort each group by date.\n'
+            '2. Compare the source and output counts for each category and flag missing records.\n'
+            '3. Record the rows with duplicate keys and preserve them for manual review.\n'
+            '4. Attach the reconciliation table and the duplicate list to the final report.\n'
+        ))
+        self.record_publication()
         target = self.replacement / 'SKILL.md'
-        target.write_text(target.read_text() + '\n## More checks\n\nVerify totals for each group.\n')
+        target.write_text(source.read_text().replace(f'name: {self.original.name}\n',
+                                                    f'name: {self.replacement.name}\n')
+                          + '\n## More checks\n\nVerify totals for each group.\n')
         version = tree_hash(self.replacement)
-        self.config.update(continuous_v1=True)
-        self.config['automation'].update(auto_apply=True, improve=True)
+        name = self.replacement.name
         self.policy.update(archive_unused_after_days=1)
-        self.checked(self.turn('broader', version, self.replacement.name), version, self.replacement.name)
+        self.checked(self.turn('partial', version, name), version, name)
         self.assertEqual([], self.maintain()['consolidations'])
         self.policy['merge_covered_skills'] = True
-        self.assertEqual([], self.maintain()['consolidations'])  # A different check alone is insufficient.
-        from scripts import learning_reflection, learning_task_review
         self.db.executescript(learning_reflection.SCHEMA)
-        name = self.replacement.name
-        write_observation(self.db, 'codex', 'broader', 'first', 'reflect', 'task', name, 'test',
-                          bindings={name: version}, excerpt='', details={'answer': 'Verified with project check.'})
-        row = self.db.execute("SELECT * FROM observations WHERE kind='task'").fetchone()
+        answer = 'Groups and dates sorted, counts reconciled, table and duplicates attached.'
+        receipts = {}
+        with patch.object(Path, 'home', return_value=self.root):
+            catalog, _, _ = learning_reflection._catalog(
+                self.config, {name: version}, [{'request': 'Reconcile the records.', 'answer': answer}],
+                tasks=True, only_bound=True, source_receipts=receipts)
+        self.assertEqual({name: (self.replacement, version)}, receipts)
         body = learning_library._content(self.root, {'source': self.source})[2]
-        uses = learning_task_review.instruction_use(
-            [{'id': row['id'], 'skill': name, 'version': version, 'answer': 'Verified with project check.'}],
-            {name: {'skills': [{'complete': True, 'excerpt': target.read_text()}]}},
-            [{'source_id': row['id'], 'instruction': body, 'outcome': 'Verified with project check.'}],
-            {name: (self.replacement, version)})
-        learning_reflection._persist(self.db, 'case', 'test', [row], {'inferred_instruction_use': uses})
-        self.assertEqual([], self.maintain()['consolidations'])
+        self.assertGreater(len(body), 350)
+
+        def record_use(session, instruction):
+            write_observation(self.db, 'codex', session, 'first', 'reflect', 'task', name, 'test',
+                              bindings={name: version}, excerpt='', details={'answer': answer})
+            row = self.db.execute("SELECT * FROM observations WHERE kind='task' AND session=?",
+                                  (session,)).fetchone()
+            uses = learning_task_review.instruction_use(
+                [{'id': row['id'], 'skill': name, 'version': version, 'answer': answer}],
+                catalog, [{'source_id': row['id'], 'instruction': instruction, 'outcome': answer}], receipts)
+            learning_reflection._persist(self.db, session, 'test', [row], {'inferred_instruction_use': uses})
+            return uses
+
         self.approve(self.original, self.replacement)
+        self.assertEqual(1, len(record_use('partial', body[:350])))
+        self.assertEqual([], self.maintain()['merge_evaluations'])
+        self.checked(self.turn('mismatch', version, name), version, name)
+        self.assertEqual([], record_use('mismatch', body.replace('sort each group', 'omit each group')))
+        self.assertEqual([], self.maintain()['merge_evaluations'])
+        full = self.turn('full', version, name)
+        self.assertEqual(1, len(record_use('full', body)))
+        self.assertEqual([], self.maintain()['merge_evaluations'])
+        self.checked(full, version, name)
         self.config['skills'][self.original.name]['protect_from_archive'] = True
         blocked = self.maintain()
         self.assertEqual([], blocked['consolidations'])

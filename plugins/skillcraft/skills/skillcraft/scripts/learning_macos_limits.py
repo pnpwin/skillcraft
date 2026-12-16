@@ -26,6 +26,21 @@ _PROC_RUID_ONLY = 5
 _RUSAGE_INFO_V1 = 1
 
 
+# Darwin sys/wait.h and sys/signal.h. Python before 3.13 does not
+# expose waitid on macOS. WNOWAIT keeps the group ID reserved until stop().
+_P_PID = 1
+_WEXITED_NOHANG_NOWAIT = 0x04 | 0x01 | 0x20
+
+
+class _Siginfo(ctypes.Structure):
+    _fields_ = [
+        ("signo", ctypes.c_int), ("error", ctypes.c_int), ("code", ctypes.c_int),
+        ("pid", ctypes.c_int), ("uid", ctypes.c_uint), ("status", ctypes.c_int),
+        ("addr", ctypes.c_void_p), ("value", ctypes.c_void_p), ("band", ctypes.c_long),
+        ("padding", ctypes.c_ulong * 7),
+    ]
+
+
 class _Rusage(ctypes.Structure):
     _fields_ = [
         ("uuid", ctypes.c_uint8 * 16),
@@ -54,6 +69,14 @@ def _exceeded(resource_name: str) -> RuntimeError:
 
 class Monitor:
     def __init__(self) -> None:
+        self._native_waitid = None
+        if not callable(getattr(os, "waitid", None)):
+            try:
+                self._native_waitid = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).waitid
+                self._native_waitid.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_Siginfo), ctypes.c_int]
+                self._native_waitid.restype = ctypes.c_int
+            except (OSError, AttributeError) as exc:
+                raise RuntimeError("verification_unavailable: macOS waitid is unavailable; use Python 3.13+") from exc
         try:
             libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
             self._list = libproc.proc_listpids
@@ -115,6 +138,17 @@ class Monitor:
             raise _exceeded("resident memory")
         return own_cpu, waited_cpu
 
+    def _exited(self, leader: int) -> bool:
+        """Observe exit without reaping the leader or consuming its return code."""
+        if self._native_waitid is None:
+            return os.waitid(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        while True:
+            info = _Siginfo()
+            if self._native_waitid(_P_PID, leader, ctypes.byref(info), _WEXITED_NOHANG_NOWAIT) == 0:
+                return info.pid == leader
+            if ctypes.get_errno() != errno.EINTR:
+                raise RuntimeError("verification_unavailable: macOS waitid failed")
+
     def stop(self, leader: int) -> None:
         """Kill the group while its leader still reserves the process group ID."""
         try:
@@ -124,8 +158,7 @@ class Monitor:
         except PermissionError as exc:
             # Darwin can return EPERM for a group containing just its zombie
             # leader. An error involving any live group member still fails.
-            exited = os.waitid(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            if exited is None or any(pid != leader for pid in self._pids(_PROC_PGRP_ONLY, leader, 2)):
+            if not self._exited(leader) or any(pid != leader for pid in self._pids(_PROC_PGRP_ONLY, leader, 2)):
                 raise RuntimeError("verification_failed: could not stop isolated macOS test group") from exc
 
     def wait(self, leader: int, scratch: Path, timeout: float) -> None:
@@ -134,7 +167,7 @@ class Monitor:
         previous_cpu: dict[tuple[int, int], int] = {}
         departed_cpu = 0
         while True:
-            exited = os.waitid(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            exited = self._exited(leader)
             sampled_cpu, waited_cpu = self._group(leader)
             departed_cpu += sum(cpu for process, cpu in previous_cpu.items() if process not in sampled_cpu)
             active_cpu = sum(sampled_cpu.values())
@@ -148,7 +181,7 @@ class Monitor:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError("verification_failed: isolated macOS test timed out")
-            if exited is not None:
+            if exited:
                 return
             time.sleep(min(_INTERVAL, remaining))
 

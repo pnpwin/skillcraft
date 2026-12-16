@@ -98,6 +98,24 @@ class DarwinResourceLimits(unittest.TestCase):
         for leader in observed:
             self.assertEqual(monitor._pids(limits._PROC_PGRP_ONLY, leader, 16), [])
 
+    def test_without_python_waitid_keeps_the_exit_status_for_cleanup(self):
+        # Python 3.11 and 3.12 on Darwin have no os.waitid wrapper.
+        with patch.object(limits.os, "waitid", None, create=True):
+            self.verify("pass")
+            with self.assertRaisesRegex(RuntimeError, "exited 7"):
+                self.verify("raise SystemExit(7)")
+            with patch.object(native, "_TIMEOUT", 0.2):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    self.verify("import time; time.sleep(20)")
+
+    def test_missing_native_waitid_fails_before_launch(self):
+        with patch.object(limits.os, "waitid", None, create=True), \
+                patch.object(limits.ctypes, "CDLL", side_effect=OSError), \
+                patch.object(native.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(RuntimeError, "verification_unavailable: macOS waitid"):
+                self.verify("pass")
+            launch.assert_not_called()
+
     def test_uid_fork_limit_applies_only_to_launched_command(self):
         owner_limits = resource.getrlimit(resource.RLIMIT_NPROC)
         fork_limit = limits.Monitor().fork_limit()

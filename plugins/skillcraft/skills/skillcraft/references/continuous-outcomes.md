@@ -8,9 +8,11 @@ The periodic JSON report includes version comparisons, signals, and Curator find
 ## Instruction attribution
 
 When the exact loaded version is available, Reflect can return an instruction
-quote and a matching excerpt of the outcome in the same model response. The
-lesson records only hashes of matching excerpts in `inferred_instruction_use`,
-with the source ID, skill and version. This is a model inference. It cannot
+quote and a matching excerpt of the outcome in the same model response. A
+multi-step procedure can be quoted in full from the complete catalog entry
+when the outcome supports every step. The outcome excerpt is limited to 350
+characters. The lesson records only hashes of matching excerpts in
+`inferred_instruction_use`, with the source ID, skill and version. This is a model inference. It cannot
 certify a result, qualify a publication or turn a load into a measured success.
 
 ## First-pass success

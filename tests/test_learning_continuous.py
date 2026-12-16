@@ -173,7 +173,9 @@ class ContinuousTests(unittest.TestCase):
 
     def test_instruction_use_requires_matching_version_and_both_verbatim_excerpts(self):
         from scripts.learning_task_review import instruction_use
-        evidence = [{'id': 7, 'skill': 'report', 'version': 'v2', 'answer': 'Region columns in order A, B'}]
+
+        outcome = 'Region columns in order A, B'
+        evidence = [{'id': 7, 'skill': 'report', 'version': 'v2', 'answer': outcome}]
         catalog = {'report': {'skills': [{'complete': True, 'excerpt': 'Sort the columns alphabetically.'}]}}
         item = {'source_id': 7, 'instruction': 'Sort the columns alphabetically', 'outcome': 'in order A, B'}
         receipts = {'report': (None, 'v2')}
@@ -183,6 +185,13 @@ class ContinuousTests(unittest.TestCase):
         for update in ({'instruction': 'Invented'}, {'outcome': 'Success'}, {'source_id': 8}):
             self.assertEqual([], instruction_use(evidence, catalog, [{**item, **update}], receipts))
         self.assertEqual([], instruction_use(evidence, catalog, [item], {'report': (None, 'v1')}))
+        catalog['report']['skills'][0]['complete'] = False
+        self.assertEqual([], instruction_use(evidence, catalog, [item], receipts))
+        catalog['report']['skills'][0]['complete'] = True
+        evidence[0]['answer'] = (outcome + '\n') * 15
+        self.assertGreater(len(evidence[0]['answer']), 350)
+        self.assertEqual([], instruction_use(evidence, catalog, [{**item, 'outcome': evidence[0]['answer']}],
+                                             receipts))
 
     def test_multiple_skill_loads_receive_review_without_presuming_use(self):
         case = self.fixture(existing=True)
