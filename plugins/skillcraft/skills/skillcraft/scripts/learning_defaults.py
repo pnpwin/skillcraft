@@ -74,15 +74,23 @@ def _owner_file(path, *, owner_root=None):
 def preferences():
     snapshot = _owner_file(Path.home().resolve() / PREFERENCES)
     value = json.loads(snapshot[0]) if snapshot else {}
-    if not isinstance(value, dict) or set(value) - {'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots'}:
+    if not isinstance(value, dict) or set(value) - {
+            'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'skills'}:
         raise ValueError('Unsupported default Learning preferences')
-    if any(type(value[key]) is not bool for key in ('enabled', 'ab_before_apply') if key in value):
+    if any(type(value[key]) is not bool for key in ('enabled', 'ab_before_apply', 'continuous_learning') if key in value):
         raise ValueError('Default Learning preferences must use boolean flags')
     excluded = value.get('exclude', [])
     if not isinstance(excluded, list) or any(not isinstance(name, str) or name != safe_id(name) for name in excluded):
         raise ValueError('Default Learning exclude must contain exact skill IDs')
-    from scripts.learning import configured_linked_roots
+    from scripts.learning import archive_protection, configured_linked_roots
 
+    skills = value.get('skills', {})
+    if not isinstance(skills, dict):
+        raise ValueError('Default Learning skills must be a settings object')
+    for name, settings in skills.items():
+        if name != safe_id(name) or not isinstance(settings, dict) or settings.keys() - {'protect_from_archive'}:
+            raise ValueError('Default Learning skills must map exact skill IDs to archive protection settings')
+        archive_protection(settings)
     configured_linked_roots(value, 'all')
     return value
 
@@ -106,7 +114,8 @@ def default_snapshot(root, *, hermes_home=None):
     if snapshot is None:
         return None
     record = json.loads(snapshot[0])
-    if (not isinstance(record, dict) or set(record) - {'root', 'models', 'codex_profile', 'hermes_profile'}
+    if (not isinstance(record, dict) or set(record) - {'root', 'models', 'codex_profile', 'hermes_profile',
+                                                   'continuous_v1', 'continuous_mutations_v1'}
             or record['root'] != str(root) or not isinstance(record['models'], dict)):
         raise ValueError('Invalid default Learning enrollment')
     models = {harness: {'model': _native_model(harness, model)}
@@ -142,6 +151,16 @@ def default_snapshot(root, *, hermes_home=None):
     if profile is not None:
         raw['_managed_hermes_profile'] = profile
     # Keep the managed v1 policy identity stable for existing journal receipts.
+    from scripts.learning_automation import CONTINUOUS_DEFAULTS
+
+    for key in CONTINUOUS_DEFAULTS:
+        raw['automation'].pop(key, None)
+    # Pausing an existing grant must preserve the identity of ordinary Reflect
+    # evidence, including manual retries. config_for applies the live switch.
+    if record.get('continuous_v1') is True or options.get('continuous_learning') is True:
+        raw['_continuous_v1'] = True
+        if record.get('continuous_mutations_v1') is True:
+            raw['_continuous_mutations_v1'] = True
     raw['automation']['interval_days'] = 7
     raw['automation']['max_candidates_per_batch'] = V1_MAX_CANDIDATES_PER_BATCH
     raw['automation']['ab_before_apply'] = options.get('ab_before_apply', False)
@@ -205,7 +224,8 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
     state = learning_state(root)
     marker = state / RECORD
     _owner_file(marker)  # Validate the state path before creating directories.
-    if preferences().get('enabled') is False:
+    owner_options = preferences()
+    if owner_options.get('enabled') is False:
         return root
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     with _enrollment_lock(state):
@@ -219,7 +239,9 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
                 if prior.exists() or prior.is_symlink():
                     return root
         if snapshot is None:
-            record = {'root': str(root), 'models': {}}
+            record = {'root': str(root), 'models': {}, 'continuous_v1': True}
+            if owner_options.get('continuous_learning', True):
+                record['continuous_mutations_v1'] = True
         else:
             default_snapshot(root)  # Reject corrupt records before updating them.
             record = json.loads(snapshot[0])
@@ -236,7 +258,10 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
         contents = (json.dumps(record, sort_keys=True) + '\n').encode()
         if snapshot is None or contents != snapshot[0]:
             def verify():
-                if _authored_root(path) is not None or preferences().get('enabled') is False:
+                current_options = preferences()
+                if (_authored_root(path) is not None or current_options.get('enabled') is False
+                        or (snapshot is None and current_options.get('continuous_learning', True)
+                            != owner_options.get('continuous_learning', True))):
                     raise ValueError('Default Learning policy changed during enrollment')
             write_enrollment([(marker, snapshot, contents)], verify)
     return root

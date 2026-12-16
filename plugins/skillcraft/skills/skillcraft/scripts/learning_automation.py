@@ -11,6 +11,45 @@ from scripts.utils import digest
 SKILL_NAME = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
 
+CONTINUOUS_DEFAULTS = {
+    'after_turn': {'enabled': True, 'tool_iterations': 10, 'on_correction': True,
+                   'on_verified_repair': True, 'on_skill_gap': True},
+    'scheduler': {'enabled': True, 'idle_minutes': 15, 'drain_queue': True, 'retry_transient_errors': True},
+    'continuous_learning': {'semantic_grouping': True, 'reconsider_on_new_evidence': True,
+                            'track_reuse_after_patch': True, 'detect_regressions': True, 'curator': True,
+                            'archive_unused_after_days': None, 'merge_covered_skills': False,
+                            'rollback_on_regression': False, 'optimize_description': False},
+}
+
+
+AUTOMATIC_CONTINUOUS = {
+    **CONTINUOUS_DEFAULTS['continuous_learning'],
+    'archive_unused_after_days': 90,
+    'merge_covered_skills': True,
+    'rollback_on_regression': True,
+    'optimize_description': True,
+}
+AUTOMATIC_PERIODIC = {'mode': 'improve', 'adaptive_interval': True, 'max_skills_per_batch': 10}
+
+
+def options(policy, section):
+    defaults = CONTINUOUS_DEFAULTS[section]
+    value = policy.get(section, {})
+    if not isinstance(value, dict) or set(value) - defaults.keys():
+        raise ValueError(f'Unsupported automation.{section} settings')
+    for key, setting in value.items():
+        default = defaults[key]
+        if default is None and setting is None:
+            continue
+        if type(default) is bool:
+            if type(setting) is bool:
+                continue
+        elif type(setting) is int and 1 <= setting <= 365000:
+            continue
+        raise ValueError(f'Invalid automation.{section}.{key}')
+    return {**defaults, **value}
+
+
 def default_automation(harnesses):
     """The default Learning policy for an owner-activated installation."""
     return {
@@ -18,6 +57,9 @@ def default_automation(harnesses):
         'ab_before_apply': False, 'interval_days': 1,
         'max_candidates_per_batch': DEFAULT_MAX_CANDIDATES_PER_BATCH,
         'harnesses': harnesses,
+        **{key: dict(values) for key, values in CONTINUOUS_DEFAULTS.items()},
+        'continuous_learning': dict(AUTOMATIC_CONTINUOUS),
+        'periodic_review': dict(AUTOMATIC_PERIODIC),
     }
 
 
@@ -40,7 +82,10 @@ def parse_automation(raw):
     if not isinstance(value, dict) or not isinstance(defaults, dict):
         raise ValueError('automation must be an object')
     flags = {'create', 'improve', 'auto_apply', 'reflect', 'ab_before_apply'}
-    accepted = flags | {'interval_days', 'max_candidates_per_batch',
+    for section in CONTINUOUS_DEFAULTS:
+        if section in value:
+            options(value, section)
+    accepted = flags | CONTINUOUS_DEFAULTS.keys() | {'interval_days', 'max_candidates_per_batch',
                 'cases', 'harnesses', 'periodic_review'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')
@@ -72,10 +117,16 @@ def parse_automation(raw):
     if 'periodic_review' in value:
         if not isinstance(periodic_raw, dict):
             raise ValueError('automation.periodic_review must be an object')
-        periodic_keys = {'mode', 'interval_days', 'max_skills_per_batch', 'harnesses', 'optimizer'}
+        periodic_keys = {'mode', 'interval_days', 'adaptive_interval', 'max_skills_per_batch',
+                         'harnesses', 'optimizer'}
         if set(periodic_raw) - periodic_keys:
             raise ValueError('Unsupported automation.periodic_review settings')
-        periodic = {'mode': 'audit', 'interval_days': 7, 'max_skills_per_batch': 3, **periodic_raw}
+        if 'adaptive_interval' in periodic_raw and type(periodic_raw['adaptive_interval']) is not bool:
+            raise ValueError('automation.periodic_review.adaptive_interval must be boolean')
+        daily_improve = (periodic_raw.get('adaptive_interval') is True
+                         and periodic_raw.get('mode') == 'improve' and not policy['ab_before_apply'])
+        periodic = {'mode': 'audit', 'interval_days': 1 if daily_improve else 7,
+                    'max_skills_per_batch': 3, **periodic_raw}
         periodic['harnesses'] = policy['harnesses']
         if 'harnesses' in periodic_raw:
             requested = periodic_raw['harnesses']

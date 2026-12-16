@@ -210,11 +210,43 @@ export function completedToolEvents(segment, project) {
       const status = state === 'completed' ? 'ok'
         : state === 'error' || part.state?.error ? 'error' : 'unknown';
       const event = { id, tool, status, completed };
+      if (completed) {
+        const input = part.state?.input;
+        if (['read', 'write', 'edit', 'patch'].includes(tool)) {
+          const path = input?.filePath ?? input?.path;
+          if (typeof path === 'string' && path.length <= 512 && typeof project === 'string') {
+            event.target = [resolve(project, path)];
+          }
+        }
+        if (tool.startsWith('mcp') && input && typeof input === 'object') {
+          const content = part.state.content;
+          if (Array.isArray(content) && content.length === 1 && typeof content[0]?.text === 'string'
+              && content[0].text.length <= 8192) {
+            event.result_sample = content[0].text;
+          }
+          const field = ['page_id', 'issue_id', 'issue_key', 'presentation_id'].find((name) =>
+            typeof input[name] === 'string' || Number.isSafeInteger(input[name]));
+          if (field && String(input[field]).length <= 512) {
+            event.target = [tool.split('__').slice(0, -1).join('__'), String(input[field])];
+          }
+        }
+        if (['bash', 'shell'].includes(tool) && typeof input?.command === 'string' && input.command.length <= 8192) {
+          const exits = [part.state?.metadata?.exitCode, part.state?.metadata?.exit]
+            .filter((value) => value !== undefined);
+          const output = part.state.output ?? (part.state.content?.length === 1 ? part.state.content[0]?.text : undefined);
+          event.command_sample = {
+            command: input.command, cwd: input.workdir ?? input.cwd ?? project,
+            ...(typeof output === 'string' ? { output: output.slice(-512) } : {}),
+            ...(exits.length && exits.every((value) => Number.isSafeInteger(value) && value === exits[0])
+              ? { exit_code: exits[0] } : {}),
+          };
+        }
+      }
       const previous = events.get(id);
       if (!previous || (completed && !previous.completed)) {
         events.set(id, event);
-      } else if (previous.completed === completed && (previous.tool !== tool || previous.status !== status)) {
-        events.set(id, { id, tool: 'tool', status: 'unknown', completed });
+      } else if (previous.completed === completed && JSON.stringify(previous) !== JSON.stringify(event)) {
+        events.set(id, { id, tool: 'tool', status: 'unknown', completed, countable: false });
       }
     }
   }
@@ -222,6 +254,7 @@ export function completedToolEvents(segment, project) {
   for (const event of events.values()) {
     if (['bash', 'shell'].includes(event.tool) && event.completed && resultByID.has(event.id)) {
       event.native_command = resultByID.get(event.id);
+      delete event.command_sample;
     }
   }
   return [...events.values()];

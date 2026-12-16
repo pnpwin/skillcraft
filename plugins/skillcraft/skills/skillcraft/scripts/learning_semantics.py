@@ -1,0 +1,104 @@
+"""One bounded, consent-checked procedure comparison per ordinary Reflect batch."""
+from itertools import combinations
+import json
+
+from scripts.learning_automation import options
+
+
+def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witness=None):
+    from scripts.learning_batch import _scope_hash
+    from scripts.learning_history_repeated import MAX_OBSERVATIONS, review_repeated
+    from scripts.learning_profile import reflection_harnesses, reflection_optimizer
+    from scripts.learning_retries import retry_policy
+    from scripts.learning_tasks import _details, _turn_key
+    from scripts.runtime import model_consent
+
+    if (not reload_config or not config.get('activity_v1') or not config.get('continuous_v1')
+            or not options(config['automation'], 'continuous_learning')['semantic_grouping']):
+        return None
+
+    def current():
+        policy = reload_config()
+        if (not policy or not policy.get('continuous_v1') or policy['root'] != config['root'] or policy['state'] != config['state']
+                or _scope_hash(policy) != scope_hash or policy.get('automation_needs_approval')):
+            raise PermissionError('Learning approval changed before comparison')
+
+    def group(available, reviewed):
+        pool = []
+        for entry in available:
+            detail = json.loads(entry['details'])
+            if entry.get('multiple') or detail.get('native_result') or detail.get('test_diagnostic'):
+                continue
+            pool.append(entry)
+        # Compare new examples with earlier unused evidence even after a skip.
+        fresh = [row for row in pool if row['id'] not in reviewed]
+        if focus is not None:
+            fresh = [row for row in fresh if _turn_key(row) == focus]
+        if not fresh:
+            return set()
+        prior = [row for row in pool if row['id'] in reviewed]
+        if focus is not None:
+            prior += [row for row in pool if row['id'] not in reviewed and _turn_key(row) != focus]
+        selected = fresh[:MAX_OBSERVATIONS // 2] + prior[-MAX_OBSERVATIONS // 2:]
+        remaining = MAX_OBSERVATIONS - len(selected)
+        selected.extend(fresh[MAX_OBSERVATIONS // 2:][:remaining])
+        def compatible(a, b):
+            return ((a['skill'], a['version']) == (b['skill'], b['version'])
+                    and (a['harness'], a['session']) != (b['harness'], b['session'])
+                    and a['independent'] != b['independent']
+                    and (a['id'] not in reviewed or b['id'] not in reviewed))
+        # Bound the comparison to a single routing decision. Never include a
+        # bystander from a different skill, version or unpaired session.
+        cohort = [row for row in selected if any(
+            row is not other and compatible(row, other) and row['topic'] != other['topic'] for other in selected)]
+        if not cohort:
+            return set()
+        name, version = cohort[0]['skill'], cohort[0]['version']
+        selected = [row for row in cohort if (row['skill'], row['version']) == (name, version)]
+        settings = config.get('skills', {}).get(name, {})
+        from scripts.learning_history import _excerpt
+        records = []
+        for index, row in enumerate(selected, 1):
+            values = _details(db, row)
+            request, answer = (_excerpt(values[key], limit=None) for key in ('prompt', 'answer'))
+            from scripts.learning_turn_facts import turn_facts
+            actions = turn_facts(db, *_turn_key(row), config=config).get('actions', [])
+            sequence = ['/'.join(str(a.get(k, '')) for k in ('area', 'operation', 'status')) for a in actions]
+            outcome = {'answer': answer[:500], 'actions': sequence[-12:]}
+            if previous := values.get('previous_dialogue'):
+                outcome['prior_result'] = _excerpt(previous['answer'], limit=None)[:180]
+            records.append({'id': index, 'session': str((row['harness'], row['session'])), 'turn': str(index),
+                            'request': request[:500], 'outcome': json.dumps(outcome, ensure_ascii=False)})
+        harnesses = reflection_harnesses(config, settings, skill_name=name)
+        override = reflection_optimizer(config, settings, skill_name=name)
+        if not harnesses:
+            return set()
+        approved = {**config, 'automation': {**config['automation'], 'harnesses': harnesses, 'optimizer': override}}
+        # The batch lock serializes creation. Release the SQLite writer before inference.
+        db.commit()
+        batch_id = db.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence "
+                              "WHERE name='learning_batches'),0)+1").fetchone()[0]
+        attempt = config['state'] / 'batches' / str(batch_id) / 'procedure-comparison'
+        if attempt.exists():
+            return set()
+        witness = None
+        if early_witness:
+            from scripts.learning_after_turn import reserve_attempt
+            witness = early_witness + ':procedure-comparison'
+            current()
+            if reserve_attempt(db, witness, batch_id) != 'reserved':
+                return set()
+        try:
+            with model_consent(current), retry_policy(config, db, batch_id, witness):
+                lessons = review_repeated(approved, records, attempt, skill_name=name)
+        except (ValueError, OSError):
+            # A failed comparison has no authority over the ordinary planner.
+            return set()
+        pairs = set()
+        for lesson in lessons:
+            evidence = [selected[cite['source_id'] - 1] for cite in lesson['evidence']]
+            for left, right in combinations(evidence, 2):
+                if compatible(left, right):
+                    pairs.add(frozenset((left['witness'], right['witness'])))
+        return pairs
+    return group

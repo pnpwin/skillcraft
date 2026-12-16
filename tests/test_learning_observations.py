@@ -65,7 +65,8 @@ class SessionObservationsTests(unittest.TestCase):
                           {'id': '2', 'tool': 'remote', 'status': 'unavailable'}])
         self.turn(self.project, 's', 'review', 'It works. token=abcd', review='ask', finish=False)
         with learning.connection(config) as db:
-            self.assertEqual(db.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 2)
+            self.assertCountEqual([row[0] for row in db.execute('SELECT kind FROM observations')],
+                                  ['tool', 'tool', 'turn_facts'])
         self.assertTrue(learning.observe(self.project, 'codex', 's', 'review', 'assistant', 'Thanks', [],
                                         tool_events=[{'id': '3', 'tool': 'terminal', 'status': 'ok'}]))
         self.assertFalse(learning.observe(self.project, 'codex', 's', 'review', 'assistant', 'Thanks', []))
@@ -212,7 +213,8 @@ class SessionObservationsTests(unittest.TestCase):
         with learning.connection(home_config) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 0)
         with learning.connection(project_config) as db:
-            self.assertEqual(db.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 1)
+            self.assertCountEqual([row[0] for row in db.execute('SELECT kind FROM observations')],
+                                  ['tool', 'turn_facts'])
 
     def test_hermes_observation_import_passes_sqlite_parameter_sequences(self):
         source = sqlite3.connect(':memory:')

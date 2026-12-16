@@ -178,7 +178,7 @@ class ArtifactEvidenceTests(unittest.TestCase):
         self.complete_artifact_turn('hermes', 'other-profile', 'a', profile=profile)
         self.complete_artifact_turn('codex', 'project', 'b', tool='read')
         result = learning.import_hermes(self.project, profile, completed_session='other-profile', automatic=True)
-        self.assertEqual(result['observations'], 1)  # Only the native tool observation is imported.
+        self.assertEqual(result['observations'], 2)  # A tool call and its activity summary, with no proof.
         with learning.connection(self.config) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE json_extract(details,'$.proof') IS NOT NULL")
                              .fetchone()[0], 0)
@@ -224,13 +224,13 @@ class ArtifactEvidenceTests(unittest.TestCase):
         self.write_summary()
         self.complete_artifact_turn('hermes', 'shared-id', 'a', profile=profile)
         self.assertEqual(learning.import_hermes(self.project, profile, completed_session='shared-id',
-                                                automatic=True)['observations'], 2)
+                                                automatic=True)['observations'], 3)
         with learning.connection(self.config) as db:
             evidence = [(row['kind'], json.loads(row['details'])) for row in
                         db.execute("SELECT kind,details FROM observations WHERE harness='hermes' ORDER BY id")]
-        self.assertEqual([kind for kind, _ in evidence], ['tool', 'success'])
-        self.assertEqual(evidence[0][1]['hermes_profile'], evidence[1][1]['hermes_profile'])
-        self.assertEqual(evidence[1][1]['proof']['output_window'], 'exclusive')
+        self.assertEqual([kind for kind, _ in evidence], ['tool', 'turn_facts', 'success'])
+        self.assertEqual(len({detail['hermes_profile'] for _, detail in evidence}), 1)
+        self.assertEqual(evidence[-1][1]['proof']['output_window'], 'exclusive')
 
         second = self.home / 'hermes-profile-two'
         second.mkdir()
@@ -241,7 +241,7 @@ class ArtifactEvidenceTests(unittest.TestCase):
         self.write_summary('APPROVED second')
         self.complete_artifact_turn('hermes', 'shared-id', 'a', profile=second)
         self.assertEqual(learning.import_hermes(self.project, second, completed_session='shared-id',
-                                                automatic=True)['observations'], 2)
+                                                automatic=True)['observations'], 3)
         self.assertEqual(learning.import_hermes(self.project, second, completed_session='shared-id',
                                                 automatic=True)['observations'], 0)
         with learning.connection(self.config) as db:

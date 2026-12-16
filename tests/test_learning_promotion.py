@@ -77,7 +77,8 @@ class LearningPromotion(unittest.TestCase):
         commands = [['python3', '{candidate}/scripts/generate.py']]
         image = 'sha256:' + 'a' * 64
         results = [CompletedProcess([], 0, stdout=image), CompletedProcess([], 0)]
-        with patch.object(learning_promotion, '_container_runtime', return_value='/usr/bin/podman'), \
+        with patch.object(learning_promotion, 'sys_platform', return_value='linux'), \
+                patch.object(learning_promotion, '_container_runtime', return_value='/usr/bin/podman'), \
                 patch.dict(os.environ, {'SKILLCRAFT_TEST_IMAGE': 'local-validation'}), \
                 patch.object(learning_promotion.subprocess, 'run', side_effect=results) as run:
             learning_promotion._run_isolated_tests(Path('/isolated/draft'), Path('/isolated/original'), commands)
@@ -91,6 +92,25 @@ class LearningPromotion(unittest.TestCase):
         ])
         self.assertEqual(run_test[-3:], [image, 'python3', '/candidate/scripts/generate.py'])
         self.assertNotIn('--env', run_test)
+
+    def test_darwin_gate_never_resolves_or_falls_back_to_container(self):
+        candidate = Path("/isolated/candidate")
+        frozen = Path("/isolated/verification")
+        commands = [["python", "-B", "{candidate}/test.py"]]
+        with patch.object(learning_promotion, "sys_platform", return_value="darwin"), \
+                patch.object(learning_promotion, "_container_runtime") as container, \
+                patch("scripts.learning_macos_verification.run", side_effect=RuntimeError("test failed")) as native:
+            with self.assertRaisesRegex(RuntimeError, "test failed"):
+                learning_promotion._run_isolated_tests(candidate, frozen, commands)
+            with self.assertRaisesRegex(ValueError, "command vectors"):
+                learning_promotion._run_isolated_tests(candidate, frozen, [["python", "\0"]])
+        native.assert_called_once_with(candidate, frozen, commands)
+        container.assert_not_called()
+
+    def test_empty_macos_fingerprint_does_not_inspect_native_runtime(self):
+        with patch("scripts.learning_macos_verification.fingerprint") as fingerprint:
+            self.assertEqual(learning_promotion.macos_verification_fingerprint([]), {})
+        fingerprint.assert_not_called()
 
     def test_promote_and_rollback_preserve_snapshots(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -499,6 +499,12 @@ class LearningCandidates(unittest.TestCase):
             self.assertTrue(applied["promotion"]["backup"])
 
     def test_revision_verification_binds_source_hash_and_native_proof(self):
+        self._verified_revision(interrupt=False)
+
+    def test_catalog_recovery_checks_the_review_without_repeating_the_swap(self):
+        self._verified_revision(interrupt=True)
+
+    def _verified_revision(self, *, interrupt):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "project").mkdir()
@@ -534,6 +540,25 @@ class LearningCandidates(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "revision_review_required"):
                 learning_candidates.apply_candidate(**options)
             self.assertEqual((target / "SKILL.md").read_text(), "before\n")
+            if interrupt:
+                def stop_probe(*args, **kwargs):
+                    raise KeyboardInterrupt
+
+                with self.assertRaises(KeyboardInterrupt):
+                    learning_candidates.apply_candidate(
+                        **{**options, "catalog_probe": stop_probe}, revision_review=independent_review)
+                path = learning_candidates._candidate_dir(root / "state", record["id"]) / "candidate.json"
+                saved = path.read_bytes()
+                changed = json.loads(saved)
+                self.assertEqual(changed["status"], "applying")
+                self.assertFalse(changed["promotion"]["pending"])
+                changed["revision_review"]["receipt_hash"] = "broken"
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "receipt integrity"):
+                    learning_candidates.apply_candidate(**options, revision_review=independent_review)
+                path.write_bytes(saved)
+                self.enterContext(patch.object(learning_candidates.learning_promotion, "promote",
+                                               side_effect=AssertionError("repeated swap")))
             applied = learning_candidates.apply_candidate(**options, revision_review=independent_review)
             self.assertEqual(applied["status"], "applied_verified")
             self.assertEqual((target / "SKILL.md").read_text(), "after\n")

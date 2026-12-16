@@ -150,7 +150,7 @@ class LongInstructionsTests(unittest.TestCase):
             write_json(output / 'response.txt', {'verdict': 'approve', 'summary': 'Checked.', 'coverage': coverage})
             return {'status': 'completed'}
 
-        with patch.object(learning_worker, 'holdout_resource_guard', return_value=no_holdout), \
+        with patch('scripts.learning_experience.holdout_resource_guard', return_value=no_holdout), \
                 patch.object(learning_worker, 'approved_runner', return_value=nullcontext()), \
                 patch.object(learning_worker, 'run_model', side_effect=judge):
             for inferred in (False, True):

@@ -98,6 +98,62 @@ class LearningCuratorTest(unittest.TestCase):
             self.assertEqual(expected, tree_hash(self.source))
             self.assertIn('generated-skill', learning.config_for(self.root)['skills'])
 
+    def test_archive_protection_is_inherited_and_accepts_explicit_false(self):
+        from scripts import learning
+
+        self.applied_candidate()
+        config = self.root / learning.CONFIG
+        config.parent.mkdir()
+        name = self.source.name
+        source = self.source.relative_to(self.root).as_posix()
+        raw = {'schema_version': 1, 'enabled': True, 'selection': 'all',
+               'defaults': {'protect_from_archive': True}, 'skills': {name: {}}}
+        config.write_text(json.dumps(raw))
+        item, = curator.dispatch('report', root=self.root, state_dir=self.state)['inventory']
+        self.assertTrue(item['selected_for_learning'])
+        self.assertFalse(item['archive_eligible'])
+        self.assertIn('protected_from_archive', item['archive_blockers'])
+        with self.assertRaisesRegex(ValueError, 'curator_protected_from_archive'):
+            curator.dispatch('archive', root=self.root, skill=name, source=source, state_dir=self.state)
+        self.assertTrue(self.source.exists())
+        self.assertEqual([], curator.dispatch('report', root=self.root, state_dir=self.state)['archives'])
+
+        for invalid in (1, 'true', None):
+            raw['skills'][name]['protect_from_archive'] = invalid
+            config.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(ValueError, 'protect_from_archive must be boolean'):
+                learning.config_for(self.root, enrolling=True)
+
+        raw['skills'][name]['protect_from_archive'] = False
+        config.write_text(json.dumps(raw))
+        archived = curator.dispatch('archive', root=self.root, skill=name, source=source, state_dir=self.state)
+        self.assertEqual('archived', archived['status'])
+
+    def test_archive_rereads_protection_after_record_is_prepared(self):
+        from scripts import learning
+
+        self.applied_candidate()
+        config = self.root / learning.CONFIG
+        config.parent.mkdir()
+        name = self.source.name
+        source = self.source.relative_to(self.root).as_posix()
+        raw = {'schema_version': 1, 'enabled': True, 'selection': 'all',
+               'skills': {name: {'protect_from_archive': False}}}
+        config.write_text(json.dumps(raw))
+        atomic_json = curator._atomic_json
+
+        def apply_protection(path, value):
+            atomic_json(path, value)
+            if any(entry['status'] == 'prepared' for entry in value['archives'].values()):
+                raw['skills'][name]['protect_from_archive'] = True
+                config.write_text(json.dumps(raw))
+
+        with patch.object(curator, '_atomic_json', side_effect=apply_protection):
+            with self.assertRaisesRegex(ValueError, 'curator_protected_from_archive'):
+                curator.dispatch('archive', root=self.root, skill=name, source=source, state_dir=self.state)
+        self.assertTrue(self.source.exists())
+        self.assertEqual([], curator.dispatch('report', root=self.root, state_dir=self.state)['archives'])
+
     def test_archive_requires_skillcraft_created_provenance(self):
         with self.assertRaisesRegex(ValueError, "requires_applied_created"):
             curator.dispatch("archive", root=self.root, skill="generated-skill",

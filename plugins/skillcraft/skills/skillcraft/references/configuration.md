@@ -113,7 +113,7 @@ This project configuration enables capture for one skill.
 | `exclude` | List of exact skill IDs. Default `[]` | Only valid with `selection: all`. |
 | `defaults` | Skills-settings object. Default `{}` | Only valid with `selection: all`. Merged first, then a matching `skills` entry overrides it. Cannot contain `source` or `linked_target`. |
 | `hermes_skill_home` | Home-relative directory. Default for shared Learning is `.hermes`. | Only valid with `scope: home` and `selection: all`. Selects the Hermes profile whose `skills/` directory shared Learning discovers. The native Hermes plugin uses the active profile. |
-| `linked_skill_roots` | List of absolute source-directory paths. Default `[]`. | Only valid with `selection: all`. Eligible skill links must resolve under an approved root. SkillCraft uses snapshots for revisions and disables automatic promotion and rollback of linked sources. |
+| `linked_skill_roots` | List of absolute source-directory paths. Default `[]`. | Only valid with `selection: all`. Eligible skill links must resolve under an approved root. Snapshot access alone keeps linked sources read-only. See linked_publication for a separate grant. |
 
 Project discovery checks `.agents/skills`, `.codex/skills`, `.hermes/skills`,
 `.opencode/skills`, and `opencode/skills` relative to the project. Home discovery
@@ -164,9 +164,9 @@ Set these fields inside `automation`.
 | `create` | `false` | Prepare a new skill from qualifying topic evidence. Requires `selection: all`. |
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
-| `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and linked sources remain read-only. Requires `create` or `improve`. |
+| `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
 | `ab_before_apply` | `true` when omitted from an authored policy. The automatic preset and built-in policy set `false`. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Periodic audits and protected text cases retain their evaluation requirements. |
-| `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full Reflect batches allow up to two more batches on later events before the next deadline. |
+| `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
 | `harnesses` | `defaults.harnesses` or `{}` | Map of approved runner options. Each runtime entry requires a `model`. For revisions, the skill's own `harnesses` take precedence. |
 | `cases` | `{}` | Map from topic IDs to `{ "train": "…", "holdout": "…" }` dataset paths relative to the enrolled scope. Relative fixture paths resolve from that same root, and all fixtures must be within it. Set `"native_artifact": true` on an approved train case to let eligible native report writes or inspections select it without a case tag in the prompt. Up to eight cases can use this path. |
@@ -194,8 +194,8 @@ renew the shared and active profile approvals when the policy changes. When an
 existing skill has both per-skill datasets, scheduled
 revisions use those datasets. Otherwise, the worker looks for qualifying
 verified session cases and protected checks. One verifiable case can support
-a draft. `reflect: true` gives one early model attempt to each eligible new lesson,
-up to 10 attempts per enrolled scope per rolling 24 hours. Overflow remains
+a draft. `reflect: true` reserves an early attempt for each eligible new lesson,
+up to 100 attempts per enrolled scope per rolling 24 hours. Overflow remains
 available to the due batch. Scheduled evaluation follows the configured candidate
 limit and prioritizes reproducible defects with independent checks. Findings
 route first to a proven skill used
@@ -213,6 +213,108 @@ drafts, protected changes awaiting evaluation, and candidates with automatic
 application disabled in preview. An explicit `verify-now` remains available.
 An empty due scan makes zero model calls.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
+
+#### Continuous Learning
+
+Use these optional objects inside `automation`. This example shows the automatic
+preset. Existing authored policies keep their explicit values and require
+`learning.py enable PROJECT` after edits. Activity-based work requires a current
+Reflect enrollment. Continuous Learning is on by default for new native and
+explicit Reflect enrollments. Check `automation.continuous_learning_approved`
+in `learning.py status PROJECT`. This feature allows extra model requests
+between chats, including bounded summaries from different sessions.
+
+To turn it off across Codex, OpenCode and Hermes, set the top-level preference
+`"continuous_learning": false` in `~/.config/skillcraft/learning-defaults.json`.
+This applies to both built-in and authored policies, including home and connected
+Hermes scopes. The worker checks the preference again before new model calls.
+Ordinary Reflect keeps its existing schedule and permissions. Remove the key to
+return to the enrollment default. This boolean is separate from the
+`automation.continuous_learning` object below.
+
+Older authored scopes need `learning.py enable PROJECT` to approve the extra
+work. Reconfirm any participating Hermes profile as well.
+Setting the preference to `true` can opt older native default enrollments into
+continuous processing. It cannot grant an authored policy new permissions.
+Existing managed enrollments keep their previous periodic interval and
+mutation permissions. A native scope first enrolled while the preference was
+off does not acquire new mutation permissions when the key is removed.
+To adopt the new
+settings for an existing scope, author a policy with the desired controls and
+approve it with `enable`. Omitting `periodic_review` in an authored policy
+leaves the separate periodic review off.
+
+```json
+{
+  "after_turn": {
+    "enabled": true,
+    "tool_iterations": 10,
+    "on_correction": true,
+    "on_verified_repair": true,
+    "on_skill_gap": true
+  },
+  "scheduler": {
+    "enabled": true,
+    "idle_minutes": 15,
+    "drain_queue": true,
+    "retry_transient_errors": true
+  },
+  "continuous_learning": {
+    "semantic_grouping": true,
+    "reconsider_on_new_evidence": true,
+    "track_reuse_after_patch": true,
+    "detect_regressions": true,
+    "curator": true,
+    "archive_unused_after_days": 90,
+    "merge_covered_skills": true,
+    "rollback_on_regression": true,
+    "optimize_description": true
+  },
+  "periodic_review": {
+    "mode": "improve",
+    "adaptive_interval": true,
+    "max_skills_per_batch": 10
+  }
+}
+```
+
+- `after_turn` controls immediate review. Count distinct completed tool calls
+  in one finished turn. Exclude denied or unavailable operations. Corrections,
+  possible repairs, a result check, a skill gap or multiple loaded skills can
+  also trigger review. The three `on_*` switches control the corresponding
+  signals. Ordinary task comparison uses the no-A/B policy. Disabling early
+  review keeps scheduled review available.
+- `scheduler.enabled` starts one detached idle timer per active journal after
+  native capture. `idle_minutes` sets its polling interval. The timer waits for
+  an interval with no new messages, checks enrollment and starts the existing
+  locked worker when due. It exits after revocation. A new native completion
+  restarts it after process loss or a restart of the machine. No service is
+  installed. `drain_queue` continues full batches and eligible retry work.
+  `retry_transient_errors` allows up to three optimizer or judge attempts with
+  delays of 2 and 8 seconds for transient runner or provider errors. Permanent
+  permission and validation failures stop the attempt.
+- `semantic_grouping` compares at most 12 eligible task summaries from different
+  sessions using one approved, text-only comparison when local topics differ.
+  Each comparison uses a single matching skill version or unbound tasks,
+  with the applicable project and profile model permissions. A comparison
+  on the early path also consumes an early reservation. Reflect rechecks
+  the original observations. `reconsider_on_new_evidence` also permits one
+  focused retry of a recoverable task suggestion and new comparisons with
+  fresh evidence. Early model reservations have a shared rolling limit of 100.
+  Independent checks and procedure comparison add usage to the batch report.
+- See [version outcomes and Curator](continuous-outcomes.md) for reuse, risk,
+  rollback, archive, and maintenance controls. The numeric thresholds in
+  the first three objects are positive integers. Set the archive age to `null`
+  or the corresponding automatic controls to `false` to opt out. The
+  `optimize_description` switch allows [periodic description improvement](learning.md#learning-when-to-select-a-skill)
+  with Reflect and improve mode. Selection tests still consume model calls
+  with `ab_before_apply: false`. Curator always requires independent A/B before
+  automatic archival or consolidation. Authored policies that omit these fields
+  keep automatic archive, consolidation, rollback and description optimization disabled.
+- Use [linked publication](linked-publication.md) to prepare a reviewed
+  external patch or to authorize a specific linked source independently.
+  `learning.py rollback PROJECT --linked LESSON_ID` reverses an eligible
+  linked Reflect publication.
 
 ### Periodic review
 
@@ -232,7 +334,11 @@ to approve the changed policy. Omit the object to disable periodic review.
 
 This fragment is added inside the `automation` object.
 `mode` defaults to `audit` and can be set to `improve`. The positive integers
-`interval_days` and `max_skills_per_batch` default to 7 and 3. An interval change
+`interval_days` and `max_skills_per_batch` default to 7 and 3 in authored
+policies. The automatic preset uses `improve`, enables `adaptive_interval`,
+and reviews up to 10 skills per batch. With `adaptive_interval: true`, an
+omitted interval resolves to 1 day for `improve` with `ab_before_apply: false`
+and 7 days otherwise. An explicit interval takes precedence. An interval change
 takes effect when the next scheduled review finishes.
 `harnesses` uses the existing runtime settings and inherits `automation.harnesses`
 when omitted. An optional `optimizer` selects a separate route with `harness`,
@@ -270,7 +376,9 @@ belongs in `skills` only.
 | `harnesses.hermes.home` | Optional absolute path | Selects a Hermes profile. |
 | `harnesses.hermes.python` | Optional absolute Python path | Native hook runs reuse the active Hermes interpreter. Set this for manual workers invoked through a shell-wrapper installation. Use an interpreter from a trusted local installation. |
 | `optimizer` | Optional object: `{"harness":"hermes","model":"provider:model","home":"/absolute/profile"}` | Explicit cross-runtime optimizer. Only `hermes` is accepted here. `home` is optional. |
-| `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources force false. |
+| `auto_apply` | Boolean. Default false | Controls publication in the checkpoint workflow. For scheduled work use `automation.auto_apply`. Linked sources default to false. |
+| `protect_from_archive` | Boolean. Default `false` | `true` blocks Curator from archiving this skill, including when a broader skill covers its procedure. A protected skill can still receive Learning updates and serve as the retained replacement. |
+| `linked_publication` | Object per linked skill | See [linked publication](linked-publication.md) for exact target, mode and patch root. |
 | `editable` | List of skill-relative globs. Default `SKILL.md`, `references/*`, `assets/*`, `scripts/*`, `agents/*` | Limits files an optimizer may change. Automatic static script publication requires approved effective patterns covering each changed path. |
 | `tests` | List of argv arrays. Default `[]` | Owner-approved commands for isolated tests during explicit apply of an executable change. |
 | `repeats` | Positive integer. Default `3` | Number of repeated quality runs per candidate. |
@@ -280,10 +388,12 @@ Checkpoint-based model revision requires both `train` and `holdout` plus
 at least one configured harness and model. If `optimizer` is omitted, the
 first configured harness supplies the optimizer by default.
 
-Executable changes require owner-provided `tests`. Those commands run in an
-already-present local Docker or Podman image named by `SKILLCRAFT_TEST_IMAGE`.
-SkillCraft does not download an image. Without a configured image, runner or
-tests, executable-change verification is unavailable.
+Executable changes require owner-provided `tests`. On macOS, SkillCraft runs
+them locally with `/usr/bin/sandbox-exec` and ignores `SKILLCRAFT_TEST_IMAGE`.
+Each command runs in one process. List independent commands separately in `tests`.
+See [Learning](learning.md) for runtime and path requirements. Other platforms
+require an existing local Docker or Podman image named by `SKILLCRAFT_TEST_IMAGE`.
+SkillCraft never downloads an image or runs tests without isolation.
 
 This configuration supplies model and dataset defaults for discovered skills.
 
@@ -402,6 +512,13 @@ are supported only with OpenCode. Codex and Hermes reject them.
 | Schema-checked description proposal with `improve_description.py` | Yes | Yes | Yes, with the configured Hermes runner |
 | Model-judged grading and blind comparison | Yes | Yes | Unavailable |
 
+Controlled Codex comparisons use an isolated profile with web search, apps and
+plugins disabled. The runner checks the effective feature flags and MCP server
+list before evaluating a task. It makes descriptions visible to compare the
+actual wording. [Automatic description learning](learning.md#learning-when-to-select-a-skill)
+also checks the selected Codex client's `omit_skill_descriptions` setting and
+does not edit the profile.
+
 Deterministic grading of an existing artifact can also run locally without a
 judge model. For Learning in Hermes, see the
 [profile enrollment and shared worker workflow](#hermes-learning-cycle).
@@ -422,7 +539,7 @@ judge model. For Learning in Hermes, see the
 | `SKILLCRAFT_HERMES_HOME` | Hermes profile home. Takes precedence over `HERMES_HOME`, then `~/.hermes`. |
 | `SKILLCRAFT_HERMES_BIN` | Optional local Hermes CLI executable. Defaults to `hermes` on `PATH`. |
 | `SKILLCRAFT_HERMES_PYTHON` | Optional Python executable from a trusted Hermes installation for native catalog checks. Useful if the Hermes launcher is a shell wrapper. Learning workers set it from `harnesses.hermes.python` when configured. |
-| `SKILLCRAFT_TEST_IMAGE` | Optional image name for isolated checks of executable skill changes. Must already exist in local Docker or Podman. No default. |
+| `SKILLCRAFT_TEST_IMAGE` | Ignored on macOS. Elsewhere, names the existing local Docker or Podman image for executable changes. No default. |
 
 Set a custom `SKILLCRAFT_VENV` in the environment of the process that runs the
 collector. Without it, Codex checks a legacy package-local `.venv` first, then

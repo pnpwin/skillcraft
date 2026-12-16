@@ -146,6 +146,7 @@ class PeriodicReviewTest(unittest.TestCase):
             return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
 
         def revision_review(prompt, output, *_args, **_kwargs):
+            self.assertIs(_kwargs.get('text_only'), True, 'Automated revision review must use only the supplied diff')
             self.review_evidence.append(json.loads(prompt.split('\n', 1)[1])['task_evidence'])
             result = approved_review_response(prompt, output)
             write_json(output / 'run.json', {'status': 'completed', 'harness': 'codex'})
@@ -161,6 +162,32 @@ class PeriodicReviewTest(unittest.TestCase):
               patch('scripts.learning_worker.run_model', side_effect=revision_review),
               patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             return periodic.run_review(config, db, review_id)
+
+    def test_owner_opt_out_cancels_frozen_reconsideration_before_new_calls(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        self.policy['automation']['reflect'] = True
+        self.enroll()
+        self.publish('Use the word correct.')
+        self.assertEqual('done', self.review(1)['status'])
+        self.assertTrue(self.quality_calls)
+        self.quality_calls.clear()
+        # Simulate eviction of the completed audit so any resumed evaluation needs a new call.
+        state = learning.config_for(self.project)['state']
+        for pointer in (state / 'periodic-reviews/artifacts').glob('*/codex.json'):
+            pointer.unlink()
+        with patch.object(periodic, '_evidence', return_value=[{'note': 'new correction'}]):
+            with (patch.object(periodic, '_review_item', side_effect=KeyboardInterrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                self.review(2)
+            write_json(self.home / PREFERENCES, {'continuous_learning': False})
+            resumed = self.review(2)
+            self.assertEqual([], self.quality_calls)
+            self.assertEqual('stale_policy', resumed['status'])
+            self.assertEqual('empty', self.review(3)['status'])
+        self.publish('Always use the word correct.')
+        self.assertEqual('done', self.review(4)['status'])
+        self.assertTrue(self.quality_calls)
 
     def test_exact_exclusion_skips_periodic_plans_and_saved_cohort_retries(self):
         self.policy['exclude'] = ['fixture-skill']

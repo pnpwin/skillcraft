@@ -604,7 +604,7 @@ def verify_catalog(target_path: Path, *, harness: str, catalog_probe: Callable) 
             "loaded_hash": loaded_hash, "verified": matched}
 
 
-def native_catalog_probe(root: Path, harness: str, models: dict | None = None) -> Callable:
+def native_catalog_probe(root: Path, harness: str, models: dict | None = None, *, linked_alias=None) -> Callable:
     """Build a real native catalog probe for a supported harness.
 
     The returned callback is suitable for ``apply_candidate(catalog_probe=...)``.
@@ -627,7 +627,8 @@ def native_catalog_probe(root: Path, harness: str, models: dict | None = None) -
             model_config = models if "codex" in models else {**models, "codex": models.get("chatgpt")}
             evidence = _probe_codex(root, target, model_config)
         elif harness == "opencode":
-            evidence = _probe_opencode(root, target, models)
+            evidence = (_probe_opencode(root, target, models) if linked_alias is None else
+                        _probe_opencode(root, target, models, linked_alias=linked_alias))
         else:
             evidence = _probe_hermes(root, target)
         return {"harness": harness,
@@ -682,17 +683,30 @@ def _probe_codex(root: Path, target: Path, models: dict) -> dict:
                 "enabled": candidate.get("autoinvoke")}
 
 
-def _probe_opencode(root: Path, target: Path, models: dict) -> dict:
+def _opencode_relative_target(root, target, linked_alias=None):
+    if linked_alias is not None:
+        relative = Path(linked_alias)
+        alias = root / relative
+        if (relative.is_absolute() or len(relative.parts) != 3 or '..' in relative.parts
+                or relative.parts[:2] not in {('.agents', 'skills'), ('.opencode', 'skills')}
+                or alias.parent.resolve(strict=True) != alias.parent or not alias.is_symlink()
+                or alias.resolve(strict=True) != target.resolve(strict=True)):
+            raise ValueError('OpenCode linked catalog alias no longer resolves to the approved source')
+        return relative
+    try:
+        return target.resolve().relative_to(root.resolve())
+    except ValueError as exc:
+        raise RuntimeError("opencode_native_catalog_probe_unsupported_target: target is outside the project root") from exc
+
+
+def _probe_opencode(root: Path, target: Path, models: dict, *, linked_alias=None) -> dict:
     import subprocess
     from scripts.runtime import opencode_runner_executable
 
     script_root = Path(__file__).resolve().parent
     runner = script_root / "opencode-runner"
     skill_file = target / "SKILL.md"
-    try:
-        relative_target = target.resolve().relative_to(root.resolve())
-    except ValueError as exc:
-        raise RuntimeError("opencode_native_catalog_probe_unsupported_target: target is outside the project root") from exc
+    relative_target = _opencode_relative_target(root, target, linked_alias)
     source_prefix = relative_target.parts[:2]
     if source_prefix not in {(".agents", "skills"), (".opencode", "skills")}:
         raise RuntimeError("opencode_native_catalog_probe_unsupported_target: expected project .agents/skills or .opencode/skills")
@@ -1169,8 +1183,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             if record["basic_checks"].get("code_verification") != "static_review":
                 raise ValueError("static_review_required: new scripts have no matching independent review")
             record["code_verification"] = "static_review"
-        needs_review = (source is not None and not manual and basic_review is None
-                        and (not pending or (pending.get("pending") and not source_written)))
+        automatic_revision = source is not None and not manual and basic_review is None
+        needs_review = automatic_revision and (not pending or (pending.get("pending") and not source_written))
         if not pending or needs_review:
             if not (static_script_review or new_script_review):
                 code_checked = learning_promotion.verify_code(
@@ -1218,7 +1232,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 
         def verify_interrupted_revision(promotion):
             stamp = isinstance(record.get("metadata_stamp"), dict)
-            if not (static_script_review or stamp):
+            if not (automatic_revision or stamp):
                 return
             backup = Path(promotion.get("backup", ""))
             snapshots = state / "snapshots"
@@ -1228,10 +1242,12 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                                                             promotion.get("before_modes"))):
                 raise ValueError("candidate_recovery_record_mismatch: interrupted revision has no valid backup")
             verify_stamp(backup, candidate)
-            if static_script_review:
+            if automatic_revision:
                 receipt = record.get("revision_review")
-                if not receipt:
-                    raise ValueError("static_review_required: interrupted script publication has no matching review")
+                if not receipt or revision_review is None:
+                    if static_script_review:
+                        raise ValueError("static_review_required: interrupted script publication has no matching review")
+                    raise ValueError("revision_review_required: interrupted revision has no matching review")
                 revision_review(backup, candidate, record, receipt)
 
         if pending and record["kind"] == "new":

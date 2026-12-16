@@ -14,8 +14,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from contextlib import contextmanager
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 
 
 SKILL_ROOTS = (".agents/skills", ".codex/skills", ".hermes/skills",
@@ -174,6 +173,22 @@ def _learning_config(root: Path) -> dict | None:
         return None
 
 
+def _archive_protection_policy(root: Path) -> dict:
+    from scripts.learning import read_learning_config
+    from scripts.learning_defaults import preferences
+
+    snapshot = read_learning_config(root)
+    return json.loads(snapshot[0]) if snapshot is not None else preferences()
+
+
+def _protected_from_archive(policy: dict, skill: str) -> bool:
+    from scripts.learning import archive_protection
+
+    defaults = policy.get('defaults', {})
+    overrides = policy.get('skills', {}).get(skill, {})
+    return archive_protection({**defaults, **overrides})
+
+
 def _local_inventory(root: Path) -> dict[str, list[str]]:
     """Return full local discovery, excluding plugin-owned, repository, and linked paths."""
     from scripts.learning_selection import discover_local_skills
@@ -237,6 +252,8 @@ def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
         if target_path != source_path or package.name != item.get("name"):
             continue
         expected_hash = item.get("candidate_hash")
+        publication = item.get("publication") if isinstance(item.get("publication"), dict) else {}
+        catalog = item.get("catalog") if isinstance(item.get("catalog"), dict) else {}
         try:
             from scripts.utils import tree_hash
             current_hash = tree_hash(package) if package.is_dir() and not package.is_symlink() else None
@@ -248,6 +265,10 @@ def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
                         "created": bool(item.get("promotion", {}).get("created")),
                         "candidate_hash": item.get("candidate_hash"),
                         "source_hash": item.get("source_hash"),
+                        "candidate_modes": item.get("candidate_modes"),
+                        "publication_origin": publication.get("origin"),
+                        "published_at": publication.get("created_at"),
+                        "catalog_verified": catalog.get("verified") is True,
                         "created_at": item.get("created_at"),
                         "package_hash_matches": isinstance(expected_hash, str) and current_hash == expected_hash,
                         "revision_evidence": item.get("kind") == "revision"})
@@ -317,14 +338,12 @@ def _usage(root: Path, state_dir: Path | None, inventory: dict[str, list[str]]) 
 
     result = {}
     try:
-        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        db.row_factory = sqlite3.Row
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "evidence" not in tables:
-            db.close()
-            return result
-        rows = db.execute("SELECT skill,version,kind,consumed,reproducible FROM evidence ORDER BY id").fetchall()
-        db.close()
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "evidence" not in tables:
+                return result
+            rows = db.execute("SELECT skill,version,kind,consumed,reproducible FROM evidence ORDER BY id").fetchall()
     except sqlite3.Error:
         return result
     for name, sources in inventory.items():
@@ -353,7 +372,7 @@ def _revision_evidence(state_dir: Path | None,
     import sqlite3
 
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "revisions" not in tables:
                 return {}
@@ -416,6 +435,7 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
     usage = _usage(root, state_dir, inventory)
     versions = {key: item["version"] for key, item in usage.items() if item.get("version")}
     revisions = _revision_evidence(state_dir, versions)
+    archive_policy = _archive_protection_policy(root)
     provenance_by_source = {}
     for item in provenance:
         provenance_by_source.setdefault(item["source"], []).append(item)
@@ -426,6 +446,7 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
             candidates = provenance_by_source.get(source, [])
             pinned = data["pins"].get(name) == source
             selected = source in authorized.get(name, [])
+            protected = _protected_from_archive(archive_policy, name)
             eligible = any(item.get("lineage_eligible")
                            for item in candidates)
             skills.append({"name": name, "source": source, "pinned": pinned,
@@ -433,8 +454,9 @@ def report(*, root: Path, state_dir: Path | None = None) -> dict:
                 "version": evidence.get("version"), "usage": evidence,
                 "revision_evidence": revisions.get((name, source), []),
                 "provenance": candidates,
-                "archive_eligible": bool(eligible and not pinned and selected),
+                "archive_eligible": bool(eligible and not pinned and not protected and selected),
                 "archive_blockers": (["pinned"] if pinned else []) +
+                    (["protected_from_archive"] if protected else []) +
                     ([] if selected else ["not_selected_for_learning"]) +
                     ([] if eligible else ["no_applied_skillcraft_created_package_evidence"])})
     return {"status": "ok", "inventory": skills, "duplicates": _duplicates(root, inventory),
@@ -472,7 +494,10 @@ def _package_hash(path: Path) -> str:
     return tree_hash(path)
 
 
-def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -> dict:
+def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = None,
+            expected: tuple[str, str] | None = None, reason: str | None = None,
+            replacement: tuple[str, str] | None = None, replacement_modes: str | None = None,
+            verification: dict | None = None, guard=None) -> dict:
     root = _root(root)
     inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
@@ -488,6 +513,22 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
     if not owned:
         raise ValueError("curator_archive_requires_applied_created_candidate")
     package_hash = _package_hash(package)
+    if expected is not None:
+        from scripts.learning_promotion import tree_modes
+
+        if (package_hash, tree_modes(package)) != expected:
+            raise ValueError("curator_archive_version_changed")
+    if replacement is not None:
+        from scripts.learning_promotion import tree_modes
+
+        def check_destination():
+            destination = _inside_no_links(root, Path(replacement[0]))
+            if (_package_hash(destination) != replacement[1] or tree_modes(destination) != replacement_modes):
+                raise ValueError("curator_archive_replacement_changed")
+
+        if expected is None or not replacement_modes or not verification:
+            raise ValueError("curator_archive_replacement_requires_evaluation")
+        check_destination()
     archive_id = uuid.uuid4().hex
     state = _state(root)
     archive_dir = _inside_no_links(root, Path(".skillcraft/curator/archives") / archive_id, exists=False)
@@ -500,15 +541,40 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
              "candidate_ids": sorted({candidate_id for item in owned
                                       for candidate_id in item["lineage_candidate_ids"]}),
              "status": "prepared"}
+    if reason:
+        entry["reason"] = reason
+    if replacement:
+        entry["destination"], entry["destination_hash"] = replacement
+        entry["destination_modes"] = replacement_modes
+        entry["verification"] = verification
+    if expected is not None:
+        entry["modes"] = expected[1]
     data["archives"][archive_id] = entry
     _atomic_json(data_path, data)
     try:
+        if guard is not None:
+            guard()
+        if _protected_from_archive(_archive_protection_policy(root), skill):
+            raise ValueError("curator_protected_from_archive")
         _rename_noreplace(package, target)
     except Exception:
         data["archives"].pop(archive_id, None)
         _atomic_json(data_path, data)
         shutil.rmtree(archive_dir, ignore_errors=True)
         raise
+    if expected is not None:
+        try:
+            if replacement is not None:
+                check_destination()
+            if (_package_hash(target), tree_modes(target)) != expected:
+                raise ValueError("curator_archive_version_changed")
+        except (OSError, ValueError):
+            # Leave the prepared record if another writer has recreated the original path.
+            _rename_noreplace(target, package)
+            data["archives"].pop(archive_id, None)
+            _atomic_json(data_path, data)
+            archive_dir.rmdir()
+            raise
     entry["status"] = "archived"
     _atomic_json(data_path, data)
     return {"status": "archived", **entry}
@@ -530,6 +596,11 @@ def restore(*, root: Path, archive_id: str, state_dir: Path | None = None) -> di
         raise ValueError("curator_restore_conflict_destination_exists")
     if _package_hash(archived) != entry.get("sha256"):
         raise ValueError("curator_archive_hash_mismatch")
+    if entry.get("modes"):
+        from scripts.learning_promotion import tree_modes
+
+        if tree_modes(archived) != entry["modes"]:
+            raise ValueError("curator_archive_mode_mismatch")
     source.parent.mkdir(parents=True, exist_ok=True)
     _inside_no_links(root, source.parent)
     _rename_noreplace(archived, source)

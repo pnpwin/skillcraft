@@ -383,7 +383,7 @@ def native_command_evidence(row, payload, item):
 
 def merge_tool_event(previous, incoming):
     """Merge a hook status without retaining command evidence across conflicts."""
-    merged = dict(incoming)
+    merged = {**previous, **incoming}
     prior_command = previous.get('native_command')
     next_command = incoming.get('native_command')
     command_tools = {'command', 'exec', 'bash', 'shell'}
@@ -482,12 +482,13 @@ def completed_tool_events(path, session, turn):
                 continue
             item_type = item.get('type')
             if not isinstance(item_type, str) or item_type not in {
-                'CommandExecution', 'McpToolCall', 'ToolCall', 'DynamicToolCall',
+                'CommandExecution', 'McpToolCall', 'ToolCall', 'DynamicToolCall', 'FileChange',
             }:
                 # FileChange and new item types may hide a later write.
                 invalid_command_order |= not isinstance(item_type, str) or item_type not in conversational_items
                 continue
-            tool = {'CommandExecution': 'command', 'McpToolCall': 'mcp'}.get(item_type, 'tool')
+            tool = {'CommandExecution': 'command', 'McpToolCall': 'mcp',
+                    'FileChange': 'file_change'}.get(item_type, 'tool')
             event_id = item.get('id')
             if not isinstance(event_id, str) or not 0 < len(event_id) <= 256:
                 invalid_command_order = True
@@ -514,7 +515,52 @@ def completed_tool_events(path, session, turn):
             if status == 'unknown' and type(item.get('exit_code')) is int and item['exit_code'] != 0:
                 status = 'error'
             event = {'id': event_id, 'tool': tool, 'status': status, 'completed': True}
+            if status in {'denied', 'unavailable'}:
+                event['countable'] = False
+            if item_type == 'FileChange':
+                # The write breaks independent command attribution, even
+                # though the operation itself is useful as an observation.
+                invalid_command_order = True
+                if status_name == 'completed':
+                    event['status'] = 'ok'
+                    changes = item.get('changes')
+                    if isinstance(changes, dict) and len(changes) == 1:
+                        file = next(iter(changes))
+                        if isinstance(file, str) and file.startswith('/') and len(file) <= 512:
+                            event['target'] = [file]
+            elif item_type == 'McpToolCall':
+                operation, server, args = item.get('tool'), item.get('server'), item.get('arguments')
+                result = item.get('result')
+                if isinstance(result, dict):
+                    sample = result.get('structuredContent')
+                    if isinstance(sample, dict):
+                        encoded = json.dumps(sample)
+                        if len(encoded) <= 8192:
+                            event['result_sample'] = encoded
+                    elif (isinstance(content := result.get('content'), list) and len(content) == 1
+                          and isinstance(content[0], dict) and isinstance(content[0].get('text'), str)
+                          and len(content[0]['text']) <= 8192):
+                        event['result_sample'] = content[0]['text']
+                if isinstance(operation, str) and len(operation) <= 80:
+                    event['native_operation'] = operation
+                if isinstance(server, str) and isinstance(args, dict):
+                    for field in ('page_id', 'issue_id', 'issue_key', 'presentation_id', 'path'):
+                        target = args.get(field)
+                        if isinstance(target, (str, int)) and len(str(target)) <= 512:
+                            identity = [server]
+                            if field == 'path':
+                                identity.extend(args.get(name, '') for name in ('owner', 'repo', 'ref'))
+                            event['target'] = [*identity[:3], str(target)]
+                            break
             if item_type == 'CommandExecution':
+                command = item.get('command')
+                if (isinstance(command, str) and len(command) <= 8192
+                        or isinstance(command, list) and len(command) <= 128
+                        and all(isinstance(part, str) for part in command) and sum(map(len, command)) <= 8192):
+                    event['command_sample'] = {'command': command, 'cwd': item.get('cwd'),
+                                               'exit_code': item.get('exit_code')}
+                    if isinstance(output := item.get('aggregated_output'), str):
+                        event['command_sample']['output'] = output[-512:]
                 evidence = native_command_evidence(row, payload, item)
                 if evidence is None:
                     invalid_command_order = True
@@ -527,7 +573,9 @@ def completed_tool_events(path, session, turn):
             previous = events.get(event_id)
             if previous and previous != event:
                 conflict = {**event, 'tool': 'tool', 'status': 'unknown'}
-                conflict.pop('native_command', None)
+                for field in ('native_command', 'command_sample', 'target', 'native_operation', 'result_sample'):
+                    conflict.pop(field, None)
+                conflict['countable'] = False
                 events[event_id] = conflict
                 invalid_command_order = True
             else:
@@ -538,9 +586,17 @@ def completed_tool_events(path, session, turn):
     ordered_intervals = list(command_intervals.values())
     if any(left[1] > right[0] for left, right in zip(ordered_intervals, ordered_intervals[1:])):
         invalid_command_order = True
-    if invalid_command_order:
-        for event in events.values():
+    for event in events.values():
+        if invalid_command_order:
             event.pop('native_command', None)
+        elif 'native_command' in event:
+            # Inspection uses the prefix. Test summaries are at the end and
+            # must stay separate from the ordered evidence used for proof.
+            sample = event.get('command_sample', {})
+            if sample.get('output') == event['native_command']['output']:
+                event.pop('command_sample', None)
+            elif 'output' in sample:
+                event['command_sample'] = {'output': sample['output']}
     return list(events.values())
 
 
@@ -802,6 +858,7 @@ def capture(event):
         automation_active = resolved.get('automation') if automatic else enabled(project, automation=True)
         if automation_active:
             tool_events = {item['id']: item for item in completed_tool_events(event.get('transcript_path'), session, turn)}
+            transcript_events = bool(tool_events)
             if state_path:
                 unordered = False
                 for identity, item in read_state(tool_state_path(state_path, turn)).items():
@@ -811,6 +868,10 @@ def capture(event):
                     if item.get('status') != 'unknown' or identity not in tool_events:
                         previous = tool_events.get(identity)
                         unordered |= previous is None
+                        if previous is None and transcript_events:
+                            # Hooks and the rollout can name the same tool call
+                            # differently. Count the native item set once.
+                            item['countable'] = False
                         tool_events[identity] = merge_tool_event(previous, item) if isinstance(previous, dict) else item
                 if unordered:
                     for item in tool_events.values():
@@ -830,6 +891,8 @@ def capture(event):
             'text': text,
             'loaded': loaded,
             'tool_events': list(tool_events.values()),
+            'capture_facts': {'available': [Path(version['path']).parent.name for version in unchanged[:128]
+                                            if isinstance(version, dict) and isinstance(version.get('path'), str)]},
             'diagnostic': diagnostic if not loaded else None,
             **({'model_steps': model_steps} if model_steps is not None else {}),
         })

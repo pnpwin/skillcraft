@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from scripts import codex_runner
 
@@ -20,6 +20,17 @@ class CodexRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "absolute"):
             codex_runner._validate_request({**request, "directory": "relative"})
         self.assertIsNone(codex_runner._validate_request({**request, "mode": "optimizer"}))
+
+    def test_followup_requires_controlled_implicit_trigger(self):
+        request = {"schema_version": 1, "harness": "codex", "operation": "run", "mode": "trigger",
+                   "directory": "/tmp/eval", "output": "/tmp/out", "model": {"id": "test-model"},
+                   "skill_path": "/tmp/fixture", "controlled": True, "trigger_context": "Earlier result"}
+        codex_runner._validate_request(request)
+        for override in ({"mode": "optimizer"}, {"controlled": False}, {"operation": "probe"},
+                         {"skill_path": None}, {"attach_skill": True}, {"trigger_context": " "},
+                         {"trigger_context": ["wrong role"]}, {"trigger_context": "a" * 1601}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "trigger context"):
+                codex_runner._validate_request({**request, **override})
 
     def test_native_attachment_input_is_structured_and_bound_to_candidate(self):
         request = {"prompt": "Do the evaluation", "attach_skill": True, "skill_id": "demo",
@@ -163,8 +174,120 @@ class CodexRunnerTests(unittest.TestCase):
             binary = Path("/opt/homebrew/bin/codex")
             text = codex_runner._configure_home(root, root, None, "optimizer", binary, text_only=True).read_text()
             self.assertEqual(tomllib.loads(text)["web_search"], "disabled")
+            self.assertEqual(tomllib.loads(text)["features"], {"apps": False, "plugins": False})
             normal = codex_runner._configure_home(root, root, None, "optimizer", binary).read_text()
             self.assertNotIn("web_search", tomllib.loads(normal))
+
+    def test_text_profile_requires_empty_mcp_and_disabled_external_tools(self):
+        flags = {"apps": False, "plugins": False, "omit_skill_descriptions": True}
+        config = {"web_search": "disabled", "features": flags, "mcp_servers": {}}
+        rpc = Mock()
+        rpc.request.side_effect = [
+            {"config": config},
+            {"data": [{"name": name, "enabled": value} for name, value in flags.items()]},
+            {"data": []},
+        ]
+        codex_runner._verify_controlled_profile(rpc, "/tmp/disposable", codex_runner._TEXT_FEATURES)
+        self.assertEqual(rpc.request.call_args_list, [
+            call("config/read", {"cwd": "/tmp/disposable"}),
+            call("experimentalFeature/list", {"limit": 200}),
+            call("mcpServerStatus/list", {}),
+        ])
+        for change in ({"web_search": "live"}, {"features": {**flags, "plugins": True}},
+                       {"features": {**flags, "apps": True}}, {"mcp_servers": {"other": {}}}):
+            with self.subTest(change=change):
+                rpc = Mock()
+                rpc.request.return_value = {"config": {**config, **change}}
+                with self.assertRaises(RuntimeError):
+                    codex_runner._verify_controlled_profile(rpc, "/tmp/disposable", codex_runner._TEXT_FEATURES)
+                rpc.request.assert_called_once_with("config/read", {"cwd": "/tmp/disposable"})
+
+    def test_controlled_profile_disables_apps_plugins_and_web_search(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            config = codex_runner._configure_home(root, root, None, "trigger", Path("/opt/homebrew/bin/codex"),
+                                                   controlled_catalog=True)
+            data = tomllib.loads(config.read_text())
+        self.assertEqual(data["web_search"], "disabled")
+        self.assertEqual(data["features"], {"apps": False, "plugins": False, "omit_skill_descriptions": False})
+
+        ordinary = codex_runner._environment(None, [], True, "0.177.4", "trigger")
+        visible = codex_runner._environment(None, [], True, "0.177.4", "trigger", descriptions_visible=True)
+        self.assertNotIn("skill_descriptions", ordinary)
+        self.assertEqual(visible["skill_descriptions"], "visible")
+        self.assertNotEqual(ordinary["configuration_fingerprint"], visible["configuration_fingerprint"])
+
+    def test_controlled_profile_rejects_workspace_overrides_before_live_discovery(self):
+        config = {"web_search": "disabled", "features": dict.fromkeys(codex_runner._CONTROLLED_FEATURES, False),
+                  "mcp_servers": {}}
+        for change, error in (
+                ({"web_search": "live"}, "web_search=disabled"),
+                ({"features": {**config["features"], "apps": True}}, "must disable apps"),
+                ({"mcp_servers": {"unexpected": {"command": "ignored"}}}, "empty MCP configuration"),
+                ({"mcp_servers": None}, "empty MCP configuration")):
+            with self.subTest(change=change):
+                rpc = Mock()
+                rpc.request.return_value = {"config": {**config, **change}}
+                with self.assertRaisesRegex(RuntimeError, error):
+                    codex_runner._verify_controlled_profile(rpc, "/tmp/disposable")
+                rpc.request.assert_called_once_with("config/read", {"cwd": "/tmp/disposable"})
+
+    def test_controlled_feature_catalog_confirms_fallback_on_paginated_versions(self):
+        rpc = Mock()
+        rpc.request.side_effect = [
+            {"data": [{"name": "apps", "enabled": False}], "nextCursor": "next"},
+            {"data": [{"name": "plugins", "enabled": False},
+                      {"name": "omit_skill_descriptions", "enabled": False}], "nextCursor": None},
+        ]
+        codex_runner._verify_controlled_features(rpc, thread_id="thread")
+        self.assertEqual(rpc.request.call_args_list, [
+            call("experimentalFeature/list", {"limit": 200, "threadId": "thread"}),
+            call("experimentalFeature/list", {"limit": 200, "threadId": "thread", "cursor": "next"}),
+        ])
+
+    def test_controlled_feature_catalog_fails_closed_for_unknown_versions_and_values(self):
+        features = [{"name": name, "enabled": False} for name in codex_runner._CONTROLLED_FEATURES]
+        for reply, error in (
+                ({}, "unsupported feature catalog"),
+                ({"data": [feature for feature in features if feature["name"] != "omit_skill_descriptions"]},
+                 "required feature settings: omit_skill_descriptions"),
+                ({"data": features[:-1] + [{"name": "plugins", "enabled": 0}]}, "features.plugins=false"),
+                ({"data": features[:-1] + [{"name": "plugins", "enabled": False, "stage": "removed"}]},
+                 "features.plugins=false")):
+            with self.subTest(reply=reply):
+                rpc = Mock()
+                rpc.request.return_value = reply
+                with self.assertRaisesRegex(RuntimeError, error):
+                    codex_runner._verify_controlled_features(rpc)
+        rpc = Mock()
+        rpc.request.side_effect = RuntimeError("Codex app-server rejected experimentalFeature/list")
+        with self.assertRaisesRegex(RuntimeError, "rejected experimentalFeature/list"):
+            codex_runner._verify_controlled_features(rpc)
+
+    def test_controlled_mcp_catalog_requires_an_empty_complete_page(self):
+        rpc = Mock()
+        rpc.request.return_value = {"data": [], "nextCursor": None}
+        codex_runner._verify_empty_mcp(rpc, thread_id="thread")
+        rpc.request.assert_called_once_with("mcpServerStatus/list", {"threadId": "thread"})
+        for reply in ({"data": [{"name": "unknown"}]}, {"data": [], "nextCursor": "next"}, {"data": {}}):
+            with self.subTest(reply=reply):
+                rpc.request.return_value = reply
+                with self.assertRaisesRegex(RuntimeError, "MCP catalog"):
+                    codex_runner._verify_empty_mcp(rpc)
+
+    def test_candidate_uses_the_staged_name_full_description_and_legacy_short_description(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "SKILL.md"
+            path.write_text("---\nname: demo\ndescription: |\n  Long candidate\n  description.\n"
+                            "metadata:\n  short-description: 'Short variant.'\n---\n", encoding="utf-8")
+            candidate = {"description": "Long candidate description.", "shortDescription": "Short variant."}
+            codex_runner._verify_candidate_description(path, "demo", candidate)
+            with self.assertRaisesRegex(RuntimeError, "name"):
+                codex_runner._verify_candidate_description(path, "other", candidate)
+            with self.assertRaisesRegex(RuntimeError, "catalog description"):
+                codex_runner._verify_candidate_description(path, "demo", {**candidate, "description": "Long candidate"})
+            with self.assertRaisesRegex(RuntimeError, "short description"):
+                codex_runner._verify_candidate_description(path, "demo", {"description": candidate["description"]})
 
     def test_probe_environment_contract_is_codex_scoped(self):
         with patch.object(codex_runner.subprocess, "run") as command:

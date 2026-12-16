@@ -1,0 +1,66 @@
+"""Bounded retries of technical failures during approved Learning model calls."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+import re
+import time
+
+from scripts.learning_automation import options
+
+_current = ContextVar('learning_retries', default=None)
+DELAYS = (2, 8)
+TRANSIENT = re.compile(r'\b(?:429|502|503|504|timed? out|timeout|temporarily unavailable|'
+                       r'rate limit(?:ed)?|connection reset|econnreset|service unavailable)\b', re.I)
+
+
+def transient(result):
+    status = result.get('status')
+    if status in {'timeout', 'runner_lost', 'rate_limited', 'timed_out'}:
+        return True
+    return status in {'error', 'failed', 'runner_error', 'api_error', 'provider_error'} and bool(
+        TRANSIENT.search(str(result.get('error', ''))))
+
+
+@contextmanager
+def retry_policy(config, db, batch_id, witness=None):
+    settings = options(config['automation'], 'scheduler')
+    active = (config.get('continuous_v1') and settings['retry_transient_errors']
+              and config['automation'].get('reflect'))
+    token = _current.set((db, batch_id, witness) if active else None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+def reserve_quote_retry(config):
+    '''Respect the same live policy and early-call budget as a runner retry.'''
+    from scripts.learning_after_turn import reserve_attempt
+
+    context = _current.get()
+    if not context or not options(config['automation'], 'continuous_learning')['reconsider_on_new_evidence']:
+        return False
+    db, batch, witness = context
+    return not witness or reserve_attempt(db, f'{witness}:retry:request-quote', batch) == 'reserved'
+
+
+def run(once, prompt, output, model, **kwargs):
+    context = _current.get()
+    if not context or kwargs.get('mode') not in {'optimizer', 'judge'}:
+        return once(prompt, output, model, **kwargs)
+    from scripts.runtime import require_model_consent
+    from scripts.learning_after_turn import reserve_attempt
+
+    db, batch, witness = context
+    output = Path(output)
+    for index in range(len(DELAYS) + 1):
+        require_model_consent()
+        result = once(prompt, output, model, **kwargs)
+        if not transient(result) or index == len(DELAYS):
+            return result
+        time.sleep(DELAYS[index])
+        require_model_consent()
+        if witness and reserve_attempt(db, f'{witness}:retry:{output.name}:{index}', batch) != 'reserved':
+            return result
+        # The final attempt stays at the stable path expected by validators.
+        output.rename(output.with_name(f'{output.name}.retry-{index + 1}'))

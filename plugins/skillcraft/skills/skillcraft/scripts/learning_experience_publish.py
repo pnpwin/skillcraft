@@ -121,7 +121,9 @@ def recover_interrupted(config, *, approved=True):
         else:
             approved = False
 
-    recovered = []
+    from scripts.learning_linked_publication import recover_pending
+
+    recovered = recover_pending(config)
     for candidate in staged_candidates(config['state'], limit=None):
         lesson = candidate.get('lesson') or {}
         if lesson.get('home_inference') and candidate['status'] in {'applying', 'rolling_back'}:
@@ -182,6 +184,8 @@ def recovery_scopes(project, *, only_project=False):
 def pending_recovery(scope):
     from scripts.learning import staged_candidates
 
+    if (scope['state'] / 'linked-pending.json').is_file():
+        return True
     for item in staged_candidates(scope['state'], limit=None):
         lesson = item.get('lesson') or {}
         if item['status'] == 'applying' and lesson.get('experience_hypothesis') is True:

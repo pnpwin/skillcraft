@@ -307,7 +307,7 @@ class LearningCaptureTests(unittest.TestCase):
             ]
             transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
             self.assertEqual(capture.completed_tool_events(str(transcript), 's', 't'), [
-                {'id': 'cmd-1', 'tool': 'command', 'status': 'unknown', 'completed': True},
+                {'id': 'cmd-1', 'tool': 'tool', 'status': 'unknown', 'completed': True, 'countable': False},
                 {'id': 'mcp-1', 'tool': 'mcp', 'status': 'error', 'completed': True},
             ])
 

@@ -39,8 +39,10 @@ discovered. The standard Git installation follows the latest revision of
 `main`. The installed plugin enables Learning for new eligible scopes as
 you use them. Learning can use native model quota for Reflect and review, and
 can publish new skills with built-in template scripts or reviewed custom code.
-**Automatic A/B is off by default.** Enable it explicitly when you want to spend quota on independent
-comparisons. Existing explicit policies retain their settings. See
+**Routine pre-apply A/B is off by default.** Description changes still require
+repeated selection tests. Automatic consolidation and archival always require
+repeated quality and selection A/B. These tests use model quota. Existing
+explicit policies retain their settings. See
 [Learning defaults and exclusions](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-learning-after-activation).
 
 **Codex CLI or local Codex in ChatGPT desktop**
@@ -228,13 +230,17 @@ and publication in the chosen scope. See
 
 Learning collects feedback as turns finish in the enrolled project or home
 scope. Use `selection: "all"` to discover eligible local skills without
-listing each one. A new confirmed lesson can trigger Reflect after a completed
-turn. Each lesson gets at most one early model attempt, with up to 10 attempts per
-scope in a rolling 24-hour window. The worker prioritizes a due batch after a new
-completed turn or accepted evaluation. Reflect defaults to once per day with up to
-10 candidates per scope. After a full batch, up to two further events
-can drain more of the backlog before the next deadline. Explicit intervals
-and candidate limits take precedence. An empty batch makes zero model calls.
+listing each one. A completed task with 10 tool calls, a correction or a repair
+can trigger Reflect immediately. Each scope has 100 early reservations per rolling
+24 hours. An idle timer can drain the queue after the chat closes. Daily Reflect
+reviews up to 10 candidates per batch with up to two catch-up batches. Existing
+policies keep their explicit intervals and limits. Continuous Learning is on
+by default for new Reflect enrollments. Set `"continuous_learning": false`
+in `~/.config/skillcraft/learning-defaults.json` to turn it off for all
+scopes while keeping ordinary Reflect. Earlier enrollments retain their
+background permissions until the owner enables continuous processing.
+See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/configuration.md#continuous-learning)
+for cross-session grouping, retries, linked proposals and version-level outcomes.
 
 To enroll with the automatic Learning preset, run `learning.py enable` with a
 harness and model. It creates a policy only when one is missing. If a policy
@@ -258,10 +264,18 @@ settings approved by both the project and the profile. `work "$PWD" --reflect-to
 TOPIC` reviews one pending lesson without moving the next batch date. Find topics
 and remaining checks in `status` and `preview`.
 
-Optional periodic review checks SkillCraft publications on a separate schedule. Add
+New automatic enrollments review up to 10 skills daily, or every seven days with
+pre-apply A/B enabled. They enable description optimization, protected rollback
+and reversible consolidation of eligible unused skills after 90 days by default.
+Set `skills.<id>.protect_from_archive: true` to keep a skill in the library
+while Learning continues to improve it.
+For Codex, check [skill description visibility](plugins/skillcraft/skills/skillcraft/references/learning.md#learning-when-to-select-a-skill)
+before enabling automatic description improvements. A catalog entry alone does
+not establish which text the model can use.
+For a custom policy, add
 `periodic_review` inside `automation`, re-run `enable` to approve the policy, and
 choose `"mode": "audit"` for reports or `"mode": "improve"` to allow eligible
-improvements. Its default interval is seven days and batch limit is three skills.
+improvements. Custom settings without an adaptive interval default to seven days and three skills.
 The first completed turn after the deadline wakes the existing worker; no background
 service is required. `work "$PWD" --periodic-review-now` requests a review now
 without moving the regular deadline. See [periodic review](plugins/skillcraft/skills/skillcraft/references/learning.md#periodic-review)

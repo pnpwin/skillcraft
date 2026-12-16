@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS learning_batch_items (
     source_table TEXT NOT NULL,
     row_ids TEXT NOT NULL,
     scope_hash TEXT NOT NULL DEFAULT '',
+    requires_continuous INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     result TEXT,
     error TEXT,
@@ -99,6 +100,8 @@ def _ensure_schema(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(learning_batch_items)")}
     if "scope_hash" not in columns:
         db.execute("ALTER TABLE learning_batch_items ADD COLUMN scope_hash TEXT NOT NULL DEFAULT ''")
+    if 'requires_continuous' not in columns:
+        db.execute('ALTER TABLE learning_batch_items ADD COLUMN requires_continuous INTEGER NOT NULL DEFAULT 0')
     if 'manual_topic' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
         db.execute('ALTER TABLE learning_batches ADD COLUMN manual_topic TEXT')
     if 'after_turn_id' not in {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
@@ -213,6 +216,7 @@ def batch_status(config, db, *, now=None):
     try:
         from scripts.learning_after_turn import status as after_turn_status
         result['after_turn'] = after_turn_status(db, now=now)
+        result['continuous_learning_approved'] = bool(config.get('continuous_v1'))
     except sqlite3.Error:
         result['after_turn'] = None
     return result
@@ -246,7 +250,7 @@ def approved_catalog_probe(config, harnesses, skill_name):
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
                      promotion_guard=None, origin=None, review_evidence=(), new_script_review=False,
-                     experience_db=None, route_consent=None, route_confirmation=None):
+                     experience_db=None, route_consent=None, route_confirmation=None, publication_check=None):
     from scripts.learning import learning_state
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
@@ -311,23 +315,28 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
             raise ValueError('The skill is no longer enrolled for automatic revision')
         stamp = {'metadata_stamp': record.get('metadata_stamp'),
                  'intended_skill_mode': record['candidate_modes_map']['SKILL.md']}
-        if receipt is None:
-            reviews = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
-            if reviews.is_symlink():
-                raise ValueError('Revision review artifacts cannot be written through a symlink')
-            reviews.mkdir(mode=0o700, exist_ok=True)
-            parent = Path(tempfile.mkdtemp(prefix='attempt-', dir=reviews))
-            limits = ['SKILL.md'] if record.get('lesson') else SCHEDULED_EDITABLE
-            from scripts.learning_experience import holdout_resource_guard
+        if receipt is not None:
+            verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
+            # For a completed swap the caller checks the backup, not a pending write.
+            # Only refresh a valid older approval while the original is still live.
+            if receipt.get('text_only') is True or source != Path(record['source_path']):
+                return receipt
+        reviews = _candidate_dir(config['state'], record['id']) / 'revision-reviews'
+        if reviews.is_symlink():
+            raise ValueError('Revision review artifacts cannot be written through a symlink')
+        reviews.mkdir(mode=0o700, exist_ok=True)
+        parent = Path(tempfile.mkdtemp(prefix='attempt-', dir=reviews))
+        limits = ['SKILL.md'] if record.get('lesson') else SCHEDULED_EDITABLE
+        from scripts.learning_experience import holdout_resource_guard
 
-            supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits,
-                                      protected=holdout_resource_guard(latest))
-            lesson = record.get('lesson') or {}
-            evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
-                                            if isinstance(lesson.get(key), str))]
-            receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
-                                     parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence,
-                                     **stamp)
+        supplied = selected_files(source, settings.get('editable', EDITABLE), (), limits=limits,
+                                  protected=holdout_resource_guard(latest))
+        lesson = record.get('lesson') or {}
+        evidence = [*review_evidence, *(lesson[key] for key in ('reason', 'applies_when', 'rule')
+                                        if isinstance(lesson.get(key), str))]
+        receipt = judge_revision(latest, record['name'], settings, harnesses, source, snapshot,
+                                 parent / 'review', scheduled=True, supplied_paths=supplied, evidence=evidence,
+                                 text_only=True, **stamp)
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
         return receipt
 
@@ -338,6 +347,14 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
             raise ValueError('Inferred publication requires both original enrollment checks')
         write_consent = route_consent
         approval['confirmation_guard'] = route_confirmation
+    if publication_check is not None:
+        original_check = write_consent
+
+        def write_consent(record):
+            if original_check:
+                original_check(record)
+            publication_check(record)
+
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
                            catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
@@ -1217,7 +1234,7 @@ def _rank_scheduled_candidates(config, db, candidates):
 
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None, pair_only=False,
-          catchup_only=False, schedule_pass=None, defer_since=None):
+          catchup_only=False, schedule_pass=None, defer_since=None, semantic=None):
     profile_tasks = config.get('task_profile') is not None
     reflection_only = reflect_topic is not None or profile_tasks or pair_only or catchup_only
     cap = limit or candidate_limit(automation)
@@ -1228,7 +1245,8 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
         recent_first = (None if schedule_pass is None else bool(
             (schedule_pass if cap > 1 else schedule_pass // 2) % 2))
         tasks = learning_tasks.plan(db, config, reserve_topic=reflect_topic, pair_only=pair_only,
-                                    recent_first=recent_first, scope_hash=scope_hash, defer_since=defer_since)
+                                    recent_first=recent_first, scope_hash=scope_hash, defer_since=defer_since,
+                                    semantic=semantic)
     if reflection_only:
         groups = []
     else:
@@ -1365,7 +1383,7 @@ def _report(batch, items, config=None, db=None):
 
 
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
-              after_turn_id=None, retry_lesson=None):
+              after_turn_id=None, retry_lesson=None, automatic_retry=False):
     """Run or resume one scheduled batch; `update` performs approved model work.
 
     `update(name, settings, observations, batch_id)` receives only eligible,
@@ -1402,6 +1420,15 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now, include_catchup=True):
         return {"status": "not_due", "items": []}
     with _batch_lock(config):
+        if after_turn_id is not None and not config.get('continuous_v1'):
+            from scripts.learning_activity import PREFIX
+            if queued['witness'].startswith(PREFIX):
+                db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?",
+                           (_stamp(now), after_turn_id))
+                db.execute("UPDATE learning_batches SET status='interrupted',updated_at=? "
+                           "WHERE after_turn_id=? AND status='running'", (_stamp(now), after_turn_id))
+                db.commit()
+                return {'status': 'approval_changed', 'items': []}
         # Recheck after locking because another hook may have completed the run.
         legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
                                             "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
@@ -1438,7 +1465,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             pair_only = reflect_topic is None and not scheduled and _pair_ready(db, automation)
             catchup_only = reflect_topic is None and not scheduled and not pair_only
             schedule_kind = ('scheduled' if scheduled else 'pair' if pair_only else
-                             'catchup' if catchup_only else None)
+                             'catchup' if catchup_only else 'automatic_retry' if automatic_retry else None)
             schedule_pass = None
             if scheduled or catchup_only:
                 schedule_pass = db.execute("SELECT COUNT(*) FROM learning_batches "
@@ -1456,13 +1483,21 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 row_ids = json.loads(queued['row_ids']) if queued else []
                 rows = _rows_for_item(db, {'row_ids': _json(row_ids), 'source_table': 'observations'})
                 from scripts.learning_reflection import POLICY
-                slot = sha256(f'{POLICY}:{queued["topic"]}'.encode()).hexdigest()[:20]
-                planned = ([{'operation': 'reflect', 'name': slot, 'topic': queued['topic'],
-                             'source_table': 'observations', 'rows': rows}] if rows else [])
+                from scripts import learning_activity
+                if queued['witness'].startswith(learning_activity.PREFIX) and not row_ids:
+                    planned = learning_activity.plan(config, db, queued, scope_hash, reload_config)
+                else:
+                    slot = sha256(f'{POLICY}:{queued["topic"]}'.encode()).hexdigest()[:20]
+                    planned = ([{'operation': 'reflect', 'name': slot, 'topic': queued['topic'],
+                                 'source_table': 'observations', 'rows': rows}] if rows else [])
             else:
+                from scripts.learning_semantics import comparisons
+                semantic = (comparisons(config, db, reload_config, scope_hash)
+                            if scheduled or catchup_only else None)
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
                                 limit=1 if reflect_topic is not None else None, pair_only=pair_only,
-                                catchup_only=catchup_only, schedule_pass=schedule_pass, defer_since=defer_since)
+                                catchup_only=catchup_only, schedule_pass=schedule_pass, defer_since=defer_since,
+                                semantic=semantic)
             if reflect_topic is None and _table_exists(db, 'task_wakes'):
                 from scripts.learning_task_receipts import consume_wakes
 
@@ -1479,10 +1514,11 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             for ordinal, item in enumerate(planned):
                 db.execute(
-                    "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,scope_hash,status,result,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,"
+                    "scope_hash,requires_continuous,status,result,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (batch_id, ordinal, item["operation"], item["name"], item["topic"],
                      item["source_table"], _json(_row_ids(item["rows"])), scope_hash,
+                     int(bool(item.get('requires_continuous'))),
                      "done" if item.get("skip_reason") else "pending",
                      _json({"status": item["skip_reason"], "related_skill": item.get("related_skill")})
                      if item.get("skip_reason") else None, stamp),
@@ -1492,6 +1528,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                            (batch_id, stamp, after_turn_id))
                 db.execute("UPDATE after_turn_queue SET attempt_batch_id=COALESCE(attempt_batch_id,?) WHERE id=?",
                            (batch_id, after_turn_id))
+            if automatic_retry and retry_lesson:
+                from scripts.learning_after_turn import reserve_attempt
+                from scripts.learning_replay import PREFIX
+                if reserve_attempt(db, PREFIX + retry_lesson, batch_id, now=now) != 'reserved':
+                    db.execute("UPDATE learning_batches SET status='blocked' WHERE id=?", (batch_id,))
+                    db.execute("UPDATE learning_batch_items SET status='blocked' WHERE batch_id=?", (batch_id,))
+                    db.commit()
+                    return {'status': 'deferred_budget', 'items': []}
             if scheduled:
                 interval = automation.get("interval_days", 7)
                 next_due = _stamp(_utc(now) + timedelta(days=interval))
@@ -1505,6 +1549,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         else:
             batch_id = batch["id"]
         focused_review = batch["manual_topic"] is not None
+        # A recovered retry shares the manual topic format. Older automatic
+        # retries can also be identified by their persisted attempt reservation.
+        requires_continuous = batch['schedule_kind'] == 'automatic_retry'
+        if ((batch['manual_topic'] or '').startswith('retry-lesson:') and not requires_continuous
+                and _table_exists(db, 'after_turn_attempts')):
+            from scripts.learning_replay import PREFIX
+            witness = PREFIX + batch['manual_topic'].removeprefix('retry-lesson:')
+            requires_continuous = db.execute(
+                'SELECT 1 FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
+            ).fetchone() is not None
 
         # Mappings are rebuilt from durable row IDs so interrupted runs resume
         # the same evidence set even if newer observations arrived meanwhile.
@@ -1535,6 +1589,10 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     except (OSError, ValueError):
                         current = None
                     if (not current or current["root"] != config["root"]
+                            # Keep historical task de-duplication stable across opt-in,
+                            # but never authorize a new call with a revoked marker.
+                            or ((requires_continuous or item_row['requires_continuous'] or config.get('continuous_v1'))
+                                and not current.get('continuous_v1'))
                             or item_row["scope_hash"] != scope_hash or _scope_hash(current) != scope_hash
                             or (current.get("automation") or {}).get(flag) is not True):
                         revoked.set()
@@ -1581,7 +1639,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 if approved.get("binary") is not None:
                     settings["approved_binary"] = approved["binary"]
             try:
-                with model_consent(require_approval):
+                from scripts.learning_retries import retry_policy
+
+                active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
+                                           (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
+                with model_consent(require_approval), retry_policy(
+                        config, db, batch_id, active_queue[0] if active_queue else None):
                     if operation == 'reflect':
                         from scripts.learning_reflection import evaluate, reflect
 
@@ -1667,6 +1730,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if not unfinished and batch['manual_topic'] is None and batch['schedule_kind'] != 'catchup':
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
+        if not unfinished and _table_exists(db, 'after_turn_queue'):
+            from scripts.learning_activity import settle
+            settle(db, items)
         if not unfinished and batch['after_turn_id'] is not None:
             budget_deferred = any(row['result'] and json.loads(row['result']).get('status') == 'deferred_budget'
                                   for row in items)

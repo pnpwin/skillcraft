@@ -180,7 +180,7 @@ class LearningTest(unittest.TestCase):
             {'id': 'call-10', 'tool': 'run', 'status': 'denied'}])
         with learning.connection(self.config) as db:
             status = learning.activity_status(db)
-            self.assertEqual(11, status['counts']['tool_calls'])
+            self.assertEqual(10, status['counts']['tool_calls'])  # A denied call did not execute.
             self.assertEqual(2, status['checkpoint_count'])
         self.wake.assert_not_called()
 

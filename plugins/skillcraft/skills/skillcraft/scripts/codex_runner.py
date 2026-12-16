@@ -25,6 +25,8 @@ import uuid
 
 
 SERVER_TIMEOUT = 30
+_TEXT_FEATURES = ("apps", "plugins")
+_CONTROLLED_FEATURES = ("apps", "omit_skill_descriptions", "plugins")
 MAX_COMMAND_OUTPUT_CHARS = 16_000
 _OUTPUT_TRUNCATION = "\n[... command output truncated ...]\n"
 _TERMINAL_CONTROLS = re.compile(
@@ -257,7 +259,83 @@ def _read_cli_version(binary, cwd, env):
     return fields[1]
 
 
-def _environment(candidate, skills, controlled, version, mode="quality", *, catalog_only=False):
+def _verify_controlled_features(rpc, *, thread_id=None, required=_CONTROLLED_FEATURES):
+    """Check that the server recognizes and disables each feature."""
+    params = {"limit": 200}
+    if thread_id:
+        params["threadId"] = thread_id
+    seen = set()
+    disabled = set()
+    for _ in range(10):
+        reply = rpc.request("experimentalFeature/list", params)
+        if not isinstance(reply, dict) or not isinstance(reply.get("data"), list):
+            raise RuntimeError("Codex experimentalFeature/list returned an unsupported feature catalog")
+        for feature in reply["data"]:
+            if not isinstance(feature, dict):
+                raise RuntimeError("Codex experimentalFeature/list returned an unsupported feature catalog")
+            name = feature.get("name")
+            if name in required:
+                if name in disabled or feature.get("enabled") is not False or feature.get("stage") == "removed":
+                    raise RuntimeError(f"Codex could not confirm features.{name}=false")
+                disabled.add(name)
+        if disabled == set(required):
+            return
+        cursor = reply.get("nextCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            break
+        seen.add(cursor)
+        params = {**params, "cursor": cursor}
+    missing = ", ".join(sorted(set(required) - disabled))
+    raise RuntimeError(f"Codex did not report required feature settings: {missing}")
+
+
+def _verify_empty_mcp(rpc, *, thread_id=None):
+    params = {"threadId": thread_id} if thread_id else {}
+    reply = rpc.request("mcpServerStatus/list", params)
+    if not isinstance(reply, dict) or not isinstance(reply.get("data"), list):
+        raise RuntimeError("Codex mcpServerStatus/list returned an unsupported MCP catalog")
+    if reply["data"] or reply.get("nextCursor") is not None:
+        raise RuntimeError("Controlled Codex run requires an empty MCP catalog")
+
+
+def _verify_controlled_profile(rpc, cwd, required=_CONTROLLED_FEATURES):
+    reply = rpc.request("config/read", {"cwd": cwd})
+    config = reply.get("config") if isinstance(reply, dict) else None
+    if not isinstance(config, dict):
+        raise RuntimeError("Codex config/read returned an unsupported effective configuration")
+    if config.get("web_search") != "disabled":
+        raise RuntimeError("Controlled Codex run requires web_search=disabled")
+    features = config.get("features")
+    if not isinstance(features, dict) or any(features.get(name) is not False for name in required):
+        raise RuntimeError("Controlled Codex workspace must disable " + ", ".join(required))
+    # Reject configured servers before asking for live status, which may connect
+    # to the configured endpoints.
+    if config.get("mcp_servers") != {}:
+        raise RuntimeError("Controlled Codex workspace requires an empty MCP configuration")
+    _verify_controlled_features(rpc, required=required)
+    _verify_empty_mcp(rpc)
+
+
+def _verify_candidate_description(path, name, candidate):
+    from scripts.utils import frontmatter
+
+    metadata, _ = frontmatter(path, required=True)
+    if metadata.get("name") != name:
+        raise RuntimeError("Staged skill name does not match the Codex candidate")
+    description = metadata.get("description")
+    # Codex renders frontmatter descriptions as single lines in its catalog.
+    expected = " ".join(description.split()) if isinstance(description, str) else ""
+    if not expected or candidate.get("description") != expected:
+        raise RuntimeError("Codex catalog description differs from the staged skill")
+    extra = metadata.get("metadata")
+    short = extra.get("short-description") if isinstance(extra, dict) else None
+    expected_short = " ".join(short.split()) if isinstance(short, str) else None
+    if (expected_short or None) != candidate.get("shortDescription"):
+        raise RuntimeError("Codex catalog short description differs from the staged skill")
+
+
+def _environment(candidate, skills, controlled, version, mode="quality", *, catalog_only=False,
+                 text_only=False, descriptions_visible=False):
     background = []
     for skill in skills:
         if skill.get("name") == (candidate or {}).get("id"):
@@ -278,10 +356,18 @@ def _environment(candidate, skills, controlled, version, mode="quality", *, cata
                "isolated_codex_home": "deny", "network": False,
                "shell_environment_inherit": "none", "shell_path": os.defpath,
                "otel": "disabled" if catalog_only else "otlp-http-json-loopback"}
+    if text_only or descriptions_visible:
+        profile["web_search"] = "disabled"
+    evidence = {}
+    if text_only:
+        profile.update(features=dict.fromkeys(_TEXT_FEATURES, False), mcp_servers=[])
+    if descriptions_visible:
+        profile.update(features=dict.fromkeys(_CONTROLLED_FEATURES, False), mcp_servers=[])
+        evidence["skill_descriptions"] = "visible"
     fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
     return {"kind": "codex-app-server", "harness": "codex", "server_version": version,
             "controlled": bool(controlled), "candidate": candidate,
-            "background": background, "plugins": [], "configuration_fingerprint": fingerprint}
+            "background": background, "plugins": [], "configuration_fingerprint": fingerprint, **evidence}
 
 
 def _isolated_home(*, catalog_only=False):
@@ -304,14 +390,14 @@ def _isolated_home(*, catalog_only=False):
 
 
 def _configure_home(home: Path, workspace: Path, collector_port: int, mode: str, codex_binary: Path,
-                    *, text_only=False):
+                    *, text_only=False, controlled_catalog=False):
     """Create a Codex-only permission profile and a loopback OTel exporter."""
     outputs = workspace / "outputs"
     output_permission = "read" if mode in {"judge", "optimizer"} else "write"
     config = home / "config.toml"
     lines = [
         'default_permissions = "skillcraft"',
-        *(['web_search = "disabled"'] if text_only else []),
+        *(['web_search = "disabled"'] if text_only or controlled_catalog else []),
         "", "[analytics]", "enabled = false", "",
         "[shell_environment_policy]", 'inherit = "none"', "",
         "[shell_environment_policy.set]", f"PATH = {json.dumps(os.defpath)}", "",
@@ -323,6 +409,9 @@ def _configure_home(home: Path, workspace: Path, collector_port: int, mode: str,
         f"{json.dumps(str(home))} = \"deny\"",
         "", "[permissions.skillcraft.network]", "enabled = false", "",
     ]
+    if controlled_catalog or text_only:
+        required = _CONTROLLED_FEATURES if controlled_catalog else _TEXT_FEATURES
+        lines += ["[features]", *(f"{name} = false" for name in required), ""]
     if collector_port is not None:
         endpoint = json.dumps(f"http://127.0.0.1:{collector_port}")
         lines += ["[otel]", 'exporter = { "otlp-http" = { endpoint = ' + endpoint + ', protocol = "json" } }']
@@ -352,8 +441,21 @@ def _validate_request(r):
     skill_path = r.get("skill_path")
     if skill_path and not Path(skill_path).is_absolute():
         raise ValueError("skill_path must be absolute")
+    if "trigger_context" in r:
+        if (r["mode"] != "trigger" or r.get("operation", "run") != "run"
+                or r.get("attach_skill") or not skill_path or not r.get("controlled")):
+            raise ValueError("Invalid native trigger context")
+        _history_items(r["trigger_context"])
     if r.get("attach_skill") and not skill_path:
         raise ValueError("attach_skill requires skill_path")
+
+
+def _history_items(context):
+    from scripts.utils import selection_history
+
+    return [{"type": "message", "role": role, "content": [
+        {"type": "input_text" if role == "user" else "output_text", "text": text}]}
+        for role, text in selection_history(context)]
 
 
 def _messages(r, items, thread_id, turn_id):
@@ -479,6 +581,10 @@ def run_request(r):
     output = Path(r["output"])
     output.mkdir(parents=True, exist_ok=True)
     operation = r.get("operation", "run")
+    controlled_catalog = operation == "run" and r.get("controlled") and r["mode"] in {"quality", "trigger"}
+    required = _CONTROLLED_FEATURES if controlled_catalog else ()
+    if operation == "run" and r.get("text_only") and not controlled_catalog:
+        required = _TEXT_FEATURES
     started = time.monotonic()
     run_id = r.get("run_id") or uuid.uuid4().hex
     status, error = "preflight_error", None
@@ -506,7 +612,8 @@ def run_request(r):
             collector_thread = threading.Thread(target=collector.serve_forever, daemon=True)
             collector_thread.start()
         _configure_home(isolated_home, Path(r["directory"]), collector.server_port if collector else None,
-                        r["mode"], codex_binary, text_only=r.get("text_only", False))
+                        r["mode"], codex_binary, text_only=r.get("text_only", False),
+                        controlled_catalog=controlled_catalog)
         exec_path = os.defpath if operation == "probe" else os.environ.get("PATH", os.defpath)
         env = {"PATH": exec_path, "HOME": str(isolated_root),
                "CODEX_HOME": str(isolated_home), "TMPDIR": str(isolated_root)}
@@ -520,12 +627,14 @@ def run_request(r):
         command += ["app-server", "--listen", "stdio://"]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
-                                   start_new_session=False)
+                                   start_new_session=False, cwd=r["directory"] if required else None)
         rpc = _Rpc(process, output)
         rpc.request("initialize", {"clientInfo": {"name": "skillcraft", "title": "SkillCraft", "version": "1"},
                                     "capabilities": {"experimentalApi": True}})
         process.stdin.write(json.dumps({"method": "initialized", "params": {}}) + "\n")
         process.stdin.flush()
+        if required:
+            _verify_controlled_profile(rpc, r["directory"], required)
         skills_reply = rpc.request("skills/list", {"cwds": [r["directory"]], "forceReload": True})
         if not isinstance(skills_reply, dict):
             raise RuntimeError("Codex skills/list returned an unsupported catalog format")
@@ -545,14 +654,21 @@ def run_request(r):
             matches = [s for s in skill_list if s.get("name") == name]
             # Codex reports the exact SKILL.md path, which is also the path
             # carried by the native SkillUserInput item.
-            if len(matches) != 1:
+            if len(matches) > 1:
                 raise RuntimeError("Candidate name is duplicated in Codex skills/list")
-            candidate = next((s for s in matches if Path(s.get("path", "")).resolve() == staged_path), None)
-            if candidate is None:
+            candidate = matches[0] if matches else {}
+            catalog_path = candidate.get("path")
+            if not isinstance(catalog_path, str) or not Path(catalog_path).is_absolute():
                 raise RuntimeError("Staged candidate missing or shadowed in Codex skills/list")
-            if _sha(staged_path) != r.get("skill_sha256", _sha(staged_path)):
+            verified_path = catalog_path if controlled_catalog else str(Path(catalog_path).resolve())
+            if verified_path != str(staged_path):
+                raise RuntimeError("Staged candidate missing or shadowed in Codex skills/list")
+            expected_hash = r.get("skill_sha256")
+            if expected_hash is not None and _sha(staged_path) != expected_hash:
                 raise RuntimeError("Candidate snapshot hash mismatch")
-            if not candidate.get("enabled", True):
+            if controlled_catalog:
+                _verify_candidate_description(staged_path, name, candidate)
+            if candidate.get("enabled", not controlled_catalog) is not True:
                 raise RuntimeError("Candidate is disabled in Codex skills/list")
             if r["mode"] == "trigger" and not candidate.get("description"):
                 raise RuntimeError("Candidate is not advertised for implicit invocation")
@@ -560,12 +676,7 @@ def run_request(r):
                          "description": candidate.get("description"), "autoinvoke": candidate.get("enabled")}
         elif any(s.get("name") == r.get("skill_id") for s in skill_list):
             raise RuntimeError("Baseline candidate leaked through Codex skills/list")
-        env_result = _environment(candidate, skill_list, r.get("controlled", False), version, r["mode"],
-                                  catalog_only=operation == "probe")
-        _json(output / "environment.json", env_result)
-        if operation == "probe":
-            status = "completed"
-        else:
+        if operation == "run":
             model = r["model"]
             start_params = {"cwd": r["directory"], "model": model["id"], "ephemeral": True,
                             "permissions": "skillcraft", "approvalPolicy": "never",
@@ -576,6 +687,19 @@ def run_request(r):
             thread_id = thread_obj.get("id")
             if not thread_id:
                 raise RuntimeError("Codex did not return a thread id")
+            if required:
+                _verify_controlled_features(rpc, thread_id=thread_id, required=required)
+                _verify_empty_mcp(rpc, thread_id=thread_id)
+        env_result = _environment(candidate, skill_list, r.get("controlled", False), version, r["mode"],
+                                  catalog_only=operation == "probe", text_only=r.get("text_only", False),
+                                  descriptions_visible=controlled_catalog)
+        _json(output / "environment.json", env_result)
+        if operation == "probe":
+            status = "completed"
+        else:
+            if "trigger_context" in r:
+                rpc.request("thread/inject_items", {"threadId": thread_id,
+                                                    "items": _history_items(r["trigger_context"])})
             prompt = r.get("prompt", "")
             user_input = [{"type": "text", "text": prompt}]
             if r.get("attach_skill"):

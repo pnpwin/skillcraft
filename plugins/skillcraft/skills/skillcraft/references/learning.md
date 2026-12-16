@@ -176,9 +176,11 @@ with `"selection": "all"` and run `enable` again. A skill directory link is
 eligible if its final target is inside an approved directory and passes the
 managed-source exclusions. SkillCraft checks the target again when binding
 evidence or reading a revision source. Multiple links to the same source
-count as one skill. Learning can prepare revisions from a snapshot of a
-linked skill. Automatic promotion and rollback through a linked skill are
-disabled.
+count as one skill. Discovery alone gives Learning read-only access to
+the linked source. An explicit [linked publication](linked-publication.md)
+grant can authorize a reviewed patch for the source owner. Automatic text
+updates and their rollback require the exact source and the separate
+`linked_auto_apply` grant.
 
 For capture only, omit evaluation settings. To set up model-based revision in
 bulk, set `defaults` with shared `harnesses` and dataset paths such as
@@ -582,13 +584,31 @@ explicit `apply` to run the isolated tests.
 For other enrolled source directories, `apply` and `rollback --candidate`
 require the exact source to remain selected in the current Learning enrollment.
 
-For explicit apply of an executable change, pre-load a trusted validation
-image in Docker or Podman and set `SKILLCRAFT_TEST_IMAGE` in the worker launch environment. The
-worker uses an already-present local image and runs the command vectors in
-`tests` without network access or host credentials. The candidate is at
-`/candidate`, and tests can refer to the frozen original at `/verification`.
-The owner's commands should exercise the candidate. A missing runner,
-validation image, or approved test leaves the candidate with a blocked report.
+Explicit apply of executable changes runs the owner's approved `tests` offline
+in isolated copies. Each command starts in the candidate directory. Use
+`{candidate}` and `{verification}` in arguments for portable paths to the
+candidate and frozen original. Missing tests or isolation block apply.
+
+On macOS, SkillCraft uses the local `/usr/bin/sandbox-exec` profile and
+the interpreter running SkillCraft for Python commands. Tests can import the
+standard library and bundled code. User and third-party site packages are
+outside the profile. Use a command
+such as `["python", "-B", "-m", "unittest", "discover", "-s", "tests"]`.
+Keep test outputs in the temporary directory. If macOS cannot run the
+sandbox or the approved command, resolve the reported problem before retrying.
+SkillCraft does not look for a container runtime or image on macOS.
+
+Approve only trusted tests. The sandbox blocks network access and limits
+writes to scratch. Native process and file limits are supplemented by
+sampling the test process group and scratch usage. Sampling can miss short
+spikes. Each command runs as a single process. The profile denies child
+creation, including subprocesses launched by a test runner. Run tests in
+process or provide separate command vectors in `tests`. Each command gets
+fresh scratch space. A failed command stops verification.
+
+On other platforms, pre-load a trusted validation image in Docker or Podman
+and set `SKILLCRAFT_TEST_IMAGE` in the worker environment. The container paths
+are `/candidate` and `/verification`.
 The `apply` command runs the isolated tests on the staged package before writing. A new skill can
 use existing `defaults.tests` or a same-name `skills` override with
 `selection: "all"`.
@@ -639,25 +659,68 @@ time or resume an interrupted batch; the scheduled worker clears
 for new evidence or a changed optimizer request.
 
 
+### Continuous review after a task
+
+New Reflect enrollments use continuous review by default. To pause it for all
+scopes while keeping ordinary Reflect, set `"continuous_learning": false` in
+`~/.config/skillcraft/learning-defaults.json`. Remove that key to restore the
+approved enrollment settings.
+
+The native adapters record completed turns locally. The fast path stores a
+turn identifier or an exact correction in SQLite. An eligible turn can wake
+the worker before the next deadline. A scheduled pass takes priority and
+clears matching early work. Repeated delivery of a completion is idempotent.
+A short follow-up can be reviewed with the preceding exchange. The reviewer
+decides whether it corrects a reusable procedure. An acknowledgement alone
+has no teaching authority.
+
+Capture distinguishes a catalog entry, a version-bound load, tool actions,
+a demonstrated result and feedback. A successful tool call alone cannot
+support publication. Where adapters expose structured outputs, the evidence
+can include test summaries, CI results, matching fields after an edit and
+readback, measured aggregates or slide rendering facts. Observations remain
+distinct from independently validated outputs. Missing native data stays
+unknown. Hermes also reports skill lifecycle and review signals. Shared and
+profile-local journals retain their separate approval checks.
+
+When grouping work across chats, the worker projects bounded eligible examples
+to the existing repeated-history reviewer. It uses cited matches to choose
+comparisons. The edit still requires the original validated evidence. The
+worker checks the used skill and current catalog before proposing a new
+procedure. It keeps an unsupported suggestion private.
+
+Recoverable target ambiguity, incomplete context, inaccurate quotes or a
+stale local version can receive one fresh pass against the original evidence.
+The pass keeps the first decision and links the new lesson by `retry_of`.
+An independent example can bring back earlier unconfirmed work. A conflicting
+rule, missing write access or failed independent qualification cannot
+authorize an automatic write. See [linked publication](linked-publication.md)
+for proposals and separate grants. Inspect `automation.settings`, the queue,
+`lessons`, `outcomes` and the resource report with `learning.py status PROJECT`.
+The [configuration reference](configuration.md#continuous-learning) describes
+the timer, retry limits and defaults. [Version outcomes](continuous-outcomes.md)
+explains the denominator for first-pass success and reversible maintenance.
+
 ## Periodic review
 
 An optional `automation.periodic_review` policy reviews SkillCraft publications
-in the enrolled project or home scope. It groups pending publications by target;
-manual filesystem edits outside SkillCraft publication are not a publication
+in the enrolled project or home scope. It groups pending publications by target.
+Manual filesystem edits outside SkillCraft publication are not a publication
 history. For a revision, the comparison includes the active version, the version
 before the first pending publication, and a clean no-skill baseline. For a new
 skill it compares the active version with the clean baseline. A missing predecessor
 is recorded rather than silently treated as a successful comparison.
 
-Set `mode` to `audit` or `improve`; `interval_days` defaults to 7 and
+In a custom policy set `mode` to `audit` or `improve`. `interval_days` defaults to 7 and
 `max_skills_per_batch` to 3. The separate deadline is stored in the Learning
-SQLite journal. The first completed turn from an enrolled harness after the
-deadline wakes the existing worker; there is no background service requirement.
+SQLite journal. A completed turn or idle timer can wake the existing worker after the
+deadline. The automatic preset reviews up to 10 skills in improve mode daily,
+or every 7 days when pre-apply A/B is enabled. Explicit intervals take priority.
 Use `work "$PWD" --periodic-review-now` to request a review immediately without
 moving that deadline. Configure and approve the policy as described in the
 [configuration reference](configuration.md#periodic-review).
 
-Review uses approved per-skill train and holdout datasets or
+Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles
 separately from the optimizer route and profile. Audit records the comparison
 before any editing. Improve mode may propose a revision only with a reproduced
@@ -670,6 +733,71 @@ shared publication path uses text-only A/B when the policy requires it.
 Inspect the review HTML report under
 `state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
 reports for outcomes and incomplete checks.
+
+### Learning when to select a skill
+
+New automatic enrollments enable `automation.continuous_learning.optimize_description`
+with Reflect and periodic improve mode. Local enrolled skills can qualify even
+without a previous SkillCraft publication. A skill read and a related request
+without a recorded read in the same conversation suggest a possible miss.
+The worker checks the source version and excludes protected turns. Without
+approved cases and with routine pre-apply A/B disabled, it can ask a text-only
+planner to create fictional follow-ups with two preceding exchanges. Codex
+receives the prior user and assistant messages in order. Other runners see the
+dialogue as labelled text. The optimizer receives the current request separately
+from its synthetic training dialogue. Held-out dialogue is excluded.
+Both the positive request and its close negative get the same background.
+Each isolated native catalog exposes the skill header with a fixed message
+after it. This measures the decision to open a skill without giving that
+runner the procedure or the package's scripts.
+
+For Codex, run `codex features list` in the project using the same profile.
+If `omit_skill_descriptions` is true, the client can list a skill's complete
+description through `skills/list` while omitting it from the model's context.
+The worker reports `selection_descriptions_hidden`, skips model calls for this
+opportunity and keeps it eligible for the next scheduled pass. If you want
+descriptions visible, use `omit_skill_descriptions = false` under `[features]`
+in that profile's `config.toml` and start a fresh session. This setting affects
+the catalog as a whole and can increase context usage. SkillCraft leaves the
+client profile unchanged. Missing or ambiguous feature information blocks
+publication. The worker rechecks visibility before publishing.
+
+The controlled Codex evaluation uses the same description visibility in every
+arm and checks it before scoring. The isolated catalog is small. A real session
+with a large catalog can still have different discovery limits. Confirm a change
+on representative tasks using actual skill reads and answers.
+
+With approved inputs, include `trigger_negatives` in both independent splits.
+Strict mode requires these inputs, deterministic checks and matching expectations.
+Quality A/B uses the full snapshots as text with execution disabled. Training
+and holdout files must be independent, even when stored under different names.
+The worker runs each query at least three
+times per configured harness. A majority of misses on a training positive can
+start the description optimizer. It gets training observations and at most
+one retry after a failed training comparison. It adds a short activation cue
+before the original description. The cue must fit in the remaining space
+within 1024 characters and may use up to 280 characters. Other metadata and
+the procedure stay unchanged.
+The revised wording must win a majority on every positive, avoid every false
+positive, preserve every case score and improve a held-out positive. Holdout
+results never inform retries. Incomplete runs or a changed environment block
+publication. With approved cases the worker also checks task quality and
+protected results against both the previous version and a clean baseline.
+The report binds protected cases to their approved split. Protected training
+cases stay in the approved training set. Before the swap, the worker stores
+each protected holdout under the verified version, including cases with a
+shared or omitted group. Generated probes measure selection only.
+
+When resuming a pending write, SkillCraft verifies the saved review against
+the same policy and snapshots. A valid older review without a text-only
+marker gets a fresh text-only review before the swap. Recovery of a swap
+that already happened verifies its existing evidence.
+
+The periodic report includes per-arm counts and resource usage. Publishing
+requires current write approval, an independent text-only review of the diff and native
+catalog confirmation. Pin a package or set `optimize_description` to `false`
+to stop automatic description edits. See [Curator](continuous-outcomes.md) for
+the separate mandatory checks before duplicate archival or consolidation.
 
 ## Session candidates
 
@@ -818,7 +946,7 @@ Reflect uses only paired messages. Older incomplete previews still need a
 captured requirement or checked result and cannot be restored from a preview.
 For checked files the verified condition determines what can be learned.
 If the full independent review exceeds its input budget, publication stops.
-Automatic review of previously reviewed examples requires new evidence.
+A new independent example can support another review. Recoverable errors allow one focused retry.
 For an explicit retry of a saved suggestion, see the command below.
 
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
@@ -949,7 +1077,7 @@ To draft and apply one confirmed lesson immediately, use its topic from
 ```
 
 This focused pass reviews one pending topic under the enrolled policy and does
-not move the persisted weekly due time. It applies only when `auto_apply` is
+not move the next scheduled batch. It applies only when `auto_apply` is
 enabled and the lesson qualifies for the checked path. Under a strict policy it
 saves the draft for the scheduled A/B or a separate `verify-now` request.
 Find available topics and action history in `status`.
@@ -1031,8 +1159,8 @@ turns in the enrolled project or home scope. The automatic preset enables it.
 Enable `create` or `improve` to allow the corresponding drafts. When the batch
 is due it takes precedence. Otherwise a new eligible correction, explicit
 user rule, or verified concrete outcome can wake the worker for one lesson.
-A scope can start 10 early attempts in a rolling 24-hour window. Each lesson
-uses at most one early attempt and excess lessons stay available to the batch.
+A scope can start 100 early attempts in a rolling 24-hour window. Each lesson
+receives one early review. Transient retries also use reservations. Excess lessons stay available to the batch.
 SkillCraft routes a finding to a skill proven in the turn, a matching skill in
 scope, or a new skill when its name is available.
 Before sending evidence, the worker excludes observations matching approved
@@ -1069,11 +1197,12 @@ The scheduler persists `next_due_at` from the last batch start and
 `interval_days`. The default is one day with Reflect and seven days
 without it. Authored intervals take precedence. Periodic Review keeps its
 separate schedule. After a full Reflect batch, up to two more batches can
-run on later events in that interval, each with the same candidate limit.
+run automatically in that interval, each with the same candidate limit.
 An empty scan ends catch-up. Ordinary task selection rotates between recent
 and older work. Inspect `automation.reflect_queue` in `status` for eligible
 groups, waiting and deferred work, and remaining catch-up capacity.
-An unavailable queue has unknown counts. There is no background timer. The first batch is due when the schedule
+An unavailable queue has unknown counts. For scopes enrolled in [continuous Learning](configuration.md#continuous-learning),
+the idle timer can start due work between chats. The first batch is due when the schedule
 is initialized. A fresh completed turn or accepted evaluation checks the deadline.
 An explicit `work` checks it when no new event has arrived. An early lesson keeps
 the next batch date. The due batch ranks candidates with approved independent
@@ -1213,9 +1342,11 @@ that reproduce a complete nonempty protected row multiset. The same row
 projection used by the grader also recognizes report objects. Replacements
 and independent diff review reject matches in changed files before submitting
 them for review. Reflect checks both source and proposed skill instructions.
-For a linked skill, the catalog checks the owner's Learning approval before
-including its text. If that approval cannot be verified, the catalog includes
-only the skill name and its read-only status. Independent test execution
+For a linked skill with a separate Learning policy at the source, the catalog
+checks the owner's approval before including its text. A linked publication
+grant cannot override that policy. If the source has no separate policy, an
+exact publication grant can authorize the source snapshot. Without verified
+access, the catalog withholds the instructions. Independent test execution
 continues to receive its approved inputs. Periodic Review
 and scheduled revisions exclude notes and derived cases from the affected
 turn, including scheduled revisions with Reflect disabled.

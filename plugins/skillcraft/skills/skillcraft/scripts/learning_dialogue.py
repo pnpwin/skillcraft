@@ -68,6 +68,7 @@ def attach_previous_dialogue(db, entries):
         current = eligible.get(key)
         prior = eligible.get((*key[:2], previous))
         if (current is None or prior is None or current['witness'] in fixed
+                or current.get('multiple') != prior.get('multiple')
                 or (current['skill'], current['version']) != (prior['skill'], prior['version'])):
             continue
         details = json.loads(current['details'])
