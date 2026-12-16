@@ -557,15 +557,13 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                               'source_hash': version, 'candidate_hash': record['candidate_hash'],
                               'reason': 'native_selection_gain', 'quality_measured': signal['approved_cases']}
     record['status'] = 'verified'
-    if not config['automation']['auto_apply']:
-        entry.update(status='selection_qualified')
-        return False
+    auto_apply = config['automation']['auto_apply']
 
-    def check_receipts(active):
+    def check_receipts(active, *, publish=True):
         # The catalog probe runs after the swap. Recheck policy and evidence
         # on both sides of the swap, even when the independent review is slow.
         swapped = active.get('status') == 'applying' and (active.get('promotion') or {}).get('pending') is False
-        guard(publish=True, expected=record['candidate_hash'] if swapped else version)
+        guard(publish=publish, expected=record['candidate_hash'] if swapped else version)
         if (digest(path) != record['verification']['report_hash'] or tree_hash(current) != version
                 or tree_hash(candidate) != record['candidate_hash']
                 or any(digest(f) != h for f, h in files.items())):
@@ -578,10 +576,15 @@ def review(config, db, plan, entry, directory, policy, reload_config):
         check_receipts(record)
         yield
 
-    with publication_guard():
-        if signal['approved_cases']:
-            _checkpoint_holdout(db, name, record['candidate_hash'], splits, selection['protected_inputs'])
-        _save_candidate(state, record['id'], record, record['record_revision'])
+    # Qualification is durable even when publication needs a separate owner action.
+    check_receipts(record, publish=auto_apply)
+    if signal['approved_cases']:
+        _checkpoint_holdout(db, name, record['candidate_hash'], splits, selection['protected_inputs'])
+    record = _save_candidate(state, record['id'], record, record['record_revision'])
+    if not auto_apply:
+        entry.update(status='selection_qualified')
+        return False
+
     published = publish_creation(config, record, options, roots, origin='periodic', promotion_guard=publication_guard,
                                  publication_check=check_receipts,
                                  review_evidence=['The prior description repeatedly missed relevant requests. '

@@ -532,6 +532,18 @@ class SelectionTests(unittest.TestCase):
         item, = self.fx.review(1)['items']
         self.assertEqual('selection_qualified', item['status'], item)
         self.assertEqual(tree_hash(self.live), self.before)
+        self.assertEqual([], self.fx.review_evidence)
+        stored, snapshot = learning_candidates.load_candidate(
+            state_dir=self.config['state'], candidate_id=item['candidate_id'])
+        self.assertEqual('verified', stored['status'])
+        receipt = stored['verification']
+        self.assertIs(receipt['trusted_pass'], True)
+        self.assertEqual('native_selection_gain', receipt['reason'])
+        self.assertEqual(self.before, receipt['source_hash'])
+        self.assertEqual(tree_hash(snapshot), receipt['candidate_hash'])
+        report = Path(receipt['report'])
+        self.assertEqual(selection.digest(report), receipt['report_hash'])
+        self.assertEqual(read_json(report), item['selection'])
 
     def test_exact_scalar_and_split_guards(self):
         text = '---\nname: sample\ndescription: >\n  Multiple\n  lines.\nlicense: MIT # keep me\n---\n\nBody.\n'
