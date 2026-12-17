@@ -547,7 +547,8 @@ def diagnostics(project):
     stages = {'hook', 'inventory', 'prompt', 'stop', 'abandon', 'orphan_stop', 'reconcile', 'tool'}
     reasons = {
         'timeout', 'nonzero_exit', 'launch_failed', 'invalid_receipt', 'invalid_payload',
-        'script_unavailable', 'capture_failed', 'not_inserted', 'python_unavailable', 'state_unavailable',
+        'script_unavailable', 'capture_failed', 'not_inserted', 'python_unavailable', 'python_3_11_required',
+        'state_unavailable',
         'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
         'scan_pending', 'reconciled', 'recovered', 'skipped',
     }

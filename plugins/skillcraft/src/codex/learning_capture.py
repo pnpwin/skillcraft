@@ -102,7 +102,12 @@ def python_executable(plugin_root):
         xdg_data / 'skillcraft/venv/bin/python',
         Path.home() / '.local/share/skillcraft/venv/bin/python',
     ]
-    return str(next((candidate for candidate in candidates if candidate.is_file()), Path(sys.executable)))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    # Desktop can run the hook with Apple's Python 3.9, even when a newer
+    # Python comes first in the user's interactive shell.
+    return sys.executable if sys.version_info >= (3, 11) else None
 
 
 def inventory(python, script, project, *, activate=False, model=None):
@@ -754,10 +759,6 @@ def capture(event):
             # after an automatic tree swap. It will still reject normal capture.
             inventory(python, script, project)
         return 0
-    if event_name == 'SessionStart':
-        if automatic and (python := python_executable(plugin_root)):
-            reconcile(python, script, project, event)
-        return 0
     if event_name == 'PostToolUse':
         post_tool_use(event, state_path, turn, state)
         return 0
@@ -765,23 +766,27 @@ def capture(event):
         if state_path:
             completed_model_request(event, project, session, turn, state_path, state)
         return 0
-    if event_name not in {'UserPromptSubmit', 'Stop'} or (automatic and not state_path):
+    if event_name not in {'SessionStart', 'UserPromptSubmit', 'Stop'}:
+        return 0
+    if (event_name == 'SessionStart' and not automatic) or (automatic and not state_path):
+        return 0
+    python = python_executable(plugin_root)
+    if not python:
+        reason = 'python_unavailable' if os.environ.get('SKILLCRAFT_VENV') else 'python_3_11_required'
+        stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop'}[event_name]
+        diagnostic(project, stage, reason)
+        return 0
+    if event_name == 'SessionStart':
+        reconcile(python, script, project, event)
         return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         # The journal process verifies the current policy and native source before recovery.
-        if (python := python_executable(plugin_root)):
-            reconcile(python, script, project, event)
-            if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
-                    and state.get('last_assistant_turn') != turn):
-                observe(python, script, {'project': project, 'desktop_stop': event})
-        else:
-            diagnostic(project, 'stop', 'python_unavailable')
+        reconcile(python, script, project, event)
+        if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
+                and state.get('last_assistant_turn') != turn):
+            observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
 
-    python = python_executable(plugin_root)
-    if not python:
-        diagnostic(project, 'prompt' if event_name == 'UserPromptSubmit' else 'stop', 'python_unavailable')
-        return 0
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
     if (event_name == 'Stop' and state.get('pending_turn') == turn
             and aborted_turn(event.get('transcript_path'), session, turn)):
@@ -802,7 +807,7 @@ def capture(event):
     if versions is None:
         return 0
     loaded = []
-    diagnostic = 'No complete skill read could be verified in this Codex turn.'
+    missing_read = 'No complete skill read could be verified in this Codex turn.'
 
     if event_name == 'UserPromptSubmit':
         prompt_turns = state.get('prompt_turns', [])
@@ -832,7 +837,7 @@ def capture(event):
             'text': event.get('prompt', '') if isinstance(event.get('prompt'), str) else '',
             'loaded': loaded,
             'target_turn': target_turn if isinstance(target_turn, str) else None,
-            'diagnostic': diagnostic if not target_turn else None,
+            'diagnostic': missing_read if not target_turn else None,
             'defer_feedback': True,
         })
         if accepted and state_path:
@@ -893,7 +898,7 @@ def capture(event):
             'tool_events': list(tool_events.values()),
             'capture_facts': {'available': [Path(version['path']).parent.name for version in unchanged[:128]
                                             if isinstance(version, dict) and isinstance(version.get('path'), str)]},
-            'diagnostic': diagnostic if not loaded else None,
+            'diagnostic': missing_read if not loaded else None,
             **({'model_steps': model_steps} if model_steps is not None else {}),
         })
         if accepted and state_path:

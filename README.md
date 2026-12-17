@@ -150,6 +150,12 @@ The Git plugin can run Learning as soon as the harness activates it and can
 find Python 3.11 or newer. The OpenCode Git plugin supplies its runner
 dependencies through the package install.
 
+On macOS, Desktop may start hooks with an older system Python even when
+your terminal uses Python 3.11 or later. If Codex capture reports
+`python_3_11_required`, use the environment below. Run the setup with
+Python 3.11 or later and keep the default environment location so Desktop
+can find it without a shell export.
+
 To use a separate Python environment, set `SKILLCRAFT` to the absolute directory
 containing `SKILL.md`. In a standalone installation this is typically
 `$PWD/.agents/skills/skillcraft`.

@@ -22,6 +22,52 @@ SPEC.loader.exec_module(capture)
 
 
 class LearningCaptureTests(unittest.TestCase):
+    def test_hook_preserves_setup_diagnostics_without_launching_an_unsupported_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            event = {'cwd': str(root), 'session_id': 's', 'turn_id': 't',
+                     'hook_event_name': 'UserPromptSubmit', 'prompt': 'private input'}
+            base = {'HOME': str(root), 'PLUGIN_ROOT': str(CAPTURE.parents[1]),
+                    'PLUGIN_DATA': str(root / 'data')}
+            for name, request, extra, reason in (
+                ('invalid event', {}, {}, 'invalid_payload'),
+                ('missing environment', event, {'SKILLCRAFT_VENV': str(root / 'missing')}, 'python_unavailable'),
+                ('old launcher', event, {}, 'python_3_11_required'),
+            ):
+                with self.subTest(name=name), \
+                        mock.patch.dict(os.environ, {**base, **extra}, clear=True), \
+                        mock.patch.object(capture.sys, 'version_info', (3, 9, 6)), \
+                        mock.patch.object(capture, 'installed_user_plugin', return_value=True), \
+                        mock.patch.object(capture, 'diagnostic') as diagnostic, \
+                        mock.patch.object(capture.subprocess, 'run') as run:
+                    self.assertEqual(self.invoke(request), 0)
+                    self.assertEqual([call.args[2] for call in diagnostic.call_args_list], [reason])
+                    run.assert_not_called()
+
+    def test_old_hook_launcher_uses_installed_user_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            python = root / '.local/share/skillcraft/venv/bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            with mock.patch.dict(os.environ, {'HOME': str(root)}, clear=True), \
+                    mock.patch.object(capture.sys, 'version_info', (3, 9, 6)):
+                self.assertEqual(capture.python_executable(root / 'plugin'), str(python))
+
+    def test_old_python_diagnostic_reaches_only_the_affected_project(self):
+        from scripts.learning_desktop import diagnostics
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            env = {'HOME': str(root), 'PLUGIN_ROOT': str(CAPTURE.parents[1]),
+                   'PLUGIN_DATA': str(root / 'data')}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(capture.sys, 'version_info', (3, 9, 6)), \
+                    mock.patch.object(capture, 'installed_user_plugin', return_value=True):
+                self.invoke({'cwd': str(root), 'session_id': 's', 'hook_event_name': 'SessionStart'})
+                self.assertEqual([row['reason'] for row in diagnostics(root)], ['python_3_11_required'])
+                self.assertEqual(diagnostics(root / 'another-project'), [])
+
     def test_native_inventory_passes_the_active_codex_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
