@@ -10,6 +10,42 @@ from scripts import codex_runner
 
 
 class CodexRunnerTests(unittest.TestCase):
+    def test_only_confirmed_failed_turn_transport_errors_are_retryable(self):
+        for kind in ("httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"):
+            for code in (None, 429, 502, 503, 504, 401, 403, 400, 200, "503"):
+                with self.subTest(kind=kind, code=code):
+                    error = {"codexErrorInfo": {kind: {"httpStatusCode": code}}, "message": "private"}
+                    self.assertEqual(codex_runner._transient_transport(error), code in (None, 429, 502, 503, 504))
+        for info in (None, "other", "unauthorized", {"httpConnectionFailed": {}},
+                     {"httpConnectionFailed": None}, {"responseTooManyFailedAttempts": {"httpStatusCode": None}},
+                     {"httpConnectionFailed": {"httpStatusCode": 503}, "other": {}}):
+            self.assertFalse(codex_runner._transient_transport({"codexErrorInfo": info, "message": "503 timeout"}))
+
+    def test_failed_turn_uses_only_matching_final_error_without_saving_provider_text(self):
+        failure = {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}}, "message": "private"}
+        params = {"threadId": "thread", "turnId": "turn", "willRetry": False, "error": failure}
+        event = {"method": "error", "params": params}
+        done = {"id": "turn", "status": "failed", "error": None}
+        for change in ({"turnId": "other"}, {"threadId": "other"}, {"willRetry": True}, {"willRetry": None}):
+            self.assertFalse(codex_runner._retryable_turn(done, "thread", [{**event, "params": {**params, **change}}]))
+        self.assertTrue(codex_runner._retryable_turn(done, "thread", [event]))
+        self.assertTrue(codex_runner._retryable_turn({**done, "error": failure}, "thread", []))
+        self.assertFalse(codex_runner._retryable_turn({**done, "status": "completed"}, "thread", [event]))
+        self.assertFalse(codex_runner._retryable_turn({**done, "error": {"codexErrorInfo": "unauthorized"}},
+                                                      "thread", [event]))
+        self.assertNotIn("private", json.dumps(codex_runner._safe_event(event)))
+
+    def test_disconnect_fallback_requires_the_same_turn_and_exact_terminal_error(self):
+        error = {"codexErrorInfo": "other", "message": "stream disconnected before completion: error sending request"}
+        turn = {"id": "turn", "status": "failed", "error": error}
+        reconnect = {"method": "error", "params": {"willRetry": True, "threadId": "thread", "turnId": "turn",
+                     "error": {"codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": None}}}}}
+        self.assertTrue(codex_runner._retryable_turn(turn, "thread", [reconnect]))
+        self.assertFalse(codex_runner._retryable_turn(turn, "other", [reconnect]))
+        self.assertFalse(codex_runner._retryable_turn(turn, "thread", []))
+        turn["error"] = {**error, "message": "some 503 text"}
+        self.assertFalse(codex_runner._retryable_turn(turn, "thread", [reconnect]))
+
     def test_request_requires_object_model_and_absolute_paths(self):
         request = {"schema_version": 1, "harness": "codex", "operation": "run", "mode": "quality",
                    "directory": "/tmp/eval", "output": "/tmp/out", "model": {"id": "gpt-6-codex"},

@@ -190,7 +190,7 @@ flowchart TD
     COVERAGE -->|Linked| LINKED["Verify source grant, patch and independent review"]
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK
-    REFLECT -->|Transient runner error| BACKOFF["Recheck consent and retry up to twice"]
+    REFLECT -->|Transient runner or connection error| BACKOFF["Recheck consent and budget before up to two retries"]
     REFLECT -->|Codex login missing before launch| AUTHWAIT["Report authorization_required and keep the after-turn task pending"]
     AUTHWAIT -->|Next eligible check| RECHECK
     BACKOFF --> REFLECT

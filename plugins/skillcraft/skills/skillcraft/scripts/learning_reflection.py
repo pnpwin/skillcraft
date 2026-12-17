@@ -2181,6 +2181,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             run = run_model(prompt, attempt, optimizer_model, **run_options)
     if run.get('status') == 'preflight_error':
         authorization_required = run.get('error_code') == 'authorization_required'
+        if early_witness and any(attempt.parent.glob(f'{attempt.name}.retry-*')):
+            # The first call ran. A later preflight cannot make the whole lesson unstarted.
+            return {'status': 'blocked', 'lesson_id': identity,
+                    'reason': 'A reflection call failed and its retry could not start. Check the approved model profile.'}
         if early_witness and (not saved_attempt or authorization_required):
             # A saved authorization preflight can also precede a worker crash.
             from scripts.learning_after_turn import release_attempt

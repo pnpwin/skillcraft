@@ -191,6 +191,30 @@ class LearningAfterTurnTests(unittest.TestCase):
             self.assertEqual(1, status(self.db, now=self.now)['attempts_24h'])
             self.assertEqual(2, model.call_count)
 
+    def test_login_lost_on_retry_keeps_charge_for_the_started_call(self):
+        self.config['continuous_v1'] = True
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        outcomes = iter([
+            {'harness': 'codex', 'status': 'failed', 'error_code': 'transient_transport'},
+            {'status': 'preflight_error', 'error_code': 'authorization_required'},
+        ])
+
+        def execute(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            run = next(outcomes)
+            (output / 'run.json').write_text(json.dumps(run))
+            return run
+
+        with (patch('scripts.runtime.require_model_consent'), patch('time.sleep'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime._run_once', side_effect=execute) as model):
+            report = run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=lambda *_: None)
+        self.assertEqual(2, model.call_count)
+        self.assertEqual('blocked', report['status'], report)
+        self.assertEqual([queued['witness']], [r[0] for r in self.db.execute('SELECT witness FROM after_turn_attempts')])
+        self.assertEqual('done', self.db.execute('SELECT status FROM after_turn_queue').fetchone()[0])
+
     def test_empty_hermes_scan_moves_the_deadline_without_a_synthetic_batch(self):
         from scripts.learning_scheduler import ready
 

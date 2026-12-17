@@ -15,6 +15,8 @@ TRANSIENT = re.compile(r'\b(?:429|502|503|504|timed? out|timeout|temporarily una
 
 def transient(result):
     status = result.get('status')
+    if status == 'failed' and result.get('harness') == 'codex' and result.get('error_code') == 'transient_transport':
+        return True
     if status in {'timeout', 'runner_lost', 'rate_limited', 'timed_out'}:
         return True
     return status in {'error', 'failed', 'runner_error', 'api_error', 'provider_error'} and bool(
@@ -49,18 +51,25 @@ def run(once, prompt, output, model, **kwargs):
     if not context or kwargs.get('mode') not in {'optimizer', 'judge'}:
         return once(prompt, output, model, **kwargs)
     from scripts.runtime import require_model_consent
-    from scripts.learning_after_turn import reserve_attempt
+    from scripts.learning_after_turn import release_attempt, reserve_attempt
 
     db, batch, witness = context
     output = Path(output)
+    retry_witness = None
     for index in range(len(DELAYS) + 1):
         require_model_consent()
         result = once(prompt, output, model, **kwargs)
+        if (retry_witness and result.get('status') == 'preflight_error'
+                and result.get('error_code') == 'authorization_required'):
+            release_attempt(db, retry_witness, batch)
+            return result
         if not transient(result) or index == len(DELAYS):
             return result
         time.sleep(DELAYS[index])
         require_model_consent()
-        if witness and reserve_attempt(db, f'{witness}:retry:{output.name}:{index}', batch) != 'reserved':
-            return result
+        if witness:
+            retry_witness = f'{witness}:retry:{output.name}:{index}'
+            if reserve_attempt(db, retry_witness, batch) != 'reserved':
+                return result
         # The final attempt stays at the stable path expected by validators.
         output.rename(output.with_name(f'{output.name}.retry-{index + 1}'))

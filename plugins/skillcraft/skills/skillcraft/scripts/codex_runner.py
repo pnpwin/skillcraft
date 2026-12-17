@@ -68,6 +68,40 @@ def _safe_event(event: dict) -> dict:
     return result
 
 
+def _transient_transport(error):
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    if not isinstance(info, dict) or len(info) != 1:
+        return False
+    kind, details = next(iter(info.items()))
+    if kind not in {"httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"}:
+        return False
+    if not isinstance(details, dict) or "httpStatusCode" not in details:
+        return False
+    code = details["httpStatusCode"]
+    return code is None or (type(code) is int and code in (429, 502, 503, 504))
+
+
+def _retryable_turn(turn, thread_id, notifications):
+    """Classify a failed turn in memory. Provider text must stay out of artifacts."""
+    if turn.get("status") != "failed" or not thread_id or not turn.get("id"):
+        return False
+    terminal = turn.get("error")
+    reconnect = False
+    for event in notifications:
+        params = event.get("params") or {}
+        if (event.get("method") != "error" or params.get("threadId") != thread_id
+                or params.get("turnId") != turn["id"]):
+            continue
+        if params.get("willRetry") is False and turn.get("error") is None:
+            terminal = params.get("error")
+        elif params.get("willRetry") is True and _transient_transport(params.get("error")):
+            reconnect = True
+    # Codex 0.178 can report a typed reconnect followed by this untyped terminal error.
+    if reconnect and isinstance(terminal, dict) and terminal.get("codexErrorInfo") == "other":
+        return terminal.get("message") == "stream disconnected before completion: error sending request"
+    return _transient_transport(terminal)
+
+
 def _safe_start_error(message: str) -> str:
     """Bound thread-start diagnostics without exposing paths or account data."""
     value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", message)
@@ -731,8 +765,11 @@ def run_request(r):
                         if isinstance(item, dict) and item.get("id") not in seen_items:
                             seen_items.add(item.get("id"))
                             items.append(item)
-                    if event.get("method") == "turn/completed" and (event.get("params") or {}).get("turn", {}).get("id") == turn_id:
+                    if (event.get("method") == "turn/completed"
+                            and (event.get("params") or {}).get("threadId") == thread_id
+                            and event["params"].get("turn", {}).get("id") == turn_id):
                         done = event["params"]["turn"]
+                        break
                 if done:
                     break
                 time.sleep(0.1)
@@ -823,6 +860,8 @@ def run_request(r):
         _json(output / "usage.json", usage)
         _json(output / "telemetry.json", telemetry)
         _json(output / "timing.json", {"total_duration_seconds": time.monotonic() - started})
+        if status == "failed" and _retryable_turn(done, thread_id, rpc.notifications):
+            error_code = "transient_transport"
     except Exception as exc:
         error = str(exc)
         if isinstance(exc, AuthorizationRequired):

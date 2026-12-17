@@ -250,6 +250,9 @@ Statuses:
 - `preflight_error` covers setup problems before execution. A Codex run
   missing the configured login source also records
   `error_code: "authorization_required"` in `run.json`.
+- `failed` records a failed Codex turn. A confirmed transient connection
+  failure adds `error_code: "transient_transport"`. The runner omits the
+  provider's error text from the saved turn event and run result.
 - `execution_error`: provider/model/agent execution failed.
 - `permission_blocked`, `question_blocked`: interactive execution cannot proceed.
 - `timeout`, `cancelled`, `interrupted`: incomplete execution, cancellation recorded.

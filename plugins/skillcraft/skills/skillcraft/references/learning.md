@@ -1270,7 +1270,14 @@ time, reason and last worker result. Resolve `authorization_required` in
 the enrolled provider profile. If Codex has no configured login when
 Reflect checks the profile, the after-turn task stays pending. No model
 attempt is charged for this check. Once the login is available, the next
-eligible pass can resume the task. When the after-turn queue reports
+eligible pass can resume the task. If a call already started, its attempt
+still counts even if a retry cannot sign in.
+
+With `retry_transient_errors` enabled, a confirmed Codex transport failure
+can trigger up to two retries within the current run. Check the batch
+outcome as well as the queue. A `done` queue item can have a `blocked`
+batch after the last attempt. Restoring connectivity does not replay a
+closed batch. When the after-turn queue reports
 `budget_wait`, the next deadline includes the first release of an attempt
 in the existing rolling window. Other eligible work can run sooner.
 A started worker is only a handoff.

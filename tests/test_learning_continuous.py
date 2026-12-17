@@ -318,6 +318,31 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(saved[0]['lesson_id'], saved[1]['retry_of'])
         self.assertEqual('unmeasured', saved[1]['benefit'])
 
+    def test_automatic_replay_charges_transport_retries_and_stops_at_budget(self):
+        case = self.fixture(existing=True, native=True)
+        case.capture('west')
+        case.capture('east')
+        with patch('scripts.learning_reflection._draft', side_effect=ValueError(
+                'The complete current instructions of the covering skill were unavailable to compare')):
+            case.batch()
+        self.assertIsNotNone(learning_replay.automatic_lesson(case.config, case.db))
+
+        def failed(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            result = {'harness': 'codex', 'status': 'failed', 'error_code': 'transient_transport'}
+            write_json(output / 'run.json', result)
+            return result
+
+        def retry(*args, **kwargs):
+            return learning_retries.run(failed, *args, **kwargs)
+
+        with (patch('scripts.runtime.run_model', side_effect=retry), patch('time.sleep'),
+              patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 2)):
+            report = learning_worker.work(case.config)
+        self.assertEqual('blocked', report['status'], report)
+        self.assertEqual(2, report['resources']['summary']['model_runs'])
+        self.assertEqual(2, learning_after_turn.status(case.db)['attempts_24h'])
+
     def test_automatic_replay_authorization_preflight_preserves_only_unused_attempt(self):
         for started in (False, True):
             with self.subTest(started=started):
@@ -454,6 +479,31 @@ class ContinuousTests(unittest.TestCase):
             case.config, 42, [{'name': 'test', 'operation': 'reflect'}])
         self.assertEqual(3, report['summary']['model_runs'])
         self.assertEqual(39, report['summary']['tokens']['total'])
+
+    def test_codex_transport_failure_retries_under_existing_attempt_budget(self):
+        case = self.fixture()
+        attempt = case.config['state'] / 'batches/42/test/reflector'
+        failure = {'harness': 'codex', 'status': 'failed', 'error_code': 'transient_transport',
+                   'error': 'Codex turn did not complete successfully'}
+        for change in ({'status': 'artifact_error'}, {'status': 'snapshot_error'}, {'harness': 'hermes'},
+                       {'error_code': None}, {'status': 'preflight_error'}):
+            self.assertFalse(learning_retries.transient({**failure, **change}))
+        answers = iter([failure, {'status': 'completed'}])
+
+        def execute(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            answer = next(answers)
+            write_json(output / 'run.json', answer)
+            return answer
+
+        with learning_retries.retry_policy(case.config, case.db, 42, 'test-turn'), patch('time.sleep') as sleep:
+            result = learning_retries.run(execute, 'test', attempt, 'demo', mode='optimizer')
+        self.assertEqual('completed', result['status'])
+        sleep.assert_called_once_with(2)
+        self.assertEqual(failure, json.loads((attempt.with_name('reflector.retry-1') / 'run.json').read_text()))
+        self.assertEqual(1, case.db.execute(
+            "SELECT count(*) FROM after_turn_attempts WHERE batch_id=42 AND witness LIKE 'test-turn:retry:%'"
+        ).fetchone()[0])
 
     def test_reviewer_costs_and_target_selection_are_counted_once(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

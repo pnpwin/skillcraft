@@ -333,8 +333,11 @@ inherits periodic Improve when `periodic_review` is omitted.
   Both paths recheck enrollment and use the same worker lock.
   `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
-  delays of 2 and 8 seconds for transient runner or provider errors. Permanent
-  permission and validation failures stop the attempt.
+  delays of 2 and 8 seconds for transient runner or provider errors. This
+  includes confirmed Codex connection failures and stream interruptions.
+  A generic failed turn, a permission denial or a validation error does
+  not authorize a retry. Each retry of an early or automatically replayed
+  lesson needs a remaining attempt and current consent.
 - `semantic_grouping` compares at most 12 eligible task summaries from different
   sessions using one approved, text-only comparison when local topics differ.
   Each comparison uses a single matching skill version or unbound tasks,

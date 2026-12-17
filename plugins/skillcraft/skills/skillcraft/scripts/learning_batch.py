@@ -1656,8 +1656,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
 
                 active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
                                            (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
+                reservation = active_queue or retry_reservation
                 with model_consent(require_approval), retry_policy(
-                        config, db, batch_id, active_queue[0] if active_queue else None):
+                        config, db, batch_id, reservation['witness'] if reservation else None):
                     if operation == 'reflect':
                         from scripts.learning_reflection import evaluate, reflect
 
