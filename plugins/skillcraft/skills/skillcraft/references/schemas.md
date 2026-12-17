@@ -28,6 +28,10 @@ against the installed or archived tree. A legacy record without enough evidence
 to attribute the tree stays available for inspection. Recovery reports
 `publication_rolled_back` on restoration or `publication_recovery_blocked`
 when automatic restoration would be ambiguous.
+If background analysis remains authorized while publication is disabled,
+an individual task or creation needing inspection can report
+`publication_recovery: publication_recovery_blocked` alongside the ordinary
+scheduling result. A pending shared publication still takes precedence.
 
 ## Agent Skills and harness compliance result
 

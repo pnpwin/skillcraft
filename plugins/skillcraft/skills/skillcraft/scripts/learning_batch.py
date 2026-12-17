@@ -522,7 +522,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
 
                     current, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
                     if current['status'] == 'applying' and _candidate_already_written(config, current):
-                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                           require_directory_identity=True)
                 raise
             finish_creation_recovery(applied)
             return {'status': 'applied', 'candidate': applied, 'recovered': True}

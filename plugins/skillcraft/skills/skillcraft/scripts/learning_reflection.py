@@ -2777,7 +2777,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 if candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
                     # Restore the exact enrolled revision even when the policy changed after the swap.
                     source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
-                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source)
+                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source,
+                                       require_directory_identity=True)
                 raise
         experience = (lesson.get('experience_hypothesis') is True
                       or candidate_lesson.get('experience_hypothesis') is True)
@@ -2787,7 +2788,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 or source_rows != {item['id'] for item in rows}
                 or not experience_publish_allowed(config, row['topic'], candidate['name'], kind=candidate['kind'])):
             if not focused_review and candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
-                rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], require_directory_identity=True)
             return {**result, 'status': 'awaiting_review',
                     'reason': 'The inferred repair needs an independent behavior check'}
         review_only_history = (
@@ -2827,7 +2828,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             if from_home_route and pending_write:
                 enrolled_source = Path(candidate['source_path'])
                 rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
-                                   enrolled_source=enrolled_source)
+                                   enrolled_source=enrolled_source, require_directory_identity=True)
             raise
         script_paths = _candidate_script_paths(candidate, snapshot)
         reference_paths = _candidate_reference_paths(candidate, snapshot)
@@ -2976,7 +2977,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             except (OSError, ValueError, RuntimeError) as error:
                 if task_review and pending_write and _candidate_already_written(config, candidate):
                     rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
-                                       enrolled_source=Path(candidate['source_path']))
+                                       enrolled_source=Path(candidate['source_path']), require_directory_identity=True)
                 result.update(status='needs_review', reason=sanitize(str(error))[:350])
         elif experience:
             settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
@@ -3026,7 +3027,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                         inferred_route=inferred_route))
                 except (OSError, ValueError, RuntimeError) as error:
                     if pending_write and _candidate_already_written(config, candidate):
-                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                           require_directory_identity=True)
                     result.update(status='needs_review', reason=sanitize(str(error))[:350])
             else:
                 result.update(publish(config, db, rows, lesson, candidate, promotion_guard=publication_guard))

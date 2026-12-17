@@ -357,8 +357,12 @@ def _recover_revoked_publication(record, *, dry_run):
             results.update(recover_creations(scope, journal, policy_restored=lambda: _publication_enabled(_current(record))))
         except (KeyError, TypeError, ValueError, RuntimeError):
             return {'reason': 'publication_recovery_blocked'}
-        if 'needs_review' in results or (record['profile'] is None and pending_recovery(scope)):
+        if record['profile'] is None and pending_recovery(scope):
             return {'reason': 'publication_recovery_blocked'}
+        if 'needs_review' in results:
+            # Only the individual task or creation needs review. No shared
+            # publication intent is outstanding, so read-only work can run.
+            return {'reason': 'publication_recovery_blocked', 'individual_review': True}
         if restored or 'rolled_back' in results:
             return {'reason': 'publication_rolled_back'}
         if 'policy_restored' in results:
@@ -367,7 +371,7 @@ def _recover_revoked_publication(record, *, dry_run):
             return {'reason': 'worker_busy'}
         if linked_pending and not marker.exists():
             return {'reason': 'publication_recovery_cleared'}
-        return {'reason': 'publication_recovery_blocked'}
+        return {'reason': 'publication_recovery_blocked', 'individual_review': True}
 
 
 @contextmanager
@@ -495,11 +499,21 @@ def _retry(record, now, reason):
 def _run_scope(record, config, path, *, capacity, now):
     from scripts.learning import wake
 
+    review = None
     if not _publication_enabled(config) and _recovery_scope(record) is not None:
-        return _recover_revoked_publication(record, dry_run=False)
+        recovery = _recover_revoked_publication(record, dry_run=False)
+        if not recovery.get('individual_review'):
+            return recovery
+        # A manual adoption or external edit must not starve other work.
+        # Re-read both permissions after releasing the recovery lock.
+        config = _current(record)
+        if not config or _publication_enabled(config):
+            return recovery
+        review = recovery['reason']
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
         db.row_factory = sqlite3.Row
         report = _inspect(db, config, record, now)
+    report['publication_recovery'] = review
     if report['reason'] != 'ready':
         return report
     if not capacity:
@@ -542,7 +556,7 @@ def _mechanism():
 
 
 def _public(record):
-    fields = ('root', 'journal_kind', 'profile', 'reason', 'last_message_seq', 'oldest_task_age_seconds',
+    fields = ('root', 'journal_kind', 'profile', 'reason', 'publication_recovery', 'last_message_seq', 'oldest_task_age_seconds',
               'last_worker_result', 'last_check_at', 'last_started_at', 'last_completed_at',
               'last_activity_at', 'next_due_at', 'retry_at')
     result = {field: record.get(field) for field in fields}

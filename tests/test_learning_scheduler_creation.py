@@ -113,6 +113,25 @@ class SchedulerCreationRecoveryTests(unittest.TestCase):
             self.assertEqual('not_due', scheduler._tick(registry, dry_run=False)[0]['reason'])
             run.assert_called_once()
 
+    def test_unresolved_manual_application_does_not_starve_permitted_background_work(self):
+        self._apply(crash_at_rename=True)
+        self._apply(manual=True)
+        config = {'root': self.root, 'state': self.state, 'activity_v1': True, 'continuous_v1': True,
+                  'automation': {'reflect': True, 'create': True, 'auto_apply': False,
+                                 'ab_before_apply': True, 'scheduler': {'enabled': True}},
+                  'learning_permissions': {'background': True, 'publication': False}}
+        registry = {scheduler.registry.key(self.identity): self.identity}
+        with (patch.object(scheduler, '_current', return_value=config),
+              patch.object(scheduler, '_update'),
+              patch.object(scheduler, '_inspect', return_value={'reason': 'ready'}),
+              patch.object(learning, 'wake', return_value=object()) as launch):
+            report, = scheduler._tick(registry, dry_run=False)
+            self.assertEqual('started', report['reason'])
+            self.assertEqual('publication_recovery_blocked', report['publication_recovery'])
+            launch.assert_called_once_with(config, scheduler=True)
+        self.assertTrue(self.target.is_dir())
+        self.assertEqual('applying', candidates.load_candidate(candidate_id=self.cid, state_dir=self.state)[0]['status'])
+
     def test_rolls_back_after_swap_before_candidate_record_write(self):
         self._apply(crash_at_rename=True)
         self.assertEqual(self._recover(dry_run=True), 'would_check_publication_recovery')
