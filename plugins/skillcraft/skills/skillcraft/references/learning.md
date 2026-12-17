@@ -1268,7 +1268,10 @@ The registry stores canonical paths, profile identity and scheduling
 metadata. Treat its paths and diagnostic output as private. Each pass
 reloads the approval, checks journal identity, deadlines, quiet time and
 locks, and defers busy scopes. A journal with no activity timestamp waits
-one idle interval after first observation. Periodic Review runs in the
+one idle interval after first observation. A worker launched by the scheduler
+checks the journal again at startup. If a message arrived during launch,
+the worker leaves the task pending and reports `idle_wait` without using a
+model attempt. A later retry deadline takes precedence. Periodic Review runs in the
 shared scope. Hermes profile tasks keep separate journals.
 
 Use `scheduler-tick` for one live pass, including on other supported

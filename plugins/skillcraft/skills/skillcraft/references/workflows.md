@@ -166,7 +166,9 @@ flowchart TD
     TIMER --> RECHECK
     TICK --> RECHECK{"Current approval, quiet interval and lock available?"}
     RECHECK -->|No| WAIT
-    RECHECK -->|Yes| DUE
+    RECHECK -->|Yes| QUIET{"Still idle and past retry deadline at worker startup?"}
+    QUIET -->|Yes| DUE
+    QUIET -->|No| WAIT
     RECHECK -->|Eligible retry| RETRY
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     OSWAIT --> SERVICE_RETRY{"Retry transient errors?"}

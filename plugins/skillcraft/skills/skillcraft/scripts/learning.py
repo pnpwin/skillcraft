@@ -2482,15 +2482,28 @@ def register_enrollment(project, home, result):
         result['scheduler_warning'] = 'Registration failed. Check scheduler status and retry enable.'
 
 
+_SCHEDULED_DEFERRED = object()
+
+
 def _run_worker(args, home, function, *positional, worker_config=None, **options):
     from scripts import learning_scheduler
 
     if args.scheduler:
         if args.lock_fd is None:
             raise ValueError('Scheduled work needs an inherited worker lock')
-        worker_config = learning_scheduler._load(args.project.resolve(), home)
-        if not worker_config:
-            raise ValueError('Scheduled Learning is no longer authorized')
+        # Native hooks can commit new messages while the child starts, even
+        # though it already owns worker.lock. Only a dispatched worker waits.
+        try:
+            worker_config = learning_scheduler._load(args.project.resolve(), home)
+            if not worker_config:
+                raise ValueError('Scheduled Learning is no longer authorized')
+            deferred = learning_scheduler.defer_worker(worker_config)
+        except Exception:
+            os.close(args.lock_fd)
+            raise
+        if deferred:
+            os.close(args.lock_fd)
+            return _SCHEDULED_DEFERRED
     try:
         report = function(*positional, **options)
     except Exception as error:
@@ -2862,6 +2875,8 @@ def main(argv=None):
                           **({'retry_lesson': args.retry_lesson} if args.retry_lesson is not None else {}),
                           periodic_review_now=args.periodic_review_now,
                           retry_blocked=args.retry_blocked)
+            if report is _SCHEDULED_DEFERRED:
+                return 0
             if config['scope'] == 'project':
                 if args.retry_lesson is None:
                     wake_task_destination(config)

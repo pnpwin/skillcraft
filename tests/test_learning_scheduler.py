@@ -2,6 +2,7 @@
 from contextlib import closing
 import fcntl
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -135,6 +136,89 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.check('idle_wait')['last_message_seq'], 2)
         self.now += 60
         self.check('started')
+
+    def test_new_prompt_between_tick_and_worker_restarts_idle(self):
+        self.check_worker_start(profile=False)
+
+    def test_profile_completion_between_tick_and_worker_restarts_idle(self):
+        self.check_worker_start(profile=True)
+
+    def check_worker_start(self, *, profile):
+        config = self.config(profile=profile)
+        path = self.journal(config)
+        scheduler.start(config)
+        scheduler.record_worker(config, {'status': 'service_unavailable'})
+        self.now += 60
+        dispatched = self.check('started')
+        # A committed prompt can precede arm(). A completed turn can also
+        # update both activity timestamps before the child reads the journal.
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','2',?,'{}')",
+                       ('assistant' if profile else 'user',))
+        if profile:
+            scheduler.start(config)
+        self.wake.reset_mock()
+        with learning.private_worker_file(path.with_name('worker.lock')) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            args = SimpleNamespace(scheduler=True, project=config['root'], lock_fd=os.dup(lock.fileno()))
+            try:
+                learning._run_worker(args, config['task_profile'], lambda: self.fail('ran during new activity'))
+                with self.assertRaises(OSError):
+                    os.fstat(args.lock_fd)
+            finally:
+                try:
+                    os.close(args.lock_fd)
+                except OSError:
+                    pass
+        status = scheduler.status(config)
+        self.assertEqual(status['reason'], 'idle_wait')
+        self.assertEqual(status['last_message_seq'], 2)
+        self.assertEqual(status['next_due_at'], scheduler._timestamp(self.now + 60).isoformat())
+        self.assertEqual(status['last_worker_result'], 'service_unavailable')
+        self.assertEqual(status['retry_at'], dispatched['retry_at'])
+        self.assertIsNone(status['last_completed_at'])
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute('SELECT status FROM after_turn_queue').fetchall(), [('pending',)])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()[0], 0)
+        self.now += 59
+        self.check('idle_wait')
+        self.wake.assert_not_called()
+        self.now += 1
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_late_parent_report_preserves_worker_retry_deferral(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        previous, = registry.read().values()
+        launched = self.now
+        scheduler.record_worker(config, {'status': 'authorization_required'})
+        blocked = scheduler.status(config)
+        self.now += 1
+        self.assertTrue(scheduler.defer_worker(config))
+        scheduler._update(registry.scope(config), {
+            'last_started_at': launched, 'last_check_at': launched,
+            'reason': 'started', 'next_due_at': launched,
+        }, snapshot=previous)
+        deferred = scheduler.status(config)
+        self.assertEqual(deferred['last_started_at'], scheduler._timestamp(launched).isoformat())
+        self.assertEqual(deferred['reason'], 'retry_wait')
+        self.assertEqual(deferred['next_due_at'], blocked['retry_at'])
+        self.assertEqual(deferred['last_worker_result'], 'authorization_required')
+        self.assertIsNone(deferred['last_completed_at'])
+        self.now = launched + scheduler.RETRY_DELAYS[-1]
+        self.assertFalse(scheduler.defer_worker(config))
+
+    def test_clock_correction_does_not_freeze_last_check(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.check('idle_wait')
+        self.now -= 30
+        self.check('idle_wait')
+        self.assertEqual(scheduler.status(config)['last_check_at'], scheduler._timestamp(self.now).isoformat())
 
     def test_live_wal_is_diagnosed_without_stale_results_or_writes(self):
         config = self.config()
@@ -308,6 +392,8 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotIn('private fixture', json.dumps(registry.read()))
 
     def test_background_worker_reports_authorization_and_clears_it_after_reflect(self):
+        # Exercise outcome reporting independently of dispatch timing.
+        self.enterContext(patch.object(scheduler, 'defer_worker', return_value=False))
         config = self.config()
         self.journal(config)
         scheduler.register(config)

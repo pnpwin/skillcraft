@@ -246,6 +246,11 @@ def _update(identity, fields, *, activity=False, snapshot=None):
             return
         if snapshot is not None:
             fields = fields.copy()
+            # A fast child can already have deferred this launch before the
+            # parent reports it. Keep the newer observation and its deadline.
+            if (record.get('last_check_at') != snapshot.get('last_check_at')
+                    and (record.get('last_check_at') or 0) > (fields.get('last_check_at') or 0)):
+                fields = {k: v for k, v in fields.items() if k == 'last_started_at'}
             if record.get('last_activity_at') != snapshot.get('last_activity_at'):
                 fields.pop('last_activity_at', None)
                 fields.pop('last_message_seq', None)
@@ -427,6 +432,28 @@ def _idle_activity(db, config, record, now):
     last_activity = min(last_activity, now) if last_activity is not None else now
     idle_until = last_activity + 60 * policy(config)['idle_minutes']
     return seq, last_activity, idle_until
+
+
+def defer_worker(config):
+    """Recheck quiet time in the scheduled child before any work or dispatch."""
+    identity = registry.scope(config)
+    record = registry.read().get(registry.key(identity)) if identity else None
+    if not record or record['state'] != identity['state']:
+        raise ValueError('Scheduled Learning registration changed')
+    path = _journal(Path(config['state']))
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+        now = time.time()
+        seq, activity, idle_until = _idle_activity(db, config, record, now)
+    retry_at = record.get('retry_at') or 0
+    deadline = max(idle_until, retry_at)
+    if now >= deadline:
+        return False
+    _update(identity, {
+        'reason': 'retry_wait' if retry_at > now else 'idle_wait',
+        'last_check_at': now, 'last_message_seq': seq, 'last_activity_at': activity,
+        'next_due_at': deadline,
+    }, snapshot=record)
+    return True
 
 
 def _service_wait_record(config):

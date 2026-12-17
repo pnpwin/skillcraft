@@ -330,7 +330,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   `idle_minutes` sets the quiet period. The default detached timer requires a
   new event after process loss. An explicitly installed [macOS login job](learning.md#resuming-after-login)
   replaces recurring timers and checks registered journals once per minute.
-  Both paths recheck enrollment and use the same worker lock.
+  Both paths recheck enrollment and use the same worker lock. The scheduled
+  worker checks quiet time and the retry deadline again at startup. A new
+  message restarts the quiet period. This does not delay a native completion
+  trigger or interrupt a model request already in progress.
   `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
   delays of 2 and 8 seconds for transient runner or provider errors. This
