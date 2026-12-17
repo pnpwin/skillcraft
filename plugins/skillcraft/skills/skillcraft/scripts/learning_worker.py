@@ -891,7 +891,8 @@ def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=
     report['catalogs'] = {}
     try:
         if rollback_path.is_file():
-            if not recover_exchange(source, read_json(rollback_path), config['state']):
+            if not recover_exchange(source, read_json(rollback_path), config['state'],
+                                    require_directory_identity=True):
                 raise RuntimeError('A prior native catalog check requested rollback')
             report.update(status='blocked', reason='Native catalog failed; previous version restored')
             return
@@ -1413,7 +1414,8 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
             report.update(status='awaiting_checks', reason=sanitize(str(error)))
             if candidate and candidate['status'] == 'applying':
                 try:
-                    rollback_candidate(candidate_id=candidate['id'], state_dir=state, enrolled_source=source)
+                    rollback_candidate(candidate_id=candidate['id'], state_dir=state, enrolled_source=source,
+                                       require_directory_identity=True)
                 except (OSError, KeyError, TypeError, ValueError, RuntimeError) as rollback_error:
                     # Preserve any independently changed live tree.
                     report.update(status='blocked', rollback_error=sanitize(str(rollback_error)))
@@ -1516,13 +1518,19 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
         record = read_json(promotion)
         try:
             rolled_back = attempt / 'catalog-rollback.json'
-            if report.get('scheduled') and rolled_back.is_file() and recover_exchange(source, read_json(rolled_back), state):
+            if report.get('scheduled') and rolled_back.is_file() and recover_exchange(
+                    source, read_json(rolled_back), state, require_directory_identity=True):
                 report.update(status='blocked', reason='Native catalog failed; previous version restored', recovered=True)
                 write_recovery_record(path, report)
                 return 'blocked'
             recovered = recover_exchange(source, record, state,
                                          require_directory_identity=bool(report.get('scheduled')))
             if not recovered:
+                # The candidate is no longer active and a rollback was already
+                # requested. Never activate it again against an unverified copy
+                # of the baseline, even if its hash and modes match.
+                if rolled_back.is_file() or rolled_back.is_symlink():
+                    raise ValueError('Unverified catalog rollback; activation was not replayed')
                 current_hash = _tree_hash(source)
                 if current_hash == record.get('before_hash'):
                     if not report.get('scheduled') or not intent_path.is_file():

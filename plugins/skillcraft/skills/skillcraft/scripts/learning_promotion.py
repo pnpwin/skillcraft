@@ -519,6 +519,7 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
                                backup_hash, record_path,
                                expected_source_modes=record.get("after_modes"),
                                expected_candidate_modes=record.get("before_modes"),
+                               track_directory_identity=require_directory_identity,
                                expected_source_identity=identity)
     finally:
         os.close(descriptor)

@@ -778,7 +778,8 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
             return False
         guard()
         restored = rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
-                                      enrolled_source=live, expected_revision=record.get('record_revision', 0))
+                                      enrolled_source=live, expected_revision=record.get('record_revision', 0),
+                                      require_directory_identity=True)
     if restored.get('status') != 'rolled_back' or tree_hash(live) != latest['before_hash']:
         raise ValueError('Periodic rollback did not restore the audited predecessor')
     entry.update(status='rolled_back', regression_action='rolled_back', restored_hash=latest['before_hash'])

@@ -142,7 +142,8 @@ class OutcomesTests(JournalFixture):
             self.config['skills']['fixture'].pop('auto_apply')
             self.assertTrue(learning_periodic._regression_rollback(self.config, plan, entry, live, 3, lambda: None))
             rollback.assert_called_once_with(candidate_id='candidate', state_dir=self.config['state'],
-                                             enrolled_source=live, expected_revision=4)
+                                             enrolled_source=live, expected_revision=4,
+                                             require_directory_identity=True)
         self.assertEqual(entry['restored_hash'], before)
 
 
