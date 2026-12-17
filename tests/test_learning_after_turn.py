@@ -135,6 +135,33 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual("done", saved["status"])
         self.assertEqual(batch["id"], saved["batch_id"])
 
+    def test_empty_early_entry_releases_the_next_entry_without_an_attempt(self):
+        queued = enqueue_observations(self.db, [
+            self.add_observation(), self.add_observation(topic='other', session='other')], now=self.now)
+        first, second = [row['id'] for row in queued]
+        self.db.execute("UPDATE after_turn_queue SET row_ids='[]' WHERE id=?", (first,))
+        self.db.execute(
+            "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) VALUES(1,?,?,?)",
+            ("2026-01-08T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"))
+        self.db.commit()
+        result = run_batch(self.config, self.db, after_turn_id=first, now=self.now)
+        self.assertEqual('no_evidence', result['status'])
+        self.assertEqual([second], status(self.db, now=self.now)['queue_ids'])
+        self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+        self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
+
+    def test_empty_hermes_scan_moves_the_deadline_without_a_synthetic_batch(self):
+        from scripts.learning_scheduler import ready
+
+        self.config.update(task_profile=self.root, continuous_v1=True, activity_v1=True)
+        with patch("scripts.learning_batch._plan", return_value=[]):
+            self.assertTrue(ready(self.db, self.config, now=self.now))
+            report = run_batch(self.config, self.db, now=self.now)
+        self.assertEqual('no_evidence', report['status'])
+        self.assertFalse(ready(self.db, self.config, now=self.now + timedelta(minutes=1)))
+        self.assertTrue(ready(self.db, self.config, now=self.now + timedelta(days=7)))
+        self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
+
     def test_scheduled_due_takes_precedence_over_early_queue(self):
         row = self.add_observation()
         queued = enqueue_observations(self.db, [row], now=self.now)[0]

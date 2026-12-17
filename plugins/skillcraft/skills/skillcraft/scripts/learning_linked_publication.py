@@ -297,6 +297,7 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
 
         pending = current['state'] / 'linked-pending.json'
         promotion = promote(source, candidate, version, config['state'],
+                            track_directory_identity=True,
                             expected_candidate_hash=candidate_hash,
                             expected_source_modes=metadata['source_modes'],
                             expected_candidate_modes=metadata['candidate_modes'],
@@ -313,6 +314,7 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
             # Every failed verification (including malformed native receipts)
             # must restore the exact prior tree. Process loss is handled by resume.
             reverted = rollback(source, promotion, config['state'],
+                                require_directory_identity=True,
                                 record_path=directory / 'catalog-rollback.json')
             result.update(status='blocked', reason=str(error), rollback=reverted)
             write_recovery_record(directory / 'publication.json', result)
@@ -331,7 +333,7 @@ def rollback_reflect(config, identity):
         return _rollback_record(config, directory)
 
 
-def _rollback_record(config, directory):
+def _rollback_record(config, directory, *, automatic=False):
     if directory.resolve(strict=True) != directory:
         raise ValueError('Linked rollback requires a private publication record')
     proposal_path = directory / 'proposal.json'
@@ -343,10 +345,10 @@ def _rollback_record(config, directory):
     current, source, grant = current_source(config, name, settings)
     if grant['mode'] != AUTO_APPLY or str(source) != record['source'] or grant['source'] != record['alias']:
         raise ValueError('Linked rollback requires current approval for the original source')
-    return _restore_snapshot(current, directory, source, record)
+    return _restore_snapshot(current, directory, source, record, automatic=automatic)
 
 
-def _restore_snapshot(current, directory, source, record):
+def _restore_snapshot(current, directory, source, record, *, automatic=False):
     promotion_path = directory / 'promotion.json'
     if promotion_path.is_symlink() or not promotion_path.is_file():
         raise ValueError('No linked publication swap was recorded')
@@ -362,7 +364,8 @@ def _restore_snapshot(current, directory, source, record):
         raise ValueError('Linked rollback record differs from the verified proposal')
     if _matches_tree(source, promotion['before_hash'], promotion['before_modes']):
         return {'status': 'already_restored', 'source': str(source)}
-    return rollback(source, promotion, current['state'], record_path=directory / 'rollback.json')
+    return rollback(source, promotion, current['state'], record_path=directory / 'rollback.json',
+                    require_directory_identity=automatic)
 
 
 def recover_pending(scope):
@@ -391,7 +394,7 @@ def recover_pending(scope):
         source = Path(record['source'])
         if source.resolve(strict=True) != source:
             raise ValueError('Linked recovery source must remain canonical')
-        receipt = _restore_snapshot(scope, directory, source, record)
+        receipt = _restore_snapshot(scope, directory, source, record, automatic=True)
         write_recovery_record(publication, {'status': 'blocked', 'rollback': receipt,
                                             'reason': 'Interrupted linked publication restored the previous version'})
         restored.append(directory.name)
@@ -416,7 +419,7 @@ def resume(config, name, settings, directory):
                     or not _matches_tree(source, promotion['after_hash'], promotion['after_modes'])):
                 raise ValueError('The completed linked publication is no longer active')
             return result
-        restored = _rollback_record(config, directory)
+        restored = _rollback_record(config, directory, automatic=True)
         result = {'status': 'blocked', 'reason': 'Interrupted linked publication restored the previous version',
                   'rollback': restored}
         write_recovery_record(publication, result)

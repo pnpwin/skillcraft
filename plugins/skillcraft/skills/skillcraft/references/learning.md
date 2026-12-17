@@ -1207,6 +1207,76 @@ draft. To check it immediately, use `verify-now` with independent cases. The
 verification. The batch resource reports count reflection and evaluation when
 each runs.
 
+#### Resuming after login
+
+The default timer runs only while its process survives. On macOS an owner
+can explicitly install one LaunchAgent in the signed-in user's GUI session.
+Use a trusted installation with a stable Python 3.11+ interpreter. Inspect
+the [Learning permissions](configuration.md#learning-permissions) first.
+Installation can immediately start already due work in any eligible
+registered scope, including model calls or authorized publication.
+
+```bash
+python3 "$SKILLCRAFT/scripts/learning.py" status "$PROJECT"
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-tick --dry-run
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent status
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent install
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent status
+```
+
+Check both `installed` and `active`. The job
+`org.skillcraft.learning.scheduler` uses a private snapshot under
+`~/Library/Application Support/SkillCraft/Scheduler` and a plist in
+`~/Library/LaunchAgents`. A standalone verifier checks the snapshot digest
+before each scheduled invocation. A modified snapshot blocks startup.
+Rerun install from the updated skill after a skill
+or Python upgrade. The job starts at login and checks once per minute.
+During sleep or logout, work waits in the journal. The job uses a minimal
+environment. Shell-only credentials and plugin-local Node dependencies are
+not copied into the snapshot. Confirm the runner and its authentication
+before relying on background checks.
+
+Enrollment and native scheduling register eligible scopes in
+`~/.local/share/skillcraft/scheduler/registry.json`. Existing scopes join
+on their next native event or renewed enrollment. There is no disk scan.
+The registry stores canonical paths, profile identity and scheduling
+metadata. Treat its paths and diagnostic output as private. Each pass
+reloads the approval, checks journal identity, deadlines, quiet time and
+locks, and defers busy scopes. A journal with no activity timestamp waits
+one idle interval after first observation. Periodic Review runs in the
+shared scope. Hermes profile tasks keep separate journals.
+
+Use `scheduler-tick` for one live pass, including on other supported
+platforms where `scheduler-agent status` reports `supported: false`.
+A dry run never starts a worker. For a live SQLite WAL it can return
+`live_wal_read_only_snapshot_unavailable` to avoid changing shared memory
+or reporting stale rows. In `status PATH` inspect `scheduler` for the
+last check, start and completion, oldest task age, next deadline, retry
+time, reason and last worker result. Resolve `authorization_required` in
+the enrolled provider profile. When the after-turn queue reports
+`budget_wait`, the next deadline includes the first release of an attempt
+in the existing rolling window. Other eligible work can run sooner.
+A started worker is only a handoff.
+Check the batch and publication receipts before counting a success.
+
+An empty scheduled Hermes scan advances its next deadline without
+creating a batch. When an early entry has no remaining evidence, only
+that entry is retired. Later entries retain their own queue positions.
+
+If authorization changes during publication, the scheduler can restore the
+previous state of a verified, unfinished automatic change. A recovery pass
+cannot start new work under a revoked policy. If the operation cannot be
+attributed safely or the target has changed, `publication_recovery_blocked`
+requires inspection of the original journal and target. Preserve both until
+the interrupted operation has been reconciled.
+
+To revert, run `python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent remove`.
+Removal unloads the job and removes its plist. It preserves journals,
+registry entries and runtime snapshots that workers may still use.
+The next eligible native event arms the fallback timer.
+
+#### Batch timing
+
 The scheduler persists `next_due_at` from the last batch start and
 `interval_days`. The default is one day with Reflect and seven days
 without it. Authored intervals take precedence. Periodic Review keeps its

@@ -440,15 +440,23 @@ class ContinuousTests(unittest.TestCase):
 
         case = self.fixture(policy={'scheduler': {'idle_minutes': 1}})
         timer_lock = case.config['state'] / 'timer.lock'
-        with learning.private_worker_file(timer_lock) as lock:
+        now = learning_scheduler.time.time()
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with (learning.private_worker_file(timer_lock) as lock,
+              patch.object(learning_scheduler.time, 'time', side_effect=lambda: now),
+              patch.object(learning_scheduler, '_launchagent_active', return_value=False)):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with patch('subprocess.Popen') as spawn:
                 learning_scheduler.start(case.config)
                 spawn.assert_not_called()
             with (patch.object(learning_scheduler, '_load', side_effect=[case.config, case.config, None]),
-                  patch.object(learning_scheduler.time, 'sleep') as sleep, patch.object(learning, 'wake') as wake):
+                  patch.object(learning_scheduler.time, 'sleep', side_effect=advance) as sleep,
+                  patch.object(learning, 'wake') as wake):
                 learning_scheduler.serve(case.project, None, os.dup(lock.fileno()))
-                wake.assert_called_once_with(case.config)
+                wake.assert_called_once_with(case.config, scheduler=True)
                 self.assertEqual([60, 60], [call.args[0] for call in sleep.call_args_list])
 
     def test_semantic_pair_does_not_consume_a_holdout(self):

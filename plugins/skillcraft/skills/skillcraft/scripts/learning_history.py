@@ -1808,6 +1808,8 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
                              or len(turn_ids) != len(set(turn_ids))):
         raise ValueError(f'Repeated reflection requires 2–{_MAX_REPEATED_TURNS} distinct selected turns in its own mode')
     config = _scope(project)
+    if (run or reflect_repeated) and config.get('learning_permissions', {}).get('background') is False:
+        raise ValueError('Background Learning is disabled by the owner')
     sessions = _read_history(config, session_ids, turn_ids)
     if preview:
         path = config['state'] / 'journal.sqlite'

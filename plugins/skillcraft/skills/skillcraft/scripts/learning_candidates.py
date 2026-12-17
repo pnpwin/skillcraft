@@ -1063,7 +1063,8 @@ def apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     if current['status'] == 'applying' and _candidate_already_written({'state': state_dir}, current):
                         _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir,
                                             enrolled_source=options.get('enrolled_source'),
-                                            expected_revision=current['record_revision'])
+                                            expected_revision=current['record_revision'],
+                                            require_directory_identity=not options.get('manual'))
             raise
         if existing is None:
             learning_promotion.write_recovery_record(receipt, {'owner': owner})
@@ -1158,6 +1159,16 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             raise ValueError("candidate_state_conflict: state changed before apply")
         record = current
         pending = record.get("promotion") if record.get("status") == "applying" else None
+        if manual and isinstance(pending, dict) and not pending.get("manual_adoption"):
+            # Explicit adoption of an interrupted publication takes it out
+            # of the scheduler's revocation recovery path before any live write.
+            pending["manual_adoption"] = True
+            pending.pop("origin", None)
+            pending.pop("directory_identity", None)
+            record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
+            record_revision = record["record_revision"]
+        if not manual and pending and pending.get("manual_adoption"):
+            raise ValueError("candidate_manually_adopted: finish the explicit publication separately")
         allowed_source = record.get("source_path") if record["kind"] == "revision" else None
         source = Path(allowed_source) if allowed_source else None
         source_modes = record.get("source_modes")
@@ -1261,11 +1272,15 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         or not learning_promotion._matches_tree(target, record["candidate_hash"],
                                                                 record["candidate_modes"])):
                     raise ValueError("candidate_collision: pending target differs from the published candidate")
+                if not manual and learning_promotion.directory_identity(target) != pending.get("directory_identity"):
+                    raise ValueError("candidate_identity_mismatch: published directory has no matching identity")
                 allowed_source = target
         _check_collisions(record["name"], collision_roots, allowed_source=allowed_source)
         if pending and not pending.get("pending"):
             if not learning_promotion._matches_tree(target, record["candidate_hash"], record["candidate_modes"]):
                 raise ValueError("candidate_collision: pending published tree changed")
+            if not manual and learning_promotion.directory_identity(target) != pending.get("directory_identity"):
+                raise ValueError("candidate_identity_mismatch: published directory has no matching identity")
             verify_interrupted_revision(pending)
             promotion = pending
         elif record["kind"] == "new":
@@ -1285,9 +1300,13 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                             shutil.rmtree(staged, ignore_errors=True)
                             raise ValueError("candidate_mode_mismatch: copied permissions differ")
                         pending["stage_path"] = str(staged)
+                        if not manual:
+                            pending["directory_identity"] = learning_promotion.directory_identity(staged)
                         record["promotion"] = pending
                         record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
                         record_revision = record["record_revision"]
+                    if not manual and learning_promotion.directory_identity(staged) != pending.get("directory_identity"):
+                        raise ValueError("candidate_identity_mismatch: staged directory has no matching identity")
                     recheck_consent()
                     _rename_noreplace(staged, target)
                 promotion = {**pending, "pending": False, "after_modes": learning_promotion.tree_modes(target)}
@@ -1310,6 +1329,12 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                           "after_hash": record["candidate_hash"], "created": True,
                           "pending": True, "stage_path": str(staged),
                           "pending_catalog": {"harness": harness, "status": "pending"}}
+                if origin == "scheduled" and not manual and verified and not lesson and basic_review is None:
+                    intent["origin"] = "scheduled"
+                if not manual:
+                    # The directory retains its identity at both the target and
+                    # the rollback archive because both moves are atomic renames.
+                    intent["directory_identity"] = learning_promotion.directory_identity(staged)
                 record["promotion"] = intent
                 record["status"] = "applying"
                 record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
@@ -1339,7 +1364,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     raise ValueError("candidate_promotion_intent_mismatch")
                 if source_written:
                     if (not recovery or recovery.get("after_hash") != record["candidate_hash"] or
-                            not learning_promotion.recover_exchange(source, recovery, state)):
+                            not learning_promotion.recover_exchange(
+                                source, recovery, state, require_directory_identity=not manual)):
                         raise ValueError("candidate_recovery_record_mismatch")
                     verify_interrupted_revision(recovery)
                     promotion = {**recovery, "pending": False}
@@ -1357,6 +1383,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         expected_candidate_modes=record["candidate_modes"],
                         record_path=recovery_path,
                         expected_source_modes=source_modes or learning_promotion.tree_modes(source),
+                        track_directory_identity=not manual,
                         before_write=before_write)
                     shutil.rmtree(deployment, ignore_errors=True)
                     promotion["pending"] = False
@@ -1366,6 +1393,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 intent = {"source": str(source.resolve()), "before_hash": record["source_hash"],
                           "after_hash": record["candidate_hash"], "created": False, "pending": True,
                           "pending_catalog": {"harness": harness, "status": "pending"}}
+                if manual:
+                    intent["manual_adoption"] = True
                 record["promotion"] = intent
                 record["status"] = "applying"
                 record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
@@ -1380,15 +1409,25 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     expected_candidate_hash=record["candidate_hash"],
                     expected_candidate_modes=record["candidate_modes"], record_path=recovery_path,
                     expected_source_modes=source_modes or learning_promotion.tree_modes(source),
+                    track_directory_identity=not manual,
                     before_write=before_write)
                 shutil.rmtree(deployment, ignore_errors=True)
                 promotion["pending"] = False
+        if manual:
+            promotion.pop("directory_identity", None)
+            if pending:
+                promotion["manual_adoption"] = True
         record["promotion"] = promotion
         record["catalog"] = {"verified": False, "reason": "pending_native_probe",
                              "harness": harness}
         record["status"] = "applying"
         record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
         record_revision = record["record_revision"]
+
+    def rollback_failed_publication():
+        _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source,
+                            require_directory_identity=not manual)
+
     with ExitStack() as confirmation:
         if catalog_probe is not None and harness:
             try:
@@ -1406,7 +1445,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                                      "harness": harness}
                 record = _save_candidate(state_dir, candidate_id, record, record_revision)
                 record_revision = record["record_revision"]
-                _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+                rollback_failed_publication()
                 raise ValueError("catalog_verification_failed: promotion rolled back") from exc
             if catalog["target_hash"] != record["candidate_hash"]:
                 catalog.update(verified=False, reason="published_candidate_hash_mismatch")
@@ -1414,7 +1453,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             record = _save_candidate(state_dir, candidate_id, record, record_revision)
             record_revision = record["record_revision"]
             if not catalog["verified"]:
-                _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+                rollback_failed_publication()
                 raise ValueError("catalog_verification_failed: promotion rolled back")
         else:
             record["catalog"] = {"verified": False, "reason": "native_catalog_probe_unavailable"}
@@ -1432,24 +1471,24 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         except Exception:
             # Do not leave a promoted tree in the crash-recovery `applying` state if
             # the required history snapshot cannot be made durable.
-            _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+            rollback_failed_publication()
             raise
         try:
             record = _save_candidate(state_dir, candidate_id, record, record_revision)
         except ValueError:
             # A concurrent verify/retry may have updated state while the native
             # catalog was being queried. Restore the live tree instead of clobbering it.
-            _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source)
+            rollback_failed_publication()
             raise
         return record
 
 
 def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
-                       expected_revision: int | None = None) -> dict:
+                       expected_revision: int | None = None, require_directory_identity: bool = False) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     parameters = dict(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source,
-                      expected_revision=expected_revision)
+                      expected_revision=expected_revision, require_directory_identity=require_directory_identity)
     if not (record.get('lesson') or {}).get('task_evidence'):
         return _rollback_candidate(**parameters)
     from scripts.learning import learning_state
@@ -1460,7 +1499,7 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
 
 
 def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
-                        expected_revision: int | None = None) -> dict:
+                        expected_revision: int | None = None, require_directory_identity: bool = False) -> dict:
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     revision = record.get("record_revision", 0)
     with _candidate_lock(Path(state_dir).absolute()):
@@ -1472,6 +1511,8 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
         promotion = record.get("promotion")
         if not promotion:
             raise ValueError("candidate_not_applied")
+        if require_directory_identity and promotion.get("manual_adoption"):
+            raise ValueError("rollback_manually_adopted: explicit publication cannot be recovered automatically")
         target = Path(promotion["source"])
         if target.resolve() != Path(record.get("target_path", "")).resolve():
             raise ValueError("rollback_source_mismatch: promotion target differs from candidate target")
@@ -1501,18 +1542,28 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
                 recovered = _read_json(recovery_path)
                 if (recovered.get("before_hash") != record.get("source_hash")
                         or recovered.get("after_hash") != record.get("candidate_hash")
-                        or not learning_promotion.recover_exchange(target, recovered, state)):
+                        or not learning_promotion.recover_exchange(
+                            target, recovered, state, require_directory_identity=require_directory_identity)):
                     raise ValueError("candidate_not_applied")
                 promotion = {**recovered, "pending": False}
             record["promotion"] = promotion
         if promotion.get("created"):
+            identity = promotion.get("directory_identity") if require_directory_identity else None
+            if require_directory_identity and not identity:
+                raise ValueError("rollback_identity_missing: no recorded creation directory")
             state.mkdir(parents=True, exist_ok=True)
             tombstone = record.get("rollback_stage")
             archive = (Path(tombstone) if tombstone else learning_promotion._exchange_parent(target, state)
                        / f".{target.name}.rollback-{uuid.uuid4().hex}")
             if not learning_promotion._valid_exchange_path(target, archive, state, "rollback"):
                 raise ValueError("rollback_stage_mismatch")
-            if not archive.exists():
+            archive_exists = archive.exists()
+            if identity and (archive.is_symlink() or (archive_exists and (
+                    target.exists() or target.is_symlink() or learning_promotion.directory_identity(archive) != identity))):
+                raise ValueError("rollback_identity_mismatch: rollback archive or target was replaced")
+            if not archive_exists:
+                if identity and learning_promotion.directory_identity(target) != identity:
+                    raise ValueError("rollback_identity_mismatch: published directory was replaced")
                 if (_hash(target) != promotion.get("after_hash") or
                         learning_promotion.tree_modes(target) != promotion.get("after_modes")):
                     raise ValueError("rollback_hash_mismatch: published skill changed after apply")
@@ -1521,20 +1572,22 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
                 record = _save_candidate_unlocked(state_dir, candidate_id, record, revision)
                 revision = record["record_revision"]
                 _rename_noreplace(target, archive)
-            if (_hash(archive) != promotion.get("after_hash") or
+            if ((identity and learning_promotion.directory_identity(archive) != identity) or
+                    _hash(archive) != promotion.get("after_hash") or
                     learning_promotion.tree_modes(archive) != promotion.get("after_modes")):
-                if not target.exists() and not target.is_symlink():
+                if (not identity or not archive_exists) and not target.exists() and not target.is_symlink():
                     _rename_noreplace(archive, target)
                 raise ValueError("rollback_hash_mismatch: published skill changed during removal")
             result = {"rolled_back": True, "removed": str(target), "archive": str(archive)}
         else:
-            result = learning_promotion.rollback(target, promotion, state)
+            result = learning_promotion.rollback(target, promotion, state,
+                                                 require_directory_identity=require_directory_identity)
         record["rollback"] = result
         record["status"] = "rolled_back"
         publication = record.get("publication")
         if isinstance(publication, dict):
             publication["active"] = False
         record = _save_candidate_unlocked(state_dir, candidate_id, record, revision)
-        if promotion.get("created"):
+        if promotion.get("created") and (not identity or learning_promotion.directory_identity(archive) == identity):
             shutil.rmtree(archive, ignore_errors=True)
         return record

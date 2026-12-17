@@ -280,7 +280,7 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     current, current_settings = checked_policy()
     policy = current['automation']
     periodic_harnesses = (policy.get('periodic_review') or {}).get('harnesses') if origin == 'periodic' else None
-    from scripts.learning_profile import reflection_harnesses, require_publication_policy
+    from scripts.learning_profile import confirmation_lock, reflection_harnesses, require_publication_policy
 
     harnesses = periodic_harnesses or reflection_harnesses(current, current_settings, skill_name=name)
     if not harnesses:
@@ -399,4 +399,5 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
                            harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
                            promotion_guard=guard, revision_review=review, origin=origin, static_script_review=True,
                            write_consent=require_publication_policy(config),
+                           confirmation_guard=lambda: confirmation_lock(config),
                            publication_state=learning_state(config['root']))

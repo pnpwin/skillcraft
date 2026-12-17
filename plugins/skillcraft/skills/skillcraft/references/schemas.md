@@ -1,5 +1,34 @@
 # Version 1 contracts
 
+## Learning permissions and scheduler
+
+An optional `automation.permissions` object accepts boolean `capture`,
+`background`, `comparison` and `publication` fields. The managed equivalent
+is a top-level `permissions` preference. See [policy precedence](configuration.md#learning-permissions).
+The `permissions` field in Learning status reports the policy source and
+effective scope limits. Checkpoint-only and approval-pending scopes expose
+the source and capture state without implying automation grants.
+
+The private scheduler registry has `schema_version: 1` and a `scopes` map
+keyed by the canonical root, journal kind and optional Hermes profile. It
+binds each registration to its expected state directory. A missing entry
+confers no authority. The registry does not contain prompts or commands.
+`scheduler-tick` returns the mechanism, `dry_run` and a `scopes` list.
+A scope reports its reason and may include ISO timestamps, the message
+sequence, oldest pending task age in seconds and a worker outcome.
+Missing measurements are null. A registry error can set a top-level
+`reason` with an empty list. The scope's `status.scheduler` also reports
+`registered`. A successful handoff has reason `started`. Only journal
+receipts establish the actual batch or publication result.
+
+Automatic promotions record the directory identity alongside tree hashes
+and modes. An automatic creation can also include `promotion.origin`.
+Recovery of an unfinished scheduled creation checks the recorded directory
+against the installed or archived tree. A legacy record without enough evidence
+to attribute the tree stays available for inspection. Recovery reports
+`publication_rolled_back` on restoration or `publication_recovery_blocked`
+when automatic restoration would be ambiguous.
+
 ## Agent Skills and harness compliance result
 
 New executor and request records carry `harness` (`codex` or `opencode`). Codex

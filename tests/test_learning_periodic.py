@@ -368,6 +368,17 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual([], self.review_evidence)
         self.assertEqual(published['candidate_hash'], tree_hash(self.live))
 
+    def test_denying_publication_keeps_script_comparison_text_only(self):
+        self.policy['automation']['permissions'] = {'publication': False, 'comparison': True}
+        self.enroll()
+        self.publish_with_script('Use the word correct.', 'printf correct')
+        before = tree_hash(self.live)
+        with patch.object(periodic, 'evaluate_static', side_effect=ValueError('stop at static evaluator')) as audit:
+            self.review(1)
+        audit.assert_called_once()
+        self.assertEqual([], self.quality_calls)
+        self.assertEqual(before, tree_hash(self.live))
+
     def test_manual_skill_with_publication_disabled_still_gets_an_evidence_report(self):
         self.skill(self.live, 'Use the word correct.')
         self.policy['automation'].update(ab_before_apply=False, reflect=True)

@@ -1,0 +1,127 @@
+"""Private, atomically replaced scheduler registrations for this user."""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+
+# Largest whole Unix timestamp representable as a UTC datetime.
+MAX_TIMESTAMP = 253402300799
+
+
+def directory():
+    # Match the shared journal's home selection. A login job and a client can
+    # differ in which XDG environment variables they inherit.
+    return Path.home().resolve() / '.local/share/skillcraft/scheduler'
+
+
+def scope(config):
+    profile = config.get('task_profile')
+    if config.get('hermes') and not profile:
+        return None
+    root, state = (Path(config[key]) for key in ('root', 'state'))
+    profile = Path(profile) if profile else None
+    return {
+        'root': str(root.resolve()),
+        'journal_kind': 'hermes' if profile else config.get('scope', 'project'),
+        'profile': str(profile.resolve()) if profile else None,
+        'state': str(state.resolve()),
+    }
+
+
+def key(identity):
+    return json.dumps([identity[field] for field in ('root', 'journal_kind', 'profile')])
+
+
+def _directory(*, create=False):
+    path = directory()
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = path.lstat()
+    if (path.resolve() != path or not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077):
+        raise ValueError('Learning scheduler requires a private registry directory')
+    return path
+
+
+def private_file(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    metadata = os.fstat(fd)
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+            or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077):
+        os.close(fd)
+        raise ValueError('Learning scheduler requires a private regular registry file')
+    return os.fdopen(fd, 'rb' if not flags & os.O_WRONLY else 'ab')
+
+
+def _valid_record(identity, record):
+    if not isinstance(record, dict) or not {'root', 'state', 'profile', 'journal_kind', 'registered_at'} <= record.keys():
+        return False
+    kind = record['journal_kind']
+    if (kind not in ('project', 'home', 'hermes') or (kind == 'hermes') != (record['profile'] is not None)
+            or key(record) != identity):
+        return False
+    for field in ('root', 'state', 'profile') if kind == 'hermes' else ('root', 'state'):
+        value = record[field]
+        if (not isinstance(value, str) or '\x00' in value or not Path(value).is_absolute()
+                or '..' in Path(value).parts or (field == 'state' and not Path(value).name)):
+            return False
+    for field, value in record.items():
+        if field.endswith('_at') and (value is not None or field == 'registered_at'):
+            if type(value) not in (float, int) or not 0 <= value <= MAX_TIMESTAMP:
+                return False
+    return all(type(record.get(field, 0)) is int and record.get(field, 0) >= 0
+               for field in ('consecutive_failures', 'last_message_seq'))
+
+
+def read():
+    try:
+        path = _directory() / 'registry.json'
+        with private_file(path, os.O_RDONLY) as stream:
+            value = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    if (not isinstance(value, dict) or value.get('schema_version') != 1
+            or not isinstance(value.get('scopes'), dict)
+            or not all(_valid_record(identity, record) for identity, record in value['scopes'].items())):
+        raise ValueError('Unsupported Learning scheduler registry')
+    return value['scopes']
+
+
+@contextmanager
+def lock(name, *, create=False, blocking=False):
+    path = _directory(create=create) / name
+    with private_file(path, os.O_WRONLY | os.O_CREAT) as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+@contextmanager
+def edit(*, create=False):
+    with lock('registry.lock', create=create, blocking=True):
+        records = read()
+        original = json.dumps(records, sort_keys=True)
+        yield records
+        if original == json.dumps(records, sort_keys=True):
+            return
+        path = directory()
+        descriptor, temporary = tempfile.mkstemp(prefix='.registry-', dir=path)
+        try:
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+                json.dump({'schema_version': 1, 'scopes': records}, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path / 'registry.json')
+            directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            Path(temporary).unlink(missing_ok=True)

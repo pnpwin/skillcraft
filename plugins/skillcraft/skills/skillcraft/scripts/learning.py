@@ -520,7 +520,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 editable = effective_editable(settings, defaults_approved=True)
                 if editable is not None:
                     settings['editable'] = editable
-        from scripts.learning_automation import parse_automation
+        from scripts.learning_automation import apply_permissions, parse_automation
         # Profile-local Hermes markers authorize collection only. The shared
         # worker must see the automation section of a current owner approval.
         explicit_review = raw.get('automation', {}).get('periodic_review') if isinstance(raw.get('automation'), dict) else None
@@ -538,7 +538,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         if (activity_v1 is True
                 and (automation is None or automation.get('reflect') is not True)):
             activity_v1 = None
-        return {'root': root, 'state': state, 'skills': skills, 'sources': sources,
+        return apply_permissions({'root': root, 'state': state, 'skills': skills, 'sources': sources,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
                 'linked_publication_approval': linked_publication_approval,
@@ -553,7 +553,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                                                  and 'interval_days' not in raw['automation']),
                 'default_candidate_limit': bool(automation and 'max_candidates_per_batch' not in raw['automation']),
                 'automation_needs_approval': needs_automation_approval,
-                'excluded_skills': excluded, 'excluded_sources': excluded_sources}
+                'excluded_skills': excluded, 'excluded_sources': excluded_sources}, raw)
     return None
 
 
@@ -928,16 +928,20 @@ def private_worker_file(path):
     return os.fdopen(descriptor, 'ab')
 
 
-def wake(config, *, home_lesson_origin=None, home_lesson_witness=None):
-    if config.get('automation_needs_approval'):
+def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler=False):
+    from scripts.learning_automation import permits
+    if config.get('automation_needs_approval') or not permits(config, 'background'):
         return
     # Hand the lock to the child before returning, so repeated delivery while a
     # worker is active cannot create a backlog of redundant processes.
     import fcntl
-    command = [sys.executable, '-B', str(Path(__file__).resolve())]
+    isolation = ['-I', '-S'] if sys.flags.isolated and sys.flags.no_site else []
+    command = [sys.executable, *isolation, '-B', str(Path(__file__).resolve())]
     if profile := config.get('task_profile'):
         command.extend(('--hermes-home', str(profile)))
     args = ['work', str(config['root'])]
+    if scheduler:
+        args.append('--scheduler')
     if home_lesson_origin is not None:
         args.extend(('--home-lesson-origin', str(home_lesson_origin)))
         if home_lesson_witness is not None:
@@ -954,7 +958,7 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None):
             # its own lock. Wait here so the child starts with fresh policy.
             fcntl.flock(lock, fcntl.LOCK_EX)
         with private_worker_file(config['state'] / 'worker.log') as log:
-            subprocess.Popen(
+            return subprocess.Popen(
                 [*command, *args, '--lock-fd', str(lock.fileno())],
                 cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
@@ -1112,8 +1116,8 @@ def add_model_steps(db, harness, session, turn, steps, *, schedule):
 
 
 def retain_task_content(automation):
-    return (automation is not None and automation.get('reflect') and automation.get('ab_before_apply') is False
-            and (automation.get('create') or automation.get('improve')))
+    from scripts.learning_automation import capture_tasks
+    return capture_tasks(automation)
 
 
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
@@ -1365,6 +1369,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     if pending:
         wake(config)
     if (role == 'assistant' and config['scope'] == 'project' and hermes_home is None
+            and config.get('learning_permissions', {}).get('background', True)
             and (paired or not inserted)):
         learning_home.dispatch(config)
     return bool(inserted)
@@ -1569,7 +1574,8 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
     profile = Path(profile).expanduser().resolve(strict=True)
     target = config_for(project)
     source = config_for(project, hermes_home=profile)
-    if not target or not source or target['root'] != project or 'sessions' not in target['sources']:
+    if (not target or not source or target['root'] != project
+            or 'sessions' not in target['sources'] or 'sessions' not in source['sources']):
         if automatic:
             from scripts.learning_profile import wake_profile
 
@@ -1989,7 +1995,10 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
         if hermes_home is not None:
             profile_state = learning_state(root, hermes_home)
             marker = profile_state / 'enabled'
-            enrollment = {'config_sha256': config['fingerprint'], 'auto_import': True}
+            grants = json.loads(approval)
+            enrollment = {'config_sha256': config['fingerprint'], 'auto_import': True,
+                          'activity_v1': grants.get('activity_v1') is True,
+                          'continuous_v1': grants.get('continuous_v1') is True}
             changes.append((marker, read_regular(marker), (json.dumps(enrollment) + '\n').encode()))
             result.update(hermes_journal=str(profile_state), auto_import=True)
         write_enrollment(changes, verify)
@@ -2090,7 +2099,7 @@ def enable_learning(args, home):
     root = config['root']
     if args.project.resolve() != root:
         raise ValueError('Enable learning from the project root')
-    if home is not None and 'sessions' not in config['sources']:
+    if home is not None and 'sessions' not in config.get('configured_sources', config['sources']):
         raise ValueError('Hermes requires sessions in the learning sources')
     if args.auto_import and home is None:
         raise ValueError('Use hermes skillcraft enable to enroll a source profile for automatic import')
@@ -2450,11 +2459,57 @@ HISTORY_IMPORT_WARNING = (
 )
 
 
+def register_enrollment(project, home, result):
+    """Only a successful enrollment can add scopes. No journal is needed yet."""
+    from scripts import learning_scheduler
+
+    root = Path(result['enabled']).resolve()
+    if root != Path(project).resolve():
+        return
+    profiles = [None]
+    if result.get('hermes_journal') and home is None:
+        from scripts.hermes_runner import selected_profile
+        home = selected_profile()
+    if home is not None:
+        profiles.append(home.resolve())
+    try:
+        for profile in profiles:
+            config = learning_scheduler._load(root, profile)
+            if config:
+                learning_scheduler.register(config)
+    except (OSError, ValueError, sqlite3.Error):
+        # Approval is already committed and must remain usable by native events.
+        result['scheduler_warning'] = 'Registration failed. Check scheduler status and retry enable.'
+
+
+def _run_worker(args, home, function, *positional, **options):
+    if not args.scheduler:
+        return function(*positional, **options)
+    from scripts import learning_scheduler
+
+    if args.lock_fd is None:
+        raise ValueError('Scheduled work needs an inherited worker lock')
+    config = learning_scheduler._load(args.project.resolve(), home)
+    if not config:
+        raise ValueError('Scheduled Learning is no longer authorized')
+    try:
+        report = function(*positional, **options)
+    except Exception as error:
+        learning_scheduler.record_worker(config, {'error': str(error)}, failed=True)
+        raise
+    learning_scheduler.record_worker(config, report)
+    return report
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
+    tick = sub.add_parser('scheduler-tick', help='Check registered journals once and wake due workers')
+    tick.add_argument('--dry-run', action='store_true', help='Report eligibility without writing or starting workers')
+    agent = sub.add_parser('scheduler-agent', help='Manage the optional per-user macOS scheduler')
+    agent.add_argument('action', choices=('install', 'status', 'remove'))
     timer = sub.add_parser('idle-timer', help=argparse.SUPPRESS)
     timer.add_argument('project', type=Path)
     timer.add_argument('descriptor', type=int)
@@ -2482,6 +2537,8 @@ def main(argv=None):
     for verb in ('enable', 'work', 'status', 'preview', 'rollback', 'inventory', 'repair-exchanges'):
         parser = sub.add_parser(verb)
         parser.add_argument('project', type=Path)
+        if verb == 'work':
+            parser.add_argument('--scheduler', action='store_true', help=argparse.SUPPRESS)
         if verb == 'inventory':
             parser.add_argument('--hermes-session', help=argparse.SUPPRESS)
         if verb == 'enable':
@@ -2578,6 +2635,14 @@ def main(argv=None):
                                 'recover-hermes', 'periodic-turn', 'work', 'idle-timer'}
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
+        if args.command == 'scheduler-tick':
+            from scripts.learning_scheduler import tick
+            print(json.dumps(tick(dry_run=args.dry_run), ensure_ascii=False))
+            return 0
+        if args.command == 'scheduler-agent':
+            from scripts.learning_launchagent import manage
+            print(json.dumps(manage(args.action), ensure_ascii=False))
+            return 0
         if args.command == 'idle-timer':
             from scripts.learning_scheduler import serve
             serve(args.project, home, args.descriptor)
@@ -2588,7 +2653,7 @@ def main(argv=None):
                 raise ValueError('Profile task work requires the inherited Hermes hook lock')
             from scripts.learning_worker import work_profile
 
-            work_profile(args.project, home, args.lock_fd)
+            _run_worker(args, home, work_profile, args.project, home, args.lock_fd)
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)
@@ -2671,13 +2736,24 @@ def main(argv=None):
             print(json.dumps(result))
             return 0
         if args.command == 'enable':
-            print(json.dumps(enable_learning(args, home), ensure_ascii=False))
+            result = enable_learning(args, home)
+            if result.get('enabled'):
+                register_enrollment(args.project, home, result)
+            print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.command == 'periodic-turn':
             if home is None:
                 raise ValueError('Periodic Hermes dispatch requires its profile')
+            from scripts.learning_automation import permits
+
             config = config_for(args.project)
-            if (not config or config.get('automation_needs_approval')
+            local = config_for(args.project, hermes_home=home)
+            if (not config or not local or home != home.resolve()
+                    or config['root'] != args.project.resolve() or local['root'] != config['root']
+                    or local['fingerprint'] != config['fingerprint'] or not local['auto_import']
+                    or config.get('automation_needs_approval') or 'sessions' not in config['sources']
+                    or 'sessions' not in local['sources']
+                    or not permits(config, 'background') or not permits(local, 'background')
                     or (config.get('automation') or {}).get('periodic_review') is None):
                 print(json.dumps({'scheduled': False}))
                 return 0
@@ -2728,7 +2804,7 @@ def main(argv=None):
                     print(json.dumps({'candidates': candidates}, ensure_ascii=False))
                     return 0
             raise ValueError('Project learning is not enabled')
-        if home is not None and 'sessions' not in config['sources']:
+        if home is not None and 'sessions' not in config['sources'] and args.command not in {'status', 'preview'}:
             raise ValueError('Hermes requires sessions in the learning sources')
         if args.command in {'curate', 'pin', 'unpin', 'archive', 'restore'}:
             from scripts.learning_curator import dispatch
@@ -2756,6 +2832,8 @@ def main(argv=None):
             from scripts.learning_worker import work
             from scripts.learning_home import process_task_lessons, wake_task_destination
 
+            if config.get('learning_permissions', {}).get('background') is False:
+                raise ValueError('Background Learning is disabled by the owner')
             if args.home_lesson_witness is not None and args.home_lesson_origin is None:
                 raise ValueError('A Home lesson witness needs its exact origin scope')
             if args.home_lesson_origin is not None:
@@ -2773,7 +2851,7 @@ def main(argv=None):
                     queue(db, f'manual-retry:{secrets.token_hex(16)}')
             if args.retry_lesson is not None and args.lock_fd is not None:
                 raise ValueError('Retry one lesson directly without a hook lock')
-            report = work(config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic,
+            report = _run_worker(args, home, work, config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic,
                           **({'retry_lesson': args.retry_lesson} if args.retry_lesson is not None else {}),
                           periodic_review_now=args.periodic_review_now,
                           retry_blocked=args.retry_blocked)
@@ -2882,6 +2960,11 @@ def main(argv=None):
                     preview['home_lessons'] = summary['home_lessons']
                 print(json.dumps(preview, ensure_ascii=False))
             else:
+                from scripts.learning_automation import permission_status
+                from scripts.learning_scheduler import status as scheduler_status
+                summary['permissions'] = permission_status(config)
+                scope = {**config, 'task_profile': home} if home is not None else config
+                summary['scheduler'] = scheduler_status(scope)
                 print(json.dumps(summary, ensure_ascii=False))
         return 0
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:

@@ -128,7 +128,7 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         after_hash = learning_promotion._tree_hash(candidate)
         state = self.root / "state"
         promotion = learning_promotion.promote(source, candidate, before_hash, state,
-                                               expected_candidate_hash=after_hash)
+                                               expected_candidate_hash=after_hash, track_directory_identity=True)
         attempt = self.root / "attempt"
         attempt.mkdir()
         cases = [{"id": "approved-case", "group": "approved-family", "protect": True,
@@ -266,7 +266,7 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         (candidate / "SKILL.md").write_text("after", encoding="utf-8")
         candidate_hash = learning_promotion._tree_hash(candidate)
         promotion = learning_promotion.promote(source, candidate, before_hash, self.root / "state",
-                                               expected_candidate_hash=candidate_hash)
+                                               expected_candidate_hash=candidate_hash, track_directory_identity=True)
         report = {"policy_hash": "policy", "promotion": promotion}
         config = {"fingerprint": "policy", "root": self.root, "state": self.root / "state"}
         settings = {"harnesses": {"codex": {"model": "unused"}}}
@@ -293,7 +293,7 @@ class ScheduledPublicationRecovery(unittest.TestCase):
                 (candidate / 'SKILL.md').write_text('after')
                 after = learning_promotion._tree_hash(candidate)
                 state = root / 'state'
-                promotion = learning_promotion.promote(source, candidate, before, state)
+                promotion = learning_promotion.promote(source, candidate, before, state, track_directory_identity=True)
                 attempt = root / 'attempt'
                 attempt.mkdir()
                 binary = root / 'codex'
@@ -329,6 +329,28 @@ class ScheduledPublicationRecovery(unittest.TestCase):
                     self.assertEqual('applied', report['status'])
                     self.assertEqual(after, learning_promotion._tree_hash(source))
 
+    def test_failed_scheduled_catalog_preserves_identical_owner_copy(self):
+        import shutil
+
+        source, candidate = self.root / 'skill', self.root / 'candidate'
+        for path, text in ((source, 'before'), (candidate, 'after')):
+            path.mkdir()
+            (path / 'SKILL.md').write_text(text)
+        config = {'fingerprint': 'policy', 'root': self.root, 'state': self.root / 'state'}
+        promotion = learning_promotion.promote(source, candidate, learning_promotion._tree_hash(source),
+                                               config['state'], track_directory_identity=True)
+        report = {'scheduled': True, 'policy_hash': 'policy', 'promotion': promotion}
+        installed = self.root / 'installed'
+        source.rename(installed)
+        shutil.copytree(installed, source)
+        attempt = self.root / 'attempt'
+        attempt.mkdir()
+        settings = {'harnesses': {'codex': {'model': 'unused'}}}
+        with (patch('scripts.learning_candidates.native_catalog_probe', side_effect=ValueError('unavailable')),
+              self.assertRaisesRegex(ValueError, 'rollback_identity_mismatch')):
+            learning_worker.finish_scheduled_promotion(config, settings, source, report, attempt)
+        self.assertEqual(learning_promotion._tree_hash(installed), learning_promotion._tree_hash(source))
+
     def test_catalog_failure_preserves_external_third_hash(self):
         source = self.root / "skill"
         source.mkdir()
@@ -337,7 +359,8 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         candidate = self.root / "candidate"
         candidate.mkdir()
         (candidate / "SKILL.md").write_text("after", encoding="utf-8")
-        promotion = learning_promotion.promote(source, candidate, before_hash, self.root / "state")
+        promotion = learning_promotion.promote(source, candidate, before_hash, self.root / "state",
+                                               track_directory_identity=True)
         (source / "SKILL.md").write_text("external edit", encoding="utf-8")
         external_hash = learning_promotion._tree_hash(source)
         report = {"policy_hash": "policy", "promotion": promotion}

@@ -1214,7 +1214,8 @@ class LearningReflectionTests(unittest.TestCase):
         from scripts.learning_basic import review
         from scripts.learning_history import _store_observations, history_observations
 
-        self.config.update(fingerprint='policy-1', automation_inputs={})
+        (self.root / '.skillcraft').mkdir()  # The final receipt takes the actual enrollment lock.
+        self.config.update(fingerprint='policy-1', automation_inputs={}, excluded_skills=[])
         self.config['automation'].update(ab_before_apply=False, auto_apply=True)
         instruction = ('For future sessions, when preparing meeting action lists, '
                        'always preserve the owner label and include source dates.')
@@ -1247,6 +1248,7 @@ class LearningReflectionTests(unittest.TestCase):
         with (patch('scripts.learning.config_for', return_value=self.config),
               patch('scripts.learning_history._scope', return_value=self.config),
               patch('scripts.learning_automation.automation_approval', return_value={}),
+              patch('scripts.learning_profile.automation_approval', return_value={}),
               patch('scripts.learning_batch.approved_catalog_probe', return_value=catalog),
               patch('scripts.runtime.require_model_consent'),
               patch('scripts.learning_batch.create_candidate', side_effect=AssertionError('A/B is disabled')),

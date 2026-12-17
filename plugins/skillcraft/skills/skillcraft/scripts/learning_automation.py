@@ -87,6 +87,82 @@ def selection_mode(raw):
     return 'all'
 
 
+PERMISSIONS = ('capture', 'background', 'comparison', 'publication')
+
+
+def permission_settings(value):
+    if (not isinstance(value, dict) or value.keys() - set(PERMISSIONS)
+            or any(type(flag) is not bool for flag in value.values())):
+        raise ValueError('Learning permissions accept boolean capture, background, comparison and publication')
+    return value
+
+
+def permits(config, action):
+    """Unmodified v1 callers still perform their existing operation-specific checks."""
+    if action == 'comparison':
+        policy = config.get('automation') or {}
+        return bool(policy.get('ab_before_apply') is True
+                    and policy.get('permissions', {}).get('comparison', True))
+    return config.get('learning_permissions', {}).get(action, True)
+
+
+def capture_tasks(policy):
+    """Full task retention used to be implicit only in the no-A/B Reflect workflow."""
+    return bool(policy and policy.get('reflect') and (policy.get('create') or policy.get('improve'))
+                and policy.get('permissions', {}).get('capture', policy.get('ab_before_apply') is False))
+
+
+def apply_permissions(config, raw):
+    """Resolve after checking the original policy and marker. Never rewrite a v1 grant."""
+    policy = config['automation']
+    if policy is None:
+        # A collection-only marker must still honor an authored intake denial.
+        if (config.get('automation_needs_approval') and isinstance(raw.get('automation'), dict)
+                and permission_settings(raw['automation'].get('permissions', {})).get('capture') is False):
+            config['sources'] = []
+        return config
+    requested = policy.get('permissions', {})
+    capture = bool(config['sources']) and requested.get('capture', True)
+    background = requested.get('background', True)
+    compare = permits(config, 'comparison')
+    publish = (requested.get('publication', True) and policy['auto_apply']
+               and (not policy['ab_before_apply'] or compare))
+    config['learning_permissions'] = {
+        'capture': capture, 'background': background, 'comparison': compare, 'publication': publish,
+    }
+    config['permission_source'] = ('managed' if config['managed_defaults'] else
+                                   'explicit' if 'permissions' in raw['automation'] else 'legacy')
+    if not capture:
+        config['configured_sources'] = config['sources']
+        config['sources'] = []
+    if not publish:
+        policy['auto_apply'] = False
+    return config
+
+
+def permission_status(config):
+    """Report the scope ceiling separately from per-skill and per-operation checks."""
+    policy = config.get('automation') or {}
+    if not policy:
+        return {'source': 'approval_required' if config.get('automation_needs_approval') else 'checkpoints',
+                'capture': bool(config['sources'])}
+    flags = config['learning_permissions']
+    reasons = {}
+    for action, allowed in flags.items():
+        if not allowed:
+            reasons[action] = 'disabled_by_policy'
+    if not policy['ab_before_apply']:
+        reasons['comparison'] = 'ab_before_apply_false'
+    elif not flags['comparison']:
+        reasons['publication'] = 'required_comparison_disabled'
+    if not flags['background']:
+        reasons['worker'] = 'background_disabled'
+    return {'source': config['permission_source'], **flags,
+            'requested': policy.get('permissions', {}),
+            'task_content': bool(flags['capture'] and 'sessions' in config['sources'] and capture_tasks(policy)),
+            'requires_ab': policy['ab_before_apply'], 'reasons': reasons}
+
+
 def parse_automation(raw):
     if 'automation' not in raw:
         return None
@@ -98,7 +174,8 @@ def parse_automation(raw):
     for section in CONTINUOUS_DEFAULTS:
         if section in value:
             options(value, section)
-    accepted = flags | CONTINUOUS_DEFAULTS.keys() | {'interval_days', 'max_candidates_per_batch',
+    permission_settings(value.get('permissions', {}))
+    accepted = flags | CONTINUOUS_DEFAULTS.keys() | {'permissions', 'interval_days', 'max_candidates_per_batch',
                 'cases', 'harnesses', 'periodic_review'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')

@@ -235,13 +235,17 @@ each call. A legacy list of explicit sources stays closed. Check
 Symlinks require separate permissions and never join this list.
 A completed task with 10 tool calls, a correction or a repair
 can trigger Reflect immediately. Each scope has 100 early reservations per rolling
-24 hours. An idle timer can drain the queue after the chat closes. Daily Reflect
+24 hours. An idle timer can drain the queue after the chat closes. The optional
+[macOS LaunchAgent](plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login)
+checks for due work after login without waiting for another turn. Daily Reflect
 reviews up to 10 candidates per batch with up to two catch-up batches. Existing
 policies keep their explicit intervals and limits. Continuous Learning is on
 by default for new Reflect enrollments. Set `"continuous_learning": false`
 in `~/.config/skillcraft/learning-defaults.json` to turn it off for all
 scopes while keeping ordinary Reflect. Earlier enrollments retain their
 background permissions until the owner enables continuous processing.
+Owners can [control capture, background work, comparisons and publication separately](plugins/skillcraft/skills/skillcraft/references/configuration.md#learning-permissions).
+The [macOS test procedure](tests/macos_scheduler.md) covers sleep, login and removal.
 See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/configuration.md#continuous-learning)
 for cross-session grouping, retries, linked proposals and version-level outcomes.
 

@@ -2877,6 +2877,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         if task_review and candidate['status'] == 'applied_checked':
             # Only the lesson journal is pending. Do not enter either apply path again.
             result.update(status='applied_checked', ab='skipped', candidate=candidate)
+        elif (config['automation'].get('ab_before_apply') is True
+              and config['automation'].get('permissions', {}).get('comparison') is False):
+            result.update(status='awaiting_review', ab='skipped',
+                          reason='Policy requires A/B but comparison is disabled')
         elif from_home_route and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review',
                           reason='The home policy requires A/B for this cross-scope lesson')

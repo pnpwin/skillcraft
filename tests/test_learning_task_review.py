@@ -249,6 +249,26 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(checked, [self.skill])
         self.assertEqual(tree_hash(self.skill), self.lesson()['applied_version'])
 
+    def test_revocation_during_catalog_probe_rolls_back_before_confirmation(self):
+        self.enable(existing=True)
+        self.capture('north', repair=True)
+        self.capture('south')
+        before = tree_hash(self.skill)
+
+        def revoke(path, *, harness):
+            proof = self.catalog(path, harness=harness)
+            self.assertNotEqual(proof['hash'], before)
+            self.policy['automation']['permissions'] = {'publication': False}
+            write_json(self.project / learning.CONFIG, self.policy)
+            return proof
+
+        with patch('scripts.learning_candidates.native_catalog_probe', return_value=revoke):
+            self.batch()
+        self.assertIn('catalog', self.calls)
+        self.assertEqual(tree_hash(self.skill), before)
+        record, = learning.staged_candidates(self.config['state'])
+        self.assertEqual('rolled_back', record['status'])
+
     def test_single_native_result_waits_for_an_independent_input(self):
         self.enable()
         self.capture('west')

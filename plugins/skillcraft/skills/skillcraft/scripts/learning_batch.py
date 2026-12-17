@@ -257,7 +257,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, judge_revision,
                                          selected_files, verify_revision_receipt)
 
-    from scripts.learning_profile import reload_policy, require_publication_policy
+    from scripts.learning_profile import confirmation_lock, reload_policy, require_publication_policy
 
     current = reload_policy(config)
     policy = (current or {}).get('automation') or {}
@@ -340,13 +340,15 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
         return receipt
 
-    write_consent = require_publication_policy(config)
     if (candidate.get('lesson') or {}).get('home_inference'):
-        if (route_consent is None or route_confirmation is None or write_consent is not None
+        if (route_consent is None or route_confirmation is None or config.get('task_profile') is not None
                 or config.get('scope') != 'home'):
             raise ValueError('Inferred publication requires both original enrollment checks')
         write_consent = route_consent
         approval['confirmation_guard'] = route_confirmation
+    else:
+        write_consent = require_publication_policy(config)
+        approval['confirmation_guard'] = lambda: confirmation_lock(config)
     if publication_check is not None:
         original_check = write_consent
 
@@ -709,7 +711,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                   collision_roots=collisions, target=Path(candidate['target_path']))
         except (OSError, ValueError) as error:
             return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
-    if (config.get('automation') or {}).get('ab_before_apply') is False:
+    if ((config.get('automation') or {}).get('ab_before_apply') is False
+            or config.get('learning_permissions', {}).get('comparison') is False):
         return {'status': 'awaiting_checks', 'candidate': candidate, 'ab': 'skipped',
                 'reason': 'Automatic A/B is disabled. The staged draft is available for manual verification.'}
     if not splits["holdout"]:
@@ -1504,8 +1507,22 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 from scripts.learning_task_receipts import consume_wakes
 
                 consume_wakes(db, config, planned)
+            if scheduled:
+                # Even an empty Hermes scan consumes the scheduled opportunity.
+                # Commit it with the plan or the no-evidence result below.
+                interval = automation.get("interval_days", 7)
+                next_due = _stamp(_utc(now) + timedelta(days=interval))
+                db.execute(
+                    "UPDATE learning_automation_schedule SET next_due_at=?,last_started_at=?,updated_at=? WHERE id=1",
+                    (next_due, stamp, stamp),
+                )
             if (reflect_topic is not None or (profile_tasks and not catchup_only) or pair_only) and not planned:
                 # A checked input may now be waiting for its second example.
+                if after_turn_id is not None:
+                    # The exact queued evidence is gone or already consumed.
+                    # Leave later turns and the underlying observations intact.
+                    db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=? AND status='pending'",
+                               (stamp, after_turn_id))
                 db.commit()
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
@@ -1538,14 +1555,6 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     db.execute("UPDATE learning_batch_items SET status='blocked' WHERE batch_id=?", (batch_id,))
                     db.commit()
                     return {'status': 'deferred_budget', 'items': []}
-            if scheduled:
-                interval = automation.get("interval_days", 7)
-                next_due = _stamp(_utc(now) + timedelta(days=interval))
-                db.execute(
-                    "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) "
-                    "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET next_due_at=excluded.next_due_at,last_started_at=excluded.last_started_at,updated_at=excluded.updated_at",
-                    (next_due, stamp, stamp),
-                )
             db.commit()
             batch = db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone()
         else:

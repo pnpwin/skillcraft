@@ -380,9 +380,11 @@ class LearningCandidates(unittest.TestCase):
 
                     shutil.copytree(Path(record["candidate_path"]), staged)
                     learning_candidates._apply_mode_map(staged, record["candidate_modes_map"])
+                    from scripts.learning_promotion import directory_identity
                     record["promotion"] = {
                         "source": str(target.absolute()), "after_hash": record["candidate_hash"],
                         "created": True, "pending": True, "stage_path": str(staged),
+                        "directory_identity": directory_identity(staged),
                         "pending_catalog": {"harness": "codex", "status": "pending"},
                     }
                     record["status"] = "applying"

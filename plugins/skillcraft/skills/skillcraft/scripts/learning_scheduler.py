@@ -1,18 +1,35 @@
-"""An idle timer per enrolled journal. A sleeping timer never owns the worker lock."""
+"""Resume explicitly enrolled Learning work after an idle period."""
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 import fcntl
 import os
 from pathlib import Path
+import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 
+from scripts import learning_scheduler_registry as registry
 from scripts.learning_automation import options
+
+
+RETRY_DELAYS = (60, 120, 300, 600, 900)
+AUTHORIZATION_ERROR = re.compile(
+    r'\b(?:401|403|unauthorized|unauthenticated|authentication required|not logged in|'
+    r'not authenticated|invalid api key|log ?in required|sign-in required)\b', re.IGNORECASE,
+)
+
+
+class WalSnapshotUnavailable(sqlite3.OperationalError):
+    """A read-only SQLite connection cannot snapshot live WAL without SHM writes."""
 
 
 def policy(config):
     if (not config or not config.get('activity_v1') or not config.get('continuous_v1')
-            or config.get('automation_needs_approval')):
+            or config.get('automation_needs_approval')
+            or config.get('learning_permissions', {}).get('background') is False):
         return None
     automation = config.get('automation') or {}
     settings = options(automation, 'scheduler')
@@ -21,12 +38,23 @@ def policy(config):
     return None
 
 
+def _launchagent_active():
+    from scripts.learning_launchagent import active
+
+    return active()
+
+
 def start(config):
     from scripts.learning import private_worker_file
 
-    if not policy(config):
+    if not register(config):
         return
     state = config['state']
+    if not (state / 'journal.sqlite').is_file():
+        return
+    _note_activity(config)
+    if _launchagent_active():
+        return
     script = Path(__file__).with_name('learning.py').resolve()
     with private_worker_file(state / 'timer.lock') as lock:
         try:
@@ -70,7 +98,8 @@ def ready(db, config, *, now=None):
         return True
     if not config.get('task_profile'):
         if automation.get('periodic_review'):
-            from scripts.learning_periodic_schedule import active_batch
+            from scripts.learning_periodic_schedule import active_batch, ensure_schema
+            ensure_schema(db)
             deadline = db.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
             if active_batch(db) or not deadline or not deadline[0] or _utc(deadline[0]) <= _utc(now):
                 return True
@@ -94,53 +123,551 @@ def _load(root, home):
 
 def arm(project, home):
     root = Path(project).resolve()
-    if home is None:
-        from scripts.learning import config_for
-        config = config_for(root, trusted_internal=True)
-    else:
-        config = _load(root, home)
-        if config:
-            # Imports and profile-local task receipts have separate journals.
-            shared = _load(root, None)
-            if shared and (shared['state'] / 'journal.sqlite').is_file():
-                start(shared)
-    if config and (config['state'] / 'journal.sqlite').is_file():
+    config = _load(root, home)
+    if config and home is not None:
+        # Imports and profile-local task receipts have separate journals.
+        shared = _load(root, None)
+        if shared:
+            start(shared)
+    if config:
         start(config)
 
 
 def serve(root, home, descriptor):
-    from scripts.learning import connection, wake
-
-    def latest(db):
-        return db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0]
-
     config = _load(root, home)
     if not config:
         return
+    identity = registry.scope(config)
     path = config['state'] / 'timer.lock'
     with os.fdopen(descriptor, 'a') as lock:
         if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with connection(config) as db:
-            cursor = latest(db)
-        while True:
+        while not _launchagent_active():
             time.sleep(60 * policy(config)['idle_minutes'])
             try:
+                if _launchagent_active():
+                    return
                 current = _load(root, home)
-                if not current and home is None and (config['state'] / 'linked-pending.json').is_file():
-                    from scripts.learning_experience_publish import wake_recovery
-                    wake_recovery(root)
-                if (not current or current['state'] != config['state'] or not Path(__file__).is_file()
-                        or not path.exists() or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
+                if (not Path(__file__).is_file() or not path.exists()
+                        or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
+                    return
+                record = registry.read().get(registry.key(identity), identity)
+                now = time.time()
+                if not current:
+                    update = _recover_revoked_publication(record, dry_run=False)
+                    _update(identity, {**update, 'last_check_at': now}, snapshot=record)
+                    return
+                if current['state'] != config['state']:
                     return
                 config = current
-                with connection(config) as db:
-                    last = latest(db)
-                    pending = last == cursor and ready(db, config)
-                    cursor = last
-                if pending:
-                    wake(config)
-            except sqlite3.OperationalError:
-                # A writer can span a tick. The durable queue remains authoritative.
+                try:
+                    journal = _journal(Path(identity['state']))
+                    update = _run_scope(record, config, journal, capacity=True, now=now)
+                except (OSError, sqlite3.OperationalError):
+                    update = _retry(record, now, 'temporarily_unavailable')
+                _update(identity, {**update, 'last_check_at': now}, snapshot=record)
+            except FileNotFoundError:
+                # The registry or timer can disappear while local Learning is disabled.
+                return
+
+
+def register(config):
+    """Record a policy selected by enable or a native event, without opening a journal."""
+    identity = registry.scope(config) if policy(config) else None
+    if identity is None:
+        return False
+    if Path(config['state']).absolute() != Path(identity['state']):
+        raise ValueError('Learning scheduler requires a canonical journal path')
+    with registry.edit(create=True) as scopes:
+        item = registry.key(identity)
+        previous = scopes.get(item, {})
+        if all(previous.get(field) == value for field, value in identity.items()):
+            return True
+        scopes[item] = {**identity, 'registered_at': time.time()}
+    return True
+
+
+def _journal(state):
+    path = state / 'journal.sqlite'
+    if state.resolve(strict=True) != state:
+        raise ValueError('Learning scheduler journal directory changed')
+    directory = state.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+        raise ValueError('Learning scheduler journal directory is unsafe')
+    for candidate in (path, *(state / f'journal.sqlite-{suffix}' for suffix in ('journal', 'wal', 'shm'))):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            if candidate != path:
                 continue
+            raise
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('Learning scheduler journal file is unsafe')
+    return path
+
+
+def _table(db, table):
+    return db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?', ('table', table)).fetchone()
+
+
+def _message_seq(db):
+    return db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0] if _table(db, 'messages') else 0
+
+
+def _note_activity(config):
+    """Record the time of a new message when a native completion arms the timer."""
+    identity = registry.scope(config)
+    now = time.time()
+    try:
+        path = _journal(Path(identity['state']))
+        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            seq = _message_seq(db)
+            db.execute('CREATE TABLE IF NOT EXISTS scheduler_activity '
+                       '(id INTEGER PRIMARY KEY CHECK(id=1), message_seq INTEGER NOT NULL, observed_at REAL NOT NULL)')
+            row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
+            if row and row[0] == seq:
+                now = row[1]
+            else:
+                db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
+    except (OSError, sqlite3.OperationalError):
+        # A concurrent writer or unavailable volume is handled by the next tick.
+        return
+    _update(identity, {'last_message_seq': seq, 'last_activity_at': now}, activity=True)
+
+
+def _update(identity, fields, *, activity=False, snapshot=None):
+    with registry.edit() as scopes:
+        record = scopes.get(registry.key(identity))
+        if record is None or any(record.get(field) != value for field, value in identity.items()):
+            return
+        if activity and record.get('last_activity_at', 0) > fields.get('last_activity_at', 0):
+            return
+        if snapshot is not None:
+            fields = fields.copy()
+            if record.get('last_activity_at') != snapshot.get('last_activity_at'):
+                fields.pop('last_activity_at', None)
+                fields.pop('last_message_seq', None)
+            if record.get('last_worker_result_at') != snapshot.get('last_worker_result_at'):
+                fields.pop('retry_at', None)
+                fields.pop('consecutive_failures', None)
+        record.update(fields)
+
+
+def _canonical_path(value):
+    path = Path(value)
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError('Registered Learning path changed')
+    return path
+
+
+def _current(record):
+    root = _canonical_path(record['root'])
+    profile = _canonical_path(record['profile']) if record['profile'] else None
+    config = _load(root, profile)
+    if not policy(config):
+        return None
+    identity = registry.scope(config)
+    if (identity is None or Path(config['state']).absolute() != Path(identity['state'])
+            or any(record.get(field) != value for field, value in identity.items())):
+        raise ValueError('Registered Learning scope changed')
+    return config
+
+
+def _recovery_scope(record):
+    """Find an unfinished publication only in the exact registered journal."""
+    from scripts.learning import learning_state, staged_candidates
+    from scripts.learning_experience_publish import pending_recovery
+    from scripts.learning_scheduler_creation import pending_creations
+
+    state = Path(record['state'])
+    if not state.is_dir():
+        return None
+    root = _canonical_path(record['root'])
+    profile = _canonical_path(record['profile']) if record['profile'] else None
+    if (learning_state(root, profile) != state
+            or bool(profile) != (record['journal_kind'] == 'hermes')
+            or (record['journal_kind'] == 'home' and root != Path.home().resolve())):
+        raise ValueError('Learning recovery requires its registered journal')
+    scope = {'root': root, 'state': state}
+    if profile is not None:
+        from scripts.learning_profile import profile_context
+
+        scope['task_profile'] = profile
+        if profile_context(root, profile) != scope:
+            raise ValueError('Unsafe Hermes profile for publication recovery')
+    marker = state / 'linked-pending.json'
+    if not marker.exists() and not marker.is_symlink() and not (state / 'candidates').is_dir():
+        return None
+    _journal(state)
+    if marker.is_symlink() or (profile is None and pending_recovery(scope)) or pending_creations(scope):
+        return scope
+    if any(item['status'] in {'applying', 'rolling_back'}
+           and any((item.get('lesson') or {}).get(flag) for flag in ('task_evidence', 'home_inference'))
+           for item in staged_candidates(state, limit=None)):
+        return scope
+    return None
+
+
+def _publication_enabled(config):
+    # Scheduling can remain enabled after automatic publication is revoked,
+    # including when the required comparison is no longer allowed.
+    return bool(config and (config.get('automation') or {}).get('auto_apply')
+                and config.get('learning_permissions', {}).get('publication', True))
+
+
+def _recover_revoked_publication(record, *, dry_run):
+    from scripts.learning import private_worker_file
+    from scripts.learning_experience_publish import pending_recovery, recover_interrupted
+    from scripts.learning_profile import _unfinished_task_items
+    from scripts.learning_scheduler_creation import recover_creations
+    from scripts.learning_task_review import recover_revoked_item
+
+    scope = _recovery_scope(record)
+    if scope is None:
+        return {'reason': 'policy_unavailable_or_disabled'}
+    state = scope['state']
+    marker = state / 'linked-pending.json'
+    if marker.is_symlink() or (record['profile'] is not None and marker.exists()):
+        return {'reason': 'publication_recovery_blocked'}
+    worker = state / 'worker.lock'
+    if dry_run:
+        return {'reason': 'worker_busy' if _held(worker) else 'would_check_publication_recovery'}
+    with private_worker_file(worker) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'reason': 'worker_busy'}
+        if not os.path.samestat(worker.lstat(), os.fstat(lock.fileno())):
+            raise ValueError('Learning worker lock changed before recovery')
+        if _publication_enabled(_current(record)):
+            return {'reason': 'policy_restored'}
+        if _recovery_scope(record) != scope:
+            return {'reason': 'publication_recovery_blocked'}
+        journal = _journal(state)
+        linked_pending = marker.is_file()
+        try:
+            restored = record['profile'] is None and bool(recover_interrupted(scope, approved=False))
+            with closing(sqlite3.connect(journal.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+                db.row_factory = sqlite3.Row
+                results = set()
+                if all(_table(db, table) for table in ('learning_batches', 'learning_batch_items', 'learning_lessons')):
+                    results = {recover_revoked_item(scope, db, item) for item in _unfinished_task_items(db)}
+            results.update(recover_creations(scope, journal, policy_restored=lambda: _publication_enabled(_current(record))))
+        except (KeyError, TypeError, ValueError, RuntimeError):
+            return {'reason': 'publication_recovery_blocked'}
+        if 'needs_review' in results or (record['profile'] is None and pending_recovery(scope)):
+            return {'reason': 'publication_recovery_blocked'}
+        if restored or 'rolled_back' in results:
+            return {'reason': 'publication_rolled_back'}
+        if 'policy_restored' in results:
+            return {'reason': 'policy_restored'}
+        if 'busy' in results:
+            return {'reason': 'worker_busy'}
+        if linked_pending and not marker.exists():
+            return {'reason': 'publication_recovery_cleared'}
+        return {'reason': 'publication_recovery_blocked'}
+
+
+@contextmanager
+def _snapshot(path):
+    """Run the usual readiness checks on a disposable in-memory SQLite snapshot."""
+    with path.open('rb') as stream:
+        header = stream.read(20)
+    # A default rollback-mode connection can take a read lock without
+    # creating sidecars. Immutable WAL readers never create or modify SHM.
+    wal = header[18:20] == b'\x02\x02'
+    uri = path.as_uri() + '?mode=ro' + ('&immutable=1' if wal else '')
+
+    def signature(candidate):
+        try:
+            info = candidate.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    def state():
+        return signature(path), signature(path.with_name(path.name + '-wal'))
+
+    stop_at = time.monotonic() + 1
+
+    def progress(status, remaining, total):
+        if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and time.monotonic() >= stop_at:
+            raise sqlite3.OperationalError('Learning journal is busy')
+
+    before = state() if wal else None
+    if before and before[1] and before[1][1] > 32:
+        # An immutable SQLite reader can miss committed frames here. Opening
+        # an ordinary read-only WAL connection can modify the SHM read marks.
+        raise WalSnapshotUnavailable
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as source, closing(sqlite3.connect(':memory:')) as db:
+        source.backup(db, pages=-1, progress=progress, sleep=0.05)
+        if wal and before != state():
+            raise WalSnapshotUnavailable
+        db.row_factory = sqlite3.Row
+        yield db
+
+
+def _timestamp(value):
+    return datetime.fromtimestamp(value, timezone.utc) if value is not None else None
+
+
+def _inspect(db, config, record, now):
+    from scripts.learning_batch import _utc
+    from scripts.learning_activity import PREFIX
+
+    seq = _message_seq(db)
+    last_activity = record.get('last_activity_at') if record.get('last_message_seq') == seq else None
+    if _table(db, 'scheduler_activity'):
+        row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
+        if row and row[0] == seq:
+            last_activity = max(last_activity or 0, row[1])
+    last_activity = min(last_activity, now) if last_activity is not None else now
+    idle_until = last_activity + 60 * policy(config)['idle_minutes']
+    current = _timestamp(now)
+    oldest = None
+    if _table(db, 'after_turn_queue'):
+        oldest = db.execute(
+            "SELECT MIN(created_at) FROM after_turn_queue WHERE status!='done' AND (? OR instr(witness,?)=1)",
+            (not config.get('task_profile'), PREFIX),
+        ).fetchone()[0]
+    deadlines = []
+    automation = config['automation']
+    if automation.get('create') or automation.get('improve'):
+        schedule = (db.execute('SELECT next_due_at,last_started_at FROM learning_automation_schedule WHERE id=1').fetchone()
+                    if _table(db, 'learning_automation_schedule') else None)
+        if schedule and schedule[1]:
+            deadlines.append((_utc(schedule[1]) + timedelta(days=automation.get('interval_days', 7))).timestamp())
+        else:
+            deadlines.append(_utc(schedule[0]).timestamp() if schedule and schedule[0] else now)
+    if not config.get('task_profile') and automation.get('periodic_review'):
+        deadline = (db.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
+                    if _table(db, 'periodic_review_schedule') else None)
+        deadlines.append(_utc(deadline[0]).timestamp() if deadline and deadline[0] else now)
+    pending = ready(db, config, now=current) or (Path(config['state']) / 'linked-pending.json').is_file()
+    budget_resume = None
+    if pending:
+        deadlines.append(now)
+    elif oldest and policy(config)['drain_queue']:
+        from scripts.learning_after_turn import budget_resume_at
+
+        budget_resume = budget_resume_at(db, now=current)
+        if budget_resume is not None:
+            deadlines.append(budget_resume.timestamp())
+    next_due = min(deadlines) if deadlines else None
+    if next_due is not None:
+        next_due = max(next_due, idle_until, record.get('retry_at') or 0)
+    return {
+        'last_message_seq': seq,
+        'last_activity_at': last_activity,
+        'oldest_task_age_seconds': max(0, int((current - _utc(oldest)).total_seconds())) if oldest else None,
+        'next_due_at': next_due,
+        'reason': ('retry_wait' if (record.get('retry_at') or 0) > now else
+                   'idle_wait' if now < idle_until else 'ready' if pending else
+                   'budget_wait' if budget_resume is not None else 'not_due'),
+    }
+
+
+def _held(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        # Older manual workers create this file with the user's umask inside
+        # the private journal directory. Match the regular worker's check.
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('Learning scheduler lock is unsafe')
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def _retry(record, now, reason):
+    count = min((record.get('consecutive_failures') or 0) + 1, len(RETRY_DELAYS))
+    return {'consecutive_failures': count, 'retry_at': now + RETRY_DELAYS[count - 1], 'reason': reason}
+
+
+def _run_scope(record, config, path, *, capacity, now):
+    from scripts.learning import wake
+
+    if not _publication_enabled(config) and _recovery_scope(record) is not None:
+        return _recover_revoked_publication(record, dry_run=False)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+        db.row_factory = sqlite3.Row
+        report = _inspect(db, config, record, now)
+    if report['reason'] != 'ready':
+        return report
+    if not capacity:
+        report['reason'] = 'tick_capacity'
+    elif wake(config, scheduler=True) is None:
+        report['reason'] = 'worker_busy'
+    else:
+        report.update(reason='started', last_started_at=now)
+    return report
+
+
+def _tick_scope(record, config, path, *, dry_run, capacity, now):
+    from scripts.learning import private_worker_file
+
+    state = path.parent
+    if dry_run:
+        if _held(state / 'timer.lock'):
+            return {'reason': 'timer_busy'}
+        if config is None or (not _publication_enabled(config) and _recovery_scope(record) is not None):
+            return _recover_revoked_publication(record, dry_run=True)
+        with _snapshot(path) as db:
+            report = _inspect(db, config, record, now)
+            if report['reason'] == 'ready':
+                report['reason'] = ('worker_busy' if _held(state / 'worker.lock') else
+                                    'would_start' if capacity else 'tick_capacity')
+        return report
+    with private_worker_file(state / 'timer.lock') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'reason': 'timer_busy'}
+        current = _current(record)
+        if current is None:
+            return _recover_revoked_publication(record, dry_run=False)
+        return _run_scope(record, current, path, capacity=capacity, now=now)
+
+
+def _mechanism():
+    return 'launchagent' if _launchagent_active() else 'idle-timer'
+
+
+def _public(record):
+    fields = ('root', 'journal_kind', 'profile', 'reason', 'last_message_seq', 'oldest_task_age_seconds',
+              'last_worker_result', 'last_check_at', 'last_started_at', 'last_completed_at',
+              'last_activity_at', 'next_due_at', 'retry_at')
+    result = {field: record.get(field) for field in fields}
+    for field in result:
+        if field.endswith('_at') and result[field] is not None:
+            result[field] = _timestamp(result[field]).isoformat()
+    return result
+
+
+def _tick(records, *, dry_run):
+    reports = []
+    now = time.time()
+    available = True
+    # A worker inherits its lock before Popen returns. Its parent can die
+    # before recording the start, so timestamps alone cannot bound capacity.
+    for record in records.values():
+        try:
+            state = Path(record['state'])
+            if (state / 'worker.lock').exists() and _current(record) and _held(_journal(state).parent / 'worker.lock'):
+                available = False
+                break
+        except (OSError, ValueError):
+            continue
+    for record in sorted(records.values(), key=lambda row: (row.get('last_started_at') or 0, registry.key(row))):
+        identity = {field: record[field] for field in ('root', 'journal_kind', 'profile', 'state')}
+        try:
+            config = _current(record)
+            if config is None and _recovery_scope(record) is None:
+                update = {'reason': 'policy_unavailable_or_disabled'}
+            else:
+                path = _journal(Path(record['state']))
+                update = _tick_scope(record, config, path, dry_run=dry_run, capacity=available, now=now)
+        except FileNotFoundError:
+            update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}
+        except WalSnapshotUnavailable:
+            update = {'reason': 'live_wal_read_only_snapshot_unavailable'}
+        except (OSError, sqlite3.OperationalError):
+            update = _retry(record, now, 'temporarily_unavailable')
+        except (ValueError, sqlite3.DatabaseError):
+            update = {'reason': 'scope_or_journal_invalid'}
+        if update['reason'] in {'started', 'would_start'}:
+            available = False
+        update['last_check_at'] = now
+        if not dry_run:
+            _update(identity, update, snapshot=record)
+        reports.append(_public({**record, **update}))
+    return reports
+
+
+def tick(*, dry_run=False):
+    """Check only registered scopes and start at most one scheduled worker."""
+    report = {'mechanism': _mechanism(), 'dry_run': dry_run, 'scopes': []}
+    try:
+        if not (records := registry.read()):
+            return report
+        if dry_run:
+            report['scopes'] = _tick(records, dry_run=True)
+        else:
+            with registry.lock('tick.lock') as acquired:
+                if acquired:
+                    report['scopes'] = _tick(registry.read(), dry_run=False)
+                else:
+                    report['reason'] = 'tick_busy'
+    except (OSError, ValueError):
+        report['reason'] = 'registry_unavailable_or_invalid'
+    return report
+
+
+def status(config):
+    mechanism = _mechanism()
+    identity = registry.scope(config) if config else None
+    if identity is None:
+        return {'mechanism': mechanism, 'registered': False, 'reason': 'policy_unavailable_or_disabled'}
+    try:
+        record = registry.read().get(registry.key(identity))
+    except (OSError, ValueError):
+        return {'mechanism': mechanism, 'registered': False, 'reason': 'registry_unavailable_or_invalid'}
+    if record is None or record.get('state') != identity['state']:
+        reason = 'not_registered' if policy(config) else 'policy_unavailable_or_disabled'
+        return {'mechanism': mechanism, 'registered': False, 'reason': reason}
+    result = {**_public(record), 'mechanism': mechanism, 'registered': True}
+    if not policy(config) and result['reason'] not in {
+            'publication_rolled_back', 'publication_recovery_blocked', 'publication_recovery_cleared'}:
+        result['reason'] = 'policy_unavailable_or_disabled'
+    return result
+
+
+def _worker_reports(result):
+    if not isinstance(result, dict):
+        return
+    yield result
+    for field in ('learning', 'periodic_review', 'result'):
+        yield from _worker_reports(result.get(field))
+    if isinstance(result.get('items'), list):
+        for item in result['items']:
+            yield from _worker_reports(item)
+
+
+def record_worker(config, result=None, *, failed=False):
+    """Record a scheduler worker outcome without storing provider text or task data."""
+    from scripts.learning_retries import transient
+
+    identity = registry.scope(config) if config else None
+    if identity is None:
+        return
+    now = time.time()
+    try:
+        record = registry.read().get(registry.key(identity))
+        if record is None:
+            return
+        reports = list(_worker_reports(result))
+        if any(report.get('status') in ('authentication_required', 'authorization_required', 'unauthorized')
+               or AUTHORIZATION_ERROR.search(str(report.get('error', '') or report.get('reason', '')))
+               for report in reports):
+            update = {'last_worker_result': 'authorization_required', 'retry_at': now + RETRY_DELAYS[-1]}
+        elif failed or any(transient(report) for report in reports):
+            update = {'last_worker_result': 'retryable_error'}
+            if (policy(config) or {}).get('retry_transient_errors'):
+                update.update(_retry(record, now, 'worker_retry'))
+        elif isinstance(result, dict) and result.get('status') in ('blocked', 'approval_required', 'approval_changed'):
+            update = {'last_worker_result': 'blocked', 'retry_at': now + RETRY_DELAYS[-1]}
+        else:
+            update = {'last_worker_result': 'completed', 'last_completed_at': now,
+                      'retry_at': None, 'consecutive_failures': 0}
+        _update(identity, {**update, 'last_worker_result_at': now})
+    except (OSError, ValueError):
+        # Reporting must never change the worker's completion or rollback behavior.
+        return

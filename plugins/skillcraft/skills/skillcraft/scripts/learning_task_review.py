@@ -316,7 +316,8 @@ def recover_revoked_item(config, db, item):
                 return 'needs_review'
             source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
             restored = rollback_candidate(candidate_id=row['candidate_id'], state_dir=config['state'],
-                                          enrolled_source=source, expected_revision=candidate['record_revision'])
+                                          enrolled_source=source, expected_revision=candidate['record_revision'],
+                                          require_directory_identity=True)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             return 'needs_review'
         lesson.update(verification_status=restored['status'], verification_batch=item['batch_id'],

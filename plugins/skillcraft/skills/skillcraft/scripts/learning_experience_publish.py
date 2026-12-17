@@ -137,7 +137,7 @@ def recover_interrupted(config, *, approved=True):
             if recover_home_swap(config, candidate):
                 recovered.append(candidate['id'])
             continue
-        if candidate['status'] != 'applying' or lesson.get('experience_hypothesis') is not True:
+        if candidate['status'] not in {'applying', 'rolling_back'} or lesson.get('experience_hypothesis') is not True:
             continue
         record, _ = load_candidate(candidate_id=candidate['id'], state_dir=config['state'])
         workspace = (record.get('verification') or {}).get('workspace')
@@ -160,8 +160,9 @@ def recover_interrupted(config, *, approved=True):
                        and automation_approval(config) == config.get('automation_inputs'))
         except (OSError, KeyError, TypeError, ValueError):
             current = False
-        if not current and _candidate_already_written(config, record):
-            rollback_candidate(candidate_id=record['id'], state_dir=config['state'])
+        if not current and (record['status'] == 'rolling_back' or _candidate_already_written(config, record)):
+            rollback_candidate(candidate_id=record['id'], state_dir=config['state'],
+                               expected_revision=record['record_revision'], require_directory_identity=True)
             recovered.append(record['id'])
     return recovered
 
@@ -191,7 +192,7 @@ def pending_recovery(scope):
         return True
     for item in staged_candidates(scope['state'], limit=None):
         lesson = item.get('lesson') or {}
-        if item['status'] == 'applying' and lesson.get('experience_hypothesis') is True:
+        if item['status'] in {'applying', 'rolling_back'} and lesson.get('experience_hypothesis') is True:
             return True
         if item['status'] in {'applying', 'rolling_back'} and lesson.get('home_inference'):
             return True

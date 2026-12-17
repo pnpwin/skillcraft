@@ -172,6 +172,7 @@ Set these fields inside `automation`.
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
+| `permissions` | Existing policy | Optional boolean [operation permissions](#learning-permissions). |
 | `ab_before_apply` | `false` for the automatic preset, built-in policy and implicit local `all`. Authored policies with an explicit selection mode or a legacy source list retain `true` when omitted. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
 | `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
@@ -220,6 +221,40 @@ drafts, protected changes awaiting evaluation, and candidates with automatic
 application disabled in preview. An explicit `verify-now` remains available.
 An empty due scan makes zero model calls.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
+
+#### Learning permissions
+
+For managed enrollment, put the following object in
+`~/.config/skillcraft/learning-defaults.json`. For an authored policy, put
+the same `permissions` member inside `automation` and renew the enrollment
+with `enable`. Keep existing harness and case approvals in place.
+
+```json
+{
+  "permissions": {
+    "capture": true,
+    "background": true,
+    "comparison": false,
+    "publication": false
+  }
+}
+```
+
+| Key | Effect on automatic Learning |
+|---|---|
+| `capture` | False stops intake from sessions and evaluations, including history import. Existing evidence stays in the journal. True permits ordinary task text and result receipts within approved session sources for Reflect, including strict mode. When omitted, this extended retention stays limited to the existing no-A/B Reflect path. |
+| `background` | False stops worker dispatch, including scheduled review, `work` and immediate analysis on history import. Capture can continue. |
+| `comparison` | False stops automatic A/B and selection experiments. A strict draft then waits for verification. Static evidence review remains available. True still requires `ab_before_apply: true`, eligible data and the existing model approvals. |
+| `publication` | False prevents automatic application. True still requires `auto_apply`, current target permissions and all required checks. |
+
+Omitted keys preserve the scope's previous behavior. These switches do not
+add sources, skills, providers, cases or editable paths. An explicit source
+list, exclusions, pins and linked-target consent still apply. Enabling
+comparison alone never authorizes retaining more task content. A separate
+owner-directed `verify-now` still has its own approval checks.
+Use `status PATH` to see the source of the policy, requested flags, effective
+scope limits, task retention and reasons for restrictions. Eligibility can
+be narrower for individual targets and Hermes profile journals.
 
 #### Continuous Learning
 
@@ -291,12 +326,12 @@ inherits periodic Improve when `periodic_review` is omitted.
   also trigger review. The three `on_*` switches control the corresponding
   signals. Ordinary task comparison uses the no-A/B policy. Disabling early
   review keeps scheduled review available.
-- `scheduler.enabled` starts one detached idle timer per active journal after
-  native capture. `idle_minutes` sets its polling interval. The timer waits for
-  an interval with no new messages, checks enrollment and starts the existing
-  locked worker when due. It exits after revocation. A new native completion
-  restarts it after process loss or a restart of the machine. No service is
-  installed. `drain_queue` continues full batches and eligible retry work.
+- `scheduler.enabled` participates in automatic wake-up after enrollment.
+  `idle_minutes` sets the quiet period. The default detached timer requires a
+  new event after process loss. An explicitly installed [macOS login job](learning.md#resuming-after-login)
+  replaces recurring timers and checks registered journals once per minute.
+  Both paths recheck enrollment and use the same worker lock.
+  `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
   delays of 2 and 8 seconds for transient runner or provider errors. Permanent
   permission and validation failures stop the attempt.
@@ -590,6 +625,8 @@ for the full current option list.
 | `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history. |
 | `learning.py repair-exchanges` | Enrolled project path | Archives verified exchange copies from previous releases outside the native skill catalog. Reports unverified matches. |
 | `learning.py work` | Project path | Checks the due time in scheduled mode. In the checkpoint workflow, `--retry-blocked` queues validation of a saved proposal. |
+| `learning.py scheduler-tick` | None | Inspect registered scopes once. `--dry-run` leaves journals, locks and the registry untouched and never starts a worker. |
+| `learning.py scheduler-agent` | `install`, `status` or `remove` | Manage the optional per-user login job. Status reports platform support, installation and live registration. |
 | `learning.py work` | Project path | `--retry-lesson ID` reconsiders one saved ordinary task suggestion with status `needs_review`. Supply the original 64-character lesson ID. Requires current task evidence, the same approved scope and `ab_before_apply: false`. Cannot combine with a profile hook or other work modes. Repeating a completed retry returns `already_reflected`. |
 | `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |

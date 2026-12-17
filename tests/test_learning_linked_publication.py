@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import shutil
 from contextlib import closing, nullcontext, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -382,6 +383,22 @@ class LinkedPublicationTest(unittest.TestCase):
         self.assertIn('restored', result['reason'])
         self.assertEqual(tree_hash(self.target), self.original_hash)
         self.review.assert_called_once()
+
+    def test_revoked_linked_recovery_preserves_identical_replacement(self):
+        config = self.enroll(linked.AUTO_APPLY)
+        self.native.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.work(config)
+        installed = self.source_root / 'previous-installation'
+        self.target.rename(installed)
+        shutil.copytree(installed, self.target)
+        self.assertNotEqual(installed.stat().st_ino, self.target.stat().st_ino)
+        self.assertEqual(tree_hash(installed), tree_hash(self.target))
+        (self.project / learning.CONFIG).unlink()
+        with self.assertRaisesRegex(ValueError, 'rollback_identity_mismatch'):
+            learning_worker.recover_revoked_scope(self.project)
+        self.assertEqual(tree_hash(installed), tree_hash(self.target))
+        self.assertTrue((config['state'] / 'linked-pending.json').is_file())
 
     def test_unverified_swap_is_restored_even_after_policy_removal(self):
         config = self.enroll(linked.AUTO_APPLY)

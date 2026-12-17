@@ -103,10 +103,12 @@ flowchart TD
     P -->|Yes| Q["Use that profile's Hermes skills directory"]
     P -->|No| F
     Q --> F
-    F -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
-    F -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
-    F -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
-    F -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
+    F --> INTAKE{"Capture and matching source allowed?"}
+    INTAKE -->|No| WAIT
+    INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
+    INTAKE -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
+    INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
+    INTAKE -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
     HISTORY --> JOURNAL
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
@@ -130,8 +132,10 @@ flowchart TD
     UD --> JOURNAL
     OBS --> JOURNAL
     JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
-    JOURNAL --> AUTO{"Scheduled automation configured?"}
-    WORK["Explicit work command"] --> AUTO
+    JOURNAL --> WORKER{"Background analysis permitted?"}
+    WORKER -->|No| WAIT
+    WORKER -->|Yes| AUTO{"Scheduled automation configured?"}
+    WORK["Explicit work command"] --> WORKER
     HISTORY_RUN["import-history --run"] --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
     HISTORY_QUEUE --> REFLECT
     HISTORY_REPEAT["import-history --reflect-repeated"] --> HISTORY_PAIRS["Compare selected requests with their own final answers"]
@@ -151,9 +155,17 @@ flowchart TD
     CONTINUOUS -->|No| DUE
     SIGNAL -->|Yes| QUEUE["Persist turn or correction once"]
     QUEUE --> DUE
-    CONTINUOUS -->|Yes| TIMER["Idle timer with current approval"]
-    TIMER --> DUE
-    TIMER --> RETRY
+    CONTINUOUS -->|Yes| BACKGROUND{"Background work and scheduler enabled?"}
+    BACKGROUND -->|No| WAIT
+    BACKGROUND -->|Yes| REGISTER["Register the canonical scope and journal"]
+    REGISTER --> SYSTEM{"macOS login job active?"}
+    SYSTEM -->|Yes| TICK["scheduler-tick at login and every minute"]
+    SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
+    TIMER --> RECHECK
+    TICK --> RECHECK{"Current approval, quiet interval and lock available?"}
+    RECHECK -->|No| WAIT
+    RECHECK -->|Yes| DUE
+    RECHECK -->|Eligible retry| RETRY
     RETRY["Automatic recovery or work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
     ELIGIBLE -->|Yes, first retry| REFLECT
     ELIGIBLE -->|No or already retried| WAIT
@@ -203,7 +215,9 @@ flowchart TD
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
     MODE -->|Yes| QUALIFY{"Lesson evidence, editable scope, and no blocking exception?"}
-    MODE -->|No| FOCUSED{"Focused review?"}
+    MODE -->|No| COMPARE{"Automatic comparison permitted?"}
+    COMPARE -->|No| LATER
+    COMPARE -->|Yes| FOCUSED{"Focused review?"}
     FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
     FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
     QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Learning policy, script syntax, template bytes, and independent package review pass?"}
@@ -211,7 +225,7 @@ flowchart TD
     BUNDLE -->|No| PREVIEW
     QUALIFY -->|Yes, text| CHECKS["Check lesson evidence and precise teaching details"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
-    CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
+    CHECKS -->|Pass and auto_apply and publication allowed| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW
     RELATED -->|Yes| PREVIEW2
     RELATED -->|No, exact owner text| RECHECK["Recheck approved policy and current hashes"]

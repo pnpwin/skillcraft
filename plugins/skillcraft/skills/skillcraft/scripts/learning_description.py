@@ -29,6 +29,7 @@ from scripts.yaml_dependency import yaml
 def enabled(config):
     auto = config.get('automation') or {}
     return (auto.get('ab_before_apply') is True and config.get('continuous_v1')
+            and config.get('learning_permissions', {}).get('comparison', True)
             and auto.get('reflect') and auto.get('improve')
             and (auto.get('periodic_review') or {}).get('mode') == 'improve'
             and continuous_controls(config).get('optimize_description'))
