@@ -1281,13 +1281,15 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
         if conflict:
             item["skip_reason"] = "ambiguous_existing_skill"
             item["related_skill"] = conflict
+    from scripts.learning_retries import WAITING_STATUSES
+
     processed = {
         (row["operation"], row["name"], row["topic"], row["row_ids"])
         for row in db.execute("SELECT operation,name,topic,row_ids,result FROM learning_batch_items "
                               "WHERE status='done' AND scope_hash=?", (scope_hash,))
         if not (row['operation'] in {'reflect', 'reflect-verify'} and row['result'] and
                 json.loads(row['result']).get('status') in {
-                    'authorization_required', 'reflection_preflight_error', 'awaiting_review'})
+                    'reflection_preflight_error', 'awaiting_review', *WAITING_STATUSES})
     }
     def unprocessed(items):
         return [item for item in items if (
@@ -1389,6 +1391,34 @@ def _report(batch, items, config=None, db=None):
     return report
 
 
+def _resume_service_preflight(state, batch_id, slot):
+    from scripts.learning_retries import preflight_wait
+
+    if not slot or slot in {'.', '..'} or Path(slot).name != slot:
+        raise ValueError('Invalid service preflight slot')
+    directory = Path(state).resolve(strict=True) / 'batches' / str(batch_id) / slot
+    if directory.resolve() != directory:
+        raise ValueError('Unsafe saved service preflight directory')
+    output = directory / 'reflector'
+
+    def unstarted(attempt):
+        run = attempt / 'run.json'
+        if run.is_symlink():
+            raise ValueError('Unsafe saved service preflight result')
+        return run.is_file() and preflight_wait(read_json(run)) == 'service_unavailable'
+
+    previous = output.with_name(output.name + '.service-unavailable')
+    if output.is_symlink() or previous.is_symlink():
+        raise ValueError('Unsafe saved service preflight path')
+    if not unstarted(output):
+        return
+    if previous.exists():
+        if not unstarted(previous):
+            raise ValueError('Saved service preflight changed')
+        shutil.rmtree(previous)
+    output.rename(previous)
+
+
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
               after_turn_id=None, retry_lesson=None, automatic_retry=False):
     """Run or resume one scheduled batch; `update` performs approved model work.
@@ -1399,6 +1429,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     The worker supplies `reload_config` to check enrollment before each model run.
     """
     from threading import Event
+    from scripts.learning_retries import WAITING_STATUSES, waiting_status
+    from scripts.learning_scheduler import policy as scheduler_policy
     from scripts.runtime import model_consent
 
     automation = config.get("automation", {})
@@ -1562,6 +1594,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         else:
             batch_id = batch["id"]
         focused_review = batch["manual_topic"] is not None
+        retry_service = not focused_review and (scheduler_policy(config) or {}).get('retry_transient_errors')
         # A recovered retry shares the manual topic format. Older automatic
         # retries can also be identified by their persisted attempt reservation.
         retry_reservation = None
@@ -1654,6 +1687,15 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             try:
                 from scripts.learning_retries import retry_policy
 
+                resuming_service = (item_row['status'] == 'pending' and
+                                    json.loads(item_row['result'] or '{}').get('status') == 'service_unavailable')
+                if resuming_service and not retry_service:
+                    db.execute("UPDATE learning_batch_items SET status='done',updated_at=? WHERE id=?",
+                               (_stamp(), item_row['id']))
+                    db.commit()
+                    continue
+                if resuming_service:
+                    _resume_service_preflight(config['state'], batch_id, item_row['name'])
                 active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
                                            (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
                 reservation = active_queue or retry_reservation
@@ -1710,10 +1752,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                         else:
                             result = update(item_row["name"], settings, rows, batch_id)
                 status = result.get("status", "candidate_created") if isinstance(result, dict) else "candidate_created"
+                service_pending = (retry_service and operation == 'reflect' and status == 'service_unavailable'
+                                   and not result.get('started_attempt'))
                 db.execute(
-                    "UPDATE learning_batch_items SET status='done',result=?,updated_at=? WHERE id=?",
-                    (_json({"status": status, "candidate": result}), _stamp(), item_row["id"]),
+                    "UPDATE learning_batch_items SET status=?,result=?,updated_at=? WHERE id=?",
+                    ('pending' if service_pending else 'done',
+                     _json({"status": status, "candidate": result}), _stamp(), item_row["id"]),
                 )
+                if service_pending:
+                    db.commit()
+                    break
             except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
                 db.execute(
                     "UPDATE learning_batch_items SET status='blocked',error=?,updated_at=? WHERE id=?",
@@ -1724,28 +1772,36 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         items = db.execute("SELECT * FROM learning_batch_items WHERE batch_id=? ORDER BY ordinal", (batch_id,)).fetchall()
         unfinished = any(row["status"] in {"pending", "running"} for row in items)
         result_statuses = []
+        started_attempt = False
+        service_pending = False
         for row in items:
             if row["status"] == "blocked":
                 result_statuses.append("blocked")
             elif row["result"]:
                 try:
-                    result_statuses.append(json.loads(row["result"]).get("status"))
+                    result = json.loads(row["result"])
+                    result_statuses.append(result.get("status"))
+                    service_pending |= row['status'] == 'pending' and result.get('status') == 'service_unavailable'
+                    candidate = result.get("candidate")
+                    started_attempt |= isinstance(candidate, dict) and candidate.get("started_attempt") is True
                 except (TypeError, ValueError):
                     pass
-        status = ("running" if unfinished else
-                  "authorization_required" if "authorization_required" in result_statuses else
+        waiting = waiting_status(result_statuses)
+        status = ("service_unavailable" if service_pending else
+                  "running" if unfinished else
+                  waiting if waiting else
                   "blocked" if "blocked" in result_statuses else
                   "blocked" if "reflection_preflight_error" in result_statuses else
                   "interrupted" if "interrupted" in result_statuses else
                   "awaiting_checks" if "awaiting_checks" in result_statuses else "done")
         batch_obj = dict(db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone())
         report = _report({**batch_obj, "status": status, "updated_at": _stamp()}, items, config, db)
-        if status == 'authorization_required' and retry_reservation and not report['resources']['summary']['model_runs']:
+        if status in WAITING_STATUSES and retry_reservation and not report['resources']['summary']['model_runs']:
             from scripts.learning_after_turn import release_attempt
 
             release_attempt(db, retry_reservation['witness'], batch_id)
         db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
-                   (status, _stamp(), _json(report), batch_id))
+                   ('running' if unfinished else status, _stamp(), _json(report), batch_id))
         if not unfinished and batch['manual_topic'] is None and batch['schedule_kind'] != 'catchup':
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
@@ -1753,7 +1809,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             from scripts.learning_activity import settle
             settle(db, items)
         if not unfinished and batch['after_turn_id'] is not None:
-            if status == 'authorization_required':
+            if status in WAITING_STATUSES and not started_attempt:
                 db.execute("UPDATE after_turn_queue SET status='pending',attempt_batch_id=NULL,updated_at=? WHERE id=?",
                            (_stamp(), batch['after_turn_id']))
             else:

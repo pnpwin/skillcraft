@@ -81,7 +81,7 @@ def queued(db, config, *, now=None):
     return bool(row and (row[0] == 'running' or budget_available(db, now=now)))
 
 
-def ready(db, config, *, now=None):
+def ready(db, config, *, now=None, include_queue=True):
     from scripts.learning_batch import due, _utc
     from scripts.learning_replay import automatic_lesson
 
@@ -94,7 +94,7 @@ def ready(db, config, *, now=None):
         return True
     if due(db, automation, now=now, include_catchup=settings['drain_queue']):
         return True
-    if settings['drain_queue'] and queued(db, config, now=now):
+    if include_queue and settings['drain_queue'] and queued(db, config, now=now):
         return True
     if not config.get('task_profile'):
         if automation.get('periodic_review'):
@@ -103,7 +103,7 @@ def ready(db, config, *, now=None):
             deadline = db.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
             if active_batch(db) or not deadline or not deadline[0] or _utc(deadline[0]) <= _utc(now):
                 return True
-        if settings['drain_queue'] and automatic_lesson(config, db, now=now):
+        if include_queue and settings['drain_queue'] and automatic_lesson(config, db, now=now):
             return True
     return False
 
@@ -417,10 +417,7 @@ def _timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc) if value is not None else None
 
 
-def _inspect(db, config, record, now):
-    from scripts.learning_batch import _utc
-    from scripts.learning_activity import PREFIX
-
+def _idle_activity(db, config, record, now):
     seq = _message_seq(db)
     last_activity = record.get('last_activity_at') if record.get('last_message_seq') == seq else None
     if _table(db, 'scheduler_activity'):
@@ -429,6 +426,40 @@ def _inspect(db, config, record, now):
             last_activity = max(last_activity or 0, row[1])
     last_activity = min(last_activity, now) if last_activity is not None else now
     idle_until = last_activity + 60 * policy(config)['idle_minutes']
+    return seq, last_activity, idle_until
+
+
+def _service_wait_record(config):
+    if not policy(config) or (identity := registry.scope(config)) is None:
+        return None
+    try:
+        record = registry.read().get(registry.key(identity), {})
+    except (OSError, ValueError):
+        return None
+    if record.get('last_worker_result') != 'service_unavailable' or record.get('state') != identity['state']:
+        return None
+    return record
+
+
+def service_queue_allowed(config):
+    settings = policy(config)
+    return not settings or settings['retry_transient_errors'] or _service_wait_record(config) is None
+
+
+def service_deferred(db, config):
+    """Keep earlier hook wakes from bypassing the scheduler's service backoff."""
+    record = _service_wait_record(config)
+    if record is None or not policy(config)['retry_transient_errors']:
+        return False
+    now = time.time()
+    return now < (record.get('retry_at') or 0) or now < _idle_activity(db, config, record, now)[2]
+
+
+def _inspect(db, config, record, now):
+    from scripts.learning_batch import _utc
+    from scripts.learning_activity import PREFIX
+
+    seq, last_activity, idle_until = _idle_activity(db, config, record, now)
     current = _timestamp(now)
     oldest = None
     if _table(db, 'after_turn_queue'):
@@ -449,11 +480,14 @@ def _inspect(db, config, record, now):
         deadline = (db.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
                     if _table(db, 'periodic_review_schedule') else None)
         deadlines.append(_utc(deadline[0]).timestamp() if deadline and deadline[0] else now)
-    pending = ready(db, config, now=current) or (Path(config['state']) / 'linked-pending.json').is_file()
+    include_queue = (record.get('last_worker_result') != 'service_unavailable'
+                     or policy(config)['retry_transient_errors'])
+    pending = ready(db, config, now=current, include_queue=include_queue) or (
+        Path(config['state']) / 'linked-pending.json').is_file()
     budget_resume = None
     if pending:
         deadlines.append(now)
-    elif oldest and policy(config)['drain_queue']:
+    elif oldest and include_queue and policy(config)['drain_queue']:
         from scripts.learning_after_turn import budget_resume_at
 
         budget_resume = budget_resume_at(db, now=current)
@@ -663,34 +697,41 @@ def _successful_reflect(report):
 
 
 def record_worker(config, result=None, *, failed=False, scheduled=True, recovery_only=False):
-    """Record scheduled outcomes and authorization changes without provider text or task data."""
-    from scripts.learning_retries import transient
+    """Record scheduled outcomes and model availability without provider text or task data."""
+    from scripts.learning_retries import WAITING_STATUSES, transient, waiting_status
 
     identity = registry.scope(config) if config else None
     if identity is None or (not scheduled and not policy(config)):
         return
     reports = list(_worker_reports(result))
-    needs_authorization = any(report.get('status') == 'authorization_required' for report in reports)
-    if recovery_only and needs_authorization:
+    waiting = waiting_status({report.get('status') for report in reports})
+    if recovery_only and waiting:
         return
     reflected = any(map(_successful_reflect, reports))
-    if not scheduled and not needs_authorization and not reflected:
+    if not scheduled and not waiting and not reflected:
         return
     now = time.time()
     try:
         record = registry.read().get(registry.key(identity))
         if record is None:
             return
-        previously_required = record.get('last_worker_result') == 'authorization_required'
-        if not scheduled and needs_authorization == previously_required:
+        previous = record.get('last_worker_result')
+        previously_waiting = previous if previous in WAITING_STATUSES else None
+        if not scheduled and waiting == previously_waiting:
             # Native completions may wake ordinary workers before the scheduled retry.
             return
-        if needs_authorization or (scheduled and any(
+        if waiting == 'authorization_required' or (scheduled and any(
                 report.get('status') in ('authentication_required', 'unauthorized')
                 or (report.get('status') not in ('preflight_error', 'reflection_preflight_error')
                     and AUTHORIZATION_ERROR.search(str(report.get('error', '') or report.get('reason', ''))))
                 for report in reports)):
             update = {'last_worker_result': 'authorization_required', 'retry_at': now + RETRY_DELAYS[-1]}
+        elif waiting == 'service_unavailable':
+            update = {'last_worker_result': waiting}
+            if (policy(config) or {}).get('retry_transient_errors'):
+                update.update(_retry(record if previous == waiting else {}, now, waiting))
+            else:
+                update.update(retry_at=None, consecutive_failures=0)
         elif scheduled and (failed or any(transient(report) for report in reports)):
             update = {'last_worker_result': 'retryable_error'}
             if (policy(config) or {}).get('retry_transient_errors'):
@@ -698,7 +739,7 @@ def record_worker(config, result=None, *, failed=False, scheduled=True, recovery
         elif scheduled and isinstance(result, dict) and result.get('status') in (
                 'blocked', 'approval_required', 'approval_changed'):
             update = {'last_worker_result': 'blocked', 'retry_at': now + RETRY_DELAYS[-1]}
-        elif previously_required and not reflected:
+        elif previously_waiting and not reflected:
             # A scheduled worker can find the queue already drained. An empty
             # pass cannot confirm that the model profile is usable again.
             return

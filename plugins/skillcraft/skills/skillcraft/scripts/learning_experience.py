@@ -280,7 +280,7 @@ def approved_cohort(config, db, rows, witness):
 def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now=None):
     """Resume the separate discovery stage of an existing batch."""
     from scripts.learning import sanitize
-    from scripts.learning_after_turn import release_attempt, reserve_attempt
+    from scripts.learning_after_turn import reserve_attempt
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import require_model_consent, run_model
     from scripts.utils import parse_json_response, read_json
@@ -355,11 +355,14 @@ def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now
                 return None, {'status': 'blocked', 'reason': 'This cohort already used its discovery attempt'}
             run = run_model(prompt, attempt, model, mode='optimizer', harness=harness, timeout=timeout,
                             output_schema=RESPONSE_SCHEMA, text_only=True)
-    if (run.get('status') == 'preflight_error' and run.get('error_code') == 'authorization_required'
-            and not any(attempt.parent.glob(f'{attempt.name}.retry-*'))):
-        release_attempt(db, discovery_witness, attempt_batch_id if saved_attempt else batch_id)
-        return None, {'status': 'authorization_required',
-                      'reason': 'Authorize the approved model profile for background Reflect'}
+    from scripts.learning_retries import WAITING_STATUSES, preflight_wait, release_unstarted_attempt
+
+    if waiting := preflight_wait(run):
+        started = release_unstarted_attempt(db, discovery_witness, attempt_batch_id if saved_attempt else batch_id,
+                                            attempt, retry_base=witness)
+        if not (started and waiting == 'authorization_required'):
+            return None, {'status': waiting, 'reason': WAITING_STATUSES[waiting],
+                          **({'started_attempt': True} if started else {})}
     if run.get('status') != 'completed':
         return None, {'status': 'blocked', 'reason': 'The approved hypothesis model did not complete'}
     try:

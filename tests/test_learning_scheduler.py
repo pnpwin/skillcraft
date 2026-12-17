@@ -352,6 +352,61 @@ class SchedulerTests(unittest.TestCase):
         learning._run_worker(scheduled, None, lambda: other_preflight)
         self.assertEqual('blocked', scheduler.status(config)['last_worker_result'])
 
+    def test_service_wait_uses_backoff_and_idle_without_forgetting_pending_work(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        self.check('started')
+        self.wake.reset_mock()
+        waiting = {'status': 'service_unavailable', 'reason': 'private fixture'}
+        scheduler.record_worker(config, waiting)
+        wait_until = self.now + 60
+        first = self.check('retry_wait')
+        self.assertEqual('service_unavailable', first['last_worker_result'])
+        self.assertEqual(scheduler._timestamp(wait_until).isoformat(), first['retry_at'])
+        self.assertNotIn('private fixture', json.dumps(registry.read()))
+        self.now += 59
+        scheduler.record_worker(config, waiting, scheduled=False)
+        scheduler.record_worker(config, {'status': 'not_due', 'items': []})
+        self.check('retry_wait')
+        with learning.connection(config) as db:
+            self.assertTrue(scheduler.service_deferred(db, config))
+        self.wake.assert_not_called()
+        self.now += 1
+        with learning.connection(config) as db:
+            self.assertFalse(scheduler.service_deferred(db, config))
+        self.check('started')
+
+        scheduler.record_worker(config, waiting)
+        self.assertEqual(scheduler._timestamp(self.now + 120).isoformat(), scheduler.status(config)['retry_at'])
+        self.now += 110
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','2','assistant','{}')")
+        scheduler._note_activity(config)
+        self.now += 10
+        self.check('idle_wait')
+        self.now += 50
+        self.check('started')
+        scheduler.record_worker(config, {'status': 'done', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1}},
+        }})
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+
+    def test_service_wait_does_not_drain_the_early_queue_with_retries_disabled(self):
+        config = self.config()
+        config['automation']['scheduler']['retry_transient_errors'] = False
+        self.journal(config)
+        scheduler.start(config)
+        scheduler.record_worker(config, {'status': 'service_unavailable'})
+        self.now += scheduler.RETRY_DELAYS[-1] + 1
+        self.check('not_due')
+        self.assertFalse(scheduler.service_queue_allowed(config))
+        with learning.connection(config) as db:
+            self.assertEqual(1, learning_after_turn.status(db)['pending'])
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+        self.wake.assert_not_called()
+
     def test_manual_work_clears_previous_authorization_after_reflect(self):
         config = self.config()
         self.journal(config)

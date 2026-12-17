@@ -670,7 +670,10 @@ class LearningExperienceTests(unittest.TestCase):
     def test_resumed_legacy_discovery_keeps_a_reservation_after_a_started_retry(self):
         self.check_resumed_legacy_discovery_preflight(started=True)
 
-    def check_resumed_legacy_discovery_preflight(self, *, started):
+    def test_resumed_legacy_discovery_waits_once_then_can_use_combined_reflection(self):
+        self.check_resumed_legacy_discovery_preflight(started=False, error_code='service_unavailable')
+
+    def check_resumed_legacy_discovery_preflight(self, *, started, error_code='authorization_required'):
         from scripts.learning_after_turn import status
         from scripts.learning_experience import discover
         from scripts.learning_reflection import POLICY
@@ -696,7 +699,7 @@ class LearningExperienceTests(unittest.TestCase):
                 attempt.mkdir(parents=True)
                 write_json(attempt / 'request.json', {'prompt': prompt, 'harness': 'codex'})
                 write_json(attempt / 'run.json', {
-                    'status': 'preflight_error', 'error_code': 'authorization_required', 'error': 'private fixture',
+                    'status': 'preflight_error', 'error_code': error_code, 'error': 'private fixture',
                 })
                 raise KeyboardInterrupt
 
@@ -717,7 +720,7 @@ class LearningExperienceTests(unittest.TestCase):
                         self.config, db, after_turn_id=queued['id'], update=self.fail)['status'])
                 model.assert_not_called()
                 return
-            self.assertEqual('authorization_required', report['status'], report['items'])
+            self.assertEqual(error_code, report['status'], report['items'])
             self.assertNotIn('private fixture', json.dumps(report))
             self.assertEqual(0, status(db)['attempts_24h'])
             self.assertEqual('pending', self.queued(db)[0]['status'])
@@ -730,6 +733,69 @@ class LearningExperienceTests(unittest.TestCase):
             self.assertEqual('blocked', report['status'])
             self.assertEqual('done', self.queued(db)[0]['status'])
             self.assertEqual(1, status(db)['attempts_24h'])
+
+    def test_service_wait_after_legacy_discovery_reuses_its_completed_result(self):
+        self.check_service_wait_after_legacy_discovery(interrupted=False)
+
+    def test_interrupted_service_wait_after_legacy_discovery_refunds_only_reflector(self):
+        self.check_service_wait_after_legacy_discovery(interrupted=True)
+
+    def check_service_wait_after_legacy_discovery(self, *, interrupted):
+        from scripts.learning_after_turn import status
+        from scripts.learning_experience import discover
+        from scripts.learning_reflection import POLICY
+        from scripts.runtime import model_consent
+
+        inventory = learning.source_inventory(self.config)
+        self.capture('case-a', 'first', inventory)
+        self.capture('case-b', 'second', inventory)
+        with learning.connection(self.config) as db:
+            queued, = self.queued(db)
+            ids = json.loads(queued['row_ids'])
+            rows = db.execute('SELECT * FROM observations WHERE id IN (?,?,?,?) ORDER BY id', ids).fetchall()
+            slot = sha256(f'{POLICY}:{queued["topic"]}'.encode()).hexdigest()[:20]
+            old_batch = 900
+            db.execute("UPDATE after_turn_queue SET attempt_batch_id=? WHERE id=?", (old_batch, queued['id']))
+            self.defer_scheduled_batch(db)
+
+            def initial_model(prompt, attempt, model, **kwargs):
+                attempt.mkdir(parents=True)
+                write_json(attempt / 'request.json', {'prompt': prompt, 'harness': 'codex'})
+                if attempt.name == 'experience':
+                    write_json(attempt / 'response.txt', {
+                        'rule': 'Verify the saved report with the input table.',
+                        'applies_when': 'the report comes from an approved source table',
+                        'source_ids': ids,
+                    })
+                    result = {'status': 'completed', 'session_id': 'synthetic'}
+                else:
+                    result = {'status': 'preflight_error', 'error_code': 'service_unavailable'}
+                write_json(attempt / 'run.json', result)
+                if interrupted and result['status'] == 'preflight_error':
+                    raise KeyboardInterrupt
+                return result
+
+            with patch('scripts.runtime.run_model', side_effect=initial_model) as model:
+                with model_consent(lambda: None):
+                    saved, stop = discover(self.config, db, rows, queued['witness'], old_batch, old_batch, slot)
+                self.assertIsNone(stop)
+                self.assertEqual(ids, saved['source_ids'])
+                if interrupted:
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+                    self.assertEqual(2, status(db)['attempts_24h'])
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            self.assertEqual(['experience', 'reflector'], [call.args[1].name for call in model.call_args_list])
+            self.assertEqual('service_unavailable', report['status'], report['items'])
+            self.assertEqual(1, status(db)['attempts_24h'])
+            self.assertEqual('pending', self.queued(db)[0]['status'])
+
+            with patch('scripts.runtime.run_model', return_value={'status': 'transport_error'}) as model:
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            model.assert_called_once()
+            self.assertEqual('reflector', model.call_args.args[1].name)
+            self.assertEqual('blocked', report['status'])
+            self.assertEqual(2, status(db)['attempts_24h'])
 
     def test_one_call_rejects_duplicate_source_ids_in_a_proposal(self):
         inventory = learning.source_inventory(self.config)

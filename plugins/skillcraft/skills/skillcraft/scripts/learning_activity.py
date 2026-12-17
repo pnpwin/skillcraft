@@ -112,12 +112,14 @@ def plan(config, db, queued, scope_hash, reload_config):
 
 def settle(db, items):
     """Retire deferred turn identifiers when a batch already considered those exact tasks."""
+    from scripts.learning_retries import WAITING_STATUSES
+
     for item in items:
         if item['operation'] != 'reflect' or item['status'] != 'done' or not item['name'].startswith('task-'):
             continue
         result = json.loads(item['result'] or '{}')
         if result.get('status') in {
-                'approval_changed', 'authorization_required', 'reflection_preflight_error', 'deferred_budget'}:
+                'approval_changed', 'reflection_preflight_error', 'deferred_budget', *WAITING_STATUSES}:
             continue
         db.execute("""UPDATE after_turn_queue AS q SET status='done',updated_at=?
                       WHERE status='pending' AND instr(witness,?)=1 AND row_ids='[]'

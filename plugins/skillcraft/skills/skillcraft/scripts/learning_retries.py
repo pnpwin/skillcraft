@@ -12,6 +12,42 @@ DELAYS = (2, 8)
 TRANSIENT = re.compile(r'\b(?:429|502|503|504|timed? out|timeout|temporarily unavailable|'
                        r'rate limit(?:ed)?|connection reset|econnreset|service unavailable)\b', re.I)
 
+WAITING_STATUSES = {
+    'authorization_required': 'Authorize the approved model profile for background Reflect',
+    'service_unavailable': 'Start the approved OpenCode service for background Reflect',
+}
+
+
+def waiting_status(statuses):
+    return next((status for status in WAITING_STATUSES if status in statuses), None)
+
+
+def preflight_wait(result):
+    if result.get('status') == 'preflight_error' and not result.get('session_id'):
+        code = result.get('error_code')
+        return code if isinstance(code, str) and code in WAITING_STATUSES else None
+    return None
+
+
+def release_unstarted_attempt(db, witness, batch, output, *, retry_base=None):
+    """Release the reservation matching the stable run after a confirmed preflight."""
+    from scripts.learning_after_turn import release_attempt
+
+    retry = next((index for index in reversed(range(len(DELAYS)))
+                  if output.with_name(f'{output.name}.retry-{index + 1}').is_dir()), None)
+    if witness:
+        reservation = witness if retry is None else _retry_witness(retry_base or witness, output, retry)
+        release_attempt(db, reservation, batch)
+    elif retry is not None and (context := _current.get()) and context[:2] == (db, batch) and context[2]:
+        # An automatic lesson replay owns one base reservation across the batch.
+        # Its caller settles that base separately after checking all model runs.
+        release_attempt(db, _retry_witness(context[2], output, retry), batch)
+    return retry is not None
+
+
+def _retry_witness(witness, output, index):
+    return f'{witness}:retry:{output.name}:{index}'
+
 
 def transient(result):
     status = result.get('status')
@@ -59,8 +95,7 @@ def run(once, prompt, output, model, **kwargs):
     for index in range(len(DELAYS) + 1):
         require_model_consent()
         result = once(prompt, output, model, **kwargs)
-        if (retry_witness and result.get('status') == 'preflight_error'
-                and result.get('error_code') == 'authorization_required'):
+        if retry_witness and preflight_wait(result):
             release_attempt(db, retry_witness, batch)
             return result
         if not transient(result) or index == len(DELAYS):
@@ -68,7 +103,7 @@ def run(once, prompt, output, model, **kwargs):
         time.sleep(DELAYS[index])
         require_model_consent()
         if witness:
-            retry_witness = f'{witness}:retry:{output.name}:{index}'
+            retry_witness = _retry_witness(witness, output, index)
             if reserve_attempt(db, retry_witness, batch) != 'reserved':
                 return result
         # The final attempt stays at the stable path expected by validators.

@@ -168,6 +168,10 @@ flowchart TD
     RECHECK -->|No| WAIT
     RECHECK -->|Yes| DUE
     RECHECK -->|Eligible retry| RETRY
+    REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
+    OSWAIT --> SERVICE_RETRY{"Retry transient errors?"}
+    SERVICE_RETRY -->|Yes, after backoff| RECHECK
+    SERVICE_RETRY -->|No| WAIT
     RETRY["Automatic recovery or work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
     ELIGIBLE -->|Yes, first retry| REFLECT
     ELIGIBLE -->|No or already retried| WAIT

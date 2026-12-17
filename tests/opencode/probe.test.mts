@@ -38,9 +38,15 @@ test('compatibility and publication probes keep their distinct evidence without 
     '/api/plugin': { data: [{ id: 'builtin', source: { type: 'builtin' }, state: { status: 'active' } }] },
     '/api/config': [{ type: 'document', path: path.join(root, 'global.json'), info: { model: 'test/model' } }],
   };
+  let unavailable = false;
   const server = createServer((req, res) => {
     const endpoint = new URL(req.url!, 'http://localhost').pathname;
     requests.push(endpoint);
+    if (unavailable) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
     const value = responses[endpoint];
     res.writeHead(req.method === 'GET' && value ? 200 : 404, { 'content-type': 'application/json' });
     res.end(JSON.stringify(value ?? {}));
@@ -51,7 +57,7 @@ test('compatibility and publication probes keep their distinct evidence without 
   const address = server.address();
   assert.ok(address && typeof address === 'object');
 
-  async function probe(operation: string, controlled: boolean) {
+  async function probe(operation: string, controlled: boolean, explicitService = true) {
     const output = path.join(root, operation);
     const request = output + '.json';
     await writeFile(request, JSON.stringify({
@@ -61,9 +67,12 @@ test('compatibility and publication probes keep their distinct evidence without 
       skill_sha256: createHash('sha256').update(body).digest('hex'),
       controlled, permissions: [], run_id: operation,
     }));
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, XDG_STATE_HOME: root, SKILLCRAFT_HEADERS: '{}' };
+    delete env.SKILLCRAFT_SERVER;
+    if (explicitService) env.SKILLCRAFT_SERVER = `http://127.0.0.1:${address.port}`;
     await execute(process.execPath, [path.join(runner, 'node_modules/tsx/dist/cli.mjs'),
       path.join(runner, 'src/main.ts'), request], {
-      env: { ...process.env, SKILLCRAFT_SERVER: `http://127.0.0.1:${address.port}`, SKILLCRAFT_HEADERS: '{}' },
+      env,
       timeout: 30000,
     });
     return JSON.parse(await readFile(path.join(output, 'environment.json'), 'utf8'));
@@ -93,4 +102,18 @@ test('compatibility and publication probes keep their distinct evidence without 
   await assert.rejects(probe('verify_environment', true), /OpenCode operation must be run, probe or catalog_probe/);
   assert.deepEqual(requests, []);
   await assert.rejects(readFile(path.join(root, 'verify_environment', 'run.json')), { code: 'ENOENT' });
+
+  await assert.rejects(probe('run', false, false));
+  const missing = JSON.parse(await readFile(path.join(root, 'run', 'run.json'), 'utf8'));
+  assert.equal(missing.status, 'preflight_error');
+  assert.equal(missing.error_code, 'service_unavailable');
+  assert.equal(missing.session_id, null);
+  assert.deepEqual(requests, []);
+
+  unavailable = true;
+  await assert.rejects(probe('run', false));
+  const failing = JSON.parse(await readFile(path.join(root, 'run', 'run.json'), 'utf8'));
+  assert.equal(failing.status, 'preflight_error');
+  assert.equal(failing.error_code, undefined);
+  assert.deepEqual(requests, ['/api/info']);
 });

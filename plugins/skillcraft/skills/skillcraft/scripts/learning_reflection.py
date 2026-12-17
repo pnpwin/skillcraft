@@ -1670,8 +1670,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         if len(evidence) != count:
             return {'status': 'needs_review', 'reason': 'Approved independent repair evidence changed'}
         legacy_attempt = config['state'] / 'batches' / str(attempt_batch_id) / slot / 'experience'
-        started = db.execute('SELECT 1 FROM after_turn_attempts WHERE witness=?', (early_witness + ':discovery',)).fetchone()
-        combined_experience = not (started or legacy_attempt.exists())
+        discovery_reservation = db.execute('SELECT batch_id FROM after_turn_attempts WHERE witness=?',
+                                           (early_witness + ':discovery',)).fetchone()
+        has_legacy_attempt = legacy_attempt.exists()
+        combined_experience = not (discovery_reservation or has_legacy_attempt)
         if combined_experience:
             from scripts.learning_experience_publish import allowed
 
@@ -1684,7 +1686,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 return {'status': 'needs_review', 'reason': 'Approved independent repair evidence changed'}
             hypothesis = {'episodes': episodes}
         else:
-            hypothesis, stop = discover(config, db, rows, early_witness, batch_id, attempt_batch_id, slot, now=now)
+            discovery_batch_id = attempt_batch_id
+            if not has_legacy_attempt:
+                # Waiting can clear the queue's reflector pointer after
+                # separate discovery already finished and spent its attempt.
+                discovery_batch_id = int(discovery_reservation[0])
+            state = config['state'].resolve(strict=True)
+            previous = state / 'batches' / str(discovery_batch_id) / slot / 'experience'
+            if (not slot or slot in {'.', '..'} or Path(slot).name != slot
+                    or previous.resolve() != previous
+                    or any((previous / name).is_symlink() for name in ('run.json', 'request.json', 'response.txt'))):
+                return {'status': 'blocked', 'reason': 'Unsafe saved discovery path'}
+            hypothesis, stop = discover(config, db, rows, early_witness, batch_id, discovery_batch_id, slot, now=now)
             if stop:
                 return stop
         from scripts.learning_history import _excerpt
@@ -2180,19 +2193,32 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
     if run.get('status') == 'preflight_error':
-        authorization_required = run.get('error_code') == 'authorization_required'
+        from scripts.learning_retries import WAITING_STATUSES, preflight_wait, release_unstarted_attempt
+
+        waiting = preflight_wait(run)
+        if waiting:
+            reservation_batch_id = attempt_batch_id if saved_attempt else batch_id
+            if saved_attempt and early_witness and attempt_batch_id != batch_id:
+                # Legacy discovery can pin the reflector directory to an older
+                # batch even when this batch reserved the new reflector call.
+                owner = db.execute(
+                    'SELECT batch_id FROM after_turn_attempts WHERE witness=? AND batch_id IN (?,?)',
+                    (early_witness, attempt_batch_id, batch_id),
+                ).fetchone()
+                if owner:
+                    reservation_batch_id = owner[0]
+            started = release_unstarted_attempt(db, early_witness, reservation_batch_id, attempt)
+            if not (early_witness and started and waiting == 'authorization_required'):
+                return {'status': waiting, 'lesson_id': identity, 'reason': WAITING_STATUSES[waiting],
+                        **({'started_attempt': True} if started else {})}
         if early_witness and any(attempt.parent.glob(f'{attempt.name}.retry-*')):
             # The first call ran. A later preflight cannot make the whole lesson unstarted.
             return {'status': 'blocked', 'lesson_id': identity,
                     'reason': 'A reflection call failed and its retry could not start. Check the approved model profile.'}
-        if early_witness and (not saved_attempt or authorization_required):
-            # A saved authorization preflight can also precede a worker crash.
+        if early_witness and not saved_attempt:
             from scripts.learning_after_turn import release_attempt
 
             release_attempt(db, early_witness, attempt_batch_id if saved_attempt else batch_id)
-        if authorization_required:
-            return {'status': 'authorization_required', 'lesson_id': identity,
-                    'reason': 'Authorize the approved model profile for background Reflect'}
         return {'status': 'reflection_preflight_error', 'lesson_id': identity,
                 'reason': 'Reflection did not start; check the approved model profile'}
     if run.get('status') != 'completed':

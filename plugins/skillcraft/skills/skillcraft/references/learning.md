@@ -1286,6 +1286,16 @@ attempt is charged for this check. Once the login is available, the next
 eligible pass can resume the task. If a call already started, its attempt
 still counts even if a retry cannot sign in.
 
+If OpenCode service discovery returns no endpoint, background Reflect
+reports `service_unavailable`. Start the service in the enrolled profile.
+An after-turn task that has not reached the model stays pending without
+using an attempt. With `retry_transient_errors` enabled, the scheduler
+backs off and resumes unfinished work after the idle interval. With
+retries disabled, wait for the ordinary schedule or run a manual review.
+A failed attempt that already reached the model still counts. Other preflight
+failures, including incompatible service configuration, keep their own
+diagnostic and do not trigger this recovery path.
+
 With `retry_transient_errors` enabled, a confirmed Codex transport failure
 can trigger up to two retries within the current run. Check the batch
 outcome as well as the queue. A `done` queue item can have a `blocked`

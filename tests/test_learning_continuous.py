@@ -343,9 +343,11 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(2, report['resources']['summary']['model_runs'])
         self.assertEqual(2, learning_after_turn.status(case.db)['attempts_24h'])
 
-    def test_automatic_replay_authorization_preflight_preserves_only_unused_attempt(self):
-        for started in (False, True):
-            with self.subTest(started=started):
+    def test_automatic_replay_waiting_preflight_preserves_only_unused_attempt(self):
+        cases = [(status, started) for status in ('authorization_required', 'service_unavailable')
+                 for started in (False, True)]
+        for waiting, started in cases:
+            with self.subTest(waiting=waiting, started=started):
                 case = self.fixture(existing=True, native=True)
                 case.capture('west')
                 case.capture('east')
@@ -355,22 +357,22 @@ class ContinuousTests(unittest.TestCase):
                 lesson = learning_replay.automatic_lesson(case.config, case.db)
                 self.assertIsNotNone(lesson)
 
-                def missing_authorization(prompt, output, model, **kwargs):
+                def unavailable(prompt, output, model, **kwargs):
                     if started:
                         prior = output.with_name(output.name + '.retry-1')
                         prior.mkdir(parents=True)
                         write_json(prior / 'run.json', {'status': 'provider_error', 'error': '503'})
                     output.mkdir(parents=True)
-                    result = {'status': 'preflight_error', 'error_code': 'authorization_required'}
+                    result = {'status': 'preflight_error', 'error_code': waiting}
                     write_json(output / 'run.json', result)
                     return result
 
                 learning_worker.wake.reset_mock()
-                with patch('scripts.runtime.run_model', side_effect=missing_authorization) as model:
+                with patch('scripts.runtime.run_model', side_effect=unavailable) as model:
                     report = learning_worker.work(case.config)
                 model.assert_called_once()
                 learning_worker.wake.assert_not_called()
-                self.assertEqual('authorization_required', report['status'], report)
+                self.assertEqual(waiting, report['status'], report)
                 self.assertEqual(int(started), learning_after_turn.status(case.db)['attempts_24h'])
                 self.assertEqual(None if started else lesson, learning_replay.automatic_lesson(case.config, case.db))
                 if not started:

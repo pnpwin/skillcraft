@@ -1,9 +1,15 @@
 import { OpenCode } from '@opencode/client';
 import { Service } from '@opencode/client/service';
 
+export class OpenCodeServiceUnavailable extends Error {
+  constructor() {
+    super('No running OpenCode service. Start OpenCode or configure SKILLCRAFT_SERVER.');
+  }
+}
+
 export async function discoverEndpoint() {
   const endpoint = await Service.discover();
-  if (!endpoint) throw Error('No running OpenCode service. Start OpenCode or configure SKILLCRAFT_SERVER.');
+  if (!endpoint) throw new OpenCodeServiceUnavailable();
   return { url: endpoint.url, headers: Service.headers(endpoint) };
 }
 

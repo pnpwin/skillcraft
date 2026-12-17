@@ -1815,7 +1815,9 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
 
 def work_profile(project, profile, lock_fd):
     from scripts.learning_batch import run_batch
+    from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
+    from scripts.learning_scheduler import service_deferred, service_queue_allowed
 
     scope = profile_context(project, profile)
     if scope is None:
@@ -1831,12 +1833,15 @@ def work_profile(project, profile, lock_fd):
                 recover_revoked_tasks(scope)
                 return
             with connection(config) as db:
+                if service_deferred(db, config):
+                    return {'status': 'not_due', 'items': []}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
                 from scripts.learning_activity import PREFIX
                 from scripts.learning_scheduler import queued
                 report = run_batch(config, db, reload_config=reload_config)
-                if report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
+                allow_queue = service_queue_allowed(config)
+                if allow_queue and report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
                     task = db.execute("SELECT id FROM after_turn_queue WHERE status!='done' AND instr(witness,?)=1 "
                                       "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
                                       (PREFIX,)).fetchone()
@@ -1848,7 +1853,7 @@ def work_profile(project, profile, lock_fd):
         else:
             os.environ[INTERNAL] = previous
     # A completion delivered while this worker held the lock can be due now.
-    if report.get('status') != 'authorization_required':
+    if allow_queue and report.get('status') not in WAITING_STATUSES:
         wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
     return report
 
@@ -1856,6 +1861,8 @@ def work_profile(project, profile, lock_fd):
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False,
          retry_lesson=None):
     from scripts.learning_experience_publish import recover_interrupted
+    from scripts.learning_retries import WAITING_STATUSES
+    from scripts.learning_scheduler import service_deferred, service_queue_allowed
 
     if config.get('learning_permissions', {}).get('background') is False:
         raise ValueError('Background Learning is disabled by the owner')
@@ -1871,10 +1878,14 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         dispatch(config)
     previous = os.environ.get(INTERNAL)
     report = None
+    allow_queue = lock_fd is None or service_queue_allowed(config)
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(config, lock_fd), connection(config) as db:
             recover_interrupted(config)
+            if (lock_fd is not None and reflect_topic is None and not periodic_review_now
+                    and not retry_blocked and retry_lesson is None and service_deferred(db, config)):
+                return {'status': 'not_due', 'items': []}
             if retry_lesson is not None:
                 from scripts.learning import config_for
                 from scripts.learning_batch import run_batch
@@ -1924,7 +1935,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     config, db, name, settings, rows, batch_id)
                 report = run_batch(config, db, reflect_topic=reflect_topic,
                                    reload_config=reload_config, update=update)
-                if (reflect_topic is None and report.get('status') == 'not_due'
+                if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
                                                              budget_available, ensure_schema)
@@ -1943,7 +1954,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
 
                             enqueue(db, config, after_id=max(json.loads(queued['row_ids'])))
                             db.commit()
-                if (reflect_topic is None and report.get('status') == 'not_due'
+                if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and not retry_blocked and config.get('activity_v1')):
                     from scripts.learning_replay import automatic_lesson
                     from scripts.learning_scheduler import policy
@@ -1995,14 +2006,14 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                                                      budget_available, ensure_schema)
             from scripts.learning_batch import due
             ensure_schema(db)
-            pending = pending or (budget_available(db) and db.execute(
+            pending = pending or (service_queue_allowed(config) and budget_available(db) and db.execute(
                 "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
                 (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None)
             if config.get('activity_v1') is True:
                 from scripts.learning_scheduler import policy
                 drain_queue = (policy(config) or {}).get('drain_queue', False)
                 pending = pending or due(db, config['automation'], include_catchup=drain_queue)
-    if pending and (report is None or report.get('status') != 'authorization_required'):
+    if pending and (report is None or report.get('status') not in WAITING_STATUSES):
         wake(config)
     if report is not None:
         return report

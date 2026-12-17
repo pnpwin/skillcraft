@@ -436,6 +436,8 @@ def reserved_results(db):
 
 
 def _attempted(db, scope_hash, defer_since):
+    from scripts.learning_retries import WAITING_STATUSES
+
     if scope_hash is None or not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_batch_items'").fetchone():
         return set(), set()
@@ -450,8 +452,8 @@ def _attempted(db, scope_hash, defer_since):
         if row['status'] in {'pending', 'running'}:
             deferred.update(json.loads(row['row_ids']))
         elif row['status'] == 'done' and result not in {
-                'approval_changed', 'authorization_required', 'reflection_preflight_error',
-                'awaiting_review', 'deferred_budget'}:
+                'approval_changed', 'reflection_preflight_error',
+                'awaiting_review', 'deferred_budget', *WAITING_STATUSES}:
             reviewed.update(json.loads(row['row_ids']))
         elif defer_since is not None and row['created_at'] >= defer_since:
             deferred.update(json.loads(row['row_ids']))
