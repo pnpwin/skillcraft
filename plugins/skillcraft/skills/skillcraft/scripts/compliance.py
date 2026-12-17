@@ -18,8 +18,8 @@ SHARED_RUNNER_FILES = [
     'scripts/preparation.py', 'scripts/harness.py',
 ]
 HARNESS_RUNNER_FILES = {
-    'opencode': [f'scripts/opencode-runner/{path}' for path in (
-        'src/main.ts', 'src/connection.ts', 'src/events.ts', 'package-lock.json')],
+    'opencode': ['scripts/scheduler_opencode.py'] + [f'scripts/opencode-runner/{path}' for path in (
+        'src/main.ts', 'src/connection.ts', 'src/events.ts', 'package-lock.json', 'scheduler-integrity.json')],
     'codex': ['scripts/codex_runner.py'],
     'hermes': ['scripts/hermes_runner.py', 'scripts/hermes_worker.py'],
 }
@@ -53,7 +53,14 @@ def runner_hash(harness='opencode'):
     if harness not in HARNESSES:
         raise ValueError(f'Unknown harness: {harness}')
     h = hashlib.sha256()
-    for name in SHARED_RUNNER_FILES + HARNESS_RUNNER_FILES[harness]:
+    files = SHARED_RUNNER_FILES + HARNESS_RUNNER_FILES[harness]
+    if harness == 'opencode':
+        from scripts.scheduler_opencode import BUNDLE, NODE_RECEIPT, is_snapshot
+
+        runner = ROOT / 'scripts/opencode-runner'
+        if is_snapshot(runner) and (runner / BUNDLE).is_file():
+            files.extend(f'scripts/opencode-runner/{name}' for name in (BUNDLE, NODE_RECEIPT))
+    for name in files:
         h.update(name.encode() + b'\0' + (ROOT / name).read_bytes() + b'\0')
     return h.hexdigest()
 

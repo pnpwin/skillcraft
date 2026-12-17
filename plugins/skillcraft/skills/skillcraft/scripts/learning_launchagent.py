@@ -117,13 +117,17 @@ def _snapshot_tree(root, stage=None):
 
 
 def _snapshot(source, state):
+    from scripts.scheduler_opencode import prepare_bundle
+
     _directory(source)
     with tempfile.TemporaryDirectory(prefix='.staging-', dir=state) as temporary:
         stage = Path(temporary) / 'skillcraft'
         stage.mkdir(mode=0o700)
-        digest = _snapshot_tree(source, stage)
+        _snapshot_tree(source, stage)
         if not (stage / 'scripts/learning.py').is_file():
             raise ValueError('Install from the trusted SkillCraft skill directory')
+        prepare_bundle(source, stage)
+        digest = _snapshot_tree(stage)
         runtime = state / f'runtime-{digest}'
         try:
             _directory(runtime, private=True)

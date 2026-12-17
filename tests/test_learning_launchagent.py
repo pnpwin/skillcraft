@@ -1,6 +1,8 @@
 """Model launchd state without registering any real login jobs."""
 
 from pathlib import Path
+import hashlib
+import json
 import plistlib
 import shutil
 import subprocess
@@ -13,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'plugins/skillcraft/skills/skillcraft'
 sys.path.insert(0, str(SCRIPTS))
 from scripts import learning_launchagent as agent
+from scripts import scheduler_opencode
+from scripts.runtime import opencode_runner_command
 
 
 class LaunchAgentTest(unittest.TestCase):
@@ -116,6 +120,119 @@ class LaunchAgentTest(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('Snapshot changed', rejected.stderr)
         self.assertEqual(rejected.stdout, '')
+
+    def test_standalone_runner_ignores_invalid_outer_manifests(self):
+        package = self.home / 'standalone'
+        runner = package / 'skills/skillcraft/scripts/opencode-runner'
+        runner.mkdir(parents=True)
+        manifest = package / 'package.json'
+        for contents in ('{', '[]', '{"name":"other"}', '[' * 2000 + ']' * 2000):
+            manifest.write_text(contents)
+            self.assertEqual(list(scheduler_opencode._installations(runner)), [runner / 'node_modules'])
+        manifest.unlink()
+        manifest.symlink_to(self.entry)
+        self.assertEqual(list(scheduler_opencode._installations(runner)), [runner / 'node_modules'])
+
+    def test_snapshot_without_node_never_searches_for_tsx(self):
+        state = self.home / 'scheduler'
+        state.mkdir(mode=0o700)
+        outside = self.home / 'node_modules/.bin/tsx'
+        outside.parent.mkdir(parents=True)
+        outside.write_text('must stay outside the snapshot')
+        with patch.object(scheduler_opencode.shutil, 'which', return_value=None):
+            entry = agent._snapshot(self.source, state)
+        agent._verify_runtime(entry)
+        with self.assertRaisesRegex(RuntimeError, 'reinstall scheduler-agent'):
+            opencode_runner_command(entry.parent / 'opencode-runner')
+
+    def test_partial_opencode_installation_does_not_inspect_node(self):
+        state = self.home / 'scheduler'
+        state.mkdir(mode=0o700)
+        runner = self.entry.parent / 'opencode-runner'
+        client = runner / 'node_modules/@opencode/client'
+        client.mkdir(parents=True)
+        (runner / 'package-lock.json').write_text(json.dumps({'packages': {
+            '': {'dependencies': {'@opencode/client': '1.0.0'}},
+            'node_modules/@opencode/client': {'version': '1.0.0'},
+        }}))
+        (client / 'package.json').write_text('{"name": "@opencode/client", "version": "0.0.0"}')
+        with (patch.object(scheduler_opencode.platform, 'machine', return_value='arm64'),
+              patch.object(scheduler_opencode.shutil, 'which', side_effect=AssertionError('unexpected Node lookup'))):
+            entry = agent._snapshot(self.source, state)
+        agent._verify_runtime(entry)
+        with self.assertRaisesRegex(RuntimeError, 'reinstall scheduler-agent'):
+            opencode_runner_command(entry.parent / 'opencode-runner')
+
+    def test_snapshot_includes_bundled_runner_and_node_pin_in_verification(self):
+        state = self.home / 'scheduler with spaces'
+        state.mkdir(mode=0o700)
+        node = self.home / 'node'
+        node.touch(mode=0o700)
+        compiler_name = '@esbuild/darwin-arm64'
+        source_runner = self.entry.parent / 'opencode-runner'
+        source_runner.mkdir()
+        (source_runner / 'package-lock.json').write_text(json.dumps({'packages': {
+            '': {'dependencies': {'@opencode/client': '1.0.0'}},
+            f'node_modules/{compiler_name}': {'version': '1.0.0'},
+            'node_modules/@opencode/client': {'version': '1.0.0'},
+        }}))
+        for package_name in (compiler_name, '@opencode/client'):
+            package = source_runner / 'node_modules' / package_name
+            package.mkdir(parents=True)
+            (package / 'package.json').write_text(json.dumps({'name': package_name, 'version': '1.0.0'}))
+        compiler = source_runner / 'node_modules' / compiler_name / 'bin/esbuild'
+        compiler.parent.mkdir()
+        compiler.touch(mode=0o700)
+        client = source_runner / 'node_modules/@opencode/client/index.js'
+        client.write_text('export const synthetic = true;')
+        digests = {}
+        for name in (compiler_name, '@opencode/client'):
+            with tempfile.TemporaryDirectory(dir=self.home) as projection:
+                digests[name] = agent._snapshot_tree(source_runner / 'node_modules' / name, Path(projection))
+        (source_runner / scheduler_opencode.INTEGRITY).write_text(json.dumps({
+            'lock_sha256': hashlib.sha256((source_runner / 'package-lock.json').read_bytes()).hexdigest(),
+            'packages': digests,
+        }))
+        calls = []
+
+        def fake_build(command, *, cwd, env, **kwargs):
+            calls.append(command)
+            self.assertEqual(env, {})
+            if command[1] == 'src/main.ts':
+                self.assertTrue((cwd / 'node_modules/@opencode/client/package.json').is_file())
+                (cwd / scheduler_opencode.BUNDLE).write_text('/* synthetic ESM */')
+                meta = {'inputs': {'node_modules/@opencode/client/index.js': {}}, 'outputs': {}}
+                Path(command[-1].removeprefix('--metafile=')).write_text(json.dumps(meta))
+
+        with (patch.object(scheduler_opencode, 'NODE_INSTALLATIONS', (self.home,)),
+              patch.object(scheduler_opencode.platform, 'machine', return_value='arm64'),
+              patch.object(scheduler_opencode.shutil, 'which', return_value=str(node)),
+              patch.object(scheduler_opencode.subprocess, 'run', side_effect=fake_build)):
+            for file in (client, compiler):
+                with self.subTest(tampered=file.name):
+                    original = file.read_bytes()
+                    file.write_bytes(original + b'\n# tampered')
+                    with self.assertRaisesRegex(ValueError, 'failed integrity verification'):
+                        agent._snapshot(self.source, state)
+                    self.assertEqual(calls, [])
+                    file.write_bytes(original)
+            entry = agent._snapshot(self.source, state)
+            self.assertEqual(agent._snapshot(self.source, state), entry)
+            runner = entry.parent / 'opencode-runner'
+            bundle = runner / scheduler_opencode.BUNDLE
+            shutil.rmtree(self.source)
+            self.assertFalse((runner / 'node_modules').exists())
+            expected = [str(node), '--no-global-search-paths', str(bundle)]
+            self.assertEqual(opencode_runner_command(runner), expected)
+            self.assertEqual(len(calls), 4)
+            agent._verify_runtime(entry)
+            node.write_text('replacement bytes at same path')
+            with self.assertRaisesRegex(RuntimeError, 'reinstall scheduler-agent') as error:
+                opencode_runner_command(runner)
+            self.assertIn('executable changed', str(error.exception.__cause__))
+            bundle.write_text('/* tampered */')
+            with self.assertRaisesRegex(ValueError, 'Snapshot changed'):
+                agent._verify_runtime(entry)
 
     def test_missing_dependency_reenables_fallback_timer(self):
         dependency = self.source / 'scripts/learning_scheduler.py'

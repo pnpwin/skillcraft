@@ -1,0 +1,12 @@
+{
+  "lock_sha256": "244ee1ab538c1bf27576e9cf29f8ed82d01681e1a3df0e386c2721fe8744429e",
+  "packages": {
+    "@esbuild/darwin-arm64": "76a7990f313b1055b380a8a35dcf64057b36a4e10a7b912d305df8a09cca149f",
+    "@esbuild/darwin-x64": "bd5058b70c0543327001e0d0c1b7e0a47d461d20f070765529f963a80198587e",
+    "@opencode/client": "875a4158c646f7677d76b6201f6feff49176e3a98f7e4cfe53d2156419445cc4",
+    "@opencode/protocol": "acdb60beb7cbef156ce2d953488bc6add37d545ee8aaf8fe9b0df1fc8ae6f838",
+    "@opencode/schema": "e1549f23fb518669f725ce905417902815ab0ce4b2726a8bcfa1f4cbcb1df3c7",
+    "@standard-schema/spec": "83524b0ea2ffa0555d2cfcf510655ab7b34045174da0427746d8534a58fe0e11",
+    "effect": "898744a257159878d9c77e9d1f433970486c331a895b632278849af5f2fb13e7"
+  }
+}

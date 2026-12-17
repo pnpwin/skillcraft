@@ -8,6 +8,41 @@ The fixture uses a synthetic interrupted Learning batch with zero items. A succe
 
 On installation, inspect the plist with `plutil -p "$PLIST"`. Its program arguments must invoke the standalone verifier with isolated Python, the versioned snapshot entry point and `scheduler-tick`. Record the digest names for the verifier and snapshot. Check that the job exits successfully after login and that the expected journal row changes.
 
+## Provider-backed checks
+
+Run these checks separately from the empty-batch fixture. Use disposable
+profiles and a distinct project and journal for each client. Keep the
+private evidence on a volume that survives a restart. Multiple projects
+can share a scheduled pass. Record a separate result for each project.
+
+1. Enable capture and background work with comparison and publication
+   disabled. Install the same revision in Codex CLI, local Codex in Desktop, OpenCode
+   V2 and Hermes. Verify hooks. Track the Hermes profile and shared journal
+   separately.
+2. Use one tool iteration for the after-turn trigger. Hold the
+   disposable journal's worker lock before collecting a new turn and stop
+   only its idle timer, or hold the timer lock to simulate timer loss.
+   Record which method was used. Run a synthetic file read through each
+   native client. Check the actual model result and paired message IDs.
+   Save the pending task ID, last message
+   sequence, activity time, deadline, budget, policy hash and draft count.
+3. Before installing the job, check the [runner prerequisites](../plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login).
+   Verify that the OpenCode bundle and recorded Node path are in the private
+   runtime and that service discovery works with the job's HOME and PATH.
+   Confirm the Hermes executable resolves and its enrolled profile has a
+   valid provider login. Check the Desktop app server uses the test profile.
+4. Release the locks before the first eligible check. Run the sleep and
+   restart phases below with fresh turns and separate approval for each
+   transition. After wake or GUI login, leave the clients idle. Do not send
+   another message or invoke a manual tick. Record the first eligible check,
+   worker start, provider outcome and matching draft or reason for omission.
+   A closed queue row alone does not establish a successful model call.
+5. Observe two more passes. Require one terminal result per original task,
+   no duplicate task in the shared Hermes journal and no comparison or
+   publication. Report any delayed service startup or login failure
+   separately. Remove only the test services, sign out disposable profiles
+   and verify journal integrity. Retain sanitized counts and timings.
+
 ## Set up the test account
 
 Use Bash for the commands. Set `CHECKOUT` to an absolute path to the exact SkillCraft revision or candidate checkout, and `TEST_PYTHON` to an absolute path to a trusted Python 3.11 or newer. Copy the skill into the disposable account. Keep the copy private and leave all production installations untouched.

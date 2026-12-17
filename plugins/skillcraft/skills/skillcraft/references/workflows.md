@@ -159,7 +159,9 @@ flowchart TD
     BACKGROUND -->|No| WAIT
     BACKGROUND -->|Yes| REGISTER["Register the canonical scope and journal"]
     REGISTER --> SYSTEM{"macOS login job active?"}
-    SYSTEM -->|Yes| TICK["scheduler-tick at login and every minute"]
+    SYSTEM -->|Yes| VERIFYJOB{"Snapshot and verifier intact?"}
+    VERIFYJOB -->|Yes| TICK["scheduler-tick at login and every minute"]
+    VERIFYJOB -->|No| REINSTALL["Reinstall from a trusted copy"]
     SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
     TIMER --> RECHECK
     TICK --> RECHECK{"Current approval, quiet interval and lock available?"}

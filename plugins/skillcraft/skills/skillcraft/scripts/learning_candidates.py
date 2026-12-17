@@ -701,7 +701,8 @@ def _opencode_relative_target(root, target, linked_alias=None):
 
 def _probe_opencode(root: Path, target: Path, models: dict, *, linked_alias=None) -> dict:
     import subprocess
-    from scripts.runtime import opencode_runner_executable
+    from scripts.runtime import opencode_runner_command
+    from scripts.scheduler_opencode import is_snapshot
 
     script_root = Path(__file__).resolve().parent
     runner = script_root / "opencode-runner"
@@ -711,7 +712,7 @@ def _probe_opencode(root: Path, target: Path, models: dict, *, linked_alias=None
     if source_prefix not in {(".agents", "skills"), (".opencode", "skills")}:
         raise RuntimeError("opencode_native_catalog_probe_unsupported_target: expected project .agents/skills or .opencode/skills")
     try:
-        executable = opencode_runner_executable(runner)
+        command = opencode_runner_command(runner)
     except RuntimeError as error:
         raise RuntimeError(f"opencode_native_catalog_probe_unavailable: {error}") from error
     cli = (os.environ.get("SKILLCRAFT_OPENCODE_BINARY")
@@ -720,7 +721,8 @@ def _probe_opencode(root: Path, target: Path, models: dict, *, linked_alias=None
     try:
         cli_path = _trusted_catalog_executable(cli, root, home_installs=(".opencode", ".local"))
         git = "/usr/bin/git" if Path("/usr/bin/git").is_file() else shutil.which("git")
-        node = shutil.which("node")
+        scheduled = is_snapshot(runner)
+        node = command[0] if scheduled else shutil.which("node")
         if not git or not node:
             raise ValueError("Git and Node.js are required for the private OpenCode catalog")
         git = _trusted_catalog_executable(git, root, home_installs=(".local",))
@@ -801,7 +803,8 @@ def _probe_opencode(root: Path, target: Path, models: dict, *, linked_alias=None
             runner_env = {**isolated, "SKILLCRAFT_SERVER": server_url,
                           "SKILLCRAFT_HEADERS": json.dumps({"authorization": "Basic " +
                                                             b64encode(f"opencode:{password}".encode()).decode()})}
-            result = subprocess.run([str(node), str(executable), str(runner / "src" / "main.ts"), str(request_path)],
+            runner_command = opencode_runner_command(runner) if scheduled else [str(node), *command]
+            result = subprocess.run([*runner_command, str(request_path)],
                                     cwd=Path("/"), env=runner_env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120, check=False)
             env_file = output / "environment.json"

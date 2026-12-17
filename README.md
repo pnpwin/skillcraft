@@ -364,6 +364,13 @@ npm --prefix "$SKILLCRAFT/scripts/opencode-runner" run check
 "$SKILLCRAFT/scripts/opencode-runner/node_modules/.bin/tsx" --test tests/opencode/*.test.mts
 ```
 
+After updating the OpenCode runner lockfile, run
+`python3 scripts/generate_scheduler_opencode_integrity.py` from the repository
+root. The generator downloads the pinned npm archives and verifies their
+SHA-512 integrity before writing `scripts/opencode-runner/scheduler-integrity.json`
+under the skill. Review and commit the manifest with the lockfile. Scheduler
+installation and startup use the packaged manifest offline.
+
 Each experiment needs a new workspace outside the skill, for example
 `.agents/skillcraft-workspaces/`. Commands detect Codex, OpenCode, or Hermes
 from unambiguous native session signals. Use `--harness codex`,
@@ -454,7 +461,9 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 ├── .agents/plugins/marketplace.json     # Codex marketplace
 ├── .github/workflows/ci.yml
 ├── .github/workflows/release.yml
-├── scripts/release.py
+├── scripts/
+│   ├── generate_scheduler_opencode_integrity.py
+│   └── release.py
 ├── plugins/skillcraft/
 │   ├── .codex-plugin/plugin.json        # Codex manifest
 │   ├── hooks/

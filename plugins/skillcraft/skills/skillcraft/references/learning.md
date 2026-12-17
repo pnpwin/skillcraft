@@ -1244,9 +1244,22 @@ before each scheduled invocation. A modified snapshot blocks startup.
 Rerun install from the updated skill after a skill
 or Python upgrade. The job starts at login and checks once per minute.
 During sleep or logout, work waits in the journal. The job uses a minimal
-environment. Shell-only credentials and plugin-local Node dependencies are
-not copied into the snapshot. Confirm the runner and its authentication
-before relying on background checks.
+environment without shell-only credentials. Check the provider login in
+each enrolled profile before relying on unattended work.
+
+For OpenCode, install the locked runner dependencies in the trusted skill
+before installing the agent. For a standalone copy use
+`npm ci --ignore-scripts --prefix "$SKILLCRAFT/scripts/opencode-runner"`.
+The installer looks for Node.js in the Homebrew and system binary directories.
+It checks the locally installed esbuild and runtime dependencies against
+the packaged digests before building the runner. The snapshot records the
+resolved Node path and hash. The verifier covers the bundle and the Node
+record. The runner checks the installed Node binary before use. The snapshot excludes
+`node_modules` and never searches parent directories for a replacement runner.
+Reinstall the agent if a Node upgrade changes the executable or if the dependencies
+were missing at install time. Codex and Hermes can run without this bundle.
+OpenCode also needs its authenticated service to be discoverable at login.
+The LaunchAgent does not sign in or start that service.
 
 Enrollment and native scheduling register eligible scopes in
 `~/.local/share/skillcraft/scheduler/registry.json`. Existing scopes join
