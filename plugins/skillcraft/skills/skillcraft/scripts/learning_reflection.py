@@ -2154,7 +2154,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             validate_inputs(config, rows)
         except (OSError, KeyError, TypeError, ValueError):
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
-    if attempt.exists():
+    saved_attempt = attempt.exists()
+    if saved_attempt:
         run = read_json(attempt / 'run.json') if (attempt / 'run.json').is_file() else {}
         if run.get('status') == 'completed':
             saved = read_json(attempt / 'request.json') if (attempt / 'request.json').is_file() else {}
@@ -2178,9 +2179,16 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             if tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed:
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
-        if early_witness and run.get('status') == 'preflight_error':
-            db.execute('DELETE FROM after_turn_attempts WHERE witness=?', (early_witness,))
     if run.get('status') == 'preflight_error':
+        authorization_required = run.get('error_code') == 'authorization_required'
+        if early_witness and (not saved_attempt or authorization_required):
+            # A saved authorization preflight can also precede a worker crash.
+            from scripts.learning_after_turn import release_attempt
+
+            release_attempt(db, early_witness, attempt_batch_id if saved_attempt else batch_id)
+        if authorization_required:
+            return {'status': 'authorization_required', 'lesson_id': identity,
+                    'reason': 'Authorize the approved model profile for background Reflect'}
         return {'status': 'reflection_preflight_error', 'lesson_id': identity,
                 'reason': 'Reflection did not start; check the approved model profile'}
     if run.get('status') != 'completed':

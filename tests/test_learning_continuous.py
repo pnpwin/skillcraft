@@ -318,6 +318,42 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(saved[0]['lesson_id'], saved[1]['retry_of'])
         self.assertEqual('unmeasured', saved[1]['benefit'])
 
+    def test_automatic_replay_authorization_preflight_preserves_only_unused_attempt(self):
+        for started in (False, True):
+            with self.subTest(started=started):
+                case = self.fixture(existing=True, native=True)
+                case.capture('west')
+                case.capture('east')
+                with patch('scripts.learning_reflection._draft', side_effect=ValueError(
+                        'The complete current instructions of the covering skill were unavailable to compare')):
+                    case.batch()
+                lesson = learning_replay.automatic_lesson(case.config, case.db)
+                self.assertIsNotNone(lesson)
+
+                def missing_authorization(prompt, output, model, **kwargs):
+                    if started:
+                        prior = output.with_name(output.name + '.retry-1')
+                        prior.mkdir(parents=True)
+                        write_json(prior / 'run.json', {'status': 'provider_error', 'error': '503'})
+                    output.mkdir(parents=True)
+                    result = {'status': 'preflight_error', 'error_code': 'authorization_required'}
+                    write_json(output / 'run.json', result)
+                    return result
+
+                learning_worker.wake.reset_mock()
+                with patch('scripts.runtime.run_model', side_effect=missing_authorization) as model:
+                    report = learning_worker.work(case.config)
+                model.assert_called_once()
+                learning_worker.wake.assert_not_called()
+                self.assertEqual('authorization_required', report['status'], report)
+                self.assertEqual(int(started), learning_after_turn.status(case.db)['attempts_24h'])
+                self.assertEqual(None if started else lesson, learning_replay.automatic_lesson(case.config, case.db))
+                if not started:
+                    restored = learning_worker.work(case.config)
+                    self.assertEqual('applied_checked', restored['items'][0]['result']['status'], restored)
+                    self.assertEqual(1, learning_after_turn.status(case.db)['attempts_24h'])
+                    self.assertIsNone(learning_replay.automatic_lesson(case.config, case.db))
+
     def test_bad_quote_reextracted_once_for_existing_or_new_skill(self):
         for existing in (True, False):
             with self.subTest(existing=existing):

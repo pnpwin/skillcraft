@@ -2482,22 +2482,28 @@ def register_enrollment(project, home, result):
         result['scheduler_warning'] = 'Registration failed. Check scheduler status and retry enable.'
 
 
-def _run_worker(args, home, function, *positional, **options):
-    if not args.scheduler:
-        return function(*positional, **options)
+def _run_worker(args, home, function, *positional, worker_config=None, **options):
     from scripts import learning_scheduler
 
-    if args.lock_fd is None:
-        raise ValueError('Scheduled work needs an inherited worker lock')
-    config = learning_scheduler._load(args.project.resolve(), home)
-    if not config:
-        raise ValueError('Scheduled Learning is no longer authorized')
+    if args.scheduler:
+        if args.lock_fd is None:
+            raise ValueError('Scheduled work needs an inherited worker lock')
+        worker_config = learning_scheduler._load(args.project.resolve(), home)
+        if not worker_config:
+            raise ValueError('Scheduled Learning is no longer authorized')
     try:
         report = function(*positional, **options)
     except Exception as error:
-        learning_scheduler.record_worker(config, {'error': str(error)}, failed=True)
+        if args.scheduler:
+            learning_scheduler.record_worker(worker_config, {'error': str(error)}, failed=True)
         raise
-    learning_scheduler.record_worker(config, report)
+    if not args.scheduler and report and worker_config is None:
+        try:
+            worker_config = learning_scheduler._load(args.project.resolve(), home)
+        except (OSError, ValueError, sqlite3.Error):
+            return report
+    learning_scheduler.record_worker(worker_config, report, scheduled=args.scheduler,
+                                     recovery_only=args.lock_fd is None)
     return report
 
 
@@ -2851,7 +2857,8 @@ def main(argv=None):
                     queue(db, f'manual-retry:{secrets.token_hex(16)}')
             if args.retry_lesson is not None and args.lock_fd is not None:
                 raise ValueError('Retry one lesson directly without a hook lock')
-            report = _run_worker(args, home, work, config, lock_fd=args.lock_fd, reflect_topic=args.reflect_topic,
+            report = _run_worker(args, home, work, config, worker_config=config,
+                          lock_fd=args.lock_fd, reflect_topic=args.reflect_topic,
                           **({'retry_lesson': args.retry_lesson} if args.retry_lesson is not None else {}),
                           periodic_review_now=args.periodic_review_now,
                           retry_blocked=args.retry_blocked)

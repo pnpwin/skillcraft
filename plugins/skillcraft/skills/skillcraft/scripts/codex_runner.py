@@ -370,6 +370,10 @@ def _environment(candidate, skills, controlled, version, mode="quality", *, cata
             "background": background, "plugins": [], "configuration_fingerprint": fingerprint, **evidence}
 
 
+class AuthorizationRequired(ValueError):
+    """The isolated runner has no configured source of authorization."""
+
+
 def _isolated_home(*, catalog_only=False):
     root = Path(tempfile.mkdtemp(prefix="skillcraft-codex-home-"))
     home = root / "codex"
@@ -383,9 +387,9 @@ def _isolated_home(*, catalog_only=False):
             shutil.copy2(source_path / "auth.json", home / "auth.json")
             os.chmod(home / "auth.json", 0o600)
         else:
-            raise ValueError("SKILLCRAFT_CODEX_HOME must point to an authorized Codex home with auth.json")
+            raise AuthorizationRequired("SKILLCRAFT_CODEX_HOME must point to an authorized Codex home with auth.json")
     elif not os.environ.get("CODEX_API_KEY"):
-        raise ValueError("Provide an authorized SKILLCRAFT_CODEX_HOME or invocation-scoped CODEX_API_KEY")
+        raise AuthorizationRequired("Provide an authorized SKILLCRAFT_CODEX_HOME or invocation-scoped CODEX_API_KEY")
     return root, home
 
 
@@ -587,7 +591,7 @@ def run_request(r):
         required = _TEXT_FEATURES
     started = time.monotonic()
     run_id = r.get("run_id") or uuid.uuid4().hex
-    status, error = "preflight_error", None
+    status, error, error_code = "preflight_error", None, None
     thread_id = turn_id = None
     messages = []
     explicit_confirmed = None
@@ -821,6 +825,8 @@ def run_request(r):
         _json(output / "timing.json", {"total_duration_seconds": time.monotonic() - started})
     except Exception as exc:
         error = str(exc)
+        if isinstance(exc, AuthorizationRequired):
+            error_code = "authorization_required"
         if status == "running":
             status = "transport_error"
         if not (output / "environment.json").exists():
@@ -866,6 +872,8 @@ def run_request(r):
               "evidence_hashes": {name: _sha(output / name) for name in
         ("messages.json", "response.txt", "environment.json", "events.jsonl", "telemetry.json", "usage.json", "timing.json", "transcript.md", "codex_attachment.json")
                   if (output / name).is_file()}}
+    if error_code:
+        result["error_code"] = error_code
     _json(output / "run.json", result)
     return result
 

@@ -150,6 +150,11 @@ def reserve_attempt(db, witness, batch_id, *, now=None):
     return 'reserved'
 
 
+def release_attempt(db, witness, batch_id):
+    """Release the reservation for a confirmed preflight without a model call."""
+    db.execute('DELETE FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id))
+
+
 def status(db, *, now=None):
     from datetime import datetime
     current = datetime.fromisoformat(_stamp(now).replace('Z', '+00:00'))

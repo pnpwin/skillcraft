@@ -116,7 +116,8 @@ def settle(db, items):
         if item['operation'] != 'reflect' or item['status'] != 'done' or not item['name'].startswith('task-'):
             continue
         result = json.loads(item['result'] or '{}')
-        if result.get('status') in {'approval_changed', 'reflection_preflight_error', 'deferred_budget'}:
+        if result.get('status') in {
+                'approval_changed', 'authorization_required', 'reflection_preflight_error', 'deferred_budget'}:
             continue
         db.execute("""UPDATE after_turn_queue AS q SET status='done',updated_at=?
                       WHERE status='pending' AND instr(witness,?)=1 AND row_ids='[]'

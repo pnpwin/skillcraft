@@ -1848,7 +1848,8 @@ def work_profile(project, profile, lock_fd):
         else:
             os.environ[INTERNAL] = previous
     # A completion delivered while this worker held the lock can be due now.
-    wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
+    if report.get('status') != 'authorization_required':
+        wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
     return report
 
 
@@ -2001,7 +2002,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 from scripts.learning_scheduler import policy
                 drain_queue = (policy(config) or {}).get('drain_queue', False)
                 pending = pending or due(db, config['automation'], include_catchup=drain_queue)
-    if pending:
+    if pending and (report is None or report.get('status') != 'authorization_required'):
         wake(config)
     if report is not None:
         return report

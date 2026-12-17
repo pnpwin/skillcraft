@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -305,6 +306,81 @@ class SchedulerTests(unittest.TestCase):
         report = self.check('retry_wait')
         self.assertEqual(report['last_worker_result'], 'authorization_required')
         self.assertNotIn('private fixture', json.dumps(registry.read()))
+
+    def test_background_worker_reports_authorization_and_clears_it_after_reflect(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        result = {'status': 'authorization_required', 'items': [{
+            'operation': 'reflect', 'result': {'status': 'authorization_required'},
+        }]}
+        done = {'status': 'awaiting_checks', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1, 'failed_runs': 0, 'unknown_outcomes': 0}},
+        }}
+        ordinary = SimpleNamespace(scheduler=False, lock_fd=3, project=config['root'])
+        scheduled = SimpleNamespace(scheduler=True, lock_fd=3, project=config['root'])
+
+        self.assertEqual(result, learning._run_worker(ordinary, None, lambda: result, worker_config=config))
+        first = scheduler.status(config)
+        self.assertEqual('authorization_required', first['last_worker_result'])
+        self.assertIsNotNone(first['retry_at'])
+        self.now += 60
+        learning._run_worker(ordinary, None, lambda: result, worker_config=config)
+        learning._run_worker(ordinary, None, lambda: {'status': 'not_due', 'items': []}, worker_config=config)
+        self.assertEqual(first, scheduler.status(config))
+        learning._run_worker(ordinary, None, lambda: done, worker_config=config)
+        recovered = scheduler.status(config)
+        self.assertEqual('completed', recovered['last_worker_result'])
+        self.assertIsNone(recovered['retry_at'])
+
+        learning._run_worker(scheduled, None, lambda: result)
+        self.assertEqual('authorization_required', scheduler.status(config)['last_worker_result'])
+        waiting = scheduler.status(config)
+        for empty in ({'status': 'not_due', 'items': []}, {'status': 'no_evidence'},
+                      {'status': 'done', 'items': []}, {'learning': {'status': 'not_due'}}):
+            learning._run_worker(scheduled, None, lambda: empty)
+            self.assertEqual(waiting, scheduler.status(config))
+        learning._run_worker(scheduled, None, lambda: done)
+        self.assertEqual('completed', scheduler.status(config)['last_worker_result'])
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+
+        # A distinct failure must still be reported as such, never as success.
+        learning._run_worker(scheduled, None, lambda: result)
+        other_preflight = {'status': 'blocked', 'items': [{
+            'operation': 'reflect', 'result': {'status': 'reflection_preflight_error', 'reason': 'Fixture 401 missing'},
+        }]}
+        learning._run_worker(scheduled, None, lambda: other_preflight)
+        self.assertEqual('blocked', scheduler.status(config)['last_worker_result'])
+
+    def test_manual_work_clears_previous_authorization_after_reflect(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        manual = SimpleNamespace(scheduler=False, lock_fd=None, project=config['root'])
+        blocked = {'status': 'authorization_required', 'items': []}
+        done = {'status': 'awaiting_checks', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1, 'failed_runs': 0, 'unknown_outcomes': 0}},
+        }}
+
+        learning._run_worker(manual, None, lambda: blocked, worker_config=config)
+        learning._run_worker(manual, None, lambda: done, worker_config=config)
+        self.assertIsNone(scheduler.status(config).get('last_worker_result'))
+
+        scheduler.record_worker(config, blocked)
+        first = scheduler.status(config)
+        self.assertEqual('authorization_required', first['last_worker_result'])
+        self.assertGreater(scheduler.registry.read()[registry.key(registry.scope(config))]['retry_at'], self.now)
+        self.now += 60
+        learning._run_worker(manual, None, lambda: blocked, worker_config=config)
+        learning._run_worker(manual, None, lambda: {'status': 'not_due', 'items': []}, worker_config=config)
+        learning._run_worker(manual, None, lambda: {
+            'status': 'done', 'items': [{'operation': 'reflect', 'result': {'status': 'no_evidence'}}],
+        }, worker_config=config)
+        self.assertEqual(first, scheduler.status(config))
+        learning._run_worker(manual, None, lambda: done, worker_config=config)
+        recovered = scheduler.status(config)
+        self.assertEqual('completed', recovered['last_worker_result'])
+        self.assertIsNone(recovered['retry_at'])
 
 
 if __name__ == '__main__':

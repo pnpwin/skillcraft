@@ -247,7 +247,9 @@ fixture hashes, last durable sequence, environment audit, error and cancellation
 Statuses:
 
 - `completed`: terminal success, admitted prompt confirmed, owned work finished.
-- `preflight_error`: version, catalog or isolation problem before execution.
+- `preflight_error` covers setup problems before execution. A Codex run
+  missing the configured login source also records
+  `error_code: "authorization_required"` in `run.json`.
 - `execution_error`: provider/model/agent execution failed.
 - `permission_blocked`, `question_blocked`: interactive execution cannot proceed.
 - `timeout`, `cancelled`, `interrupted`: incomplete execution, cancellation recorded.

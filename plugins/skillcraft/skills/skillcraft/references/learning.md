@@ -989,6 +989,11 @@ does not start a model or publish. Later runs can send the recovered
 text to the configured model provider. Redaction is best effort. Use only
 turns approved for that scope and provider. See `codex_capture` in `status` and the bounded local diagnostic log
 under `$PLUGIN_DATA/learning-capture/diagnostics.jsonl` for hook outcomes.
+If the hook reports `python_3_11_required`, create a virtual environment
+with Python 3.11 or later in `$HOME/.local/share/skillcraft/venv` and
+retry with a new turn. If `SKILLCRAFT_VENV` is set, the hook uses that
+environment exclusively. A missing interpreter there reports `python_unavailable`.
+Check which Python the app can start even if the terminal already works.
 
 The existing `reflect`, `auto_apply` and applicable `create` or `improve`
 permissions govern publication. Two independent tasks with matching checks on
@@ -1255,12 +1260,17 @@ shared scope. Hermes profile tasks keep separate journals.
 
 Use `scheduler-tick` for one live pass, including on other supported
 platforms where `scheduler-agent status` reports `supported: false`.
-A dry run never starts a worker. For a live SQLite WAL it can return
+A dry run never starts a worker or records the start of an idle interval.
+Run a live pass to establish the first observation when activity has no
+timestamp. For a live SQLite WAL a dry run can return
 `live_wal_read_only_snapshot_unavailable` to avoid changing shared memory
 or reporting stale rows. In `status PATH` inspect `scheduler` for the
 last check, start and completion, oldest task age, next deadline, retry
 time, reason and last worker result. Resolve `authorization_required` in
-the enrolled provider profile. When the after-turn queue reports
+the enrolled provider profile. If Codex has no configured login when
+Reflect checks the profile, the after-turn task stays pending. No model
+attempt is charged for this check. Once the login is available, the next
+eligible pass can resume the task. When the after-turn queue reports
 `budget_wait`, the next deadline includes the first release of an attempt
 in the existing rolling window. Other eligible work can run sooner.
 A started worker is only a handoff.

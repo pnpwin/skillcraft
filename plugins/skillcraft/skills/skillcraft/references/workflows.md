@@ -191,6 +191,8 @@ flowchart TD
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK
     REFLECT -->|Transient runner error| BACKOFF["Recheck consent and retry up to twice"]
+    REFLECT -->|Codex login missing before launch| AUTHWAIT["Report authorization_required and keep the after-turn task pending"]
+    AUTHWAIT -->|Next eligible check| RECHECK
     BACKOFF --> REFLECT
     TIMER --> AUDIT["Periodic version review and Curator"]
     AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]

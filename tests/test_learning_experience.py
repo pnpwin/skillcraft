@@ -664,6 +664,73 @@ class LearningExperienceTests(unittest.TestCase):
             self.assertIsNone(stored['candidate_id'])
         self.assertEqual(self.original, (self.skill / 'SKILL.md').read_text())
 
+    def test_resumed_legacy_discovery_releases_a_preflight_reservation(self):
+        self.check_resumed_legacy_discovery_preflight(started=False)
+
+    def test_resumed_legacy_discovery_keeps_a_reservation_after_a_started_retry(self):
+        self.check_resumed_legacy_discovery_preflight(started=True)
+
+    def check_resumed_legacy_discovery_preflight(self, *, started):
+        from scripts.learning_after_turn import status
+        from scripts.learning_experience import discover
+        from scripts.learning_reflection import POLICY
+        from scripts.runtime import model_consent
+
+        inventory = learning.source_inventory(self.config)
+        self.capture('case-a', 'first', inventory)
+        self.capture('case-b', 'second', inventory)
+        with learning.connection(self.config) as db:
+            queued, = self.queued(db)
+            ids = json.loads(queued['row_ids'])
+            rows = db.execute('SELECT * FROM observations WHERE id IN (?,?,?,?) ORDER BY id', ids).fetchall()
+            slot = sha256(f'{POLICY}:{queued["topic"]}'.encode()).hexdigest()[:20]
+            old_batch = 900
+            db.execute("UPDATE after_turn_queue SET attempt_batch_id=? WHERE id=?", (old_batch, queued['id']))
+            self.defer_scheduled_batch(db)
+
+            def interrupted_preflight(prompt, attempt, model, **kwargs):
+                if started:
+                    prior = attempt.with_name(attempt.name + '.retry-1')
+                    prior.mkdir(parents=True)
+                    write_json(prior / 'run.json', {'status': 'provider_error', 'error': '503'})
+                attempt.mkdir(parents=True)
+                write_json(attempt / 'request.json', {'prompt': prompt, 'harness': 'codex'})
+                write_json(attempt / 'run.json', {
+                    'status': 'preflight_error', 'error_code': 'authorization_required', 'error': 'private fixture',
+                })
+                raise KeyboardInterrupt
+
+            with (patch('scripts.runtime.run_model', side_effect=interrupted_preflight),
+                  model_consent(lambda: None), self.assertRaises(KeyboardInterrupt)):
+                discover(self.config, db, rows, queued['witness'], old_batch, old_batch, slot)
+            self.assertEqual(1, status(db)['attempts_24h'])
+
+            with patch('scripts.runtime.run_model') as model:
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            model.assert_not_called()
+            if started:
+                self.assertEqual('blocked', report['status'], report['items'])
+                self.assertEqual(1, status(db)['attempts_24h'])
+                self.assertEqual('done', self.queued(db)[0]['status'])
+                with patch('scripts.runtime.run_model') as model:
+                    self.assertEqual('no_evidence', run_batch(
+                        self.config, db, after_turn_id=queued['id'], update=self.fail)['status'])
+                model.assert_not_called()
+                return
+            self.assertEqual('authorization_required', report['status'], report['items'])
+            self.assertNotIn('private fixture', json.dumps(report))
+            self.assertEqual(0, status(db)['attempts_24h'])
+            self.assertEqual('pending', self.queued(db)[0]['status'])
+            self.assertIsNone(self.queued(db)[0]['attempt_batch_id'])
+
+            with patch('scripts.runtime.run_model', return_value={'status': 'transport_error'}) as model:
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            model.assert_called_once()
+            self.assertEqual('reflector', model.call_args.args[1].name)
+            self.assertEqual('blocked', report['status'])
+            self.assertEqual('done', self.queued(db)[0]['status'])
+            self.assertEqual(1, status(db)['attempts_24h'])
+
     def test_one_call_rejects_duplicate_source_ids_in_a_proposal(self):
         inventory = learning.source_inventory(self.config)
         self.capture('case-a', 'first', inventory)

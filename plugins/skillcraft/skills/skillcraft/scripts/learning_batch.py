@@ -1286,7 +1286,8 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
         for row in db.execute("SELECT operation,name,topic,row_ids,result FROM learning_batch_items "
                               "WHERE status='done' AND scope_hash=?", (scope_hash,))
         if not (row['operation'] in {'reflect', 'reflect-verify'} and row['result'] and
-                json.loads(row['result']).get('status') in {'reflection_preflight_error', 'awaiting_review'})
+                json.loads(row['result']).get('status') in {
+                    'authorization_required', 'reflection_preflight_error', 'awaiting_review'})
     }
     def unprocessed(items):
         return [item for item in items if (
@@ -1563,14 +1564,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         focused_review = batch["manual_topic"] is not None
         # A recovered retry shares the manual topic format. Older automatic
         # retries can also be identified by their persisted attempt reservation.
-        requires_continuous = batch['schedule_kind'] == 'automatic_retry'
-        if ((batch['manual_topic'] or '').startswith('retry-lesson:') and not requires_continuous
-                and _table_exists(db, 'after_turn_attempts')):
+        retry_reservation = None
+        if (batch['manual_topic'] or '').startswith('retry-lesson:') and _table_exists(db, 'after_turn_attempts'):
             from scripts.learning_replay import PREFIX
             witness = PREFIX + batch['manual_topic'].removeprefix('retry-lesson:')
-            requires_continuous = db.execute(
-                'SELECT 1 FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
-            ).fetchone() is not None
+            retry_reservation = db.execute(
+                'SELECT witness FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
+            ).fetchone()
+        requires_continuous = batch['schedule_kind'] == 'automatic_retry' or retry_reservation is not None
 
         # Mappings are rebuilt from durable row IDs so interrupted runs resume
         # the same evidence set even if newer observations arrived meanwhile.
@@ -1731,12 +1732,17 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 except (TypeError, ValueError):
                     pass
         status = ("running" if unfinished else
+                  "authorization_required" if "authorization_required" in result_statuses else
                   "blocked" if "blocked" in result_statuses else
                   "blocked" if "reflection_preflight_error" in result_statuses else
                   "interrupted" if "interrupted" in result_statuses else
                   "awaiting_checks" if "awaiting_checks" in result_statuses else "done")
         batch_obj = dict(db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone())
         report = _report({**batch_obj, "status": status, "updated_at": _stamp()}, items, config, db)
+        if status == 'authorization_required' and retry_reservation and not report['resources']['summary']['model_runs']:
+            from scripts.learning_after_turn import release_attempt
+
+            release_attempt(db, retry_reservation['witness'], batch_id)
         db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
                    (status, _stamp(), _json(report), batch_id))
         if not unfinished and batch['manual_topic'] is None and batch['schedule_kind'] != 'catchup':
@@ -1746,10 +1752,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             from scripts.learning_activity import settle
             settle(db, items)
         if not unfinished and batch['after_turn_id'] is not None:
-            budget_deferred = any(row['result'] and json.loads(row['result']).get('status') == 'deferred_budget'
-                                  for row in items)
-            db.execute("UPDATE after_turn_queue SET status=?,updated_at=? WHERE id=?",
-                       ('pending' if budget_deferred else 'done', _stamp(), batch['after_turn_id']))
+            if status == 'authorization_required':
+                db.execute("UPDATE after_turn_queue SET status='pending',attempt_batch_id=NULL,updated_at=? WHERE id=?",
+                           (_stamp(), batch['after_turn_id']))
+            else:
+                db.execute("UPDATE after_turn_queue SET status=?,updated_at=? WHERE id=?",
+                           ('pending' if 'deferred_budget' in result_statuses else 'done',
+                            _stamp(), batch['after_turn_id']))
         if (not profile_tasks and not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
                 and _table_exists(db, 'after_turn_queue')):
             from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX

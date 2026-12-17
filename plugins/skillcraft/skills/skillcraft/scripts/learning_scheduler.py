@@ -655,29 +655,53 @@ def _worker_reports(result):
             yield from _worker_reports(item)
 
 
-def record_worker(config, result=None, *, failed=False):
-    """Record a scheduler worker outcome without storing provider text or task data."""
+def _successful_reflect(report):
+    if report.get('status') not in ('done', 'awaiting_checks'):
+        return False
+    phase = (report.get('resources') or {}).get('phases', {}).get('reflection', {})
+    return phase.get('runner_attempts', 0) > phase.get('failed_runs', 0) + phase.get('unknown_outcomes', 0)
+
+
+def record_worker(config, result=None, *, failed=False, scheduled=True, recovery_only=False):
+    """Record scheduled outcomes and authorization changes without provider text or task data."""
     from scripts.learning_retries import transient
 
     identity = registry.scope(config) if config else None
-    if identity is None:
+    if identity is None or (not scheduled and not policy(config)):
+        return
+    reports = list(_worker_reports(result))
+    needs_authorization = any(report.get('status') == 'authorization_required' for report in reports)
+    if recovery_only and needs_authorization:
+        return
+    reflected = any(map(_successful_reflect, reports))
+    if not scheduled and not needs_authorization and not reflected:
         return
     now = time.time()
     try:
         record = registry.read().get(registry.key(identity))
         if record is None:
             return
-        reports = list(_worker_reports(result))
-        if any(report.get('status') in ('authentication_required', 'authorization_required', 'unauthorized')
-               or AUTHORIZATION_ERROR.search(str(report.get('error', '') or report.get('reason', '')))
-               for report in reports):
+        previously_required = record.get('last_worker_result') == 'authorization_required'
+        if not scheduled and needs_authorization == previously_required:
+            # Native completions may wake ordinary workers before the scheduled retry.
+            return
+        if needs_authorization or (scheduled and any(
+                report.get('status') in ('authentication_required', 'unauthorized')
+                or (report.get('status') not in ('preflight_error', 'reflection_preflight_error')
+                    and AUTHORIZATION_ERROR.search(str(report.get('error', '') or report.get('reason', ''))))
+                for report in reports)):
             update = {'last_worker_result': 'authorization_required', 'retry_at': now + RETRY_DELAYS[-1]}
-        elif failed or any(transient(report) for report in reports):
+        elif scheduled and (failed or any(transient(report) for report in reports)):
             update = {'last_worker_result': 'retryable_error'}
             if (policy(config) or {}).get('retry_transient_errors'):
                 update.update(_retry(record, now, 'worker_retry'))
-        elif isinstance(result, dict) and result.get('status') in ('blocked', 'approval_required', 'approval_changed'):
+        elif scheduled and isinstance(result, dict) and result.get('status') in (
+                'blocked', 'approval_required', 'approval_changed'):
             update = {'last_worker_result': 'blocked', 'retry_at': now + RETRY_DELAYS[-1]}
+        elif previously_required and not reflected:
+            # A scheduled worker can find the queue already drained. An empty
+            # pass cannot confirm that the model profile is usable again.
+            return
         else:
             update = {'last_worker_result': 'completed', 'last_completed_at': now,
                       'retry_at': None, 'consecutive_failures': 0}

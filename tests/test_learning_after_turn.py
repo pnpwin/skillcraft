@@ -4,6 +4,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -149,6 +150,46 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual([second], status(self.db, now=self.now)['queue_ids'])
         self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
         self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
+
+    def test_authorization_preflight_leaves_early_work_for_the_next_worker(self):
+        run_batch(self.config, self.db, now=self.now)
+        row = self.add_observation()
+        queued, = enqueue_observations(self.db, [row], now=self.now)
+        queue_id = queued['id']
+
+        def state():
+            return tuple(self.db.execute("SELECT status,attempt_batch_id FROM after_turn_queue WHERE id=?",
+                                         (queue_id,)).fetchone())
+
+        def save_run(prompt, output, model, **kwargs):
+            run = outcomes.pop(0)
+            output.mkdir(parents=True)
+            (output / 'run.json').write_text(json.dumps(run))
+            return run
+
+        def unexpected_update(*args):
+            self.fail('The early batch must use Reflect')
+
+        outcomes = [
+            {'status': 'preflight_error', 'error_code': 'authorization_required', 'error': 'private fixture'},
+            {'status': 'transport_error', 'error': 'request started and then failed'},
+        ]
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime.run_model', side_effect=save_run) as model):
+            first = run_batch(self.config, self.db, after_turn_id=queue_id, now=self.now, update=unexpected_update)
+            self.assertEqual('authorization_required', first['status'], first)
+            self.assertEqual('authorization_required', first['items'][0]['result']['status'])
+            self.assertNotIn('private fixture', json.dumps(first))
+            self.assertEqual(('pending', None), state())
+            self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+
+            second = run_batch(self.config, self.db, after_turn_id=queue_id, now=self.now, update=unexpected_update)
+            self.assertEqual('blocked', second['status'])
+            self.assertNotEqual(first['batch_id'], second['batch_id'])
+            self.assertEqual(('done', second['batch_id']), state())
+            self.assertEqual(1, status(self.db, now=self.now)['attempts_24h'])
+            self.assertEqual(2, model.call_count)
 
     def test_empty_hermes_scan_moves_the_deadline_without_a_synthetic_batch(self):
         from scripts.learning_scheduler import ready
