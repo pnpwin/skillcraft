@@ -1,5 +1,6 @@
 import argparse
 from contextlib import redirect_stdout
+import fcntl
 from io import StringIO
 import json
 import os
@@ -911,6 +912,11 @@ class HermesLearningTest(unittest.TestCase):
         with patch.dict(os.environ, HOME=str(owner)), redirect_stdout(StringIO()):
             self.assertEqual(learning.main(['enable', str(self.project)]), 0)
             self.command('enable', '--auto-import')
+            # Inspect the queued checkpoint before a detached worker can consume
+            # it or reopen the temporary journal during fixture teardown.
+            target = learning.config_for(self.project)
+            lock = self.enterContext(learning.private_worker_file(target['state'] / 'worker.lock'))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.start('first')
             self.view('first')
             for step in range(1, 15):
@@ -920,7 +926,6 @@ class HermesLearningTest(unittest.TestCase):
 
             self.feedback('interrupted', reply)
             self.emit('post_api_request', 'interrupted', api_call_count=1)
-            target = learning.config_for(self.project)
             with learning.connection(target) as db:
                 self.assertEqual(db.execute('SELECT SUM(steps) FROM model_steps').fetchone()[0], 14)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM evidence').fetchone()[0], 0)
