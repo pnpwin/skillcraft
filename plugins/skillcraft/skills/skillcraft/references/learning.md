@@ -1216,10 +1216,17 @@ the [Learning permissions](configuration.md#learning-permissions) first.
 Installation can immediately start already due work in any eligible
 registered scope, including model calls or authorized publication.
 
+Check this project's permissions and preview due work across all registered
+scopes before installing the agent.
+
 ```bash
 python3 "$SKILLCRAFT/scripts/learning.py" status "$PROJECT"
 python3 "$SKILLCRAFT/scripts/learning.py" scheduler-tick --dry-run
-python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent status
+```
+
+Install the agent, then confirm that macOS loaded it.
+
+```bash
 python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent install
 python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent status
 ```
