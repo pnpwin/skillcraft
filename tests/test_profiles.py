@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,23 @@ from scripts.utils import read_json, write_json
 
 
 class Profiles(unittest.TestCase):
+    def test_isolated_worker_keeps_python_runner_isolated(self):
+        for harness, model in [('codex', 'test'), ('hermes', 'openai-codex:test')]:
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                with (patch.object(runtime, 'sys', wraps=sys) as interpreter,
+                      patch.dict(runtime.os.environ, {'SKILLCRAFT_TEMP': str(root)}),
+                      patch.object(runtime.subprocess, 'run'),
+                      patch.object(runtime.subprocess, 'Popen', side_effect=RuntimeError('before model')) as launch):
+                    interpreter.executable = sys.executable
+                    interpreter.flags.isolated = interpreter.flags.no_site = 1
+                    with self.assertRaisesRegex(RuntimeError, 'before model'):
+                        runtime.run_model('Synthetic', root / 'result', model, harness=harness,
+                                          mode='optimizer', output_schema=REPLACEMENTS)
+                command = launch.call_args.args[0]
+                self.assertEqual(command[:4], [sys.executable, '-I', '-S', '-B'])
+                self.assertEqual(Path(command[4]), runtime.ROOT / 'scripts' / f'{harness}_runner.py')
+
     def test_default_and_opt_in_worker(self):
         default = profile_settings(None, 'candidate')
         self.assertTrue(default['controlled'])

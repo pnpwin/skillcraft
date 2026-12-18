@@ -13,6 +13,9 @@ from tests.revision_review_fixtures import approve
 
 class ScheduledPublicationRecovery(unittest.TestCase):
     def setUp(self):
+        # These fixtures exercise catalog evidence and filesystem receipts in
+        # isolation. The scheduler crash tests use an enrolled owner policy.
+        self.enterContext(patch.object(learning_worker, '_require_scheduled_catalog_approval'))
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.db = sqlite3.connect(":memory:")

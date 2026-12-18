@@ -9,12 +9,34 @@ import sys
 import tempfile
 import time
 
+
+def _retry_with_supported_python():
+    """A stale SkillCraft venv can precede a supported Homebrew interpreter."""
+    for candidate in ('/opt/homebrew/bin/python3', '/usr/local/bin/python3'):
+        try:
+            python = str(agent._checked_python(candidate))
+            flags = [python, '-I', '-S', '-B']
+            probe = subprocess.run(
+                [*flags, '-c', 'import sys; sys.exit(sys.version_info < (3, 11))'],
+                cwd='/', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=3,
+            )
+            if probe.returncode == 0:
+                os.execv(python, [*flags, str(Path(__file__).resolve()), sys.argv[1]])
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+    raise SystemExit('SkillCraft requires Python 3.11 or later')
+
+
 if __name__ == '__main__':
-    if sys.version_info < (3, 11):
-        raise SystemExit('SkillCraft requires Python 3.11 or later')
+    if len(sys.argv) != 2 or not sys.flags.isolated or not sys.flags.no_site:
+        raise SystemExit('Expected an isolated SkillCraft plugin launch')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import learning_launchagent as agent
+
+if __name__ == '__main__' and sys.version_info < (3, 11):
+    _retry_with_supported_python()
 
 
 STATE = Path('Library/Application Support/SkillCraft/Scheduler')
@@ -114,14 +136,21 @@ def _warn(state, record, message=FAILURE):
         _save(state, record)
 
 
-def watch_allowed():
+def scheduler_mode():
+    """Return the scheduler choice, or None when the personal choice cannot be verified."""
     if sys.platform != 'darwin':
-        return False
+        return 'standard'
     try:
         home = agent._home()
-        return _personal(home) and _read(home / STATE)['mode'] == 'autonomous'
+        if not _personal(home):
+            return 'standard'
+        return _read(home / STATE)['mode']
     except ERRORS:
-        return False
+        return None
+
+
+def watch_allowed():
+    return scheduler_mode() == 'autonomous'
 
 
 def fallback_entry():
@@ -133,8 +162,9 @@ def fallback_entry():
             return None
         directory = home / STATE / 'fallback'
         script = directory / record['runtime'] / 'scripts/learning.py'
-        agent._validate_job(agent._job(home, directory, agent._python(), script)['ProgramArguments'])
-        return script
+        executable = agent._python()
+        agent._validate_job(agent._job(home, directory, executable, script)['ProgramArguments'])
+        return agent.WatchEntry(executable, script)
     except ERRORS:
         pass
     return None
@@ -416,9 +446,9 @@ def activate(client):
                 _warn(state, _read(state), 'SkillCraft could not refresh the LaunchAgent. '
                       'The previous verified copy is still active. Run scheduler-agent install to retry.')
         else:
-            report_failure()
-    if active is not None and watch_allowed():
-        _timers(active or bool(_read(state).get('runtime')))
+            report_failure(unavailable=not _read(state).get('runtime'))
+    if active is not None and watch_allowed() and _read(state).get('runtime'):
+        _timers(True)
 
 
 def _present(source, entry):
@@ -562,8 +592,6 @@ def after_tick(report):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2 or not sys.flags.isolated or not sys.flags.no_site:
-        raise SystemExit('Expected an isolated SkillCraft plugin launch')
     try:
         if sys.argv[1] == 'retire':
             retire()

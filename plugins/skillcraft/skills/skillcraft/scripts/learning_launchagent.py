@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
+from typing import NamedTuple
 import plistlib
 import re
 import stat
@@ -146,13 +147,24 @@ def _snapshot(source, state, *, expected=None, previous=None):
         return runtime / 'scripts/learning.py'
 
 
-def _python():
-    executable = Path(sys._base_executable or sys.executable).resolve(strict=True)
+class WatchEntry(NamedTuple):
+    executable: Path
+    script: Path
+
+
+def _checked_python(path):
+    executable = Path(path).resolve(strict=True)
     _directory(executable.parent, interpreter=True)
     with _file(executable):
-        if sys.version_info < (3, 11) or not os.access(executable, os.X_OK):
+        if not os.access(executable, os.X_OK):
             raise ValueError('Install the scheduler with trusted Python 3.11 or newer')
     return executable
+
+
+def _python():
+    if sys.version_info < (3, 11):
+        raise ValueError('Install the scheduler with trusted Python 3.11 or newer')
+    return _checked_python(sys._base_executable or sys.executable)
 
 
 def _verifier(script):
@@ -225,17 +237,22 @@ def _reserve_copy(home, state, executable, script):
     _validate_job(_job(home, directory, executable, entry)['ProgramArguments'])
 
 
-def _job(home, state, executable, script):
+def login_environment(home):
     # No shell startup, Python site imports, or inherited PATH is needed to
     # start the agent. Native runners can also use their configured binaries.
     search = [
         '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
         str(home / '.local/bin'), str(home / '.opencode/bin'), str(home / '.bun/bin'),
     ]
+    return {'HOME': str(home), 'PATH': ':'.join(search)}
+
+
+def _job(home, state, executable, script):
+    environment = login_environment(home)
     return {
         'Label': LABEL,
         'ProgramArguments': [
-            '/usr/bin/env', '-i', f'HOME={home}', f'PATH={":".join(search)}',
+            '/usr/bin/env', '-i', *(f'{key}={value}' for key, value in environment.items()),
             str(executable), '-I', '-S', '-B', str(_verifier(script)), str(script), 'scheduler-tick',
         ],
         'WorkingDirectory': str(state),
@@ -457,9 +474,10 @@ def watch_entry(current=None):
         state = home / 'Library/Application Support/SkillCraft/Scheduler'
         _, args = _installed(home / PLIST, home, state)
         if args:
-            if Path(args[-2]) != current:
+            entry = WatchEntry(Path(args[-7]), Path(args[-2]))
+            if entry != current:
                 _validate_job(args)
-            return Path(args[-2])
+            return entry
     except (OSError, ValueError):
         pass
     return None

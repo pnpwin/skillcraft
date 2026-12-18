@@ -1350,15 +1350,35 @@ attributed safely or the target has changed, `publication_recovery_blocked`
 requires inspection of the original journal and target. Preserve both until
 the interrupted operation has been reconciled.
 
+For a scheduled revision of a local skill, the worker checks the owner's
+approval again after native catalog verification. If the worker stops
+midway, the scheduler checks the original journal entry, approval record
+and directory exchange. This also covers disabling automatic publication
+for one skill or excluding it while other skills remain eligible.
+Recovery restores the previous tree only when the installed directory,
+contents and permissions still match the recorded change. A manual
+replacement with identical bytes still requires inspection.
+
+A dry run can report `live_wal_read_only_snapshot_unavailable` while
+SQLite has committed changes in its write-ahead log. A regular tick can
+read those changes without waiting for a checkpoint. Preserve the journal
+and its sidecar files.
+
 While eligible journals exist, a detached timer watches the opted-in
 agent without taking a journal lock in standby. A missing job, a failed
 exit, an invalid snapshot or three missed minute checks trigger fallback.
+The shared timer and timers restarted by agent removal use the same
+minimal HOME and PATH as the login job. They do not inherit client
+credentials or profile overrides. If the saved scheduler mode is unreadable
+or its directory permissions are unsafe, the standard timer stays off.
+Python model runners keep the scheduler's isolated startup settings.
 SkillCraft sends a macOS notification once per outage. A healthy agent
 resumes scheduling under the same worker locks. If the private copy is
 damaged, the timer can resume from an independent private copy with the
 same verified digest, without loading the mutable plugin cache. This copy
 does not register another login job. If no trusted copy remains, SkillCraft warns and
-stops. Open a trusted installation to resume safely.
+stops, even if a new client event arrives. Repair the installation from
+a trusted copy or explicitly switch to standard mode.
 macOS notification settings can hide a warning. Use `scheduler-agent status`
 to check availability and the reported reason.
 

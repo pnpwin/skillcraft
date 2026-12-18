@@ -105,14 +105,30 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(len(self.record()['installs']), 2)
         self.ask.assert_called_once()
 
+    def test_old_venv_retries_only_a_supported_system_python_in_isolation(self):
+        first, second = '/opt/homebrew/bin/python3', '/usr/local/bin/python3'
+        with (patch.object(lifecycle.sys, 'argv', [lifecycle.__file__, 'opencode']),
+              patch.object(agent, '_checked_python', side_effect=Path),
+              patch.object(lifecycle.subprocess, 'run', side_effect=[
+                  subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]) as probe,
+              patch.object(lifecycle.os, 'execv', side_effect=SystemExit(0)) as launch):
+            with self.assertRaises(SystemExit) as stop:
+                lifecycle._retry_with_supported_python()
+        self.assertEqual(stop.exception.code, 0)
+        self.assertEqual([call.args[0][:4] for call in probe.call_args_list],
+                         [[python, '-I', '-S', '-B'] for python in (first, second)])
+        launch.assert_called_once_with(second, [second, '-I', '-S', '-B',
+                                               str(Path(lifecycle.__file__).resolve()), 'opencode'])
+
     def test_failed_install_keeps_choice_and_warns_once(self):
         self.job.failure = 'bootstrap'
         lifecycle.activate('codex')
         self.assertFalse(agent.active())
         self.assertEqual(self.record()['mode'], 'autonomous')
-        self.timers.assert_called_with(False)
-        lifecycle.report_failure()
-        self.notify.assert_called_once_with(lifecycle.FAILURE)
+        self.timers.assert_not_called()
+        lifecycle.report_failure(unavailable=True)
+        self.notify.assert_called_once()
+        self.assertIn('cannot verify', self.notify.call_args.args[0])
         lifecycle.activate('codex')
         self.assertTrue(agent.active())
         self.assertNotIn('warning', self.record())
@@ -152,12 +168,14 @@ class LifecycleTest(unittest.TestCase):
         lifecycle.activate('codex')
         script = self.source / 'scripts/learning.py'
         self.entry().write_text('damage')
-        fallback = lifecycle.fallback_entry()
+        entry = lifecycle.fallback_entry()
+        self.assertEqual(entry.executable, self.job.python)
+        fallback = entry.script
         self.assertEqual(fallback.parents[2], self.state / 'fallback')
         self.assertEqual(fallback.parents[1].name, self.entry().parents[1].name)
         self.assertFalse((fallback.parent / '__pycache__').exists())
         script.write_text('unknown bytes')
-        self.assertEqual(lifecycle.fallback_entry(), fallback)
+        self.assertEqual(lifecycle.fallback_entry(), entry)
         fallback.write_text('damaged reserve')
         self.assertIsNone(lifecycle.fallback_entry())
 
@@ -316,7 +334,7 @@ class LifecycleTest(unittest.TestCase):
             self.job.loaded = None
             lifecycle.activate('codex')
         self.timers.assert_not_called()
-        self.assertEqual(agent.watch_entry(), first)
+        self.assertEqual(agent.watch_entry(), agent.WatchEntry(self.job.python, first))
         self.assertEqual(self.record()['version'], [0, 1, 3])
         self.ask.assert_called_once()
 

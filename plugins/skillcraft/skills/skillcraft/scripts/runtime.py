@@ -285,10 +285,13 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     write_json(output / 'profile.json', settings)
     write_json(output / 'profile-source.json', read_json(profile) if profile else None)
     runner_env = None
-    if harness == 'hermes':
-        command = [sys.executable, '-B', '-m', 'scripts.hermes_runner', str(output / 'request.json')]
-    elif harness == 'codex':
-        command = [sys.executable, '-B', '-m', 'scripts.codex_runner', str(output / 'request.json')]
+    if harness in {'hermes', 'codex'}:
+        if sys.flags.isolated and sys.flags.no_site:
+            # Isolated Python omits the package root from the module search path.
+            command = [sys.executable, '-I', '-S', '-B', str(ROOT / 'scripts' / f'{harness}_runner.py')]
+        else:
+            command = [sys.executable, '-B', '-m', f'scripts.{harness}_runner']
+        command.append(str(output / 'request.json'))
     else:
         from scripts.scheduler_opencode import is_snapshot
 

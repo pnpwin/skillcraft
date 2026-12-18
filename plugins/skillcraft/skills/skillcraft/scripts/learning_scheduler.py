@@ -45,6 +45,12 @@ def _launchagent_active():
     return active()
 
 
+def _standard_timer_allowed():
+    from scripts.learning_agent_lifecycle import scheduler_mode
+
+    return scheduler_mode() in ('new', 'standard') and not _launchagent_active()
+
+
 def start(config):
     if not register(config):
         return
@@ -52,11 +58,19 @@ def start(config):
     if not (state / 'journal.sqlite').is_file():
         return
     _note_activity(config)
-    if not ensure_fallback() and not _launchagent_active():
+    if ensure_fallback() or _launchagent_active():
+        return
+    from scripts.learning_agent_lifecycle import report_failure, scheduler_mode
+
+    mode = scheduler_mode()
+    if mode == 'autonomous':
+        # An autonomous installation may only dispatch from a verified runtime.
+        report_failure(unavailable=True)
+    elif mode in ('new', 'standard'):
         _start_idle_timer(config)
 
 
-def _start_idle_timer(config):
+def _start_idle_timer(config, *, environment=None):
     from scripts.learning import private_worker_file
 
     state = config['state']
@@ -66,12 +80,13 @@ def _start_idle_timer(config):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        command = [sys.executable, '-B', str(script)]
+        isolated = environment is not None or (sys.flags.isolated and sys.flags.no_site)
+        command = [sys.executable, *(['-I', '-S'] if isolated else []), '-B', str(script)]
         if config.get('task_profile'):
             command.extend(('--hermes-home', str(config['task_profile'])))
         command.extend(('idle-timer', str(config['root']), str(lock.fileno())))
         with private_worker_file(state / 'worker.log') as log:
-            subprocess.Popen(command, cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
+            subprocess.Popen(command, cwd=config['root'], env=environment, stdin=subprocess.DEVNULL, stdout=log,
                              stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
 
 
@@ -90,12 +105,14 @@ def _live_scopes(*, recover=False):
 
 def rearm_idle_timers():
     """Resume the standard timers for existing enrollments without recording activity."""
-    if _launchagent_active():
+    from scripts.learning_launchagent import login_environment
+
+    if not _standard_timer_allowed():
         return
     try:
         for _, config in _live_scopes():
             try:
-                _start_idle_timer(config)
+                _start_idle_timer(config, environment=login_environment(Path.home()))
             except (OSError, ValueError):
                 continue
     except (OSError, ValueError):
@@ -123,17 +140,19 @@ def _installed_runtime(entry):
 def _watch_command(entry, descriptor):
     from scripts.learning_launchagent import _verifier
 
-    command = [sys.executable, '-I', '-S', '-B']
-    if _installed_runtime(entry):
-        command.append(str(_verifier(entry)))
-    return [*command, str(entry), 'scheduler-watch', str(descriptor)]
+    if not _installed_runtime(entry.script):
+        raise ValueError('Expected a verified scheduler runtime')
+    return [str(entry.executable), '-I', '-S', '-B', str(_verifier(entry.script)),
+            str(entry.script), 'scheduler-watch', str(descriptor)]
 
 
 def _handover_watch(entry, descriptor):
+    from scripts.learning_launchagent import login_environment
+
     # Keep the lock across exec, including when the replacement native job fails.
     os.set_inheritable(descriptor, True)
     try:
-        os.execv(sys.executable, _watch_command(entry, descriptor))
+        os.execve(str(entry.executable), _watch_command(entry, descriptor), login_environment(Path.home()))
     except OSError:
         return
     finally:
@@ -150,7 +169,7 @@ def _notify_failure(report_failure):
 def ensure_fallback():
     """Arm a single detached idle scheduler for an opted-in LaunchAgent."""
     from scripts.learning_agent_lifecycle import fallback_entry, watch_allowed
-    from scripts.learning_launchagent import watch_entry
+    from scripts.learning_launchagent import login_environment, watch_entry
 
     try:
         if not watch_allowed() or not registry.read():
@@ -162,10 +181,11 @@ def ensure_fallback():
                 return True
             if not watch_allowed() or not any(_live_scopes(recover=True)):
                 return False
-            script = watch_entry() or fallback_entry()
-            if script is None or not _installed_runtime(script):
+            entry = watch_entry() or fallback_entry()
+            if entry is None:
                 return False
-            subprocess.Popen(_watch_command(script, lock.fileno()), cwd=registry.directory(),
+            subprocess.Popen(_watch_command(entry, lock.fileno()), cwd=registry.directory(),
+                             env=login_environment(Path.home()),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, pass_fds=(lock.fileno(),))
             return True
@@ -176,9 +196,10 @@ def ensure_fallback():
 def watch(descriptor):
     """Run the idle fallback without holding any tick or per-journal locks in standby."""
     from scripts.learning_agent_lifecycle import fallback_entry, report_failure, watch_allowed
-    from scripts.learning_launchagent import _verify_runtime, watch_entry
+    from scripts.learning_launchagent import WatchEntry, _verify_runtime, watch_entry
 
     script = Path(__file__).with_name('learning.py').resolve()
+    current = WatchEntry(Path(sys.executable).resolve(), script)
     try:
         with os.fdopen(descriptor, 'wb') as lock:
             os.set_inheritable(descriptor, False)
@@ -192,12 +213,12 @@ def watch(descriptor):
                     _verify_runtime(script)
                 except (OSError, ValueError):
                     entry = watch_entry() or fallback_entry()
-                    if entry is not None and entry != script:
+                    if entry is not None and entry.script != script:
                         _handover_watch(entry, descriptor)
                     _notify_failure(lambda: report_failure(unavailable=True))
                     return
-                entry = watch_entry(current=script)
-                if entry is not None and entry != script:
+                entry = watch_entry(current=current)
+                if entry is not None and entry != current:
                     _handover_watch(entry, descriptor)
                 if not any(_live_scopes(recover=True)):
                     return
@@ -275,11 +296,11 @@ def arm(project, home):
 def _wait_for_idle(seconds):
     while seconds > WATCH_INTERVAL_SECONDS:
         time.sleep(WATCH_INTERVAL_SECONDS)
-        if _launchagent_active():
+        if not _standard_timer_allowed():
             return False
         seconds -= WATCH_INTERVAL_SECONDS
     time.sleep(seconds)
-    return not _launchagent_active()
+    return _standard_timer_allowed()
 
 
 def serve(root, home, descriptor):
@@ -292,7 +313,7 @@ def serve(root, home, descriptor):
         if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        while not _launchagent_active():
+        while _standard_timer_allowed():
             if not _wait_for_idle(60 * policy(config)['idle_minutes']):
                 return
             try:
@@ -428,13 +449,34 @@ def _current(record):
     return config
 
 
-def _recovery_scope(record):
+def _revoked_revisions(state, db, config):
+    """Leave a still-approved swap for the worker that verifies its catalog."""
+    from scripts.learning_worker import _revision_receipt, pending_revision_publications
+
+    pending = pending_revision_publications(state, db)
+    if not _publication_enabled(config):
+        return pending
+    revoked = []
+    for row in pending:
+        _, name, _, attempt = row
+        settings = config['skills'].get(name)
+        if (settings is None or settings.get('auto_apply') is False
+                or not config['automation'].get('improve')
+                or _revision_receipt(attempt, 'report.json').get('policy_hash') != config['fingerprint']):
+            revoked.append(row)
+    return revoked
+
+
+def _recovery_scope(record, *, config=None, dry_run=False):
     """Find an unfinished publication only in the exact registered journal."""
     from scripts.learning import learning_state, staged_candidates
     from scripts.learning_experience_publish import pending_recovery
     from scripts.learning_scheduler_creation import pending_creations
 
     state = Path(record['state'])
+    revisions = state / 'revisions'
+    if _publication_enabled(config) and not revisions.is_dir():
+        return None
     if not state.is_dir():
         return None
     root = _canonical_path(record['root'])
@@ -451,9 +493,20 @@ def _recovery_scope(record):
         if profile_context(root, profile) != scope:
             raise ValueError('Unsafe Hermes profile for publication recovery')
     marker = state / 'linked-pending.json'
-    if not marker.exists() and not marker.is_symlink() and not (state / 'candidates').is_dir():
+    if (not marker.exists() and not marker.is_symlink() and not (state / 'candidates').is_dir()
+            and not revisions.is_dir() and not revisions.is_symlink()):
         return None
-    _journal(state)
+    journal = _journal(state)
+    if revisions.is_dir() or revisions.is_symlink():
+        # A real recovery needs committed WAL frames even before a checkpoint.
+        # Only dry-run promises not to touch SQLite shared-memory read marks.
+        reader = (_snapshot(journal) if dry_run else
+                  closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True, timeout=1)))
+        with reader as db:
+            if _revoked_revisions(state, db, config):
+                return scope
+    if _publication_enabled(config):
+        return None
     if marker.is_symlink() or (profile is None and pending_recovery(scope)) or pending_creations(scope):
         return scope
     if any(item['status'] in {'applying', 'rolling_back'}
@@ -470,16 +523,17 @@ def _publication_enabled(config):
                 and config.get('learning_permissions', {}).get('publication', True))
 
 
-def _recover_revoked_publication(record, *, dry_run):
+def _recover_revoked_publication(record, *, dry_run, config=None):
     from scripts.learning import private_worker_file
     from scripts.learning_experience_publish import pending_recovery, recover_interrupted
     from scripts.learning_profile import _unfinished_task_items
     from scripts.learning_scheduler_creation import recover_creations
     from scripts.learning_task_review import recover_revoked_item
+    from scripts.learning_worker import recover_revoked_revision
 
-    scope = _recovery_scope(record)
+    scope = _recovery_scope(record, config=config, dry_run=dry_run)
     if scope is None:
-        return {'reason': 'policy_unavailable_or_disabled'}
+        return None if config is not None else {'reason': 'policy_unavailable_or_disabled'}
     state = scope['state']
     marker = state / 'linked-pending.json'
     if marker.is_symlink() or (record['profile'] is not None and marker.exists()):
@@ -494,23 +548,37 @@ def _recover_revoked_publication(record, *, dry_run):
             return {'reason': 'worker_busy'}
         if not os.path.samestat(worker.lstat(), os.fstat(lock.fileno())):
             raise ValueError('Learning worker lock changed before recovery')
-        if _publication_enabled(_current(record)):
-            return {'reason': 'policy_restored'}
-        if _recovery_scope(record) != scope:
-            return {'reason': 'publication_recovery_blocked'}
+        current = _current(record)
+        enabled = _publication_enabled(current)
+        if _recovery_scope(record, config=current) != scope:
+            return {'reason': 'policy_restored' if enabled else 'publication_recovery_blocked'}
         journal = _journal(state)
         linked_pending = marker.is_file()
         try:
-            restored = record['profile'] is None and bool(recover_interrupted(scope, approved=False))
+            restored = not enabled and record['profile'] is None and bool(recover_interrupted(scope, approved=False))
             with closing(sqlite3.connect(journal.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
                 db.row_factory = sqlite3.Row
                 results = set()
-                if all(_table(db, table) for table in ('learning_batches', 'learning_batch_items', 'learning_lessons')):
+                if enabled and linked_pending:
+                    # A single skill may lose its grant while other publications
+                    # remain approved. Only reconcile its own linked exchange.
+                    from scripts.learning_linked_publication import recover_pending
+                    from scripts.learning_worker import _revision_receipt
+
+                    target = _revision_receipt(state, marker.name)['record']
+                    if any(row[3].relative_to(state).as_posix() == target
+                           for row in _revoked_revisions(state, db, current)):
+                        restored = bool(recover_pending(scope))
+                if not enabled and all(_table(db, table) for table in (
+                        'learning_batches', 'learning_batch_items', 'learning_lessons')):
                     results = {recover_revoked_item(scope, db, item) for item in _unfinished_task_items(db)}
-            results.update(recover_creations(scope, journal, policy_restored=lambda: _publication_enabled(_current(record))))
-        except (KeyError, TypeError, ValueError, RuntimeError):
+                for revision in _revoked_revisions(state, db, current):
+                    results.add(recover_revoked_revision(scope, db, revision))
+            if not enabled:
+                results.update(recover_creations(scope, journal, policy_restored=lambda: _publication_enabled(_current(record))))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             return {'reason': 'publication_recovery_blocked'}
-        if record['profile'] is None and pending_recovery(scope):
+        if not enabled and record['profile'] is None and pending_recovery(scope):
             return {'reason': 'publication_recovery_blocked'}
         if 'needs_review' in results:
             # Only the individual task or creation needs review. No shared
@@ -522,7 +590,7 @@ def _recover_revoked_publication(record, *, dry_run):
             return {'reason': 'policy_restored'}
         if 'busy' in results:
             return {'reason': 'worker_busy'}
-        if linked_pending and not marker.exists():
+        if 'cleared' in results or (linked_pending and not marker.exists()):
             return {'reason': 'publication_recovery_cleared'}
         return {'reason': 'publication_recovery_blocked', 'individual_review': True}
 
@@ -709,8 +777,8 @@ def _run_scope(record, config, path, *, capacity, now):
     from scripts.learning import wake
 
     review = None
-    if not _publication_enabled(config) and _recovery_scope(record) is not None:
-        recovery = _recover_revoked_publication(record, dry_run=False)
+    recovery = _recover_revoked_publication(record, dry_run=False, config=config)
+    if recovery is not None:
         if not recovery.get('individual_review'):
             return recovery
         # A manual adoption or external edit must not starve other work.
@@ -741,8 +809,9 @@ def _tick_scope(record, config, path, *, dry_run, capacity, now):
     if dry_run:
         if _held(state / 'timer.lock'):
             return {'reason': 'timer_busy'}
-        if config is None or (not _publication_enabled(config) and _recovery_scope(record) is not None):
-            return _recover_revoked_publication(record, dry_run=True)
+        recovery = _recover_revoked_publication(record, dry_run=True, config=config)
+        if recovery is not None:
+            return recovery
         with _snapshot(path) as db:
             report = _inspect(db, config, record, now)
             if report['reason'] == 'ready':
@@ -793,7 +862,7 @@ def _tick(records, *, dry_run):
         identity = {field: record[field] for field in ('root', 'journal_kind', 'profile', 'state')}
         try:
             config = _current(record)
-            if config is None and _recovery_scope(record) is None:
+            if config is None and _recovery_scope(record, dry_run=dry_run) is None:
                 update = {'reason': 'policy_unavailable_or_disabled'}
             else:
                 path = _journal(Path(record['state']))

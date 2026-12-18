@@ -182,12 +182,19 @@ flowchart TD
     SYSTEM -->|Yes| VERIFYJOB{"Verified copy and recent successful check?"}
     VERIFYJOB -->|Yes| TICK["scheduler-tick at login and every minute"]
     VERIFYJOB -->|No| ALERT["Notify once per outage"]
-    ALERT --> TIMER
+    ALERT --> SAFEJOB{"Verified private runtime and interpreter available?"}
+    SAFEJOB -->|Yes| STANDBY["Use the shared timer with the login job environment"]
+    STANDBY --> RECHECK
+    SAFEJOB -->|No| WAIT
     TICK -->|Last installation gone on consecutive checks| REMOVEJOB{"User confirms removal and still absent?"}
     REMOVEJOB -->|Yes| UNLOAD["Unload job and preserve journals"]
     REMOVEJOB -->|No| TICK
     SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
     TIMER --> RECHECK
+    TICK -->|Publication revoked during a local revision| SWAP{"Journal, intent and exchange receipts match?"}
+    SWAP -->|No or owner changed the directory| BLOCKEDSWAP["Preserve both copies for inspection"]
+    SWAP -->|Verified exchange| RESTORESWAP["Restore the previous revision without calling a model"]
+    SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
     TICK --> RECHECK{"Current approval, quiet interval and lock available?"}
     RECHECK -->|No| WAIT
     RECHECK -->|Yes| QUIET{"Still idle and past retry deadline at worker startup?"}

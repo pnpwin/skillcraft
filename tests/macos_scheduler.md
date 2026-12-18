@@ -297,10 +297,9 @@ capture remove-after
 test ! -e "$PLIST" && test ! -L "$PLIST"
 shasum -a 256 "$PROJECT/.skillcraft/learning.json"
 fixture seed fallback > "$RUN/fallback.seed.json"
-fixture arm
 ```
 
-Inspect the user's process list for a single `learning.py idle-timer` for the disposable project and check that the mechanism is `idle-timer`.
+Inspect the user's process list for a single `learning.py idle-timer` for the disposable project and check that the mechanism is `idle-timer`. Removal should rearm eligible journals without another event.
 
 ```bash
 ps -ax -o uid=,pid=,command= | awk -v uid="$(id -u)" -v project="$PROJECT" '
@@ -308,7 +307,7 @@ ps -ax -o uid=,pid=,command= | awk -v uid="$(id -u)" -v project="$PROJECT" '
 ' > "$RUN/fallback.processes"
 ```
 
-Let the new pending batch reach its deadline and run `capture fallback-after`. Require the same batch ID completed once and no active LaunchAgent. To verify process loss separately, seed a distinct `fallback-restart` batch and capture it before its deadline. Terminate only the recorded disposable idle timer PID after confirming its UID, command, and project, then re-arm it through `fixture arm` or the eligible native completion path. Require a different timer PID and completion of the same queued work after re-arming. Removing the agent alone does not arm a fallback timer.
+Let the new pending batch reach its deadline and run `capture fallback-after`. Require the same batch ID completed once and no active LaunchAgent. To verify process loss separately, seed a distinct `fallback-restart` batch and capture it before its deadline. Terminate only the recorded disposable idle timer PID after confirming its UID, command, and project, then re-arm it through `fixture arm` or the eligible native completion path. Require a different timer PID and completion of the same queued work after re-arming.
 
 After preserving the evidence, stop the test user's remaining timer after the same identity check, and remove the disposable account through the agreed cleanup process. Keep a summary with version, architecture, approved transitions, per-phase timestamps and outcomes, fixture IDs, and hashes. Exclude raw journals and absolute private paths.
 

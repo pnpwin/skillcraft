@@ -3,7 +3,9 @@
 Run as python -B -m unittest tests.test_learning_scheduler_crash.
 The fixture uses isolated projects, a synthetic reviewer and a fake catalog.
 """
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
+import io
 import os
 import shutil
 import subprocess
@@ -258,6 +260,291 @@ class SchedulerCrashTest(unittest.TestCase):
 
     def test_revocation_after_automatic_retry_exchange(self):
         self.run_scenario('revoke-retry')
+
+    def ordinary_revision(self, case, *, before_swap=False):
+        state = case.config['state']
+        source = case.skill.resolve()
+        name = source.name
+        before = tree_hash(source)
+        checkpoint = case.db.execute("INSERT INTO checkpoints(witness,status) VALUES (?,'done')",
+                                     (f'automation:1:{name}',)).lastrowid
+        attempt = state / 'revisions' / str(checkpoint) / name
+        case.db.execute("INSERT INTO revisions(checkpoint,skill,version,status,path) VALUES (?,?,?,'running',?)",
+                        (checkpoint, name, before, str(attempt)))
+        case.db.commit()
+        candidate = attempt / 'candidate' / name
+        shutil.copytree(source, candidate)
+        (candidate / 'SKILL.md').write_text('Synthetic revision awaiting native catalog confirmation.\n')
+        after = tree_hash(candidate)
+        modes = learning_promotion.tree_modes(candidate)
+        policy_hash = case.config['fingerprint']
+        write_json(attempt / 'report.json', {
+            'status': 'qualified', 'scheduled': True, 'skill': name, 'policy_hash': policy_hash,
+            'source': str(source), 'source_canonical': str(source), 'before': before, 'candidate_hash': after,
+            'source_modes': learning_promotion.tree_modes(source), 'candidate': str(candidate),
+        })
+        write_json(attempt / 'activation-intent.json', {
+            'schema_version': 1, 'source': str(source), 'name': name, 'policy_hash': policy_hash,
+            'before_hash': before, 'after_hash': after, 'candidate_modes': modes,
+            'passed_ab': True, 'trigger_validation': 'passed', 'auto_apply': True, 'protected_cases': [],
+        })
+        promote = lambda: learning_promotion.promote(
+            source, candidate, before, state, expected_candidate_hash=after, expected_candidate_modes=modes,
+            track_directory_identity=True, record_path=attempt / 'promotion.json')
+        if before_swap:
+            with (patch.object(learning_promotion, '_atomic_exchange', side_effect=OSError('interrupted')),
+                  self.assertRaisesRegex(OSError, 'interrupted')):
+                promote()
+        else:
+            promote()
+        self.assertEqual(learning.staged_candidates(state), [])
+        self.assertEqual(tree_hash(source), before if before_swap else after)
+        return attempt, before, after
+
+    def test_revocation_recovers_an_ordinary_revision_with_committed_wal_frames(self):
+        with self._ordinary_revision_scope() as case:
+            case.db.commit()
+            self.assertEqual(case.db.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+            attempt, before, after = self.ordinary_revision(case)
+            case.policy['automation']['permissions']['background'] = False
+            write_json(case.project / learning.CONFIG, case.policy)
+            state = case.config['state']
+            self.assertGreater((state / 'journal.sqlite-wal').stat().st_size, 32)
+
+            def files():
+                return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in state.glob('journal.sqlite*')}
+
+            original = files()
+            self.assertEqual(scheduler.tick(dry_run=True)['scopes'][0]['reason'],
+                             'live_wal_read_only_snapshot_unavailable')
+            self.assertEqual(files(), original)
+            self.assertEqual(tree_hash(case.skill), after)
+            self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'publication_rolled_back')
+            self.assertEqual(tree_hash(case.skill), before)
+            self.assertEqual(read_json(attempt / 'report.json')['status'], 'blocked')
+            self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'policy_unavailable_or_disabled')
+
+    def test_scoped_publication_requires_current_revision_approval(self):
+        for restriction in ('unchanged', 'auto_apply', 'exclude'):
+            with self.subTest(restriction=restriction), self._ordinary_revision_scope() as case:
+                attempt, before, after = self.ordinary_revision(case)
+                if restriction != 'unchanged':
+                    if restriction == 'exclude':
+                        case.policy['exclude'] = [case.skill.name]
+                    else:
+                        case.policy['skills'] = {case.skill.name: {'auto_apply': False}}
+                    write_json(case.project / learning.CONFIG, case.policy)
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(learning.main(['enable', str(case.project)]), 0)
+                current = scheduler._load(case.project, None)
+                self.assertTrue(scheduler._publication_enabled(current))
+                if restriction == 'unchanged':
+                    self.assertIn(case.skill.name, current['skills'])
+                    for dry_run in (True, False):
+                        self.assertEqual(scheduler.tick(dry_run=dry_run)['scopes'][0]['reason'], 'idle_wait')
+                    self.assertEqual(tree_hash(case.skill), after)
+                    self.assertEqual(case.db.execute('SELECT status FROM revisions').fetchone()[0], 'running')
+                    continue
+                self.assertNotEqual(case.config['fingerprint'], current['fingerprint'])
+                self.assertEqual(scheduler.tick(dry_run=True)['scopes'][0]['reason'],
+                                 'would_check_publication_recovery')
+                self.assertEqual(tree_hash(case.skill), after)
+                self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'publication_rolled_back')
+                self.assertEqual(tree_hash(case.skill), before)
+                self.assertEqual(read_json(attempt / 'report.json')['status'], 'blocked')
+                self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'idle_wait')
+                self.assertEqual(case.calls, [])
+
+    def test_revocation_recovers_an_interrupted_ordinary_revision(self):
+        for scenario in ('restore', 'before-exchange', 'owner-edit', 'owner-replacement', 'ambiguous',
+                         'receipt-link', 'rollback-interrupted'):
+            with self.subTest(scenario=scenario), self._ordinary_revision_scope() as case:
+                before_swap = scenario == 'before-exchange'
+                attempt, before, after = self.ordinary_revision(case, before_swap=before_swap)
+                record = read_json(attempt / 'promotion.json')
+                if scenario == 'owner-edit':
+                    (case.skill / 'owner-edit.txt').write_text('An owner edit after the crash.\n')
+                elif scenario == 'owner-replacement':
+                    prior = case.skill.with_name('before-owner-replacement')
+                    case.skill.rename(prior)
+                    shutil.copytree(prior, case.skill)
+                    self.assertEqual(tree_hash(case.skill), after)
+                elif scenario == 'ambiguous':
+                    record.pop('directory_identity')
+                    write_json(attempt / 'promotion.json', record)
+                elif scenario == 'receipt-link':
+                    outside = case.project.parent / 'external-receipt.json'
+                    (attempt / 'promotion.json').rename(outside)
+                    (attempt / 'promotion.json').symlink_to(outside)
+                    receipt_bytes = outside.read_bytes()
+                elif scenario == 'rollback-interrupted':
+                    learning_promotion.rollback(case.skill, record, case.config['state'],
+                                                require_directory_identity=True,
+                                                record_path=attempt / 'catalog-rollback.json')
+                active_hash = tree_hash(case.skill)
+                active_inode = case.skill.stat().st_ino
+                case.policy['automation']['permissions']['background'] = False
+                write_json(case.project / learning.CONFIG, case.policy)
+                self.assertIsNone(scheduler._load(case.project, None))
+
+                def check_tick(expected, *, dry_run=False):
+                    result = scheduler.tick(dry_run=dry_run)
+                    self.assertEqual([scope['reason'] for scope in result['scopes']], [expected], result)
+
+                def journal_files():
+                    return {path.name: (path.stat().st_mtime_ns, path.read_bytes())
+                            for path in case.config['state'].glob('journal.sqlite*')}
+
+                unchanged_journal = journal_files()
+                check_tick('would_check_publication_recovery', dry_run=True)
+                self.assertEqual(journal_files(), unchanged_journal)
+                self.assertEqual(tree_hash(case.skill), active_hash)
+                if scenario in {'owner-edit', 'owner-replacement', 'ambiguous', 'receipt-link'}:
+                    check_tick('publication_recovery_blocked')
+                    check_tick('publication_recovery_blocked')
+                    self.assertEqual(tree_hash(case.skill), active_hash)
+                    self.assertEqual(case.skill.stat().st_ino, active_inode)
+                    self.assertEqual(journal_files(), unchanged_journal)
+                    if scenario == 'receipt-link':
+                        self.assertEqual(outside.read_bytes(), receipt_bytes)
+                    status = 'running'
+                else:
+                    check_tick('publication_recovery_cleared' if before_swap else 'publication_rolled_back')
+                    check_tick('policy_unavailable_or_disabled')
+                    self.assertEqual(tree_hash(case.skill), before)
+                    status = 'blocked'
+                self.assertEqual([tuple(row) for row in case.db.execute('SELECT id,status FROM revisions')],
+                                 [(1, status)])
+                self.assertEqual(case.db.execute('SELECT COUNT(*) FROM protected_session_cases').fetchone()[0], 0)
+
+    def test_catalog_success_after_revocation_does_not_confirm_the_revision(self):
+        from contextlib import nullcontext
+        from scripts import learning_candidates, learning_worker
+
+        for scenario in ('approval-marker', 'policy', 'owner-replacement'):
+            with self.subTest(scenario=scenario), self._ordinary_revision_scope() as case:
+                attempt, before, after = self.ordinary_revision(case)
+                report = read_json(attempt / 'report.json')
+                report.update(status='verifying_catalog', promotion=read_json(attempt / 'promotion.json'))
+                name = case.skill.name
+                settings = {**case.config['skills'][name], 'harnesses': case.config['automation']['harnesses']}
+                intent = read_json(attempt / 'activation-intent.json')
+                intent['protected_cases'] = [{'id': 'protected', 'group': 'fixture', 'protect': True}]
+                write_json(attempt / 'activation-intent.json', intent)
+                prior = case.skill.with_name('before-owner-replacement')
+
+                def probe(path, **_kwargs):
+                    if scenario == 'approval-marker':
+                        (case.config['state'] / 'enabled').unlink()
+                    elif scenario == 'policy':
+                        case.policy['automation']['permissions']['publication'] = False
+                        write_json(case.project / learning.CONFIG, case.policy)
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(learning.main(['enable', str(case.project)]), 0)
+                    else:
+                        case.skill.rename(prior)
+                        shutil.copytree(prior, case.skill)
+                    return {'harness': 'codex', 'path': str(path), 'hash': after, 'enabled': True}
+
+                outcome = (self.assertRaisesRegex(ValueError, 'rollback_identity_mismatch')
+                           if scenario == 'owner-replacement' else nullcontext())
+                with patch.object(learning_candidates, 'native_catalog_probe', return_value=probe) as catalog, outcome:
+                    learning_worker.finish_scheduled_promotion(
+                        case.config, settings, case.skill, report, attempt, db=case.db, name=name)
+
+                catalog.assert_called_once()
+                self.assertTrue(report['catalogs']['codex']['verified'])
+                self.assertEqual(report['status'], 'blocked')
+                self.assertEqual(case.db.execute('SELECT COUNT(*) FROM protected_session_cases').fetchone()[0], 0)
+                if scenario == 'owner-replacement':
+                    self.assertNotEqual(case.skill.stat().st_ino, prior.stat().st_ino)
+                    self.assertEqual(tree_hash(case.skill), after)
+                    self.assertFalse((attempt / 'catalog-rollback.json').exists())
+                else:
+                    self.assertEqual(tree_hash(case.skill), before)
+                    self.assertTrue((attempt / 'catalog-rollback.json').is_file())
+
+    def test_revoked_linked_revision_is_recovered_by_the_linked_handler_only(self):
+        self._revoked_linked_revision(exclude=False)
+
+    def test_removed_linked_revision_with_other_publication_allowed(self):
+        self._revoked_linked_revision(exclude=True)
+
+    def _revoked_linked_revision(self, *, exclude):
+        from hashlib import sha256
+        from scripts.learning_linked_publication import AUTO_APPLY
+
+        with self._ordinary_revision_scope() as case:
+            state = case.config['state']
+            source = case.project.parent / 'linked' / case.skill.name
+            source.parent.mkdir()
+            case.skill.rename(source)
+            case.skill.symlink_to(source, target_is_directory=True)
+            attempt, before, _after = self.ordinary_revision(case)
+            report = read_json(attempt / 'report.json')
+            report['source'] = str(case.skill)
+            report['linked_source'] = True
+            write_json(attempt / 'report.json', report)
+            intent = read_json(attempt / 'activation-intent.json')
+            intent['auto_apply'] = False
+            write_json(attempt / 'activation-intent.json', intent)
+            promotion = read_json(attempt / 'promotion.json')
+            proposal = attempt / 'proposal.json'
+            learning_promotion.write_recovery_record(proposal, {
+                'mode': AUTO_APPLY, 'skill': case.skill.name, 'alias': str(case.skill.relative_to(case.project)),
+                'source': str(source), 'source_hash': before, 'candidate_hash': promotion['after_hash'],
+                'source_modes': promotion['before_modes'], 'candidate_modes': promotion['after_modes'],
+            })
+            marker = state / 'linked-pending.json'
+            learning_promotion.write_recovery_record(marker, {
+                'root': str(case.project), 'source': str(source),
+                'record': attempt.relative_to(state).as_posix(), 'proposal_sha256': sha256(proposal.read_bytes()).hexdigest(),
+            })
+            if exclude:
+                case.policy['exclude'] = [case.skill.name]
+                write_json(case.project / learning.CONFIG, case.policy)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(learning.main(['enable', str(case.project)]), 0)
+                self.assertTrue(scheduler._publication_enabled(scheduler._load(case.project, None)))
+            else:
+                (state / 'enabled').unlink()
+
+            first = scheduler.tick()
+            self.assertEqual(tree_hash(source), before)
+            self.assertFalse(marker.exists())
+            self.assertEqual(read_json(attempt / 'publication.json')['status'], 'blocked')
+            self.assertEqual([scope['reason'] for scope in first['scopes']], ['publication_rolled_back'])
+            second = scheduler.tick()
+            expected = 'idle_wait' if exclude else 'policy_unavailable_or_disabled'
+            self.assertEqual([scope['reason'] for scope in second['scopes']], [expected])
+            self.assertEqual(case.db.execute('SELECT status FROM revisions').fetchone()[0], 'running')
+
+            publication = read_json(attempt / 'publication.json')
+            publication['rollback']['after_hash'] = 'mismatched-receipt'
+            learning_promotion.write_recovery_record(attempt / 'publication.json', publication)
+            blocked = scheduler.tick()
+            self.assertEqual([scope['reason'] for scope in blocked['scopes']], ['publication_recovery_blocked'])
+            self.assertEqual(tree_hash(source), before)
+
+    @contextmanager
+    def _ordinary_revision_scope(self):
+        case = fixtures.TaskReviewTests()
+        try:
+            case.setUp()
+            with (patch.dict(os.environ, {'HOME': str(case.project.parent)}),
+                  patch.object(scheduler, '_launchagent_active', return_value=False),
+                  patch.object(learning, 'wake', side_effect=AssertionError('Recovery must not start a worker')),
+                  patch('scripts.learning_worker.run_model', side_effect=AssertionError('Recovery must not run a model'))):
+                case.policy['automation'].update(
+                    scheduler={'idle_minutes': 1}, periodic_review={'enabled': False},
+                    permissions={'capture': True, 'background': True, 'publication': True, 'comparison': True},
+                    ab_before_apply=True,
+                )
+                case.enable(existing=True)
+                scheduler._note_activity(case.config)
+                yield case
+        finally:
+            case.doCleanups()
 
 
 if __name__ == '__main__':
