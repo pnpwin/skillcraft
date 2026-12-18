@@ -410,6 +410,8 @@ class SchedulerTests(unittest.TestCase):
         first = scheduler.status(config)
         self.assertEqual('authorization_required', first['last_worker_result'])
         self.assertIsNotNone(first['retry_at'])
+        with learning.connection(config) as db:
+            self.assertFalse(scheduler.preflight_deferred(db, config))
         self.now += 60
         learning._run_worker(ordinary, None, lambda: result, worker_config=config)
         learning._run_worker(ordinary, None, lambda: {'status': 'not_due', 'items': []}, worker_config=config)
@@ -438,6 +440,83 @@ class SchedulerTests(unittest.TestCase):
         learning._run_worker(scheduled, None, lambda: other_preflight)
         self.assertEqual('blocked', scheduler.status(config)['last_worker_result'])
 
+    def test_native_worker_respects_scheduled_login_retry_and_new_activity(self):
+        self.check_scheduled_login_retry(interrupted=False)
+
+    def test_scheduled_login_deadline_survives_loss_of_worker_report(self):
+        self.check_scheduled_login_retry(interrupted=True)
+
+    def check_scheduled_login_retry(self, *, interrupted):
+        from scripts import learning_worker
+        from scripts.learning_observations import SCHEMA
+
+        config = self.config()
+        config.update(skills={}, approval={}, automation_inputs={})
+        config['automation'].update(create=True, improve=True, interval_days=7,
+                                    max_candidates_per_batch=3, auto_apply=False, ab_before_apply=False,
+                                    harnesses={'codex': {'model': 'offline-test-model'}})
+        path = self.journal(config, queued=False)
+        scheduler.start(config)
+        self.now += 60
+        with learning.connection(config) as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO observations(witness,harness,session,turn,kind,topic,independent,excerpt,details) "
+                       "VALUES('demo','codex','a','1','correction','demo','one','fixture','{}')")
+            row = db.execute('SELECT * FROM observations').fetchone()
+        plan = [{'operation': 'reflect', 'name': 'demo', 'topic': 'demo',
+                 'source_table': 'observations', 'rows': [row]}]
+
+        def run(*, scheduled=False):
+            with learning.private_worker_file(path.with_name('worker.lock')) as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                args = SimpleNamespace(scheduler=scheduled, project=config['root'], lock_fd=os.dup(lock.fileno()))
+                return learning._run_worker(args, None, learning_worker.work, config,
+                                            lock_fd=args.lock_fd, worker_config=config)
+
+        with (patch.object(learning, 'config_for', return_value=config),
+              patch('scripts.learning_home.dispatch'),
+              patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', side_effect=[
+                  {'status': 'authorization_required'}, {'status': 'authorization_required'},
+                  {'status': 'nothing_to_save'}]) as reflect):
+            if interrupted:
+                # The journal committed but the worker exited before reporting to the registry.
+                with patch.object(scheduler, 'record_worker'):
+                    first = run(scheduled=True)
+            else:
+                first = run(scheduled=True)
+            self.assertEqual('authorization_required', first['status'])
+            deadline = self.now + 900
+            self.assertEqual(None if interrupted else scheduler._timestamp(deadline).isoformat(),
+                             scheduler.status(config)['retry_at'])
+            self.now = deadline - 1
+            self.check('retry_wait')
+            self.assertEqual(learning._SCHEDULED_DEFERRED, run(scheduled=True))
+            self.assertEqual('not_due', run()['status'])
+            with learning.connection(config) as db:
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('test','a','2','assistant','{}')")
+            scheduler._note_activity(config)
+            self.now += 1
+            self.check('idle_wait')
+            self.assertEqual('not_due', run()['status'])
+            reflect.assert_called_once()
+            self.now += 59
+            self.check('started')
+            # A native worker wins the lock after idle. If login is still missing,
+            # the already dispatched scheduler child must see the new deadline.
+            retry = run()
+            self.assertEqual('authorization_required', retry['status'])
+            self.assertEqual(first['batch_id'], retry['batch_id'])
+            self.assertEqual(scheduler._timestamp(self.now + 900).isoformat(), scheduler.status(config)['retry_at'])
+            self.assertEqual(learning._SCHEDULED_DEFERRED, run(scheduled=True))
+            self.assertEqual(2, reflect.call_count)
+            self.now += 900
+            resumed = run(scheduled=True)
+            self.assertEqual(first['batch_id'], resumed['batch_id'])
+            self.assertEqual('done', resumed['status'])
+            self.assertEqual(3, reflect.call_count)
+
     def test_service_wait_uses_backoff_and_idle_without_forgetting_pending_work(self):
         config = self.config()
         self.journal(config)
@@ -457,11 +536,11 @@ class SchedulerTests(unittest.TestCase):
         scheduler.record_worker(config, {'status': 'not_due', 'items': []})
         self.check('retry_wait')
         with learning.connection(config) as db:
-            self.assertTrue(scheduler.service_deferred(db, config))
+            self.assertTrue(scheduler.preflight_deferred(db, config))
         self.wake.assert_not_called()
         self.now += 1
         with learning.connection(config) as db:
-            self.assertFalse(scheduler.service_deferred(db, config))
+            self.assertFalse(scheduler.preflight_deferred(db, config))
         self.check('started')
 
         scheduler.record_worker(config, waiting)

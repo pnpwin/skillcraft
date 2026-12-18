@@ -332,8 +332,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   replaces recurring timers and checks registered journals once per minute.
   Both paths recheck enrollment and use the same worker lock. The scheduled
   worker checks quiet time and the retry deadline again at startup. A new
-  message restarts the quiet period. This does not delay a native completion
-  trigger or interrupt a model request already in progress.
+  message restarts the quiet period. Native completions can still trigger
+  work, but cannot bypass a pending scheduled login or service retry.
+  A request already in progress continues.
   `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
   delays of 2 and 8 seconds for transient runner or provider errors. This
@@ -341,6 +342,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   A generic failed turn, a permission denial or a validation error does
   not authorize a retry. Each retry of an early or automatically replayed
   lesson needs a remaining attempt and current consent.
+  For a scheduled Reflect item waiting for login before a model call,
+  this setting also keeps the original item pending until the next eligible
+  check after 15 minutes. Disabling it preserves the normal batch interval.
 - `semantic_grouping` compares at most 12 eligible task summaries from different
   sessions using one approved, text-only comparison when local topics differ.
   Each comparison uses a single matching skill version or unbound tasks,

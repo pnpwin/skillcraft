@@ -230,7 +230,10 @@ flowchart TD
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK
     REFLECT -->|Transient runner or connection error| BACKOFF["Recheck consent and budget before up to two retries"]
-    REFLECT -->|Codex login missing before launch| AUTHWAIT["Report authorization_required and keep the after-turn task pending"]
+    REFLECT -->|Codex login missing before launch| AUTHWAIT["Report authorization_required without charging a model attempt"]
+    AUTHWAIT -->|After-turn| AUTHQUEUE["Keep the early task pending"]
+    AUTHWAIT -->|Scheduled with retries| AUTHBATCH["Keep the same item and recheck approval after 15 minutes and idle time"]
+    AUTHWAIT -->|Scheduled without retries| AUTHCADENCE["Keep the normal schedule"]
     AUTHWAIT -->|Next eligible check| RECHECK
     BACKOFF --> REFLECT
     TIMER --> AUDIT["Periodic version review and Curator"]

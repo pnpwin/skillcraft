@@ -1960,7 +1960,7 @@ def work_profile(project, profile, lock_fd):
     from scripts.learning_batch import run_batch
     from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
-    from scripts.learning_scheduler import service_deferred, service_queue_allowed
+    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
 
     scope = profile_context(project, profile)
     if scope is None:
@@ -1976,7 +1976,7 @@ def work_profile(project, profile, lock_fd):
                 recover_revoked_tasks(scope)
                 return
             with connection(config) as db:
-                if service_deferred(db, config):
+                if preflight_deferred(db, config):
                     return {'status': 'not_due', 'items': []}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
@@ -2005,7 +2005,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
          retry_lesson=None):
     from scripts.learning_experience_publish import recover_interrupted
     from scripts.learning_retries import WAITING_STATUSES
-    from scripts.learning_scheduler import service_deferred, service_queue_allowed
+    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
 
     if config.get('learning_permissions', {}).get('background') is False:
         raise ValueError('Background Learning is disabled by the owner')
@@ -2027,7 +2027,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         with project_lock(config, lock_fd), connection(config) as db:
             recover_interrupted(config)
             if (lock_fd is not None and reflect_topic is None and not periodic_review_now
-                    and not retry_blocked and retry_lesson is None and service_deferred(db, config)):
+                    and not retry_blocked and retry_lesson is None and preflight_deferred(db, config)):
                 return {'status': 'not_due', 'items': []}
             if retry_lesson is not None:
                 from scripts.learning import config_for

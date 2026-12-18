@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -673,6 +674,20 @@ def _idle_activity(db, config, record, now):
     return seq, last_activity, idle_until
 
 
+def _login_retry_at(db, config):
+    """Return the latest durable deadline for a still-pending scheduled login check."""
+    if (not (policy(config) or {}).get('retry_transient_errors')
+            or not _table(db, 'learning_batch_items') or not _table(db, 'learning_batches')):
+        return 0
+    pending = db.execute(
+        "SELECT i.result FROM learning_batches b JOIN learning_batch_items i ON i.batch_id=b.id "
+        "WHERE b.status='running' AND b.manual_topic IS NULL AND i.operation='reflect' "
+        "AND i.status='pending' AND i.result IS NOT NULL")
+    results = (json.loads(row[0]) for row in pending)
+    return max((item.get('retry_at', 0) for item in results if item.get('status') == 'authorization_required'),
+               default=0)
+
+
 def defer_worker(config):
     """Recheck quiet time in the scheduled child before any work or dispatch."""
     identity = registry.scope(config)
@@ -683,7 +698,7 @@ def defer_worker(config):
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
         now = time.time()
         seq, activity, idle_until = _idle_activity(db, config, record, now)
-    retry_at = record.get('retry_at') or 0
+        retry_at = max(record.get('retry_at') or 0, _login_retry_at(db, config))
     deadline = max(idle_until, retry_at)
     if now >= deadline:
         return False
@@ -695,30 +710,35 @@ def defer_worker(config):
     return True
 
 
-def _service_wait_record(config):
+def _registered_scope(config):
     if not policy(config) or (identity := registry.scope(config)) is None:
         return None
     try:
         record = registry.read().get(registry.key(identity), {})
     except (OSError, ValueError):
         return None
-    if record.get('last_worker_result') != 'service_unavailable' or record.get('state') != identity['state']:
+    if record.get('state') != identity['state']:
         return None
     return record
 
 
 def service_queue_allowed(config):
     settings = policy(config)
-    return not settings or settings['retry_transient_errors'] or _service_wait_record(config) is None
+    return (not settings or settings['retry_transient_errors']
+            or (_registered_scope(config) or {}).get('last_worker_result') != 'service_unavailable')
 
 
-def service_deferred(db, config):
-    """Keep earlier hook wakes from bypassing the scheduler's service backoff."""
-    record = _service_wait_record(config)
-    if record is None or not policy(config)['retry_transient_errors']:
+def preflight_deferred(db, config):
+    """Keep native wakes from resuming a scheduled preflight before its deadline."""
+    if not (policy(config) or {}).get('retry_transient_errors'):
+        return False
+    record = _registered_scope(config) or {}
+    login_retry = _login_retry_at(db, config)
+    # A missing login on an early task alone does not delay a native completion.
+    if not login_retry and record.get('last_worker_result') != 'service_unavailable':
         return False
     now = time.time()
-    return now < (record.get('retry_at') or 0) or now < _idle_activity(db, config, record, now)[2]
+    return now < max(login_retry, record.get('retry_at') or 0, _idle_activity(db, config, record, now)[2])
 
 
 def _inspect(db, config, record, now, *, check_linked=True):
@@ -726,6 +746,7 @@ def _inspect(db, config, record, now, *, check_linked=True):
     from scripts.learning_activity import PREFIX
 
     seq, last_activity, idle_until = _idle_activity(db, config, record, now)
+    retry_at = max(record.get('retry_at') or 0, _login_retry_at(db, config))
     current = _timestamp(now)
     oldest = None
     if _table(db, 'after_turn_queue'):
@@ -761,13 +782,13 @@ def _inspect(db, config, record, now, *, check_linked=True):
             deadlines.append(budget_resume.timestamp())
     next_due = min(deadlines) if deadlines else None
     if next_due is not None:
-        next_due = max(next_due, idle_until, record.get('retry_at') or 0)
+        next_due = max(next_due, idle_until, retry_at)
     return {
         'last_message_seq': seq,
         'last_activity_at': last_activity,
         'oldest_task_age_seconds': max(0, int((current - _utc(oldest)).total_seconds())) if oldest else None,
         'next_due_at': next_due,
-        'reason': ('retry_wait' if (record.get('retry_at') or 0) > now else
+        'reason': ('retry_wait' if retry_at > now else
                    'idle_wait' if now < idle_until else 'ready' if pending else
                    'budget_wait' if budget_resume is not None else 'not_due'),
     }
@@ -996,8 +1017,10 @@ def record_worker(config, result=None, *, failed=False, scheduled=True, recovery
             return
         previous = record.get('last_worker_result')
         previously_waiting = previous if previous in WAITING_STATUSES else None
-        if not scheduled and waiting == previously_waiting:
-            # Native completions may wake ordinary workers before the scheduled retry.
+        if (not scheduled and waiting == previously_waiting
+                and (waiting is None or not record.get('retry_at') or now < record['retry_at'])):
+            # Earlier native completions must not slide an active deadline.
+            # A failed retry after that deadline needs a fresh wait.
             return
         if waiting == 'authorization_required' or (scheduled and any(
                 report.get('status') in ('authentication_required', 'unauthorized')

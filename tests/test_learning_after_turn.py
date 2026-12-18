@@ -285,6 +285,14 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual('done', self.db.execute('SELECT status FROM after_turn_queue').fetchone()[0])
 
     def test_scheduled_reflect_resumes_only_the_waiting_item_and_bounds_artifacts(self):
+        self.check_scheduled_preflight('service_unavailable')
+
+    def test_scheduled_reflect_resumes_after_login_without_early_queue(self):
+        self.check_scheduled_preflight('authorization_required')
+
+    def check_scheduled_preflight(self, reason):
+        from scripts.learning_scheduler import ready
+
         self.config.update(activity_v1=True, continuous_v1=True)
         self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
         rows = [self.add_observation(topic=topic) for topic in ('first', 'second')]
@@ -292,7 +300,7 @@ class LearningAfterTurnTests(unittest.TestCase):
                  'source_table': 'observations', 'rows': [row]} for row in rows]
         outcomes = iter([
             {'status': 'nothing_to_save'},
-            *[{'status': 'service_unavailable'} for _ in range(3)],
+            *[{'status': reason} for _ in range(3)],
             {'status': 'nothing_to_save'},
         ])
         calls = []
@@ -302,37 +310,100 @@ class LearningAfterTurnTests(unittest.TestCase):
             result = next(outcomes)
             output = self.state / 'batches' / str(batch_id) / slot / 'reflector'
             output.mkdir(parents=True)
-            run = ({'status': 'preflight_error', 'error_code': 'service_unavailable'}
-                   if result['status'] == 'service_unavailable' else {'status': 'completed'})
+            run = ({'status': 'preflight_error', 'error_code': reason}
+                   if result['status'] == reason else {'status': 'completed'})
             (output / 'run.json').write_text(json.dumps(run))
             return result
 
         with (patch('scripts.learning_batch._plan', return_value=plan) as planner,
               patch('scripts.learning_reflection.reflect', side_effect=reflect)):
-            reports = [run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
-                       for _ in range(4)]
+            reports = []
+            for attempt in range(4):
+                now = self.now + timedelta(minutes=15 * attempt)
+                self.assertTrue(ready(self.db, self.config, now=now))
+                reports.append(run_batch(self.config, self.db, now=now, update=lambda *_: None))
+                if attempt < 3:
+                    self.assertEqual('running', self.db.execute('SELECT status FROM learning_batches').fetchone()[0])
+                    self.assertIsNone(self.db.execute('SELECT last_completed_at FROM learning_automation_schedule').fetchone()[0])
+            self.assertFalse(ready(self.db, self.config, now=now))
+            self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0])
         planner.assert_called_once()
         batch_id = reports[0]['batch_id']
         self.assertEqual([(batch_id, 'first'), *[(batch_id, 'second')] * 4], calls)
-        self.assertEqual(['service_unavailable'] * 3 + ['done'], [report['status'] for report in reports])
+        self.assertEqual([reason] * 3 + ['done'], [report['status'] for report in reports])
         artifact = self.state / 'batches' / str(batch_id) / 'second'
-        self.assertEqual({'reflector', 'reflector.service-unavailable'}, {path.name for path in artifact.iterdir()})
+        self.assertEqual({'reflector', 'reflector.' + reason.replace('_', '-')}, {path.name for path in artifact.iterdir()})
         self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
 
+    def test_scheduled_login_resume_rechecks_approval(self):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True}
+        row = self.add_observation()
+        plan = [{'operation': 'reflect', 'name': 'demo', 'topic': row['topic'],
+                 'source_table': 'observations', 'rows': [row]}]
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', return_value={'status': 'authorization_required'}) as call):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=15),
+                               update=lambda *_: None, reload_config=lambda: None)
+        call.assert_called_once()
+        self.assertEqual(first['batch_id'], second.get('batch_id'))
+        self.assertEqual('approval_changed', second['items'][0]['result']['status'])
+        self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+
+    def test_scheduled_auth_wait_preserves_terminal_siblings(self):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True}
+        rows = [self.add_observation(topic=t) for t in ('broken', 'login', 'other')]
+        plan = [{'operation': 'reflect', 'name': r['topic'], 'topic': r['topic'],
+                 'source_table': 'observations', 'rows': [r]} for r in rows]
+        outcomes = [ValueError('bad input'), {'status': 'authorization_required'},
+                    {'status': 'nothing_to_save'}, {'status': 'nothing_to_save'}]
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', side_effect=outcomes) as call):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            self.assertEqual('authorization_required', first['status'])
+            self.assertEqual(['blocked', 'pending', 'done'], [r['status'] for r in first['items']])
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=15), update=lambda *_: None)
+        self.assertEqual(first['batch_id'], second['batch_id'])
+        self.assertEqual('blocked', second['status'])
+        self.assertEqual(['broken', 'login', 'other', 'login'], [c.args[2] for c in call.call_args_list])
+
+    def test_scheduled_auth_wait_respects_disabled_retries(self):
+        self.check_terminal_auth_wait(retry=False, started=False)
+
+    def test_scheduled_auth_wait_after_a_started_attempt_is_terminal(self):
+        self.check_terminal_auth_wait(retry=True, started=True)
+
+    def check_terminal_auth_wait(self, *, retry, started):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': retry}
+        row = self.add_observation()
+        plan = [{'operation': 'reflect', 'name': 'demo', 'topic': row['topic'],
+                 'source_table': 'observations', 'rows': [row]}]
+        result = {'status': 'authorization_required', 'started_attempt': started}
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', return_value=result) as call):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=15), update=lambda *_: None)
+        self.assertEqual('authorization_required', first['status'])
+        self.assertEqual('not_due', second['status'])
+        call.assert_called_once()
+
     def test_service_preflight_uses_only_the_canonical_batch_slot(self):
-        from scripts.learning_batch import _resume_service_preflight
+        from scripts.learning_batch import _resume_preflight
 
         batch = self.state / 'batches/1'
         batch.mkdir(parents=True)
         (batch / 'linked').symlink_to(self.root, target_is_directory=True)
         for slot in ('linked', '.', '..', str(self.root), 'nested/item'):
             with self.subTest(slot=slot), self.assertRaises(ValueError):
-                _resume_service_preflight(self.state, 1, slot)
+                _resume_preflight(self.state, 1, slot, 'service_unavailable')
         folder = batch / 'local/reflector'
         folder.mkdir(parents=True)
         (folder / 'run.json').symlink_to(self.root / 'missing')
         with self.assertRaises(ValueError):
-            _resume_service_preflight(self.state, 1, 'local')
+            _resume_preflight(self.state, 1, 'local', 'service_unavailable')
         self.assertTrue(folder.is_dir())
 
     def test_scheduled_service_preflight_with_retries_disabled_preserves_cadence(self):

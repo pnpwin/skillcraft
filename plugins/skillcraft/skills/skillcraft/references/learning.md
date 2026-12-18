@@ -1319,6 +1319,18 @@ attempt is charged for this check. Once the login is available, the next
 eligible pass can resume the task. If a call already started, its attempt
 still counts even if a retry cannot sign in.
 
+With `retry_transient_errors` enabled, a scheduled Reflect item that
+could not start because the login was missing stays in its original batch.
+It needs no separate after-turn entry. The scheduler checks again after
+15 minutes and the required idle period. A native completion cannot start
+that retry early. The journal stores the deadline with the item, so it
+survives an interruption before the worker reports to the scheduler.
+Each failed scheduled login check starts another wait. A missing login
+on an after-turn task alone does not
+delay the next native completion. Reflect rechecks the approved inputs
+and permissions before resuming the item. Other items can finish during
+the first pass. With retries disabled, the normal schedule still applies.
+
 If OpenCode service discovery returns no endpoint, background Reflect
 reports `service_unavailable`. Start the service in the enrolled profile.
 An after-turn task that has not reached the model stays pending without
