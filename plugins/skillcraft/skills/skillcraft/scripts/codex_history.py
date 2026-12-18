@@ -53,6 +53,14 @@ def _readable_cwd(value, project):
         return False
 
 
+def is_suggestion_request(text):
+    """Recognize the Desktop next-message template when no trigger metadata is available."""
+    prefix = ("This is an app-generated request for a suggested next user message. "
+              "The user did not write this message.\n\nYour suggestion will appear in the user")
+    instruction = "\nPredict the single message this user is most likely to type next"
+    return text.startswith(prefix) and instruction in text
+
+
 def _text_from_user(item, *, text_only=False):
     content = item.get("content")
     if not isinstance(content, list):
@@ -66,7 +74,9 @@ def _text_from_user(item, *, text_only=False):
         elif text_only:
             return None
     text = "".join(parts)
-    return text if text.strip() and len(text) <= _MAX_MESSAGE_CHARS else None
+    if not text.strip() or len(text) > _MAX_MESSAGE_CHARS or is_suggestion_request(text):
+        return None
+    return text
 
 
 def _final_assistant(items):

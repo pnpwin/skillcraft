@@ -964,6 +964,11 @@ If the full independent review exceeds its input budget, publication stops.
 A new independent example can support another review. Recoverable errors allow one focused retry.
 For an explicit retry of a saved suggestion, see the command below.
 
+Codex capture, Desktop recovery and history import skip the known Desktop
+request for a suggested next message. Its header and follow-up instructions
+identify the template. An exact copy sent by a user is indistinguishable
+when the client supplies no origin metadata. Existing journal rows stay intact.
+
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
 session. Large transcripts resume in slices on later callbacks. Recovery

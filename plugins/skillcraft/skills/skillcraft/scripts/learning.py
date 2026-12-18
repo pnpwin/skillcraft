@@ -1149,6 +1149,11 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         raise ValueError('Invalid completed model step count')
     if type(artifact_snapshot) is not bool:
         raise ValueError('artifact_snapshot must be a boolean')
+    if harness == 'codex' and role == 'user':
+        from scripts.codex_history import is_suggestion_request
+
+        if is_suggestion_request(text):
+            return False
     from scripts.learning_observations import expire_task_prompts, finish_task_prompt, save_task_text
 
     if role == 'abandoned':
