@@ -437,15 +437,14 @@ def terminal_publication(directory, proposal, promotion):
     raise ValueError('Invalid terminal linked publication receipt')
 
 
-def recover_pending(scope):
-    """Under the worker lock, only undo an unverified, previously authorized exchange."""
+def _pending_exchange(scope):
     from scripts.learning import learning_state
     from scripts.learning_defaults import _owner_file
 
     state = scope['state']
     pending = state / 'linked-pending.json'
     if not pending.is_file() or state != learning_state(scope['root']):
-        return []
+        return None
     intent = json.loads(_owner_file(pending)[0])
     directory = state / intent['record']
     if (intent['root'] != str(scope['root']) or directory.resolve(strict=True) != directory
@@ -456,6 +455,35 @@ def recover_pending(scope):
     if (sha256(proposal).hexdigest() != intent['proposal_sha256'] or record['mode'] != AUTO_APPLY
             or record['source'] != intent['source']):
         raise ValueError('Linked publication intent does not match the reviewed proposal')
+    return directory, record
+
+
+def _withheld(scope, directory, record):
+    name = record['skill']
+    if directory.parent.name != 'linked-patches' and directory.name != name:
+        raise ValueError('Linked recovery skill differs from its revision')
+    settings = scope.get('skills', {}).get(name)
+    return ('skills' in scope and (scope.get('automation') or {}).get('auto_apply')
+            and (settings is None or settings.get('auto_apply') is False))
+
+
+def withdrawn_patch(scope):
+    """Identify a withdrawn Reflect patch independently of scheduled revision rows."""
+    exchange = _pending_exchange(scope)
+    if exchange is not None:
+        directory, record = exchange
+        if directory.parent.name == 'linked-patches' and _withheld(scope, directory, record):
+            return record['skill']
+    return None
+
+
+def recover_pending(scope):
+    """Under the worker lock, only undo an unverified, previously authorized exchange."""
+    exchange = _pending_exchange(scope)
+    if exchange is None:
+        return []
+    directory, record = exchange
+    pending = scope['state'] / 'linked-pending.json'
     publication = directory / 'publication.json'
     restored = []
     promotion = _read_linked_receipt(directory / 'promotion.json')
@@ -467,11 +495,7 @@ def recover_pending(scope):
             if not _matches_tree(source, record['source_hash'], record['source_modes']):
                 raise ValueError('Missing linked exchange receipt for a changed source')
         else:
-            name = record['skill']
-            settings = scope.get('skills', {}).get(name)
-            deferred = (intent['record'].startswith('revisions/') and directory.name == name
-                        and 'skills' in scope and (scope.get('automation') or {}).get('auto_apply')
-                        and (settings is None or settings.get('auto_apply') is False))
+            deferred = _withheld(scope, directory, record)
             receipt = _restore_snapshot(scope, directory, source, record, automatic=True, defer_owner_edit=deferred)
             if receipt is None:
                 return []

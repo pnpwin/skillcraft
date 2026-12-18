@@ -498,6 +498,48 @@ class LinkedPublicationTest(unittest.TestCase):
     def test_linked_completion_removes_marker_after_catalog_rollback_receipt(self):
         self._recover_terminal_receipt('blocked')
 
+    def test_interrupted_reflect_owner_edit_does_not_stop_unrelated_work(self):
+        from scripts import learning_scheduler as scheduler
+
+        config = self.enroll(linked.AUTO_APPLY)
+        self.native.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.work(config)
+        marker = config['state'] / 'linked-pending.json'
+        saved = marker.read_bytes()
+        self.assertTrue(read_json(marker)['record'].startswith('linked-patches/'))
+        (self.target / 'manual.txt').write_text('Owner edit.\n')
+        edited = tree_hash(self.target), self.target.stat().st_ino
+        policy = read_json(self.project / learning.CONFIG)
+        policy['exclude'] = [self.target.name]
+        policy.pop('skills')
+        policy['automation']['scheduler'] = {'enabled': True, 'idle_minutes': 1}
+        write_json(self.project / learning.CONFIG, policy)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        current = learning.config_for(self.project)
+        self.assertTrue(scheduler._publication_enabled(current))
+        self.assertNotIn(self.target.name, current['skills'])
+        self.assertTrue(scheduler.register(current))
+        scheduler._note_activity(current)
+        with (patch.object(learning, 'wake', return_value=object()) as wake,
+              patch.object(scheduler.time, 'time', return_value=scheduler.time.time() + 120)):
+            marker.write_text('{}')
+            self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'publication_recovery_blocked')
+            wake.assert_not_called()
+            marker.write_bytes(saved)
+            status = scheduler.tick()['scopes'][0]
+            self.assertEqual(status['reason'], 'started')
+            self.assertEqual(status['publication_recovery'], 'publication_recovery_blocked')
+            wake.assert_called_once_with(current, scheduler=True)
+        outcome = learning_worker.work(current)
+        self.assertEqual(outcome['status'], 'done')
+        self.assertEqual(outcome['items'][0]['result']['status'], 'approval_changed')
+        self.assertEqual(marker.read_bytes(), saved)
+        self.assertEqual((tree_hash(self.target), self.target.stat().st_ino), edited)
+        self.native.assert_called_once()
+        self.review.assert_called_once()
+
     def test_missing_swap_receipt_requires_the_original_linked_tree(self):
         from scripts import learning_promotion
 

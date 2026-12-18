@@ -475,7 +475,7 @@ def _recovery_scope(record, *, config=None, dry_run=False):
 
     state = Path(record['state'])
     revisions = state / 'revisions'
-    if _publication_enabled(config) and not revisions.is_dir():
+    if _publication_enabled(config) and not revisions.is_dir() and not (state / 'linked-pending.json').is_file():
         return None
     if not state.is_dir():
         return None
@@ -506,6 +506,15 @@ def _recovery_scope(record, *, config=None, dry_run=False):
             if _revoked_revisions(state, db, config):
                 return scope
     if _publication_enabled(config):
+        from scripts.learning_linked_publication import withdrawn_patch
+
+        if profile is None and marker.is_file():
+            try:
+                return scope if withdrawn_patch(config) else None
+            except (OSError, KeyError, TypeError, ValueError):
+                # Diagnose the malformed intent under the worker lock. Do not
+                # let one unreadable marker stop checks of other journals.
+                return scope
         return None
     if marker.is_symlink() or (profile is None and pending_recovery(scope)) or pending_creations(scope):
         return scope
@@ -560,25 +569,28 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
                 db.row_factory = sqlite3.Row
                 results = set()
                 deferred_link = None
+                limited = set()
                 if enabled and linked_pending:
                     # A single skill may lose its grant while other publications
                     # remain approved. Only reconcile its own linked exchange.
-                    from scripts.learning_linked_publication import recover_pending
+                    from scripts.learning_linked_publication import recover_pending, withdrawn_patch
                     from scripts.learning_worker import _revision_receipt
 
                     target = _revision_receipt(state, marker.name)['record']
-                    for row in _revoked_revisions(state, db, current):
-                        if row[3].relative_to(state).as_posix() == target:
-                            restored = bool(recover_pending(current))
-                            if marker.exists():
-                                deferred_link = row
-                            break
+                    patch_name = withdrawn_patch(current)
+                    row = next((r for r in _revoked_revisions(state, db, current)
+                                if r[3].relative_to(state).as_posix() == target), None)
+                    if patch_name or row:
+                        restored = bool(recover_pending(current))
+                        if marker.exists():
+                            deferred_link = state / target
+                            limited.add(patch_name or row[1])
+                            results.add('needs_review')
                 if not enabled and all(_table(db, table) for table in (
                         'learning_batches', 'learning_batch_items', 'learning_lessons')):
                     results = {recover_revoked_item(scope, db, item) for item in _unfinished_task_items(db)}
-                limited = set()
                 for revision in _revoked_revisions(state, db, current):
-                    outcome = ('needs_review' if revision == deferred_link else
+                    outcome = ('needs_review' if revision[3] == deferred_link else
                                recover_revoked_revision(scope, db, revision))
                     if outcome == 'needs_review':
                         limited.add(revision[1])
