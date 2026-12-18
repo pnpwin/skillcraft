@@ -2533,6 +2533,8 @@ def main(argv=None):
     tick.add_argument('--dry-run', action='store_true', help='Report eligibility without writing or starting workers')
     agent = sub.add_parser('scheduler-agent', help='Manage the optional per-user macOS scheduler')
     agent.add_argument('action', choices=('install', 'status', 'remove'))
+    watch = sub.add_parser('scheduler-watch', help=argparse.SUPPRESS)
+    watch.add_argument('descriptor', type=int)
     timer = sub.add_parser('idle-timer', help=argparse.SUPPRESS)
     timer.add_argument('project', type=Path)
     timer.add_argument('descriptor', type=int)
@@ -2660,7 +2662,16 @@ def main(argv=None):
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
         if args.command == 'scheduler-tick':
             from scripts.learning_scheduler import tick
-            print(json.dumps(tick(dry_run=args.dry_run), ensure_ascii=False))
+            launched = os.environ.pop('SKILLCRAFT_SCHEDULED_ENTRY', None) == __file__
+            report = tick(dry_run=args.dry_run)
+            if not args.dry_run and launched:
+                from scripts.learning_agent_lifecycle import after_tick
+                after_tick(report)
+            print(json.dumps(report, ensure_ascii=False))
+            return 0
+        if args.command == 'scheduler-watch':
+            from scripts.learning_scheduler import watch
+            watch(args.descriptor)
             return 0
         if args.command == 'scheduler-agent':
             from scripts.learning_launchagent import manage

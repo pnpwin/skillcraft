@@ -81,6 +81,11 @@ def register(ctx):
     from hermes_constants import get_hermes_home
 
     learning = Learning(ctx, get_hermes_home)
+    try:
+        ctx.register_hook('on_session_open', learning.session_opened)
+    except ValueError:
+        # Older Hermes versions offer only first-turn session events.
+        learning.lifecycle_at_turn_start = True
     ctx.register_hook('pre_llm_call', learning.start)
     ctx.register_hook('post_tool_call', learning.tool)
     ctx.register_hook('post_api_request', learning.model_finished)

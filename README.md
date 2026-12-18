@@ -45,6 +45,16 @@ require paired tests, such as selection optimization and consolidation, wait
 while A/B is off. Existing explicit policies retain their settings. See
 [Learning defaults and exclusions](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-learning-after-activation).
 
+On macOS the first trusted plugin session offers **autonomous mode** once
+per user. **Use standard mode** keeps the built-in timer. **Enable autonomous
+mode** installs and verifies one optional login agent shared by all clients.
+It can resume approved work without a new chat. The choice does not change
+Learning permissions. SkillCraft refreshes its working copy when an updated
+plugin starts, switches to the timer and warns you on failure, and offers
+removal after the last registered installation disappears.
+[Switch modes or check the agent](plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login)
+without editing configuration files.
+
 **Codex CLI or local Codex in ChatGPT desktop**
 
 ```sh

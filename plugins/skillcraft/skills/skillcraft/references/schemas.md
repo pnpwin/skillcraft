@@ -21,6 +21,15 @@ Missing measurements are null. A registry error can set a top-level
 `registered`. A successful handoff has reason `started`. Only journal
 receipts establish the actual batch or publication result.
 
+`scheduler-agent status` returns `supported`, `installed`, `active` and
+`label`. On macOS, `mode` reports the selected `standard` or `autonomous`
+mode when the private record can be read. An inactive agent may have a
+`reason`. A `warning` can accompany an active previous version after an
+unsuccessful refresh. The private installation record contains client paths,
+the mode and verified hashes. It is separate from project policies and the
+journal registry. A scheduler receipt identifies the runtime that completed
+the check. It conveys no permission to run a task.
+
 Automatic promotions record the directory identity alongside tree hashes
 and modes. An automatic creation can also include `promotion.origin`.
 Recovery of an unfinished scheduled creation checks the recorded directory

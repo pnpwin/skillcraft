@@ -173,10 +173,19 @@ flowchart TD
     CONTINUOUS -->|Yes| BACKGROUND{"Background work and scheduler enabled?"}
     BACKGROUND -->|No| WAIT
     BACKGROUND -->|Yes| REGISTER["Register the canonical scope and journal"]
-    REGISTER --> SYSTEM{"macOS login job active?"}
-    SYSTEM -->|Yes| VERIFYJOB{"Snapshot and verifier intact?"}
+    MACSTART["First trusted macOS plugin launch"] --> CHOICE{"User enables autonomous mode?"}
+    CHOICE -->|No or dismissed| TIMER
+    CHOICE -->|Yes| INSTALLJOB["Install shared agent and verify first tick"]
+    UPDATEJOB["Updated plugin starts"] -->|Previously opted in| INSTALLJOB
+    INSTALLJOB --> SYSTEM
+    REGISTER --> SYSTEM{"macOS login agent selected?"}
+    SYSTEM -->|Yes| VERIFYJOB{"Verified copy and recent successful check?"}
     VERIFYJOB -->|Yes| TICK["scheduler-tick at login and every minute"]
-    VERIFYJOB -->|No| REINSTALL["Reinstall from a trusted copy"]
+    VERIFYJOB -->|No| ALERT["Notify once per outage"]
+    ALERT --> TIMER
+    TICK -->|Last installation gone on consecutive checks| REMOVEJOB{"User confirms removal and still absent?"}
+    REMOVEJOB -->|Yes| UNLOAD["Unload job and preserve journals"]
+    REMOVEJOB -->|No| TICK
     SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
     TIMER --> RECHECK
     TICK --> RECHECK{"Current approval, quiet interval and lock available?"}

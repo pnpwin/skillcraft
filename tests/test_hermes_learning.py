@@ -91,13 +91,38 @@ class HermesLearningTest(unittest.TestCase):
         text = 'I verified it works.'
         self.start(turn, text, conversation_history=[prior, {'role': 'user', 'content': text}])
 
+    def test_local_open_dispatches_before_first_turn_and_without_enrollment(self):
+        self.home.mkdir()
+        lifecycle = self.owner / 'learning_agent_lifecycle.py'
+        lifecycle.touch()
+        with patch.object(hermes_learning, 'SCRIPT', self.owner / 'learning.py'), \
+                patch.object(hermes_learning.sys, 'platform', 'darwin'), \
+                patch.dict(os.environ, {'HOME': str(self.owner), 'PRIVATE_TEST_TOKEN': 'fixture'}, clear=True), \
+                patch.object(hermes_learning.subprocess, 'Popen', side_effect=OSError) as launch:
+            for platform in ('cli', 'tui', 'desktop'):
+                self.hooks['on_session_open'](platform=platform, reason='resume', session_id='private-id')
+            self.hooks['on_session_open'](platform='telegram', reason='create')
+            self.hooks['on_session_open'](platform='cli', reason='reconnect')
+            with patch.dict(os.environ, {'SKILLCRAFT_LEARNING_INTERNAL': '1'}):
+                self.hooks['on_session_open'](platform='cli', reason='create')
+        self.assertEqual(launch.call_count, 3)
+        self.assertEqual(launch.call_args.args[0], [
+            hermes_learning.sys.executable, '-I', '-S', '-B', str(lifecycle), 'hermes',
+        ])
+        self.assertEqual(launch.call_args.kwargs, {
+            'cwd': '/', 'start_new_session': True, 'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL,
+            'env': {'HOME': str(self.owner), 'HERMES_HOME': str(self.home),
+                    'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'},
+        })
+
     def test_registered_skill_and_confirmed_success_are_deduplicated(self):
         name, path = self.context.register_skill.call_args.args
         self.assertEqual(name, 'skillcraft')
         self.assertTrue(path.is_file())
         self.assertTrue((path.parent / 'references/learning.md').is_file())
         self.assertEqual(set(self.hooks), {
-            'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
+            'on_session_open', 'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
             'on_skill_lifecycle',
         })
         manifest = yaml.safe_load(Path(skillcraft.__file__).with_name('plugin.yaml').read_text())

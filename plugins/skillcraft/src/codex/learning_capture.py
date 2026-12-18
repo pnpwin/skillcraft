@@ -154,6 +154,36 @@ def installed_user_plugin(plugin_root):
             and packaged_root.is_relative_to((codex_home / 'plugins/cache').resolve()))
 
 
+def start_scheduler_lifecycle(script):
+    if sys.platform != 'darwin' or not script.is_file():
+        return
+    import pwd
+
+    # Do not resolve an interpreter through the project or its environment.
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return
+    candidates = (
+        home / '.local/share/skillcraft/venv/bin/python',
+        Path('/opt/homebrew/bin/python3'), Path('/usr/local/bin/python3'), Path('/usr/bin/python3'),
+    )
+    python = next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+    if python is None:
+        return
+    env = {key: os.environ[key] for key in (
+        'HOME', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+    ) if key in os.environ}
+    env['PATH'] = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
+    try:
+        subprocess.Popen([str(python), '-I', '-S', '-B', str(script), 'codex'], cwd='/', env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        # A failed scheduler check must leave normal Learning capture available.
+        pass
+
+
 def native_model(path, session, turn):
     if not isinstance(path, str):
         return None
@@ -751,6 +781,8 @@ def capture(event):
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path, project) if state_path else {}
     automatic = installed_user_plugin(plugin_root) and not (event.get('agent_id') or event.get('agent_type'))
+    if automatic and event_name == 'SessionStart' and event.get('source') in ('startup', 'resume'):
+        start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
     if automatic and isinstance(state.get('learning_root'), str):
         project = state['learning_root']
     if not automatic and not enabled(project, automation=event_name == 'PostToolUse'):

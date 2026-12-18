@@ -458,6 +458,7 @@ class Learning:
         self.get_home = get_home
         self.sessions = OrderedDict()
         self.lock = Lock()
+        self.lifecycle_at_turn_start = False
         # Hermes may rebuild its plugin registry between post_tool_call and
         # post_llm_call on the first gateway turn. Share only the bounded
         # in-process turn cache of the same installed adapter and profile.
@@ -475,6 +476,25 @@ class Learning:
                 self.sessions, self.lock = state.sessions, state.lock
         except (AttributeError, OSError, TypeError, ValueError):
             pass
+
+    def session_opened(self, *, platform=None, reason=None, **_):
+        if (platform not in LOCAL_SURFACES or reason not in {'create', 'resume'}
+                or sys.platform != 'darwin' or sys.version_info < (3, 11)
+                or os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1'):
+            return
+        try:
+            profile = self.get_home().resolve(strict=True)
+            script = SCRIPT.with_name('learning_agent_lifecycle.py')
+            if not _trusted_owner_plugin(profile) or not script.is_file() or not Path(sys.executable).is_absolute():
+                return
+            env = {key: os.environ[key] for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME')
+                   if key in os.environ}
+            env.update(HERMES_HOME=str(profile), PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin')
+            subprocess.Popen([sys.executable, '-I', '-S', '-B', str(script), 'hermes'], cwd='/', env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except (OSError, RuntimeError, ValueError):
+            LOG.debug('Could not start the SkillCraft scheduler check', exc_info=True)
 
     def key(self, session_id, turn_id):
         if (self.context.session_surface() not in LOCAL_SURFACES
@@ -515,6 +535,9 @@ class Learning:
         key = self.key(session_id, turn_id)
         if not key or parent_session_id:
             return
+        if self.lifecycle_at_turn_start:
+            self.lifecycle_at_turn_start = False
+            self.session_opened(platform=self.context.session_surface(), reason='create')
         trusted_plugin = _trusted_owner_plugin(key[0])
         cwd = self.context.session_cwd()
         with self.lock:

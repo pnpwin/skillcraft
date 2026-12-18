@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, homeLearningModel, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint, reconcileProjection } from '../../plugins/skillcraft/src/opencode/learning.js';
+import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, homeLearningModel, homeSkillcraftPackage, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint, reconcileProjection } from '../../plugins/skillcraft/src/opencode/learning.js';
 
 test('gates OpenCode bootstrap on a confirmed new turn and scopes ordinary capture', async () => {
   const adapter = await readFile(new URL('../../plugins/skillcraft/opencode.js', import.meta.url), 'utf8');
@@ -84,6 +84,10 @@ test('enrolls Home using its own model from the same server and active official 
     model: { default: t.mock.fn(async () => ({ location: modelAt, data: model })) },
   });
   const signal = new AbortController().signal;
+  const lifecycleClient = makeClient();
+  assert.equal(await homeSkillcraftPackage(lifecycleClient, directory, 123, skillPath, signal), plugin.source.target);
+  assert.equal(lifecycleClient.model.default.mock.callCount(), 0);
+  assert.equal(await homeSkillcraftPackage(lifecycleClient, directory, 123, '/project/SKILL.md', signal), null);
   const client = makeClient();
   assert.deepEqual(await homeLearningModel(client, directory, 123, skillPath, signal), model);
   assert.deepEqual(client.plugin.list.mock.calls[0].arguments, [{ location }, { signal }]);

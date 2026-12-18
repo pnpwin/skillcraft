@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from xml.parsers.expat import ExpatError
 
 LABEL = 'org.skillcraft.learning.scheduler'
@@ -83,12 +84,13 @@ def _lock(state):
         yield
 
 
-def _snapshot_tree(root, stage=None):
+def _snapshot_tree(root, stage=None, *, source=False):
     digest = hashlib.sha256()
+    copying = stage is not None or source
 
     def visit(directory):
         for entry in sorted(directory.iterdir()):
-            if stage is not None and (entry.name in SKIP or entry.suffix in {'.pyc', '.pyo'}):
+            if copying and (entry.name in SKIP or entry.suffix in {'.pyc', '.pyo'}):
                 continue
             relative = entry.relative_to(root)
             name = os.fsencode(relative)
@@ -96,13 +98,13 @@ def _snapshot_tree(root, stage=None):
             digest.update(name)
             info = entry.lstat()
             if stat.S_ISDIR(info.st_mode):
-                _check(info, entry, directory=True, private=stage is None)
+                _check(info, entry, directory=True, private=not copying)
                 digest.update(b'd')
                 if stage is not None:
                     (stage / relative).mkdir(mode=0o700)
                 visit(entry)
             else:
-                with _file(entry, private=stage is None) as stream:
+                with _file(entry, private=not copying) as stream:
                     content = stream.read()
                     executable = os.fstat(stream.fileno()).st_mode & 0o100
                 digest.update(b'x' if executable else b'f')
@@ -116,17 +118,22 @@ def _snapshot_tree(root, stage=None):
     return digest.hexdigest()
 
 
-def _snapshot(source, state):
+def _snapshot(source, state, *, expected=None, previous=None):
     from scripts.scheduler_opencode import prepare_bundle
 
     _directory(source)
     with tempfile.TemporaryDirectory(prefix='.staging-', dir=state) as temporary:
         stage = Path(temporary) / 'skillcraft'
         stage.mkdir(mode=0o700)
-        _snapshot_tree(source, stage)
+        digest = _snapshot_tree(source, stage)
+        if expected is not None and digest != expected:
+            raise ValueError('SkillCraft installation changed while preparing the scheduler')
         if not (stage / 'scripts/learning.py').is_file():
             raise ValueError('Install from the trusted SkillCraft skill directory')
         prepare_bundle(source, stage)
+        if previous is not None:
+            from scripts.scheduler_opencode import retain_bundle
+            retain_bundle(previous, stage)
         digest = _snapshot_tree(stage)
         runtime = state / f'runtime-{digest}'
         try:
@@ -157,7 +164,7 @@ def _install_verifier(script):
     # Keep the standard-library-only verifier outside the tree it checks.
     # Each snapshot retains its own entry point across cache upgrades.
     path = _verifier(script)
-    with _file(Path(__file__)) as stream:
+    with _file(script.with_name('learning_launchagent.py'), private=True) as stream:
         contents = stream.read()
     try:
         with _file(path, private=True) as stream:
@@ -195,6 +202,27 @@ def _validate_job(args):
         with _file(script.with_name('learning_launchagent.py'), private=True) as source:
             if source.read() != verifier.read():
                 raise ValueError('Scheduler verifier changed')
+
+
+def _reserve_copy(home, state, executable, script):
+    """Keep the idle timer independent of both a damaged job and a mutable plugin cache."""
+    directory = state / 'fallback'
+    _directory(directory, create=True, private=True)
+    runtime = script.parents[1]
+    copy = directory / runtime.name
+    try:
+        _directory(copy, private=True)
+    except FileNotFoundError:
+        with tempfile.TemporaryDirectory(dir=directory) as temp:
+            stage = Path(temp) / 'runtime'
+            stage.mkdir(mode=0o700)
+            if 'runtime-' + _snapshot_tree(runtime, stage) != runtime.name:
+                raise ValueError('The verified scheduler changed during timer preparation')
+            stage.rename(copy)
+    entry = copy / 'scripts/learning.py'
+    _verify_runtime(entry)
+    _install_verifier(entry)
+    _validate_job(_job(home, directory, executable, entry)['ProgramArguments'])
 
 
 def _job(home, state, executable, script):
@@ -250,7 +278,7 @@ def _require(result, operation):
         raise ValueError(f'{operation} failed ({result.returncode}): {detail}')
 
 
-def _loaded(target, plist, args):
+def _loaded(target, plist, args, *, health=None):
     result = _launchctl('print', target)
     if result.returncode == 113:
         return False
@@ -261,7 +289,39 @@ def _loaded(target, plist, args):
     argument_start = lines.index('arguments = {') + 1
     if lines[argument_start:argument_start + len(args) + 1] != [*args, '}']:
         raise ValueError(f'Existing launchd service does not match the SkillCraft installation: {target}')
+    if health is not None:
+        for line in lines:
+            if re.fullmatch(r'last exit code = -?[0-9]+', line) and int(line.split()[-1]):
+                health['reason'] = 'The last scheduler process failed'
+            elif line.startswith('last terminating signal = ') and not line.endswith(' = 0'):
+                health['reason'] = 'The last scheduler process was terminated'
     return True
+
+
+def _heartbeat(script):
+    runtime = script.parents[1]
+    return runtime.parent / ('tick-' + runtime.name)
+
+
+def _recent(script):
+    # Older, manually installed jobs did not emit a receipt.
+    if not script.with_name('learning_agent_lifecycle.py').is_file():
+        return True
+    try:
+        with _file(_heartbeat(script), private=True) as stream:
+            info = os.fstat(stream.fileno())
+            return (stream.read(100) == script.parents[1].name.encode()
+                    and 0 <= time.time() - info.st_mtime <= 3 * INTERVAL_SECONDS)
+    except FileNotFoundError:
+        return False
+
+
+def _confirm(script):
+    deadline = time.monotonic() + 15
+    while not _recent(script):
+        if time.monotonic() >= deadline:
+            raise ValueError('LaunchAgent did not complete its first scheduler check')
+        time.sleep(0.1)
 
 
 def _write(plist, content):
@@ -277,22 +337,25 @@ def _write(plist, content):
             temporary.unlink(missing_ok=True)
 
 
-def _change(action, home, state, plist, domain):
+def _change(action, home, state, plist, domain, *, expected=None):
     target = f'{domain}/{LABEL}'
     previous, old_args = _installed(plist, home, state)
-    was_loaded = _loaded(target, plist, old_args)
+    health = {}
+    was_loaded = _loaded(target, plist, old_args, health=health)
     if action == 'remove' and previous is None:
         return False
 
     current = None
     if action == 'install':
         executable = _python()
-        script = _snapshot(SOURCE, state)
+        script = _snapshot(SOURCE, state, expected=expected,
+                           previous=Path(old_args[-2]) if expected and old_args else None)
         _install_verifier(script)
         job = _job(home, state, executable, script)
         _validate_job(job['ProgramArguments'])
+        _reserve_copy(home, state, executable, script)
         current = plistlib.dumps(job)
-        if was_loaded and current == previous:
+        if was_loaded and current == previous and not health and _recent(script):
             return True
         _directory(plist.parent, create=True)
     changed = False
@@ -306,9 +369,11 @@ def _change(action, home, state, plist, domain):
             return False
         _write(plist, current)
         changed = True
+        _heartbeat(script).unlink(missing_ok=True)
         _require(_launchctl('bootstrap', domain, str(plist)), 'Load scheduler')
         if not _loaded(target, plist, job['ProgramArguments']):
             raise ValueError('Scheduler is missing after bootstrap')
+        _confirm(script)
         return True
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         try:
@@ -350,22 +415,54 @@ def manage(action):
     domain = f'gui/{os.getuid()}'
     probe = _launchctl('print', domain)
     if action == 'status':
+        from scripts.learning_agent_lifecycle import _read
+
         content, args = _installed(plist, home, state)
         result['installed'] = content is not None
+        try:
+            record = _read(state)
+            mode = record['mode']
+            result['mode'] = ('autonomous' if result['installed'] else 'standard') if mode == 'new' else mode
+            if record.get('warning'):
+                result['warning'] = 'Check the LaunchAgent and retry installation from a trusted copy'
+        except (OSError, ValueError):
+            result['warning'] = 'The private scheduler installation record is unavailable'
         if probe.returncode:
             return {**result, 'reason': f'LaunchAgent requires access to the macOS {domain} login session'}
-        if _loaded(f'{domain}/{LABEL}', plist, args):
+        if _loaded(f'{domain}/{LABEL}', plist, args, health=result):
             try:
                 _validate_job(args)
-                result['active'] = True
+                if not _recent(Path(args[-2])):
+                    result.setdefault('reason', 'The scheduler has no recent successful check')
+                result['active'] = 'reason' not in result
             except (OSError, ValueError) as error:
                 result['reason'] = f'Scheduler runtime is unavailable: {error}'
+        elif content is not None:
+            result['reason'] = 'LaunchAgent is installed but not loaded'
+        elif result.get('mode') == 'autonomous':
+            result['reason'] = 'The selected LaunchAgent is missing'
         return result
 
     _require(probe, f'Access macOS {domain} login session')
-    with _lock(state):
-        attached = _change(action, home, state, plist, domain)
+    from scripts.learning_agent_lifecycle import manual
+
+    attached = manual(action, home, state, plist, domain)
     return {**result, 'installed': attached, 'active': attached}
+
+
+def watch_entry(current=None):
+    """Return only the validated private entry belonging to this user's job."""
+    try:
+        home = _home()
+        state = home / 'Library/Application Support/SkillCraft/Scheduler'
+        _, args = _installed(home / PLIST, home, state)
+        if args:
+            if Path(args[-2]) != current:
+                _validate_job(args)
+            return Path(args[-2])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def active():
@@ -381,10 +478,14 @@ def active():
 if __name__ == '__main__':
     # launchd starts only this private verifier. No package import may precede
     # verification, including when the file being checked is learning.py.
-    if len(sys.argv) != 3 or sys.argv[2] != 'scheduler-tick':
+    tick = len(sys.argv) == 3 and sys.argv[2] == 'scheduler-tick'
+    watch = len(sys.argv) == 4 and sys.argv[2] == 'scheduler-watch' and sys.argv[3].isdecimal()
+    if not (tick or watch):
         raise SystemExit('Expected the installed scheduler entry point')
     entry = Path(sys.argv[1])
     if _verifier(entry) != Path(__file__) or not sys.flags.isolated or not sys.flags.no_site:
         raise SystemExit('Invalid scheduler launch context')
     _verify_runtime(entry)
-    os.execv(sys.executable, [sys.executable, '-I', '-S', '-B', str(entry), 'scheduler-tick'])
+    if tick:
+        os.environ['SKILLCRAFT_SCHEDULED_ENTRY'] = str(entry)
+    os.execv(sys.executable, [sys.executable, '-I', '-S', '-B', str(entry), *sys.argv[2:]])

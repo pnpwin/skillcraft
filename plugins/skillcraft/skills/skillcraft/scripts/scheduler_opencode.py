@@ -152,6 +152,27 @@ def is_snapshot(runner):
     return RUNTIME.fullmatch(runner.parents[1].name) is not None
 
 
+def retain_bundle(previous, stage):
+    """Keep OpenCode support when another client refreshes identical runner inputs."""
+    from scripts.learning_launchagent import _verify_runtime
+
+    old = previous.parent / 'opencode-runner'
+    new = stage / 'scripts/opencode-runner'
+    if (new / BUNDLE).exists() or not (old / BUNDLE).exists():
+        return
+    _verify_runtime(previous)
+    if _snapshot_tree(old / 'src') != _snapshot_tree(new / 'src'):
+        raise ValueError('Refresh the scheduler from the updated OpenCode installation')
+    for name in ('package.json', 'package-lock.json', INTEGRITY):
+        if (old / name).read_bytes() != (new / name).read_bytes():
+            raise ValueError('Refresh the scheduler from the updated OpenCode installation')
+    snapshot_command(old)
+    for name in (BUNDLE, NODE_RECEIPT):
+        with _file(old / name, private=True) as src, (new / name).open('xb') as dest:
+            shutil.copyfileobj(src, dest)
+        (new / name).chmod(0o600)
+
+
 def snapshot_command(runner):
     if not is_snapshot(runner):
         return None

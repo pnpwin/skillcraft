@@ -16,6 +16,7 @@ from scripts.learning_automation import options
 
 
 RETRY_DELAYS = (60, 120, 300, 600, 900)
+WATCH_INTERVAL_SECONDS = 60
 AUTHORIZATION_ERROR = re.compile(
     r'\b(?:401|403|unauthorized|unauthenticated|authentication required|not logged in|'
     r'not authenticated|invalid api key|log ?in required|sign-in required)\b', re.IGNORECASE,
@@ -45,16 +46,20 @@ def _launchagent_active():
 
 
 def start(config):
-    from scripts.learning import private_worker_file
-
     if not register(config):
         return
     state = config['state']
     if not (state / 'journal.sqlite').is_file():
         return
     _note_activity(config)
-    if _launchagent_active():
-        return
+    if not ensure_fallback() and not _launchagent_active():
+        _start_idle_timer(config)
+
+
+def _start_idle_timer(config):
+    from scripts.learning import private_worker_file
+
+    state = config['state']
     script = Path(__file__).with_name('learning.py').resolve()
     with private_worker_file(state / 'timer.lock') as lock:
         try:
@@ -68,6 +73,140 @@ def start(config):
         with private_worker_file(state / 'worker.log') as log:
             subprocess.Popen(command, cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
                              stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
+
+
+def _live_scopes(*, recover=False):
+    for record in registry.read().values():
+        try:
+            config = _current(record)
+            if config:
+                _journal(Path(record['state']))
+                yield record, config
+            elif recover and _recovery_scope(record) is not None:
+                yield record, None
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+
+
+def rearm_idle_timers():
+    """Resume the standard timers for existing enrollments without recording activity."""
+    if _launchagent_active():
+        return
+    try:
+        for _, config in _live_scopes():
+            try:
+                _start_idle_timer(config)
+            except (OSError, ValueError):
+                continue
+    except (OSError, ValueError):
+        return
+
+
+def _watch_file(flags):
+    return registry.private_file(registry._directory() / 'fallback.lock', flags)
+
+
+def _watch_lock_matches(descriptor):
+    with _watch_file(os.O_RDONLY) as current:
+        return os.path.samestat(os.fstat(descriptor), os.fstat(current.fileno()))
+
+
+def _installed_runtime(entry):
+    from scripts.learning_agent_lifecycle import STATE
+    from scripts.learning_launchagent import RUNTIME
+
+    runtime = entry.parents[1]
+    state = Path.home().resolve() / STATE
+    return runtime.parent in (state, state / 'fallback') and RUNTIME.fullmatch(runtime.name) is not None
+
+
+def _watch_command(entry, descriptor):
+    from scripts.learning_launchagent import _verifier
+
+    command = [sys.executable, '-I', '-S', '-B']
+    if _installed_runtime(entry):
+        command.append(str(_verifier(entry)))
+    return [*command, str(entry), 'scheduler-watch', str(descriptor)]
+
+
+def _handover_watch(entry, descriptor):
+    # Keep the lock across exec, including when the replacement native job fails.
+    os.set_inheritable(descriptor, True)
+    try:
+        os.execv(sys.executable, _watch_command(entry, descriptor))
+    except OSError:
+        return
+    finally:
+        os.set_inheritable(descriptor, False)
+
+
+def _notify_failure(report_failure):
+    try:
+        report_failure()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def ensure_fallback():
+    """Arm a single detached idle scheduler for an opted-in LaunchAgent."""
+    from scripts.learning_agent_lifecycle import fallback_entry, watch_allowed
+    from scripts.learning_launchagent import watch_entry
+
+    try:
+        if not watch_allowed() or not registry.read():
+            return False
+        with _watch_file(os.O_WRONLY | os.O_CREAT) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            if not watch_allowed() or not any(_live_scopes(recover=True)):
+                return False
+            script = watch_entry() or fallback_entry()
+            if script is None or not _installed_runtime(script):
+                return False
+            subprocess.Popen(_watch_command(script, lock.fileno()), cwd=registry.directory(),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, pass_fds=(lock.fileno(),))
+            return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def watch(descriptor):
+    """Run the idle fallback without holding any tick or per-journal locks in standby."""
+    from scripts.learning_agent_lifecycle import fallback_entry, report_failure, watch_allowed
+    from scripts.learning_launchagent import _verify_runtime, watch_entry
+
+    script = Path(__file__).with_name('learning.py').resolve()
+    try:
+        with os.fdopen(descriptor, 'wb') as lock:
+            os.set_inheritable(descriptor, False)
+            if not watch_allowed() or not _watch_lock_matches(descriptor):
+                return
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not _installed_runtime(script):
+                return
+            while watch_allowed() and _watch_lock_matches(descriptor):
+                try:
+                    _verify_runtime(script)
+                except (OSError, ValueError):
+                    entry = watch_entry() or fallback_entry()
+                    if entry is not None and entry != script:
+                        _handover_watch(entry, descriptor)
+                    _notify_failure(lambda: report_failure(unavailable=True))
+                    return
+                entry = watch_entry(current=script)
+                if entry is not None and entry != script:
+                    _handover_watch(entry, descriptor)
+                if not any(_live_scopes(recover=True)):
+                    return
+                if not _launchagent_active() and watch_allowed():
+                    _notify_failure(report_failure)
+                    tick(_fallback=True)
+                time.sleep(WATCH_INTERVAL_SECONDS)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
 
 
 def queued(db, config, *, now=None):
@@ -133,6 +272,16 @@ def arm(project, home):
         start(config)
 
 
+def _wait_for_idle(seconds):
+    while seconds > WATCH_INTERVAL_SECONDS:
+        time.sleep(WATCH_INTERVAL_SECONDS)
+        if _launchagent_active():
+            return False
+        seconds -= WATCH_INTERVAL_SECONDS
+    time.sleep(seconds)
+    return not _launchagent_active()
+
+
 def serve(root, home, descriptor):
     config = _load(root, home)
     if not config:
@@ -144,10 +293,9 @@ def serve(root, home, descriptor):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while not _launchagent_active():
-            time.sleep(60 * policy(config)['idle_minutes'])
+            if not _wait_for_idle(60 * policy(config)['idle_minutes']):
+                return
             try:
-                if _launchagent_active():
-                    return
                 current = _load(root, home)
                 if (not Path(__file__).is_file() or not path.exists()
                         or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
@@ -667,9 +815,9 @@ def _tick(records, *, dry_run):
     return reports
 
 
-def tick(*, dry_run=False):
+def tick(*, dry_run=False, _fallback=False):
     """Check only registered scopes and start at most one scheduled worker."""
-    report = {'mechanism': _mechanism(), 'dry_run': dry_run, 'scopes': []}
+    report = {'mechanism': 'idle-timer' if _fallback else _mechanism(), 'dry_run': dry_run, 'scopes': []}
     try:
         if not (records := registry.read()):
             return report
@@ -678,6 +826,11 @@ def tick(*, dry_run=False):
         else:
             with registry.lock('tick.lock') as acquired:
                 if acquired:
+                    if _fallback:
+                        from scripts.learning_agent_lifecycle import watch_allowed
+
+                        if not watch_allowed():
+                            return report
                     report['scopes'] = _tick(registry.read(), dry_run=False)
                 else:
                     report['reason'] = 'tick_busy'

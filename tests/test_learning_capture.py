@@ -22,6 +22,48 @@ SPEC.loader.exec_module(capture)
 
 
 class LearningCaptureTests(unittest.TestCase):
+    def test_only_installed_root_session_start_dispatches_scheduler_check(self):
+        root = CAPTURE.parents[1].resolve()
+        event = {'cwd': '/fixture/project', 'session_id': 's', 'hook_event_name': 'SessionStart'}
+        with mock.patch.dict(os.environ, {'PLUGIN_ROOT': str(root)}, clear=True), \
+                mock.patch.object(capture, 'installed_user_plugin', return_value=True) as installed, \
+                mock.patch.object(capture, 'start_scheduler_lifecycle') as start:
+            for source in ('startup', 'resume'):
+                self.assertEqual(self.invoke({**event, 'source': source, 'prompt': 'private'}), 0)
+            expected = root / 'skills/skillcraft/scripts/learning_agent_lifecycle.py'
+            self.assertEqual(start.call_args_list, [mock.call(expected), mock.call(expected)])
+            start.reset_mock()
+            for extra in ({}, {'source': 'clear'}, {'source': 'compact'},
+                          {'source': 'startup', 'agent_id': 'child'}):
+                self.assertEqual(self.invoke({**event, **extra}), 0)
+            with mock.patch.dict(os.environ, {'SKILLCRAFT_LEARNING_INTERNAL': '1'}):
+                self.assertEqual(self.invoke({**event, 'source': 'startup'}), 0)
+            installed.return_value = False
+            self.assertEqual(self.invoke({**event, 'source': 'startup'}), 0)
+            start.assert_not_called()
+
+    def test_scheduler_dispatch_has_no_terminal_or_project_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'learning_agent_lifecycle.py'
+            script.touch()
+            python = root / '.local/share/skillcraft/venv/bin/python'
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            clean_env = {'HOME': directory, 'CODEX_HOME': str(root / '.codex')}
+            with mock.patch.dict(os.environ, {**clean_env, 'PYTHONPATH': '/fixture/project',
+                                              'PRIVATE_TEST_TOKEN': 'fixture'}, clear=True), \
+                    mock.patch.object(capture.sys, 'platform', 'darwin'), \
+                    mock.patch('pwd.getpwuid', return_value=mock.Mock(pw_dir=directory)), \
+                    mock.patch.object(capture.subprocess, 'Popen', side_effect=OSError) as launch:
+                capture.start_scheduler_lifecycle(script)
+            launch.assert_called_once_with(
+                [str(python), '-I', '-S', '-B', str(script), 'codex'], cwd='/',
+                env={**clean_env, 'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
     def test_hook_preserves_setup_diagnostics_without_launching_an_unsupported_python(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

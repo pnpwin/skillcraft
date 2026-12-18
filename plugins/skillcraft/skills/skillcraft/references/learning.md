@@ -1222,8 +1222,21 @@ each runs.
 
 #### Resuming after login
 
-The default timer runs only while its process survives. On macOS an owner
-can explicitly install one LaunchAgent in the signed-in user's GUI session.
+Standard mode runs the built-in idle timer while its process survives.
+On macOS the first trusted local plugin session offers autonomous mode in
+a separate system dialog. Codex CLI and local Codex in Desktop share the
+same choice with OpenCode V2 and Hermes. The dialog requires a signed-in
+GUI session. Closing it, choosing **Use standard mode** or letting it time
+out keeps the timer. A later client launch will retry an unavailable dialog.
+
+**Enable autonomous mode** installs one optional LaunchAgent and waits for
+its first successful scheduler check. The installer stores the decision and
+installation identities privately under the user's Application Support
+directory. A verified existing agent counts as an earlier opt-in. The choice
+never changes scope permissions, enables A/B or authorizes new publications.
+Standalone users can switch modes with the commands below. No settings
+file needs editing.
+
 Use a trusted installation with a stable Python 3.11+ interpreter. Inspect
 the [Learning permissions](configuration.md#learning-permissions) first.
 Installation can immediately start already due work in any eligible
@@ -1237,7 +1250,7 @@ python3 "$SKILLCRAFT/scripts/learning.py" status "$PROJECT"
 python3 "$SKILLCRAFT/scripts/learning.py" scheduler-tick --dry-run
 ```
 
-Install the agent, then confirm that macOS loaded it.
+To opt in later or repair an installation, install the agent and check its status.
 
 ```bash
 python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent install
@@ -1249,8 +1262,14 @@ Check both `installed` and `active`. The job
 `~/Library/Application Support/SkillCraft/Scheduler` and a plist in
 `~/Library/LaunchAgents`. A standalone verifier checks the snapshot digest
 before each scheduled invocation. A modified snapshot blocks startup.
-Rerun install from the updated skill after a skill
-or Python upgrade. The job starts at login and checks once per minute.
+The first trusted launch of an updated plugin refreshes the private copy.
+The helper checks the active Codex cache registration, the OpenCode Home Git
+package and settings, or the owner-controlled Hermes profile. A project copy
+cannot opt in. Each client's first trusted profile supplies its updates.
+An alternate profile cannot silently replace the shared runtime. An older
+pinned client cannot downgrade a newer release. A failed replacement
+restores the previous verified job when possible. The job starts at login
+and checks once per minute.
 During sleep or logout, work waits in the journal. The job uses a minimal
 environment without shell-only credentials. Check the provider login in
 each enrolled profile before relying on unattended work.
@@ -1264,8 +1283,11 @@ the packaged digests before building the runner. The snapshot records the
 resolved Node path and hash. The verifier covers the bundle and the Node
 record. The runner checks the installed Node binary before use. The snapshot excludes
 `node_modules` and never searches parent directories for a replacement runner.
-Reinstall the agent if a Node upgrade changes the executable or if the dependencies
-were missing at install time. Codex and Hermes can run without this bundle.
+When updating from another client, SkillCraft can keep an already verified
+OpenCode bundle with matching source and lockfiles. If those inputs have
+changed, launch the updated OpenCode plugin with its dependencies present.
+Use `scheduler-agent install` for a standalone copy after changing Python
+or Node. Codex and Hermes can run without this bundle.
 OpenCode also needs its authenticated service to be discoverable at login.
 The LaunchAgent does not sign in or start that service.
 
@@ -1328,10 +1350,30 @@ attributed safely or the target has changed, `publication_recovery_blocked`
 requires inspection of the original journal and target. Preserve both until
 the interrupted operation has been reconciled.
 
-To revert, run `python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent remove`.
+While eligible journals exist, a detached timer watches the opted-in
+agent without taking a journal lock in standby. A missing job, a failed
+exit, an invalid snapshot or three missed minute checks trigger fallback.
+SkillCraft sends a macOS notification once per outage. A healthy agent
+resumes scheduling under the same worker locks. If the private copy is
+damaged, the timer can resume from an independent private copy with the
+same verified digest, without loading the mutable plugin cache. This copy
+does not register another login job. If no trusted copy remains, SkillCraft warns and
+stops. Open a trusted installation to resume safely.
+macOS notification settings can hide a warning. Use `scheduler-agent status`
+to check availability and the reported reason.
+
+The private job checks the installations registered by trusted plugin launches
+even when no journals are due. It checks OpenCode Home and Codex
+registrations because package caches can outlive an uninstall. After consecutive
+checks find no remaining installation, **Remove agent** unloads the job and
+deletes its plist. **Keep agent** leaves it installed. A fresh registration
+before confirmation cancels removal. Disabled plugins that are still installed
+do not count as removed.
+
+To switch back at any time, run `python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent remove`.
 Removal unloads the job and removes its plist. It preserves journals,
 registry entries and runtime snapshots that workers may still use.
-The next eligible native event arms the fallback timer.
+The command rearms timers for eligible journals. Later plugin launches respect that choice.
 
 #### Batch timing
 

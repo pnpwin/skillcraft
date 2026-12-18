@@ -8,6 +8,37 @@ The fixture uses a synthetic interrupted Learning batch with zero items. A succe
 
 On installation, inspect the plist with `plutil -p "$PLIST"`. Its program arguments must invoke the standalone verifier with isolated Python, the versioned snapshot entry point and `scheduler-tick`. Record the digest names for the verifier and snapshot. Check that the job exits successfully after login and that the expected journal row changes.
 
+## Optional agent lifecycle
+
+Use the disposable account described below and start with no existing
+SkillCraft job. Do not exercise first-run behavior from the main account
+or share the installation record between tests. No provider login is
+necessary for these checks.
+
+1. Start two installed clients concurrently. Confirm a single SkillCraft
+   dialog. Choose standard mode and restart both clients. Expect no second
+   dialog, plist or loaded job. Leave project permissions unchanged.
+2. In a fresh test account, choose autonomous mode. Confirm that
+   `scheduler-agent status` shows `installed` and `active`, then confirm
+   a successful check under the actual launchd label. Repeat the launch
+   and confirm the same runtime and no dialog.
+3. Change the installed test plugin through its native update path. Open a
+   fresh session. Verify the runtime digest changed, the verifier matches,
+   and the first check completed. Starting an older pinned sibling must
+   preserve the new runtime. Test an invalid update separately and confirm
+   the last verified job remains available.
+4. With the synthetic batch below and the standby timer active, unload
+   only the disposable job using `launchctl bootout "$DOMAIN/$LABEL"`.
+   Leave the plist intact. Do not invoke a tick, arm a timer or open a
+   new chat. Require one warning and a single completed batch after idle.
+   Run `scheduler-agent install` and check for successful handover.
+5. Remove one of two plugins. Keep the other installed across two checks
+   and expect no prompt. Remove the last plugin. Test OpenCode with the
+   package cache still present. After two checks accept removal and confirm
+   that the job and plist are gone and that the journals are intact. Repeat
+   in fresh fixtures with a decline and a reinstall while the dialog is open.
+   Both must preserve the job.
+
 ## Provider-backed checks
 
 Run these checks separately from the empty-batch fixture. Use disposable

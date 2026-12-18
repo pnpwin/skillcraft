@@ -171,6 +171,10 @@ class LaunchAgentTest(unittest.TestCase):
         compiler_name = '@esbuild/darwin-arm64'
         source_runner = self.entry.parent / 'opencode-runner'
         source_runner.mkdir()
+        (source_runner / 'src').mkdir()
+        main = source_runner / 'src/main.ts'
+        main.write_text('export const synthetic = true;')
+        (source_runner / 'package.json').write_text('{}')
         (source_runner / 'package-lock.json').write_text(json.dumps({'packages': {
             '': {'dependencies': {'@opencode/client': '1.0.0'}},
             f'node_modules/{compiler_name}': {'version': '1.0.0'},
@@ -220,6 +224,16 @@ class LaunchAgentTest(unittest.TestCase):
             self.assertEqual(agent._snapshot(self.source, state), entry)
             runner = entry.parent / 'opencode-runner'
             bundle = runner / scheduler_opencode.BUNDLE
+            # A client without local Node modules refreshes the same runner.
+            shutil.rmtree(source_runner / 'node_modules')
+            self.entry.write_text('print("refreshed")')
+            refreshed = agent._snapshot(self.source, state, previous=entry)
+            self.assertNotEqual(refreshed, entry)
+            agent._verify_runtime(refreshed)
+            self.assertEqual((refreshed.parent / 'opencode-runner' / bundle.name).read_bytes(), bundle.read_bytes())
+            main.write_text('export const changed = true;')
+            with self.assertRaisesRegex(ValueError, 'updated OpenCode installation'):
+                agent._snapshot(self.source, state, previous=entry)
             shutil.rmtree(self.source)
             self.assertFalse((runner / 'node_modules').exists())
             expected = [str(node), '--no-global-search-paths', str(bundle)]
