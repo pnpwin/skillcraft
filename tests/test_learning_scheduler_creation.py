@@ -155,9 +155,11 @@ class SchedulerCreationRecoveryTests(unittest.TestCase):
 
     def test_preserves_owner_permission_changes(self):
         self._apply()
-        self.target.chmod(0o700)
+        # A private umask can already produce 0700. Toggle owner write explicitly.
+        changed_mode = (self.target.stat().st_mode & 0o777) ^ 0o200
+        self.target.chmod(changed_mode)
         self.assertEqual(self._recover(), 'publication_recovery_blocked')
-        self.assertEqual(self.target.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.target.stat().st_mode & 0o777, changed_mode)
 
     def _replace_with_identical_copy(self, path):
         backup = path.with_name(path.name + '.original')
