@@ -479,7 +479,10 @@ public learning commands. Common setup.
 
 For Hermes profile enrollment, use `hermes skillcraft enable PROJECT` and
 `hermes skillcraft status PROJECT`. `--auto-import` opts that profile into
-forwarding completed feedback to the shared journal. See [Local Hermes chats](learning.md#local-hermes-chats).
+forwarding completed feedback to the shared journal. For explicit enrollment,
+`status` suggests repairing only the approvals that need attention. Restoring
+shared approval alone keeps the profile's import setting. See
+[Local Hermes chats](learning.md#local-hermes-chats).
 `learning.py enable` also accepts `--preview-linked-roots` or repeated
 `--approve-linked-root ABSOLUTE_ROOT` together with
 `--linked-roots-preview-sha256 DIGEST`. Preview mode and approval mode are

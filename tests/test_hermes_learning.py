@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -682,6 +683,48 @@ class HermesLearningTest(unittest.TestCase):
             self.assertEqual(profile_after['auto_import'], profile_before['auto_import'])
             self.assertEqual(json.loads((self.project / learning.CONFIG).read_text()), changed)
             self.assertEqual(self.command('status')['approvals']['profile_approval']['status'], 'current')
+
+    def test_shared_recovery_keeps_current_profile_approval(self):
+        root = str(self.project)
+        with redirect_stdout(StringIO()):
+            learning.main(['enable', root])
+        self.command('enable', '--auto-import')
+        shared = learning.learning_state(self.project) / 'enabled'
+        profile = learning.learning_state(self.project, self.home) / 'enabled'
+        before = profile.read_bytes()
+        for problem in ('missing', 'invalid', 'stale'):
+            with self.subTest(problem=problem):
+                if problem == 'missing':
+                    shared.unlink()
+                else:
+                    write_json(shared, {'config_sha256': '0' * 64 if problem == 'stale' else 'invalid'})
+                approvals = self.command('status')['approvals']
+                self.assertEqual(problem, approvals['shared_approval']['status'])
+                command = shlex.split(approvals['remedial_command'])
+                self.assertEqual(command, ['$SKILLCRAFT_VENV/bin/python', '$SKILLCRAFT/scripts/learning.py',
+                                           'enable', root])
+                with redirect_stdout(StringIO()):
+                    learning.main(command[2:])
+                self.assertEqual(before, profile.read_bytes())
+                current = self.command('status')['approvals']
+                self.assertIsNone(current['remedial_command'])
+                self.assertTrue(current['profile_approval']['auto_import'])
+
+    def test_missing_shared_approval_respects_existing_profile_import_choice(self):
+        with redirect_stdout(StringIO()):
+            learning.main(['enable', str(self.project)])
+        self.command('enable', '--auto-import')
+        (learning.learning_state(self.project) / 'enabled').unlink()
+        profile = learning.learning_state(self.project, self.home) / 'enabled'
+        for choice in (True, False, None):
+            with self.subTest(previous_import=choice):
+                if choice is None:
+                    profile.unlink()
+                else:
+                    write_json(profile, {'config_sha256': '0' * 64, 'auto_import': choice})
+                command = self.command('status')['approvals']['remedial_command']
+                self.assertIn('&&', command)
+                self.assertEqual('--auto-import' in shlex.split(command), choice is True)
 
     def test_profile_refresh_fails_closed_when_profile_approval_was_revoked(self):
         owner = self.project.parent / 'owner'

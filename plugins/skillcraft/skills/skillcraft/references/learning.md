@@ -334,10 +334,13 @@ hermes -p work skillcraft enable "$PWD" --refresh-profile
 ```
 
 This command requires both prior approval records to exist. It preserves the
-profile's automatic-import choice and the shared policy's model settings. If
-the shared approval is current and only the profile hash is stale, use the
-profile refresh command shown by `status`; if an approval is missing or invalid,
-enroll that scope again through its normal owner flow.
+profile's automatic-import choice and the shared policy's model settings.
+If only the shared approval needs repair, `status` suggests enabling shared
+Learning alone. This leaves the current profile and its import choice intact.
+When the profile needs enrollment, review the suggested command. It includes
+`--auto-import` only if a readable prior profile approval recorded that choice.
+For a missing or invalid profile approval, explicitly choose whether to enable
+automatic import.
 
 Open a local chat in the project and ask Hermes to use `skill_view` to read the
 enrolled skill. After checking the answer, reply `I verified it works.`,

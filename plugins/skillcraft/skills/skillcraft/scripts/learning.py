@@ -2069,18 +2069,17 @@ def hermes_approval_status(project, hermes_home):
     shared = inspect(learning_state(root) / 'enabled')
     profile = inspect(learning_state(root, home) / 'enabled', profile_marker=True)
     prefix = f'HERMES_HOME={shlex.quote(str(home))} hermes skillcraft enable {shlex.quote(str(root))}'
-    if shared['status'] == 'current' and profile['status'] == 'current':
-        remedy = None
-    elif shared['status'] == 'stale' and profile['status'] == 'stale':
+    if shared['status'] == profile['status'] == 'stale':
         remedy = prefix + ' --refresh-profile'
-    elif shared['status'] == 'current':
-        remedy = prefix + (' --auto-import' if profile.get('auto_import') is True else '')
-    elif shared['status'] == 'stale' and profile['status'] == 'current':
-        remedy = f'"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" enable {shlex.quote(str(root))}'
     else:
-        shared_command = (f'"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" '
-                          f'enable {shlex.quote(str(root))}')
-        remedy = shared_command + ' && ' + prefix
+        commands = []
+        if shared['status'] != 'current':
+            commands.append(f'"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" '
+                            f'enable {shlex.quote(str(root))}')
+        # Re-enrolling a current profile without --auto-import would disconnect its queue.
+        if profile['status'] != 'current':
+            commands.append(prefix + (' --auto-import' if profile.get('auto_import') is True else ''))
+        remedy = ' && '.join(commands) or None
     return {
         'root': str(root), 'policy_sha256': current_hash,
         'shared_approval': shared, 'profile_approval': profile,

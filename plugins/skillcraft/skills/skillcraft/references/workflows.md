@@ -81,6 +81,21 @@ flowchart TD
     MODEL -->|No| DIRECT
 ```
 
+For an explicitly enrolled Hermes profile, `status` suggests commands for
+the owner to review. Reading status leaves both approvals unchanged.
+
+```mermaid
+flowchart TD
+    H["Compare shared and profile approvals with the current policy"] --> S{"Both stale?"}
+    S -->|Yes| R["Suggest --refresh-profile to preserve the import choice"]
+    S -->|No| A{"Shared approval current?"}
+    A -->|No| B["Suggest shared enable first"]
+    A -->|Yes| C{"Profile approval current?"}
+    B --> C
+    C -->|Yes| D["Leave the profile untouched"]
+    C -->|No| E["Suggest profile enable with --auto-import only for a recorded opt-in"]
+```
+
 ```mermaid
 flowchart TD
     A["Find the closest learning configuration"] --> PR{"Project configuration found?"}
