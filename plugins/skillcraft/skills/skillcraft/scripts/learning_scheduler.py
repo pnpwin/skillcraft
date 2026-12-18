@@ -559,6 +559,7 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
             with closing(sqlite3.connect(journal.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
                 db.row_factory = sqlite3.Row
                 results = set()
+                deferred_link = None
                 if enabled and linked_pending:
                     # A single skill may lose its grant while other publications
                     # remain approved. Only reconcile its own linked exchange.
@@ -566,14 +567,22 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
                     from scripts.learning_worker import _revision_receipt
 
                     target = _revision_receipt(state, marker.name)['record']
-                    if any(row[3].relative_to(state).as_posix() == target
-                           for row in _revoked_revisions(state, db, current)):
-                        restored = bool(recover_pending(scope))
+                    for row in _revoked_revisions(state, db, current):
+                        if row[3].relative_to(state).as_posix() == target:
+                            restored = bool(recover_pending(current))
+                            if marker.exists():
+                                deferred_link = row
+                            break
                 if not enabled and all(_table(db, table) for table in (
                         'learning_batches', 'learning_batch_items', 'learning_lessons')):
                     results = {recover_revoked_item(scope, db, item) for item in _unfinished_task_items(db)}
+                limited = set()
                 for revision in _revoked_revisions(state, db, current):
-                    results.add(recover_revoked_revision(scope, db, revision))
+                    outcome = ('needs_review' if revision == deferred_link else
+                               recover_revoked_revision(scope, db, revision))
+                    if outcome == 'needs_review':
+                        limited.add(revision[1])
+                    results.add(outcome)
             if not enabled:
                 results.update(recover_creations(scope, journal, policy_restored=lambda: _publication_enabled(_current(record))))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
@@ -581,9 +590,11 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
         if not enabled and record['profile'] is None and pending_recovery(scope):
             return {'reason': 'publication_recovery_blocked'}
         if 'needs_review' in results:
-            # Only the individual task or creation needs review. No shared
-            # publication intent is outstanding, so read-only work can run.
-            return {'reason': 'publication_recovery_blocked', 'individual_review': True}
+            # Keep affected names private to the in-process permission check.
+            if enabled and (config is None or (marker.exists() and not deferred_link) or not limited):
+                return {'reason': 'publication_recovery_blocked'}
+            return {'reason': 'publication_recovery_blocked', 'individual_review': True,
+                    **({'restricted_revisions': tuple(limited)} if enabled else {})}
         if restored or 'rolled_back' in results:
             return {'reason': 'publication_rolled_back'}
         if 'policy_restored' in results:
@@ -698,7 +709,7 @@ def service_deferred(db, config):
     return now < (record.get('retry_at') or 0) or now < _idle_activity(db, config, record, now)[2]
 
 
-def _inspect(db, config, record, now):
+def _inspect(db, config, record, now, *, check_linked=True):
     from scripts.learning_batch import _utc
     from scripts.learning_activity import PREFIX
 
@@ -726,7 +737,7 @@ def _inspect(db, config, record, now):
     include_queue = (record.get('last_worker_result') != 'service_unavailable'
                      or policy(config)['retry_transient_errors'])
     pending = ready(db, config, now=current, include_queue=include_queue) or (
-        Path(config['state']) / 'linked-pending.json').is_file()
+        check_linked and (Path(config['state']) / 'linked-pending.json').is_file())
     budget_resume = None
     if pending:
         deadlines.append(now)
@@ -783,13 +794,20 @@ def _run_scope(record, config, path, *, capacity, now):
             return recovery
         # A manual adoption or external edit must not starve other work.
         # Re-read both permissions after releasing the recovery lock.
+        limited = recovery.pop('restricted_revisions', ())
         config = _current(record)
-        if not config or _publication_enabled(config):
+        if not config:
             return recovery
+        if _publication_enabled(config):
+            # Allow other work only while each unresolved local revision
+            # remains excluded or explicitly barred from publication.
+            if not limited or any(name in config['skills'] and config['skills'][name].get('auto_apply') is not False
+                                  for name in limited):
+                return recovery
         review = recovery['reason']
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
         db.row_factory = sqlite3.Row
-        report = _inspect(db, config, record, now)
+        report = _inspect(db, config, record, now, check_linked=not review)
     report['publication_recovery'] = review
     if report['reason'] != 'ready':
         return report

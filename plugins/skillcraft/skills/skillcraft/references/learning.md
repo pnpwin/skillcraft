@@ -1358,6 +1358,10 @@ for one skill or excluding it while other skills remain eligible.
 Recovery restores the previous tree only when the installed directory,
 contents and permissions still match the recorded change. A manual
 replacement with identical bytes still requires inspection.
+If you excluded that skill or disabled its automatic publication, a
+manual edit can stay under review while other authorized work runs.
+Check `publication_recovery` as well as the scheduler's dispatch status.
+An ambiguous linked publication keeps its recovery marker for inspection.
 
 A dry run can report `live_wal_read_only_snapshot_unavailable` while
 SQLite has committed changes in its write-ahead log. A regular tick can

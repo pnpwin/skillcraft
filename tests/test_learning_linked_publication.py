@@ -276,6 +276,26 @@ class LinkedPublicationTest(unittest.TestCase):
         self.assertIn('did not resolve', result['reason'])
         self.assertEqual(tree_hash(self.target), self.original_hash)
 
+    def test_successful_catalog_does_not_confirm_an_identical_owner_replacement(self):
+        config = self.enroll(linked.AUTO_APPLY)
+        installed = self.source_root / 'previous-installation'
+
+        def replace(target, *, harness):
+            target.rename(installed)
+            shutil.copytree(installed, target)
+            return self.native_probe(target, harness=harness)
+
+        self.native.return_value = replace
+        result = self.work(config)
+        self.assertEqual(result['status'], 'needs_review', result)
+        self.assertEqual(tree_hash(installed), tree_hash(self.target))
+        self.assertEqual(linked.tree_modes(installed), linked.tree_modes(self.target))
+        self.assertNotEqual(installed.stat().st_ino, self.target.stat().st_ino)
+        pending = config['state'] / 'linked-pending.json'
+        directory = config['state'] / read_json(pending)['record']
+        self.assertFalse((directory / 'publication.json').exists())
+        self.native.assert_called_once()
+
     def test_retarget_after_independent_review_blocks_swap(self):
         config = self.enroll(linked.AUTO_APPLY)
         another = self.source_root / 'another' / self.target.name
@@ -405,11 +425,123 @@ class LinkedPublicationTest(unittest.TestCase):
         self.native.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
             self.work(config)
+        pending = config['state'] / 'linked-pending.json'
+        intent = pending.read_bytes()
         self.assertNotEqual(tree_hash(self.target), self.original_hash)
         (self.project / learning.CONFIG).unlink()
         self.assertEqual(1, len(learning_worker.recover_revoked_scope(self.project)))
         self.assertEqual(tree_hash(self.target), self.original_hash)
+        # A crash can also leave the marker in place after rollback was recorded.
+        pending.write_bytes(intent)
+        restored = self.target.stat().st_ino
         self.assertEqual([], learning_worker.recover_revoked_scope(self.project))
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.target.stat().st_ino, restored)
+
+    def test_invalid_terminal_receipt_preserves_linked_marker_and_tree(self):
+        config = self.enroll(linked.AUTO_APPLY)
+        self.native.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.work(config)
+        pending = config['state'] / 'linked-pending.json'
+        saved_intent = pending.read_bytes()
+        directory = config['state'] / read_json(pending)['record']
+        publication = directory / 'publication.json'
+        active = tree_hash(self.target)
+        inode = self.target.stat().st_ino
+        self.assertNotEqual(active, self.original_hash)
+        for document in ('invalid JSON', '{"status":"qualified"}',
+                         '{"status":"applied","promotion":{}}',
+                         '{"status":"blocked","rollback":{"source":"/another/skill"}}',
+                         json.dumps({'status': 'blocked', 'rollback': {
+                             'source': str(self.target), 'status': 'already_restored'}})):
+            with self.subTest(document=document):
+                pending.write_bytes(saved_intent)
+                publication.write_text(document)
+                with self.assertRaises(ValueError):
+                    linked.recover_pending(config)
+                self.assertEqual(pending.read_bytes(), saved_intent)
+                self.assertEqual(publication.read_text(), document)
+                self.assertEqual(tree_hash(self.target), active)
+                self.assertEqual(self.target.stat().st_ino, inode)
+
+    def _recover_terminal_receipt(self, expected_status):
+        config = self.enroll(linked.AUTO_APPLY)
+        if expected_status == 'blocked':
+            self.native.return_value = lambda _target, *, harness: {'harness': harness, 'enabled': False}
+        pending = config['state'] / 'linked-pending.json'
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == pending:
+                raise KeyboardInterrupt
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', interrupt), self.assertRaises(KeyboardInterrupt):
+            self.work(config)
+        directory = config['state'] / read_json(pending)['record']
+        terminal = directory / 'publication.json'
+        saved = terminal.read_bytes()
+        self.assertEqual(expected_status, read_json(terminal)['status'])
+        active, inode = tree_hash(self.target), self.target.stat().st_ino
+        self.assertEqual(expected_status == 'blocked', active == self.original_hash)
+        self.assertEqual([], linked.recover_pending(config))
+        self.assertFalse(pending.exists())
+        self.assertEqual(terminal.read_bytes(), saved)
+        self.assertEqual(tree_hash(self.target), active)
+        self.assertEqual(self.target.stat().st_ino, inode)
+        self.native.assert_called_once()
+
+    def test_linked_completion_removes_marker_after_successful_catalog_receipt(self):
+        self._recover_terminal_receipt('applied')
+
+    def test_linked_completion_removes_marker_after_catalog_rollback_receipt(self):
+        self._recover_terminal_receipt('blocked')
+
+    def test_missing_swap_receipt_requires_the_original_linked_tree(self):
+        from scripts import learning_promotion
+
+        config = self.enroll(linked.AUTO_APPLY)
+        with (patch.object(learning_promotion, '_atomic_exchange', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.work(config)
+        pending = config['state'] / 'linked-pending.json'
+        saved = pending.read_bytes()
+        directory = config['state'] / read_json(pending)['record']
+        (directory / 'promotion.json').unlink()
+        self.assertFalse((directory / 'publication.json').exists())
+        owner_file = self.target / 'owner.txt'
+        owner_file.write_text('Unverified change.\n')
+        edited = tree_hash(self.target)
+        with self.assertRaises(ValueError):
+            linked.recover_pending(config)
+        self.assertEqual(pending.read_bytes(), saved)
+        self.assertEqual(tree_hash(self.target), edited)
+        owner_file.unlink()
+        self.assertEqual(tree_hash(self.target), self.original_hash)
+        self.assertEqual(linked.recover_pending(config), [])
+        self.assertFalse(pending.exists())
+        self.native.assert_not_called()
+
+    def test_linked_completion_proves_baseline_when_exchange_never_happened(self):
+        from scripts import learning_promotion
+
+        config = self.enroll(linked.AUTO_APPLY)
+        with patch.object(learning_promotion, '_atomic_exchange', side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.work(config)
+        pending = config['state'] / 'linked-pending.json'
+        directory = config['state'] / read_json(pending)['record']
+        intent = pending.read_bytes()
+        inode = self.target.stat().st_ino
+        self.assertEqual([directory.name], linked.recover_pending(config))
+        self.assertEqual('already_restored', read_json(directory / 'publication.json')['rollback']['status'])
+        pending.write_bytes(intent)
+        self.assertEqual([], linked.recover_pending(config))
+        self.assertFalse(pending.exists())
+        self.assertEqual(tree_hash(self.target), self.original_hash)
+        self.assertEqual(self.target.stat().st_ino, inode)
+        self.native.assert_not_called()
 
     def test_revoked_project_approval_during_review_leaves_source_untouched(self):
         config = self.enroll(linked.AUTO_APPLY)

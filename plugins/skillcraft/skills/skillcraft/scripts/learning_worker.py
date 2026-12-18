@@ -1840,7 +1840,7 @@ def _revision_receipt(attempt, filename):
 
 
 def _completed_linked_revision(attempt, name, before_hash):
-    from scripts.learning_linked_publication import AUTO_APPLY
+    from scripts.learning_linked_publication import terminal_publication
 
     if not (attempt / 'publication.json').is_file():
         return False
@@ -1848,31 +1848,10 @@ def _completed_linked_revision(attempt, name, before_hash):
         proposal = _revision_receipt(attempt, 'proposal.json')
         intent = _revision_receipt(attempt, 'activation-intent.json')
         promotion = _revision_receipt(attempt, 'promotion.json')
-        publication = _revision_receipt(attempt, 'publication.json')
-        source = promotion['source']
-        after_hash = promotion['after_hash']
-        before_modes, after_modes = promotion['before_modes'], promotion['after_modes']
-        if (proposal['mode'] != AUTO_APPLY or proposal['skill'] != name or proposal['source'] != source
-                or proposal['source_hash'] != before_hash or proposal['candidate_hash'] != after_hash
-                or proposal['source_modes'] != before_modes or proposal['candidate_modes'] != after_modes
-                or intent['auto_apply'] is not False or intent['source'] != source or intent['name'] != name
-                or intent['before_hash'] != before_hash or intent['after_hash'] != after_hash
-                or promotion['before_hash'] != before_hash or not promotion.get('directory_identity')):
-            return False
-        if publication['status'] == 'applied':
-            checked = publication['promotion']
-            return all(checked[key] == promotion[key] for key in (
-                'source', 'before_hash', 'after_hash', 'before_modes', 'after_modes', 'directory_identity'))
-        if publication['status'] != 'blocked':
-            return False
-        restored = publication['rollback']
-        if restored['source'] != source:
-            return False
-        if restored.get('status') == 'already_restored':
-            return True
-        return (restored.get('before_hash') == after_hash and restored.get('after_hash') == before_hash
-                and restored.get('before_modes') == after_modes and restored.get('after_modes') == before_modes
-                and bool(restored.get('directory_identity')))
+        return (proposal['skill'] == intent['name'] == name and intent['auto_apply'] is False
+                and promotion['before_hash'] == intent['before_hash'] == before_hash
+                and intent['source'] == promotion['source'] and intent['after_hash'] == promotion['after_hash']
+                and terminal_publication(attempt, proposal, promotion) is not None)
     except (OSError, KeyError, TypeError, ValueError):
         return False
 
@@ -1912,7 +1891,7 @@ def recover_revoked_revision(scope, db, pending):
     report = _revision_receipt(attempt, 'report.json')
     intent = _revision_receipt(attempt, 'activation-intent.json')
     record = _revision_receipt(attempt, 'promotion.json')
-    source = local_path(scope['root'], Path(record['source']).relative_to(scope['root']).as_posix(), directory=True)
+    source = local_path(scope['root'], Path(record['source']).relative_to(scope['root']).as_posix())
     stage = Path(record['exchange_stage'])
     after_hash = record['after_hash']
     before_modes, after_modes = record['before_modes'], record['after_modes']
@@ -1942,6 +1921,9 @@ def recover_revoked_revision(scope, db, pending):
                 or rollback_record.get('before_modes') != after_modes or rollback_record.get('after_modes') != before_modes
                 or not rollback_record.get('directory_identity')):
             raise ValueError('Scheduled rollback receipt does not match the publication')
+    if not source.is_dir():
+        # A withdrawn skill may have been moved. Never recreate the path.
+        return 'needs_review'
     if rollback_record and recover_exchange(source, rollback_record, state, require_directory_identity=True):
         outcome = 'rolled_back'
     elif recover_exchange(source, record, state, require_directory_identity=True):
@@ -1951,7 +1933,9 @@ def recover_revoked_revision(scope, db, pending):
           and directory_identity(stage) == identity and _matches_tree(stage, after_hash, after_modes)):
         outcome = 'cleared'
     else:
-        raise ValueError('Unverified scheduled revision or owner directory change')
+        # All receipts are bound to this local skill, but its directory is
+        # no longer ours to exchange. Leave the journal row for inspection.
+        return 'needs_review'
 
     report.update(status='blocked', reason='Owner revoked publication before the revision was confirmed',
                   recovered=True)

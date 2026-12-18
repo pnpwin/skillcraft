@@ -355,6 +355,49 @@ class SchedulerCrashTest(unittest.TestCase):
                 self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'idle_wait')
                 self.assertEqual(case.calls, [])
 
+    def test_owner_edit_after_scoped_revocation_keeps_other_work_eligible(self):
+        from scripts import learning_after_turn
+
+        for restriction in ('auto_apply', 'exclude', 'moved'):
+            with self.subTest(restriction=restriction), self._ordinary_revision_scope() as case:
+                attempt, _, _ = self.ordinary_revision(case)
+                (case.skill / 'owner.txt').write_text('Keep my edit.\n')
+                target = case.skill
+                if restriction == 'moved':
+                    target = case.project / 'owner-copy'
+                    case.skill.rename(target)
+                edited = tree_hash(target)
+                if restriction in ('exclude', 'moved'):
+                    case.policy['exclude'] = [case.skill.name]
+                else:
+                    case.policy['skills'] = {case.skill.name: {'auto_apply': False}}
+                case.policy['automation']['scheduler']['drain_queue'] = True
+                write_json(case.project / learning.CONFIG, case.policy)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(learning.main(['enable', str(case.project)]), 0)
+                current = scheduler._load(case.project, None)
+                self.assertTrue(scheduler._publication_enabled(current))
+                learning_after_turn.ensure_schema(case.db)
+                stamp = scheduler._timestamp(time.time()).isoformat()
+                case.db.execute(
+                    "INSERT INTO after_turn_queue(witness,topic,row_ids,source_harness,source_session,"
+                    "source_turn,created_at,updated_at) VALUES('completed-activity:other','other','[]','codex','a','1',?,?)",
+                    (stamp, stamp),
+                )
+                case.db.commit()
+                scheduler._note_activity(current)
+                with (patch.object(learning, 'wake', return_value=object()) as wake,
+                      patch.object(scheduler.time, 'time', return_value=time.time() + 120)):
+                    result = scheduler.tick()['scopes'][0]
+                self.assertEqual(result['reason'], 'started')
+                self.assertEqual(result['publication_recovery'], 'publication_recovery_blocked')
+                wake.assert_called_once_with(current, scheduler=True)
+                self.assertEqual(tree_hash(target), edited)
+                if restriction == 'moved':
+                    self.assertFalse(case.skill.exists())
+                self.assertFalse((attempt / 'catalog-rollback.json').exists())
+                self.assertEqual(case.db.execute('SELECT status FROM revisions').fetchone()[0], 'running')
+
     def test_revocation_recovers_an_interrupted_ordinary_revision(self):
         for scenario in ('restore', 'before-exchange', 'owner-edit', 'owner-replacement', 'ambiguous',
                          'receipt-link', 'rollback-interrupted'):
@@ -470,7 +513,12 @@ class SchedulerCrashTest(unittest.TestCase):
     def test_removed_linked_revision_with_other_publication_allowed(self):
         self._revoked_linked_revision(exclude=True)
 
-    def _revoked_linked_revision(self, *, exclude):
+    def test_removed_linked_revision_with_an_owner_edit_allows_unrelated_work(self):
+        for edit in ('content', 'replacement'):
+            with self.subTest(edit=edit):
+                self._revoked_linked_revision(exclude=True, edit=edit)
+
+    def _revoked_linked_revision(self, *, exclude, edit=None):
         from hashlib import sha256
         from scripts.learning_linked_publication import AUTO_APPLY
 
@@ -508,6 +556,34 @@ class SchedulerCrashTest(unittest.TestCase):
                 self.assertTrue(scheduler._publication_enabled(scheduler._load(case.project, None)))
             else:
                 (state / 'enabled').unlink()
+
+            if edit:
+                from scripts.learning_experience_publish import recover_interrupted
+
+                if edit == 'content':
+                    (source / 'owner.txt').write_text('Keep my edit.\n')
+                else:
+                    prior = source.with_name('before-owner-replacement')
+                    source.rename(prior)
+                    shutil.copytree(prior, source)
+                edited = tree_hash(source), source.stat().st_ino
+                saved_marker = marker.read_bytes()
+                current = scheduler._load(case.project, None)
+                scheduler._note_activity(current)
+                with (patch.object(learning, 'wake', return_value=object()) as wake,
+                      patch.object(scheduler.time, 'time', return_value=time.time() + 120),
+                      patch.object(scheduler, 'ready', side_effect=[True, False])):
+                    first = scheduler.tick()['scopes'][0]
+                    self.assertEqual(first['reason'], 'started')
+                    self.assertEqual(first['publication_recovery'], 'publication_recovery_blocked')
+                    wake.assert_called_once_with(current, scheduler=True)
+                    self.assertEqual(recover_interrupted(current), [])
+                    self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'not_due')
+                    wake.assert_called_once()
+                self.assertEqual(marker.read_bytes(), saved_marker)
+                self.assertEqual((tree_hash(source), source.stat().st_ino), edited)
+                self.assertFalse((attempt / 'publication.json').exists())
+                return
 
             first = scheduler.tick()
             self.assertEqual(tree_hash(source), before)
