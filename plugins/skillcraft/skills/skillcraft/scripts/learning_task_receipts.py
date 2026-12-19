@@ -211,7 +211,7 @@ def _direct_file_writer(events, snapshot, root):
     return writer
 
 
-def finish(db, config, key, turn_key, bindings, events, complete):
+def finish(db, config, key, turn_key, bindings, events, complete, *, joint=None):
     from scripts import learning_task_files as files, learning_task_tests as tests
     from scripts.learning_artifact_windows import (close_window, proof_epoch_is_current, read_epoch,
                                                     window_transaction)
@@ -226,7 +226,8 @@ def finish(db, config, key, turn_key, bindings, events, complete):
     try:
         epoch = read_epoch(config)
         snapshot = json.loads(pending['snapshot'])
-        if complete and _eligible(config) and pending['policy'] == config['fingerprint'] and len(bindings) <= 1:
+        if (complete and _eligible(config) and pending['policy'] == config['fingerprint']
+                and (len(bindings) <= 1 or joint is not None and not observing)):
             corrected = False
             if observing:
                 from scripts import learning_task_validation as validation
@@ -275,6 +276,11 @@ def finish(db, config, key, turn_key, bindings, events, complete):
             status, receipt = 'uncertain_window', None
     except (OSError, sqlite3.Error, ValueError):
         status, receipt = 'uncertain_window', None
+    if len(bindings) > 1 and joint is not None and receipt and status == 'verified':
+        joint.update(origin='task_check', status='correction' if receipt.get('corrected') else 'success',
+                     artifacts={'output': receipt['result'].get('output')})
+        # Preserve the old publication gate and do not wake a worker on a joint proof.
+        receipt, status = None, 'missing_evidence'
     if receipt is not None and status == 'verified':
         _notify(db, config['fingerprint'], receipt)
     db.execute("UPDATE task_checks SET status=?,receipt=? WHERE harness=? AND session=? AND turn=?",

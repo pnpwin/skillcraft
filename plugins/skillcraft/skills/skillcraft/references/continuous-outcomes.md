@@ -5,6 +5,71 @@ Periodic Review schedule runs the audit and Curator. Use `learning.py status PRO
 to see the current counters and `learning.py work PROJECT --periodic-review-now` to request a review.
 The periodic JSON report includes version comparisons, signals, and Curator findings.
 
+## Turn capture
+
+Use `learning.py status PROJECT` and inspect `turn_capture` for coverage on
+short and long turns. This local calculation requires no model call. It does
+not change the evidence required for promotion, review or rollback. The
+existing `outcomes` report below retains its historical comparison rules for
+older rows. For new rows a verified retry link groups attempts, and a late
+correction can invalidate an earlier first-pass success. A journal entry alone
+cannot establish a new positive publication result.
+
+| Field | How to read it |
+| --- | --- |
+| `completed_turns`, `abandoned_turns`, `attempts` | Matched request and answer pairs, explicit cancellations and all terminal attempts including unpaired replies. Prior pairs without an outcome row appear under `legacy_completed_turns`. |
+| `tasks`, `current_results`, `first_pass` | An explicit native task ID or verified link can join attempts in one session. Equal prompt text cannot. Later feedback appends a verdict. A failed or corrected attempt prevents a first-pass success. |
+| `loaded_turns`, `applications`, `versions` | Loads include missing snapshots. Each known source and tree version counts once per task, even with repeated reads. The exact version breakdown distinguishes measured and unmeasured uses. |
+| `attributed_tasks`, `ambiguous_tasks`, `unknown_outcomes` | A checked joint result stays at task level. A missing version cannot earn credit. An answer, tool exit or lack of complaints alone leaves the result unknown. |
+| `instructions` | Grounded Reflect matches stay labeled as inferred. A skill read or an action alone cannot confirm compliance. No supported adapter supplies an independent instruction-confirmation signal. |
+| `tool_calls`, `attempts_with_tool_counts`, `tool_errors`, `tool_retries` | Count completed calls where observable, report their coverage and preserve failures. Only an explicit retry link to an earlier call counts as a retry. |
+| `duplicate_deliveries`, `delivery_errors`, `late_corrections`, `reasons` | Inspect replays, malformed or conflicting events, unpaired replies, explicit corrections and missing evidence such as `text_only` and `missing_snapshot`. A refusal before admission returns to the adapter without writing a journal row. |
+
+Codex reconciles the hook and transcript by call ID. Desktop recovery alone
+can establish text and completion. A matching Stop can add direct reads and
+actions without a second wake. When Codex reports cumulative token counts
+without a turn ID, SkillCraft requires one non-overlapping turn, matching
+increments and a matching count of completed model request IDs. Ambiguous
+usage and a completion time unavailable at Stop remain unknown. OpenCode
+sums each native token field across distinct completed assistant steps only
+when every step reports that field. It resumes its projection from a committed
+user message ID and keeps cancellations distinct from replies. A read
+that cannot be verified after restart cannot establish an exact version.
+On exclusion, OpenCode keeps a one-way digest of the scope and native turn
+key in the local journal. It cannot admit the same turn again after losing
+the original read metadata. A disputed read can trigger an exclusion but
+cannot establish that a skill was applied.
+
+Hermes keeps the profile's journal ID and native attempt ID on a mirror.
+The first import binds the journal ID to a digest of its enrolled location.
+A copy at a different location returns `duplicate_profile`. This binding
+survives receipt deletion so a stale copy cannot restore a removed result.
+A separately enrolled profile can use the same session and turn IDs without
+sharing message references.
+
+The schema stores digests of identifiers, categorical events, references to
+local evidence, and available time and token measurements. It adds no copy
+of prompts, replies, command lines or tool output. Missing measurements stay
+null. These are interactive observations. Background usage is accounted for
+separately. Deleting a source message removes its linked attempts. Removing
+a linked check or observation removes its verdict. A manual Hermes import
+has no shared messages. The next permitted import from the original profile
+reconciles removed source attempts and verdicts. If that profile is still
+enrolled and the journal has been deleted or replaced, the import retracts
+its old mirrored outcomes. A subsequent automatic sync links retained receipts
+to the corresponding shared messages. No process watches other profiles for
+deletions.
+
+The first eligible open rehearses the additive migration on a private,
+temporary SQLite backup of a populated journal. It checks row counts and
+database integrity before updating the original in a transaction. The backup
+expires with that migration. An error aborts the upgrade. Earlier releases
+can still read the original tables. To pause new outcome records, disable
+reuse tracking or session capture. With session capture still authorized,
+a pause in reuse tracking keeps delivery IDs and exclusion checks active.
+A permitted Hermes import can still retract expired receipts. It adds no
+new outcome records until tracking resumes.
+
 ## Instruction attribution
 
 When the exact loaded version is available, Reflect can return an instruction

@@ -354,6 +354,13 @@ inherits periodic Improve when `periodic_review` is omitted.
   focused retry of a recoverable task suggestion and new comparisons with
   fresh evidence. Early model reservations have a shared rolling limit of 100.
   Independent checks and procedure comparison add usage to the batch report.
+- With session capture and an approved automation policy,
+  `learning.py status PROJECT` reports [turn coverage](continuous-outcomes.md#turn-capture)
+  under `turn_capture`. It includes short turns below the Reflect checkpoint.
+  Setting `track_reuse_after_patch` to `false` or disabling continuous learning
+  in the owner preferences pauses new outcome records. Turning off background
+  work leaves permitted local capture active. No comparison permission is
+  implied by a recorded result.
 - See [version outcomes and Curator](continuous-outcomes.md) for reuse, risk,
   rollback, archive, and maintenance controls. The numeric thresholds in
   the first three objects are positive integers. Set the archive age to `null`

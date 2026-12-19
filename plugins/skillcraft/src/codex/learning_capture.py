@@ -18,6 +18,9 @@ from urllib.parse import unquote, urlsplit
 SUBPROCESS_TIMEOUT_SECONDS = 4
 RECONCILE_TIMEOUT_SECONDS = 1.25
 DIAGNOSTIC_BYTES = 128 * 1024
+TRANSCRIPT_BYTES = 8 * 1024 * 1024
+ABORTED = {'turn_aborted', 'turn_failed', 'turn_interrupted'}
+COMMAND_TOOLS = {'command', 'exec', 'exec_command', 'bash', 'shell'}
 RECOVERY_STATUSES = {
     'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
     'scan_pending', 'reconciled', 'recovered', 'skipped',
@@ -122,7 +125,7 @@ def inventory(python, script, project, *, activate=False, model=None):
 def run_capture(python, script, project, args, stage, timeout, *, payload=None, receipt=False):
     environment = os.environ.copy()
     if receipt:
-        environment['SKILLCRAFT_CAPTURE_RECEIPT'] = '1'
+        environment['SKILLCRAFT_CAPTURE_RECEIPT'] = '2' if payload and payload.get('role') else '1'
     try:
         result = subprocess.run(
             [python, '-B', str(script), *args],
@@ -220,6 +223,11 @@ def observe(python, script, payload):
     result = run_capture(python, script, project, ['observe'], stage, SUBPROCESS_TIMEOUT_SECONDS,
                          payload=payload, receipt=True)
     if isinstance(result, dict):
+        if result.get('status') in {'duplicate', 'abandoned'}:
+            return True
+        if result.get('status') == 'rejected':
+            diagnostic(project, stage, 'not_inserted')
+            return False
         if result.get('inserted') is False and payload.get('role') != 'abandoned':
             diagnostic(project, stage, 'not_inserted')
             return False
@@ -302,28 +310,43 @@ def command_skill_path(item, cwd, candidates):
     return next(iter(paths)) if len(paths) == 1 else None
 
 
-def confirmed_reads(path, session, turn, versions):
-    if not isinstance(path, str) or not versions:
-        return []
-    matches = {}
-    expected = {}
-    for version in versions:
-        expected.setdefault(version['hash'], {})[Path(version['path'])] = version
-    # Native completion records include their own thread and turn identifiers.
+def rollout_tail(path):
+    if not isinstance(path, str):
+        return None, []
     try:
         transcript = Path(path)
         if not transcript.is_file():
-            return []
+            return None, []
         with transcript.open('rb') as stream:
+            try:
+                first = json.loads(stream.readline(65536))
+                header = first.get('payload') if first.get('type') == 'session_meta' else None
+            except (AttributeError, ValueError):
+                header = None
             size = stream.seek(0, os.SEEK_END)
-            if size > 8 * 1024 * 1024:
-                stream.seek(-8 * 1024 * 1024, os.SEEK_END)
+            if size > TRANSCRIPT_BYTES:
+                stream.seek(-TRANSCRIPT_BYTES, os.SEEK_END)
                 stream.readline()
             else:
                 stream.seek(0)
-            lines = stream.read(8 * 1024 * 1024).splitlines()
+            return header if isinstance(header, dict) else None, stream.read(TRANSCRIPT_BYTES).splitlines()
     except OSError:
+        return None, []
+
+
+def versioned_reads(path, session, turn, versions, *, identity=None, candidates_seen=None):
+    if not versions:
         return []
+    expected = {}
+    for version in versions:
+        if isinstance(version, dict) and isinstance(version.get('path'), str) and isinstance(version.get('hash'), str):
+            expected.setdefault(version['hash'], {})[Path(version['path'])] = version
+    header, lines = rollout_tail(path)
+    if identity is not None and (not header or header.get('id') != session):
+        return []
+    matches = {}
+    seen = {}
+    conflicts = set()
     for line in lines:
         try:
             row = json.loads(line)
@@ -332,10 +355,25 @@ def confirmed_reads(path, session, turn, versions):
                     or payload['thread_id'] != session or payload['turn_id'] != turn):
                 continue
             item = payload['item']
+            call_id = item.get('id')
+            if identity is not None and call_id != identity:
+                continue
+            if isinstance(call_id, str) and 0 < len(call_id) <= 256:
+                if call_id in seen and seen[call_id] != item:
+                    conflicts.add(call_id)
+                seen[call_id] = item
+            else:
+                call_id = None
             if item['type'] != 'CommandExecution' or item['status'] != 'completed' or item['exit_code'] != 0:
                 continue
+            if identity is not None:
+                parts = item.get('parsed_cmd')
+                if (type(item['exit_code']) is not int or not isinstance(parts, list) or len(parts) != 1
+                        or parts[0].get('type') != 'read'):
+                    continue
             cwd = urlsplit(item['cwd'])
-            if cwd.scheme not in {'', 'file'} or cwd.netloc not in {'', 'localhost'} or not cwd.path.startswith('/'):
+            if (cwd.scheme not in {'', 'file'} or cwd.netloc not in {'', 'localhost'} or not cwd.path.startswith('/')
+                    or (identity is not None and (cwd.query or cwd.fragment))):
                 continue
             output = item['aggregated_output']
             if not isinstance(output, str):
@@ -344,10 +382,21 @@ def confirmed_reads(path, session, turn, versions):
             if candidates:
                 source = command_skill_path(item, Path(unquote(cwd.path)), candidates)
                 if source in candidates:
-                    matches[source] = candidates[source]
+                    matches[(call_id, source)] = candidates[source]
+                    if candidates_seen is not None:
+                        candidates_seen.add(candidates[source]['path'])
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             continue
-    return list(matches.values())
+    return [(call_id, version) for (call_id, _), version in matches.items()
+            if call_id not in conflicts]
+
+
+def confirmed_reads(path, session, turn, versions, tool_events=(), *, candidates_seen=None):
+    # A stable tree cannot validate a failed or disputed native read.
+    disputed = {event['id'] for event in tool_events
+                if event.get('native_conflict') or event['status'] not in {'ok', 'unknown'}}
+    reads = versioned_reads(path, session, turn, versions, candidates_seen=candidates_seen)
+    return list({version['path']: version for identity, version in reads if identity not in disputed}.values())
 
 
 def tool_state_path(state_path, turn):
@@ -417,30 +466,57 @@ def native_command_evidence(row, payload, item):
 
 
 def merge_tool_event(previous, incoming):
-    """Merge a hook status without retaining command evidence across conflicts."""
-    merged = {**previous, **incoming}
-    prior_command = previous.get('native_command')
-    next_command = incoming.get('native_command')
-    command_tools = {'command', 'exec', 'bash', 'shell'}
-    compatible = (previous.get('id') == incoming.get('id')
-                  and isinstance(previous.get('tool'), str)
-                  and previous['tool'].lower() in command_tools
-                  and isinstance(incoming.get('tool'), str)
-                  and incoming['tool'].lower() in command_tools)
-    command = prior_command or next_command
-    if compatible and command and (not prior_command or not next_command or prior_command == next_command):
-        outcome = 'ok' if command['exit_code'] == 0 else 'error'
-        compatible = all(event.get('status') in {outcome, 'unknown'} for event in (previous, incoming))
-    else:
-        compatible = False
-    if compatible:
-        merged['native_command'] = command
-    else:
+    """Keep the native transcript item and corroborate it with the matching hook."""
+    merged = {**previous, 'origin': 'both'}
+    statuses = {previous['status'], incoming['status']} - {'unknown'}
+    command = previous.get('native_command')
+    same_tool = (previous['tool'].lower() == incoming['tool'].lower()
+                 or previous['tool'] in {'mcp', 'tool'}
+                 or previous['tool'] in COMMAND_TOOLS and incoming['tool'].lower() in COMMAND_TOOLS)
+    if (incoming['id'] != previous['id'] or previous.get('native_conflict') or incoming.get('native_conflict')
+            or not same_tool or len(statuses) > 1
+            or ('native_command' in incoming and incoming['native_command'] != command)):
+        return {'id': previous['id'], 'tool': previous['tool'], 'status': 'unknown',
+                'completed': True, 'countable': False, 'origin': 'both', 'native_conflict': True}
+    merged['status'] = next(iter(statuses), 'unknown')
+    if command and merged['status'] not in {'unknown', 'ok' if command['exit_code'] == 0 else 'error'}:
         merged.pop('native_command', None)
     return merged
 
 
-def post_tool_use(event, state_path, turn, state):
+def read_checkpoint(event, identity, state, plugin_root, script, project, automatic):
+    """Record a fresh inventory only for a candidate read in the pending turn."""
+    versions = state.get('versions')
+    if not isinstance(versions, list) or not versions or (automatic and not state.get('automation')):
+        return []
+    tool_input = event.get('tool_input')
+    command = tool_input.get('command') if isinstance(tool_input, dict) else None
+    names_skill = isinstance(command, str) and 'SKILL.md' in command
+    if isinstance(command, str) and not names_skill:
+        return []
+    # Older hooks can omit the command. The matching native completion can
+    # also resolve relative paths before inventory is taken.
+    matches = versioned_reads(event.get('transcript_path'), event['session_id'],
+                              event['turn_id'], versions, identity=identity)
+    if not names_skill and not matches:
+        return []
+    python = python_executable(plugin_root)
+    if not python:
+        return []
+    current = inventory(python, script, project)
+    if not isinstance(current, list):
+        return []
+    # Hook arguments only decide whether to take a checkpoint. Stop binds the
+    # exact file path and digest against the native completed read.
+    candidates = versions if names_skill else [version for _, version in matches]
+    return [{key: version[key] for key in ('path', 'hash', 'snapshot_hash')}
+            for version in candidates if isinstance(version, dict) and version in current
+            and isinstance(version.get('path'), str)
+            and all(isinstance(version.get(key), str) and re.fullmatch(r'[0-9a-f]{64}', version[key])
+                    for key in ('hash', 'snapshot_hash'))]
+
+
+def post_tool_use(event, state_path, turn, state, *, plugin_root, script, project, automatic):
     if not state_path or state.get('pending_turn') != turn or event.get('agent_id') or event.get('agent_type'):
         return
     tool, identity = event.get('tool_name'), event.get('tool_use_id')
@@ -452,20 +528,39 @@ def post_tool_use(event, state_path, turn, state):
     if isinstance(result, dict):
         if result.get('isError') is True:
             status = 'error'
-        elif type(result.get('exit_code')) is int and tool == 'Bash':
-            status = 'ok' if result['exit_code'] == 0 else 'error'
+        elif type(result.get('exit_code')) is int:
+            if tool.lower() in COMMAND_TOOLS and result['exit_code'] != 0:
+                status = 'error'
+            elif tool == 'Bash':
+                status = 'ok'
+    checkpoint = (read_checkpoint(event, identity, state, plugin_root, script, project, automatic)
+                  if status != 'error' and tool.lower() in COMMAND_TOOLS else [])
     path = tool_state_path(state_path, turn)
     lock_path = path.with_suffix('.lock')
     try:
         with lock_path.open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = read_state(path)
-            if read_state(state_path).get('pending_turn') == turn and (identity in data or len(data) < 128):
-                sample = {'id': identity, 'tool': tool, 'status': status, 'completed': True}
-                previous = data.setdefault(identity, sample)
-                if isinstance(previous, dict) and (previous.get('tool'), previous.get('status')) != (tool, status):
-                    previous['native_conflict'] = True
-                write_state(path, data)
+            if read_state(state_path).get('pending_turn') != turn:
+                return
+            sample = {'id': identity, 'tool': tool, 'status': status, 'completed': True}
+            if checkpoint:
+                sample['read_checkpoint'] = checkpoint
+            previous = data.get(identity)
+            if isinstance(previous, dict):
+                statuses = {previous.get('status', 'unknown'), status} - {'unknown'}
+                if previous.get('tool') != tool or len(statuses) > 1 or previous.get('native_conflict'):
+                    sample.update(status='unknown', native_conflict=True, countable=False)
+                    sample.pop('read_checkpoint', None)
+                else:
+                    sample = {**previous, **sample, 'status': next(iter(statuses), 'unknown')}
+                    # Preserve the snapshot from the first hook delivery.
+                    if 'read_checkpoint' in previous:
+                        sample['read_checkpoint'] = previous['read_checkpoint']
+                    else:
+                        sample.pop('read_checkpoint', None)
+            data[identity] = sample
+            write_state(path, data)
     except OSError:
         diagnostic(event.get('cwd'), 'tool', 'state_unavailable')
 
@@ -610,7 +705,7 @@ def completed_tool_events(path, session, turn):
                 conflict = {**event, 'tool': 'tool', 'status': 'unknown'}
                 for field in ('native_command', 'command_sample', 'target', 'native_operation', 'result_sample'):
                     conflict.pop(field, None)
-                conflict['countable'] = False
+                conflict.update(countable=False, native_conflict=True)
                 events[event_id] = conflict
                 invalid_command_order = True
             else:
@@ -683,33 +778,14 @@ def completed_model_steps(path, session, turn):
 
 
 def aborted_turn(path, session, turn):
-    if not isinstance(path, str):
-        return False
-    try:
-        transcript = Path(path)
-        if not transcript.is_file():
-            return False
-        with transcript.open('rb') as stream:
-            try:
-                first = json.loads(stream.readline(65536))
-                header_matches = first.get('type') == 'session_meta' and first.get('payload', {}).get('id') == session
-            except (AttributeError, ValueError):
-                header_matches = False
-            size = stream.seek(0, os.SEEK_END)
-            if size > 8 * 1024 * 1024:
-                stream.seek(-8 * 1024 * 1024, os.SEEK_END)
-                stream.readline()
-            else:
-                stream.seek(0)
-            lines = stream.read(8 * 1024 * 1024).splitlines()
-    except OSError:
-        return False
+    header, lines = rollout_tail(path)
+    header_matches = header is not None and header.get('id') == session
     for line in lines:
         try:
             row = json.loads(line)
             payload = row.get('payload', {})
             if (row.get('type') != 'event_msg' or payload.get('turn_id') != turn
-                    or payload.get('type') != 'turn_aborted'):
+                    or payload.get('type') not in ABORTED):
                 continue
             if payload.get('thread_id') == session:
                 return True
@@ -720,6 +796,185 @@ def aborted_turn(path, session, turn):
         except (AttributeError, TypeError, ValueError):
             continue
     return False
+
+
+def request_count(state, turn):
+    requests = state.get('completed_model_requests', {})
+    items = requests.get(turn, []) if isinstance(requests, dict) else []
+    return len({item for item in items if isinstance(item, str)}) if isinstance(items, list) else 0
+
+
+def turn_usage(events, session, turn, model_steps):
+    """Match untagged CLI counters only across an unambiguous series of requests."""
+    if not model_steps:
+        return None
+    fields = {'input_tokens': 'input_tokens', 'output_tokens': 'output_tokens',
+              'cached_input_tokens': 'cache_read_tokens', 'cache_write_input_tokens': 'cache_write_tokens'}
+    active = previous = None
+    samples = []
+    for event in events:
+        kind, identity = event['type'], event.get('turn_id')
+        if kind == 'task_started':
+            if active or not identity or (identity == turn and samples):
+                return None
+            active = identity
+        if active == turn and (event.get('thread_id', session) != session
+                               or event.get('root_turn_id', turn) != turn
+                               or event.get('turn_id', turn) != turn):
+            return None
+        if kind in ABORTED or kind == 'task_complete':
+            if active == turn:
+                break
+            active = None
+        if kind != 'token_count':
+            continue
+        info = event.get('info')
+        if not isinstance(info, dict):
+            continue
+        total, last = info.get('total_token_usage'), info.get('last_token_usage')
+        if active == turn:
+            if not isinstance(total, dict) or not isinstance(last, dict):
+                return None
+            if previous == total:
+                continue
+            delta = {}
+            for source, target in fields.items():
+                prior = previous.get(source) if isinstance(previous, dict) else 0
+                current, step = total.get(source), last.get(source)
+                if (all(type(v) is int and 0 <= v < 2**63 for v in (prior, current, step))
+                        and current - prior == step):
+                    delta[target] = step
+            if 'input_tokens' not in delta or 'output_tokens' not in delta:
+                return None
+            samples.append(delta)
+        previous = total
+    if len(samples) != model_steps:
+        return None
+    return {key: sum(row[key] for row in samples) for key in fields.values() if all(key in row for row in samples)}
+
+
+def turn_journal(path, session, turn, *, abandoned=False, model_steps=0):
+    header, lines = rollout_tail(path)
+    journal = {'client': 'codex'}
+    if not header or header.get('id') != session:
+        return journal
+    source, originator = header.get('source'), header.get('originator')
+    if originator in ('Codex Desktop', 'codex_desktop', 'codex_app') or source == 'desktop':
+        journal['client'] = 'codex_desktop'
+    elif originator in ('codex_cli_rs', 'codex_cli') or source == 'cli':
+        journal['client'] = 'codex_cli'
+    starts, finishes, task_ids = set(), set(), set()
+    usage, counters = [], []
+    terminal = ABORTED if abandoned else {'task_complete'}
+    counter_events = ('task_started', 'token_count', 'task_complete', *ABORTED)
+    for line in lines:
+        try:
+            row = json.loads(line)
+            payload = row.get('payload')
+            if not isinstance(payload, dict) or row.get('type') != 'event_msg':
+                continue
+            if model_steps and payload.get('type') in counter_events:
+                counters.append(payload)
+            if (payload.get('turn_id') != turn or payload.get('thread_id', session) != session
+                    or payload.get('root_turn_id', turn) != turn):
+                continue
+            kind = payload.get('type')
+            if kind == 'task_started':
+                seconds = payload.get('started_at')
+                if type(seconds) is int and seconds > 0:
+                    starts.add(seconds * 1000)
+            elif kind in terminal:
+                seconds = payload.get('completed_at')
+                if type(seconds) is int and seconds > 0:
+                    finishes.add(seconds * 1000)
+                elif isinstance(timestamp := row.get('timestamp'), str):
+                    stamp = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+                    if stamp.tzinfo is not None:
+                        finishes.add(int(stamp.timestamp() * 1000))
+                if isinstance(native_usage := payload.get('usage'), dict):
+                    total = {field: native_usage[field] for field in ('input_tokens', 'output_tokens',
+                             'cache_read_tokens', 'cache_write_tokens')
+                             if type(native_usage.get(field)) is int and native_usage[field] >= 0}
+                    if total and total not in usage:
+                        usage.append(total)
+            else:
+                continue
+            task_id = payload.get('task_id')
+            if isinstance(task_id, str) and 0 < len(task_id) <= 256 and task_id != turn:
+                task_ids.add(task_id)
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            continue
+    if len(starts) == 1:
+        journal['started_at_ms'] = starts.pop()
+    if len(finishes) == 1:
+        finished = finishes.pop()
+        if finished >= journal.get('started_at_ms', 1):
+            journal['finished_at_ms'] = finished
+    if len(task_ids) == 1:
+        journal['task_id'] = task_ids.pop()
+    if len(usage) == 1:
+        journal['usage'] = usage.pop()
+    elif not usage and (measured := turn_usage(counters, session, turn, model_steps)):
+        journal['usage'] = measured
+    return journal
+
+
+def turn_tools(path, session, turn, state_path):
+    events = {item['id']: {**item, 'origin': 'transcript'} for item in completed_tool_events(path, session, turn)}
+    transcript_events = bool(events)
+    unordered = False
+    reads = []
+    hooks = read_state(tool_state_path(state_path, turn)) if state_path else {}
+    for identity, item in hooks.items():
+        if not isinstance(item, dict):
+            continue
+        checkpoint = item.pop('read_checkpoint', [])
+        previous = events.get(identity)
+        conflict = item.get('native_conflict') is True
+        unordered |= conflict or previous is None
+        if previous is not None:
+            events[identity] = merge_tool_event(previous, item)
+            unordered |= events[identity].get('countable') is False and previous.get('countable') is not False
+        else:
+            events[identity] = {**item, 'origin': 'hook'}
+            if transcript_events or conflict:
+                # Calls with differently named native IDs may be duplicates.
+                events[identity]['countable'] = False
+        if not events[identity].get('native_conflict') and events[identity]['status'] in {'ok', 'unknown'} and checkpoint:
+            reads.extend({**version, 'id': read_id} for read_id, version in
+                         versioned_reads(path, session, turn, checkpoint, identity=identity))
+    if unordered:
+        for item in events.values():
+            item.pop('native_command', None)
+    return list(events.values()), reads
+
+
+def observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic):
+    journal = turn_journal(path, session, turn, abandoned=True, model_steps=request_count(state, turn))
+    automation = state.get('automation') if automatic else enabled(project, automation=True)
+    tools, reads = turn_tools(path, session, turn, state_path) if automation else ([], [])
+    seen = set()
+    versioned_reads(path, session, turn, state.get('versions', []), candidates_seen=seen)
+    if seen:
+        journal['exclude_candidates'] = [{'path': candidate} for candidate in sorted(seen)]
+    fields = ('id', 'tool', 'status', 'completed', 'countable', 'origin', 'native_conflict')
+    tools = [{field: tool[field] for field in fields if field in tool} for tool in tools]
+    if reads:
+        journal['reads'] = reads
+    accepted = observe(python, script, {
+        'project': project,
+        **({'scope_root': project} if automatic else {}),
+        'harness': 'codex', 'session': session, 'turn': turn, 'role': 'abandoned', 'text': '', 'loaded': [],
+        'tool_events': tools, 'capture_facts': {'journal': journal},
+    })
+    if accepted and state_path:
+        # A later prompt must not confirm an answer predating the cancellation.
+        write_state(state_path, {
+            **({'learning_root': project} if automatic else {}),
+            'prompt_turns': state.get('prompt_turns', []),
+        })
+        discard_tool_state(state_path, turn)
+    return accepted
 
 
 def completed_model_request(event, project, session, turn, state_path, state):
@@ -792,7 +1047,8 @@ def capture(event):
             inventory(python, script, project)
         return 0
     if event_name == 'PostToolUse':
-        post_tool_use(event, state_path, turn, state)
+        post_tool_use(event, state_path, turn, state, plugin_root=plugin_root, script=script,
+                      project=project, automatic=automatic)
         return 0
     if event_name == 'PostModelRequest':
         if state_path:
@@ -820,13 +1076,13 @@ def capture(event):
         return 0
 
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
+    path = event.get('transcript_path')
     if (event_name == 'Stop' and state.get('pending_turn') == turn
-            and aborted_turn(event.get('transcript_path'), session, turn)):
-        observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
-                                'turn': turn, 'role': 'abandoned', 'text': '', 'loaded': []})
+            and aborted_turn(path, session, turn)):
+        observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic)
         return 0
     if automatic:
-        model = native_model(event.get('transcript_path'), session, turn)
+        model = native_model(path, session, turn)
         resolved = inventory(python, script, project, activate=True, model=model)
         if not isinstance(resolved, dict):
             return 0
@@ -834,8 +1090,10 @@ def capture(event):
         if not isinstance(project, str) or not isinstance(versions, list):
             diagnostic(event.get('cwd'), 'inventory', 'invalid_receipt')
             return 0
+        automation_active = resolved.get('automation') is True
     else:
         versions = inventory(python, script, project)
+        automation_active = enabled(project, automation=True)
     if versions is None:
         return 0
     loaded = []
@@ -855,10 +1113,10 @@ def capture(event):
                          or backfill.get('status') == 'reconciled'
                          and (backfill.get('latest') != target_turn or backfill.get('skipped'))):
             target_turn = None
-        if (isinstance(pending, str) and aborted_turn(event.get('transcript_path'), session, pending)
-                and not observe(python, script, {'project': project, 'harness': 'codex', 'session': session,
-                                                 'turn': pending, 'role': 'abandoned', 'text': '', 'loaded': []})):
-            return 0
+        if isinstance(pending, str) and aborted_turn(path, session, pending):
+            if not observe_abandoned(python, script, project, session, pending, path, state_path, state, automatic):
+                return 0
+            state = read_state(state_path) if state_path else {}
         accepted = observe(python, script, {
             'project': project,
             **({'scope_root': project} if automatic else {}),
@@ -869,6 +1127,7 @@ def capture(event):
             'text': event.get('prompt', '') if isinstance(event.get('prompt'), str) else '',
             'loaded': loaded,
             'target_turn': target_turn if isinstance(target_turn, str) else None,
+            'capture_facts': {'journal': {'adjacent_only': True}},
             'diagnostic': missing_read if not target_turn else None,
             'defer_feedback': True,
         })
@@ -881,6 +1140,7 @@ def capture(event):
                 'pending_turn': turn,
                 'completed_model_requests': {},
                 'versions': versions,
+                'automation': automation_active,
                 'prompt_turns': recent_turns,
             })
     elif event_name == 'Stop':
@@ -890,34 +1150,21 @@ def capture(event):
         if not isinstance(text, str) or not text or state.get('pending_turn') != turn:
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
-        loaded = confirmed_reads(event.get('transcript_path'), session, turn, unchanged)
-        tool_events = {}
-        automation_active = resolved.get('automation') if automatic else enabled(project, automation=True)
-        if automation_active:
-            tool_events = {item['id']: item for item in completed_tool_events(event.get('transcript_path'), session, turn)}
-            transcript_events = bool(tool_events)
-            if state_path:
-                unordered = False
-                for identity, item in read_state(tool_state_path(state_path, turn)).items():
-                    if not isinstance(item, dict):
-                        continue
-                    unordered |= item.pop('native_conflict', False) is True
-                    if item.get('status') != 'unknown' or identity not in tool_events:
-                        previous = tool_events.get(identity)
-                        unordered |= previous is None
-                        if previous is None and transcript_events:
-                            # Hooks and the rollout can name the same tool call
-                            # differently. Count the native item set once.
-                            item['countable'] = False
-                        tool_events[identity] = merge_tool_event(previous, item) if isinstance(previous, dict) else item
-                if unordered:
-                    for item in tool_events.values():
-                        item.pop('native_command', None)
-        model_requests = state.get('completed_model_requests', {})
-        model_requests = model_requests.get(turn, []) if isinstance(model_requests, dict) else []
-        model_steps = len({item for item in model_requests if isinstance(item, str)}) if isinstance(model_requests, list) else 0
+        model_steps = request_count(state, turn)
+        journal = turn_journal(path, session, turn, model_steps=model_steps)
+        tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
+        seen = set()
+        loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),
+                                                     tool_events, candidates_seen=seen) if entry in unchanged]
+        # Retain exclusion checks even if conflicting evidence or a changed
+        # snapshot prevents this source from earning a verified load.
+        seen.difference_update(entry['path'] for entry in loaded)
+        if seen:
+            journal['exclude_candidates'] = [{'path': candidate} for candidate in sorted(seen)]
+        if reads:
+            journal['reads'] = reads
         if model_steps <= 0:
-            model_steps = completed_model_steps(event.get('transcript_path'), session, turn)
+            model_steps = completed_model_steps(path, session, turn)
         accepted = observe(python, script, {
             'project': project,
             **({'scope_root': project} if automatic else {}),
@@ -927,9 +1174,10 @@ def capture(event):
             'role': 'assistant',
             'text': text,
             'loaded': loaded,
-            'tool_events': list(tool_events.values()),
+            'tool_events': tool_events,
             'capture_facts': {'available': [Path(version['path']).parent.name for version in unchanged[:128]
-                                            if isinstance(version, dict) and isinstance(version.get('path'), str)]},
+                                            if isinstance(version, dict) and isinstance(version.get('path'), str)],
+                              'journal': journal},
             'diagnostic': missing_read if not loaded else None,
             **({'model_steps': model_steps} if model_steps is not None else {}),
         })

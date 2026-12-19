@@ -5,6 +5,7 @@ import { open, readFile, realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 const SKILLCRAFT_GIT_SOURCE = /^github:pnpwin\/skillcraft#(?:main|[0-9a-f]{40})::path:plugins\/skillcraft$/;
 
@@ -136,157 +137,222 @@ export function completedModelSteps(segment) {
   return ids.size;
 }
 
-export function nativeCommandEvidence(segment, project) {
-  if (typeof project !== 'string' || !isAbsolute(project)) return [];
-  const commands = new Map();
-  const toolNames = new Set(['bash', 'shell']);
+export function turnUsage(segment) {
+  // A projection may contain several deliveries of the same model step.
+  // Never report a partial step sum as the cost of the entire turn.
+  const steps = new Map();
+  for (const message of segment) {
+    if (message.type !== 'assistant') continue;
+    const { id, tokens } = message;
+    if (typeof id !== 'string' || !id || !message.time?.completed || !tokens) return;
+    if (steps.has(id) && !isDeepStrictEqual(steps.get(id), tokens)) return;
+    steps.set(id, tokens);
+  }
+  if (!steps.size) return;
+  const usage = {};
+  for (const [field, select] of [
+    ['input_tokens', (v) => v.input], ['output_tokens', (v) => v.output],
+    ['cache_read_tokens', (v) => v.cache?.read], ['cache_write_tokens', (v) => v.cache?.write],
+  ]) {
+    const values = [...steps.values()].map(select);
+    if (!values.every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
+    const sum = values.reduce((a, b) => a + b, 0);
+    if (Number.isSafeInteger(sum)) usage[field] = sum;
+  }
+  if (Object.keys(usage).length) return usage;
+}
+
+function mergeToolFields(previous = {}, current = {}) {
+  if (!previous || !current || typeof previous !== 'object' || typeof current !== 'object'
+      || Array.isArray(previous) || Array.isArray(current)) return null;
+  const entries = Object.entries(previous).filter(([, value]) => value !== undefined);
+  for (const [key, value] of Object.entries(current)) {
+    if (value === undefined) continue;
+    if (Object.hasOwn(previous, key) && previous[key] !== undefined) {
+      if (!isDeepStrictEqual(previous[key], value)) return null;
+    } else {
+      entries.push([key, value]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function toolParts(segment) {
+  const byID = new Map();
+  let missingID = false;
   for (const message of segment) {
     if (message.type !== 'assistant' || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part?.type !== 'tool') continue;
-      // Without a stable ID the native call cannot be tied to the matching
-      // terminal tool event, and the complete tool set is ambiguous.
-      if (typeof part.id !== 'string' || !part.id || part.id.length > 256) return [];
-      const names = [part.name, part.tool].filter((name) => typeof name === 'string');
-      if (!names.some((name) => toolNames.has(name))) continue;
-      if (names.some((name) => !toolNames.has(name)) || new Set(names).size !== 1) return [];
-      const id = part.id;
-      const state = part.state;
-      const input = state?.input;
-      const metadata = state?.metadata;
-      const command = input?.command;
-      if (state?.status !== 'completed'
-          || !(typeof command === 'string' && command.length > 0)
-            && !(Array.isArray(command) && command.length > 0 && command.every((item) => typeof item === 'string'))
-          || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return [];
-      const exits = [metadata.exitCode, metadata.exit].filter((value) => value !== undefined);
-      if (exits.length === 0 || exits.some((value) => !Number.isSafeInteger(value))
-          || exits.some((value) => value !== exits[0])) return [];
-      const startValues = [part.time?.ran, part.time?.start, state.time?.start]
-        .filter((value) => value !== undefined);
-      const endValues = [part.time?.completed, part.time?.end, state.time?.end]
-        .filter((value) => value !== undefined);
-      if (!startValues.length || !endValues.length
-          || startValues.some((value) => !Number.isSafeInteger(value) || value !== startValues[0])
-          || endValues.some((value) => !Number.isSafeInteger(value) || value !== endValues[0])) return [];
-      const start = startValues[0];
-      const end = endValues[0];
-      if (end <= start) return [];
-      const outputParts = state.content;
-      const contentOutput = Array.isArray(outputParts) && outputParts.length > 0
-        && outputParts.every((item) => item?.type === 'text' && typeof item.text === 'string')
-        ? outputParts.map((item) => item.text).join('') : undefined;
-      const output = typeof state.output === 'string' ? state.output : contentOutput;
-      if (typeof output !== 'string'
-          || state.output !== undefined && contentOutput !== undefined && state.output !== contentOutput) return [];
-      const workdir = input.workdir ?? input.cwd;
-      if (input.workdir !== undefined && input.cwd !== undefined && input.workdir !== input.cwd) return [];
-      if (workdir !== undefined && (typeof workdir !== 'string' || !workdir.trim())) return [];
-      // Built-in shell defaults to the session's project directory when no workdir is saved.
-      const cwd = workdir === undefined ? project : resolve(project, workdir);
-      const cwd_explicit = workdir !== undefined;
-      const parts = Array.isArray(command) ? command : [command];
-      const inspection = exits[0] === 0 && parts.some((part) => part.includes('verify-artifact'));
-      const outputLimit = inspection ? 8192 : 512; // Match learning_native_inspection.MAX_RECEIPT.
-      let outputEnd = 0;
-      let outputChars = 0;
-      for (const character of output) {
-        if (outputChars === outputLimit) break;
-        outputChars += 1;
-        outputEnd += character.length;
+    for (const source of message.content) {
+      if (source?.type !== 'tool') continue;
+      const { id, callID, time, state } = source;
+      if (typeof id !== 'string' || !id || id.length > 256) {
+        missingID = true;
+        continue;
       }
-      const evidence = {
-        command,
-        output: output.slice(0, outputEnd),
-        ...(inspection ? { output_truncated: outputEnd < output.length || metadata.truncated === true } : {}),
-        exit_code: exits[0],
-        start,
-        end,
-        cwd,
-        cwd_explicit,
-      };
-      const prior = commands.get(id);
-      const signature = createHash('sha256')
-        .update(JSON.stringify({ command, exit_code: exits[0], start, end, cwd, cwd_explicit, callID: part.callID }))
-        .update('\0')
-        .update(output)
-        .digest('hex');
-      if (prior !== undefined && prior.signature !== signature) return [];
-      commands.set(id, { signature, evidence });
+      const names = [source.name, source.tool].filter((name) => typeof name === 'string' && name);
+      const name = names[0];
+      const previous = byID.get(id);
+      const status = state?.status;
+      const terminal = ['completed', 'error'].includes(status);
+      const priorTerminal = ['completed', 'error'].includes(previous?.state?.status);
+      // Running fragments can carry input and start times. Only terminal
+      // fragments supply tool output, errors, or execution metadata.
+      const results = terminal ? state : {};
+      const priorResults = priorTerminal ? previous.state : {};
+      const resultFields = ({ output, content, error }) => ({ output, content, error });
+      const mergedResult = mergeToolFields(resultFields(priorResults), resultFields(results));
+      const metadata = mergeToolFields(priorResults.metadata, results.metadata);
+      const input = mergeToolFields(previous?.state?.input, status === 'streaming' ? undefined : state?.input);
+      const partTime = mergeToolFields(previous?.time, time);
+      const stateTime = mergeToolFields(previous?.state?.time, state?.time);
+      const conflict = previous?.conflict || new Set(names).size > 1
+        || previous?.name && name && previous.name !== name
+        || previous?.callID && callID && previous.callID !== callID
+        || previous?.messageID && message.id && previous.messageID !== message.id
+        || terminal && priorTerminal && status !== previous.state.status
+        || !input || !partTime || !stateTime || !mergedResult || !metadata
+        || status === 'completed' && Boolean(state.error);
+      byID.set(id, {
+        id, name: name ?? previous?.name, callID: callID ?? previous?.callID,
+        messageID: message.id ?? previous?.messageID, time: partTime,
+        state: { ...mergedResult, input, metadata, time: stateTime, status: priorTerminal ? previous.state.status : status },
+        conflict, completed: terminal || priorTerminal || previous?.completed,
+      });
     }
+  }
+  return { parts: [...byID.values()], missingID };
+}
+
+export function nativeCommandEvidence(segment, project) {
+  return commandEvidence(toolParts(segment), project);
+}
+
+function commandEvidence({ parts, missingID }, project) {
+  if (typeof project !== 'string' || !isAbsolute(project)) return [];
+  if (missingID) return [];
+  const commands = new Map();
+  const toolNames = new Set(['bash', 'shell']);
+  for (const part of parts) {
+    if (part.conflict) return [];
+    if (!toolNames.has(part.name)) continue;
+    const id = part.id;
+    const state = part.state;
+    const input = state?.input;
+    const metadata = state?.metadata;
+    const command = input?.command;
+    if (state?.status !== 'completed'
+        || !(typeof command === 'string' && command.length > 0)
+          && !(Array.isArray(command) && command.length > 0 && command.every((item) => typeof item === 'string'))
+        || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return [];
+    const exits = [metadata.exitCode, metadata.exit].filter((value) => value !== undefined);
+    if (exits.length === 0 || exits.some((value) => !Number.isSafeInteger(value))
+        || exits.some((value) => value !== exits[0])) return [];
+    const startValues = [part.time?.ran, part.time?.start, state.time?.start]
+      .filter((value) => value !== undefined);
+    const endValues = [part.time?.completed, part.time?.end, state.time?.end]
+      .filter((value) => value !== undefined);
+    if (!startValues.length || !endValues.length
+        || startValues.some((value) => !Number.isSafeInteger(value) || value !== startValues[0])
+        || endValues.some((value) => !Number.isSafeInteger(value) || value !== endValues[0])) return [];
+    const start = startValues[0];
+    const end = endValues[0];
+    if (end <= start) return [];
+    const outputParts = state.content;
+    const contentOutput = Array.isArray(outputParts) && outputParts.length > 0
+      && outputParts.every((item) => item?.type === 'text' && typeof item.text === 'string')
+      ? outputParts.map((item) => item.text).join('') : undefined;
+    const output = typeof state.output === 'string' ? state.output : contentOutput;
+    if (typeof output !== 'string'
+        || state.output !== undefined && contentOutput !== undefined && state.output !== contentOutput) return [];
+    const workdir = input.workdir ?? input.cwd;
+    if (input.workdir !== undefined && input.cwd !== undefined && input.workdir !== input.cwd) return [];
+    if (workdir !== undefined && (typeof workdir !== 'string' || !workdir.trim())) return [];
+    // Built-in shell defaults to the session's project directory when no workdir is saved.
+    const cwd = workdir === undefined ? project : resolve(project, workdir);
+    const cwd_explicit = workdir !== undefined;
+    const parts = Array.isArray(command) ? command : [command];
+    const inspection = exits[0] === 0 && parts.some((part) => part.includes('verify-artifact'));
+    const outputLimit = inspection ? 8192 : 512; // Match learning_native_inspection.MAX_RECEIPT.
+    let outputEnd = 0;
+    let outputChars = 0;
+    for (const character of output) {
+      if (outputChars === outputLimit) break;
+      outputChars += 1;
+      outputEnd += character.length;
+    }
+    const evidence = {
+      command,
+      output: output.slice(0, outputEnd),
+      ...(inspection ? { output_truncated: outputEnd < output.length || metadata.truncated === true } : {}),
+      exit_code: exits[0],
+      start,
+      end,
+      cwd,
+      cwd_explicit,
+    };
+    commands.set(id, evidence);
   }
   const ordered = [...commands.entries()];
   for (let index = 1; index < ordered.length; index += 1) {
-    const previous = ordered[index - 1][1].evidence;
-    const current = ordered[index][1].evidence;
+    const previous = ordered[index - 1][1];
+    const current = ordered[index][1];
     if (previous.end > current.start) return [];
   }
-  return ordered.map(([id, result]) => ({ id, evidence: result.evidence }));
+  return ordered.map(([id, evidence]) => ({ id, evidence }));
 }
 
 export function completedToolEvents(segment, project) {
-  const events = new Map();
-  for (const message of segment) {
-    if (message.type !== 'assistant' || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part?.type !== 'tool') continue;
-      const id = part.id;
-      if (typeof id !== 'string' || !id || id.length > 256) continue;
-      const tool = typeof part.name === 'string' && part.name ? part.name
-        : typeof part.tool === 'string' && part.tool ? part.tool : 'tool';
-      const state = part.state?.status;
-      const completed = state === 'completed' || state === 'error';
-      const status = state === 'completed' ? 'ok'
-        : state === 'error' || part.state?.error ? 'error' : 'unknown';
-      const event = { id, tool, status, completed };
-      if (completed) {
-        const input = part.state?.input;
-        if (['read', 'write', 'edit', 'patch'].includes(tool)) {
-          const path = input?.filePath ?? input?.path;
-          if (typeof path === 'string' && path.length <= 512 && typeof project === 'string') {
-            event.target = [resolve(project, path)];
-          }
-        }
-        if (tool.startsWith('mcp') && input && typeof input === 'object') {
-          const content = part.state.content;
-          if (Array.isArray(content) && content.length === 1 && typeof content[0]?.text === 'string'
-              && content[0].text.length <= 8192) {
-            event.result_sample = content[0].text;
-          }
-          const field = ['page_id', 'issue_id', 'issue_key', 'presentation_id'].find((name) =>
-            typeof input[name] === 'string' || Number.isSafeInteger(input[name]));
-          if (field && String(input[field]).length <= 512) {
-            event.target = [tool.split('__').slice(0, -1).join('__'), String(input[field])];
-          }
-        }
-        if (['bash', 'shell'].includes(tool) && typeof input?.command === 'string' && input.command.length <= 8192) {
-          const exits = [part.state?.metadata?.exitCode, part.state?.metadata?.exit]
-            .filter((value) => value !== undefined);
-          const output = part.state.output ?? (part.state.content?.length === 1 ? part.state.content[0]?.text : undefined);
-          event.command_sample = {
-            command: input.command, cwd: input.workdir ?? input.cwd ?? project,
-            ...(typeof output === 'string' ? { output: output.slice(-512) } : {}),
-            ...(exits.length && exits.every((value) => Number.isSafeInteger(value) && value === exits[0])
-              ? { exit_code: exits[0] } : {}),
-          };
+  const timeline = toolParts(segment);
+  const resultByID = new Map(commandEvidence(timeline, project).map((result) => [result.id, result.evidence]));
+  return timeline.parts.map((part) => {
+    const id = part.id;
+    if (part.conflict) {
+      return { id, tool: 'tool', status: 'unknown', completed: Boolean(part.completed), countable: false, native_conflict: true };
+    }
+    const tool = part.name ?? 'tool';
+    const state = part.state?.status;
+    const completed = state === 'completed' || state === 'error';
+    const status = state === 'completed' ? 'ok'
+      : state === 'error' || part.state?.error ? 'error' : 'unknown';
+    const event = { id, tool, status, completed };
+    if (completed) {
+      const input = part.state?.input;
+      if (['read', 'write', 'edit', 'patch'].includes(tool)) {
+        const path = input?.filePath ?? input?.path;
+        if (typeof path === 'string' && path.length <= 512 && typeof project === 'string') {
+          event.target = [resolve(project, path)];
         }
       }
-      const previous = events.get(id);
-      if (!previous || (completed && !previous.completed)) {
-        events.set(id, event);
-      } else if (previous.completed === completed && JSON.stringify(previous) !== JSON.stringify(event)) {
-        events.set(id, { id, tool: 'tool', status: 'unknown', completed, countable: false });
+      if (tool.startsWith('mcp') && input && typeof input === 'object') {
+        const content = part.state.content;
+        if (Array.isArray(content) && content.length === 1 && typeof content[0]?.text === 'string'
+            && content[0].text.length <= 8192) {
+          event.result_sample = content[0].text;
+        }
+        const field = ['page_id', 'issue_id', 'issue_key', 'presentation_id'].find((name) =>
+          typeof input[name] === 'string' || Number.isSafeInteger(input[name]));
+        if (field && String(input[field]).length <= 512) {
+          event.target = [tool.split('__').slice(0, -1).join('__'), String(input[field])];
+        }
+      }
+      if (['bash', 'shell'].includes(tool) && typeof input?.command === 'string' && input.command.length <= 8192) {
+        const exits = [part.state?.metadata?.exitCode, part.state?.metadata?.exit]
+          .filter((value) => value !== undefined);
+        const output = part.state.output ?? (part.state.content?.length === 1 ? part.state.content[0]?.text : undefined);
+        event.command_sample = {
+          command: input.command, cwd: input.workdir ?? input.cwd ?? project,
+          ...(typeof output === 'string' ? { output: output.slice(-512) } : {}),
+          ...(exits.length && exits.every((value) => Number.isSafeInteger(value) && value === exits[0])
+            ? { exit_code: exits[0] } : {}),
+        };
       }
     }
-  }
-  const resultByID = new Map(nativeCommandEvidence(segment, project).map((result) => [result.id, result.evidence]));
-  for (const event of events.values()) {
-    if (['bash', 'shell'].includes(event.tool) && event.completed && resultByID.has(event.id)) {
-      event.native_command = resultByID.get(event.id);
+    if (resultByID.has(id)) {
+      event.native_command = resultByID.get(id);
       delete event.command_sample;
     }
-  }
-  return [...events.values()];
+    return event;
+  });
 }
 
 export function pendingBeforeToolUse(turn) {
@@ -346,11 +412,35 @@ export function initialCursor(messages, includePending = false, inboxID) {
   return messages.findLast((message) => message.type === 'user')?.id;
 }
 
+export function projectionAnchor(messages, receipt, { includePending = false, admittedID } = {}) {
+  const indexOfUser = (id) => id ? messages.findIndex((message) => message.type === 'user' && message.id === id) : -1;
+  const saved = receipt?.status === 'ok' ? receipt : {};
+  if (indexOfUser(saved.cursor) >= 0) return { cursor: saved.cursor, recovered: true };
+  const pendingIndex = indexOfUser(saved.pending);
+  const admittedIndex = indexOfUser(admittedID);
+  const first = [pendingIndex, admittedIndex].filter((index) => index >= 0);
+  if (first.length) {
+    const index = Math.min(...first);
+    return {
+      cursor: messages.findLast((message, offset) => offset < index && message.type === 'user')?.id,
+      recovered: pendingIndex >= 0,
+    };
+  }
+  // An absent anchor gives no evidence that earlier projected turns are new.
+  const current = includePending && !admittedID ? selectTurn(messages) : null;
+  const liveUser = current && !current.final ? current.user.id : undefined;
+  return { cursor: initialCursor(messages, false, liveUser), recovered: false };
+}
+
+function failedAssistant(message) {
+  return Boolean(message && (['error', 'content-filter'].includes(message.finish)
+    || message.error || message.metadata?.error));
+}
+
 export function turnsAfter(messages, cursor) {
   const cursorIndex = cursor === undefined ? -1 : messages.findIndex((message) => message.type === 'user' && message.id === cursor);
   if (cursor !== undefined && cursorIndex < 0) return [];
   const completedByUser = new Map(completedTurns(messages).map((turn) => [turn.user.id, turn]));
-  const indexes = new Map(messages.map((message, index) => [message, index]));
   const users = messages.flatMap((message, index) => message.type === 'user' ? [{ message, index }] : []);
   const turns = [];
   let prior;
@@ -367,13 +457,15 @@ export function turnsAfter(messages, cursor) {
       continue;
     }
     const nextUserIndex = users[userNumber + 1]?.index ?? messages.length;
-    const previousFinal = prior ? indexes.get(prior.final) : -1;
     const latestPriorUser = users[userNumber - 1]?.message;
+    const segment = messages.slice(userIndex, nextUserIndex);
     turns.push({
       user,
       final: null,
       targetTurn: prior && prior.user === latestPriorUser ? prior.user.id : undefined,
-      segment: messages.slice(previousFinal >= 0 ? previousFinal + 1 : 0, nextUserIndex),
+      failed: failedAssistant(segment.findLast((message) => message.type === 'assistant')),
+      followed: userNumber + 1 < users.length,
+      segment,
     });
   }
   return turns;
@@ -398,29 +490,49 @@ export async function inventoryBeforeCompletion(inventory, readMessages, { userI
   return (current?.user.id ?? null) === pendingAfter ? versions : null;
 }
 
-export async function reconcileProjection(messages, state, capture) {
-  for (const turn of turnsAfter(messages, state.cursor)) {
-    if (state.abandoned?.get(turn.user.id)) {
-      state.cursor = turn.user.id;
-      state.pendingSeen.delete(`${turn.user.id}/pending`);
+export async function reconcileProjection(messages, state, capture, { terminal = false } = {}) {
+  const retry = state.retry ??= new Set();
+  const advancing = new Set(turnsAfter(messages, state.cursor).map((turn) => turn.user.id));
+  const turns = turnsAfter(messages).filter((turn) => advancing.has(turn.user.id) || retry.has(turn.user.id));
+  for (const turn of turns) {
+    const id = turn.user.id;
+    const pendingKey = id + '/pending';
+    if (state.excluded?.has(id) || state.abandoned?.get(id)) {
+      if (advancing.has(id)) state.cursor = id;
+      state.pendingSeen.delete(pendingKey);
+      retry.delete(id);
       continue;
     }
-    const key = `${turn.user.id}/${turn.final?.id ?? 'pending'}`;
-    if (turn.final && state.completed.has(key)) continue;
-    if (!turn.final && state.pendingSeen.has(key)) continue;
-    const accepted = await capture(turn);
-    if (!accepted) break;
-    if (turn.final) {
+    const abandoned = Boolean(state.abandoned?.has(id) || !turn.final && turn.failed && (turn.followed || terminal));
+    const key = turn.final && !abandoned ? id + '/' + turn.final.id : pendingKey;
+    if (turn.final && !abandoned && state.completed.has(key)) continue;
+    if (!turn.final && !abandoned && state.pendingSeen.has(key)) continue;
+    let accepted;
+    try {
+      accepted = await capture({ ...turn, abandoned });
+    } catch {
+      accepted = false;
+    }
+    if (!accepted) {
+      if (accepted === false) retry.add(id);
+      continue;
+    }
+    if (turn.final || abandoned || state.excluded?.has(id)) {
       state.completed.add(key);
-      state.cursor = turn.user.id;
-      state.pendingSeen.delete(`${turn.user.id}/pending`);
-    } else state.pendingSeen.add(key);
+      if (abandoned) state.abandoned?.set(id, true);
+      if (advancing.has(id)) state.cursor = id;
+      state.pendingSeen.delete(pendingKey);
+      retry.delete(id);
+    } else {
+      state.pendingSeen.add(key);
+      retry.add(id);
+    }
   }
 }
 
 export function messageText(message) {
   if (message.type === 'user') return message.text;
-  if (!finalAssistant(message)) return '';
+  if (!finalAssistant(message) || !Array.isArray(message.content)) return '';
   return message.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n').trim();
 }
 
@@ -500,7 +612,7 @@ function nativeSkillAttachments(segment) {
           || !Array.isArray(part.state.content)) continue;
         const texts = part.state.content.filter((item) => item?.type === 'text' && typeof item.text === 'string');
         if (texts.length === 1 && texts.length === part.state.content.length) {
-          attachments.push({ id: part.state.input.id, text: texts[0].text });
+          attachments.push({ id: part.state.input.id, text: texts[0].text, partID: part.id });
         }
       }
     }
@@ -508,7 +620,32 @@ function nativeSkillAttachments(segment) {
   return attachments;
 }
 
-export async function verifiedSkills(segment, catalog, inventory) {
+// Exclusions still apply after a reconnect, when the read-time inventory
+// is gone. Resolve possible sources without treating them as proof of use.
+export async function projectionCatalog(ctx, project, segment, evidence) {
+  const ids = new Set(nativeSkillAttachments(segment).map((item) => item.id));
+  for (const message of segment) {
+    if (message.type !== 'assistant' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== 'tool' || part.state?.status !== 'completed') continue;
+      const tool = part.name ?? part.tool;
+      const input = part.state.input;
+      if (!possibleSkillRead(tool, input)) continue;
+      if (tool === 'skill') ids.add(input.id);
+      else evidence.excludeCandidates.add(resolve(project, skillReadTarget(tool, input)));
+    }
+  }
+  if (!ids.size) return [];
+  const { data } = await ctx.skill.list({ location: { directory: project } });
+  for (const entry of data) {
+    if (ids.has(entry.id) && typeof entry.path === 'string' && isAbsolute(entry.path)) {
+      evidence.excludeCandidates.add(entry.path);
+    }
+  }
+  return data;
+}
+
+export async function verifiedSkills(segment, catalog, inventory, { disputed, excludeCandidates } = {}) {
   const skillsByID = new Map();
   for (const entry of catalog) {
     if (typeof entry.id !== 'string' || !entry.id) continue;
@@ -548,6 +685,10 @@ export async function verifiedSkills(segment, catalog, inventory) {
       if (enrolled.hash !== hash || entry.content !== currentBody) continue;
       if (attached.name !== undefined && attached.name !== (entry.name ?? entry.id)) continue;
       if (attached.raw ? attached.text !== currentBody : !wrappedSkillMatches(attached.text, entry)) continue;
+      if (disputed?.has(attached.partID)) {
+        excludeCandidates?.add(sourcePath);
+        continue;
+      }
       const key = `${sourcePath}\0${hash}\0${enrolled.snapshot_hash}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -557,6 +698,117 @@ export async function verifiedSkills(segment, catalog, inventory) {
     }
   }
   return loaded;
+}
+
+export function possibleSkillRead(tool, input) {
+  if (tool === 'skill') return typeof input?.id === 'string' && Boolean(input.id);
+  if (tool !== 'read') return false;
+  const path = input?.filePath ?? input?.path;
+  return typeof path === 'string' && (path === 'SKILL.md' || path.endsWith('/SKILL.md'));
+}
+
+export function skillReadTarget(tool, input) {
+  return tool === 'skill' ? input?.id : input?.filePath ?? input?.path;
+}
+
+function skillReadText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+      && typeof content[0].text === 'string') return content[0].text;
+  return undefined;
+}
+
+export function skillReadFingerprint(content) {
+  const text = skillReadText(content);
+  return text === undefined ? undefined : createHash('sha256').update(text).digest('hex');
+}
+
+export function reconciledSkillReads(segment, calls, userID) {
+  const { parts } = toolParts(segment);
+  const byID = new Map(parts.map((part) => [part.id, part]));
+  const byCallID = new Map();
+  const disputed = new Set(parts.filter((part) => part.conflict).map((part) => part.id));
+  for (const part of parts) {
+    // The V2 session context exposes only AssistantTool.id. Older tool
+    // projections identify the call explicitly and also carry a part ID.
+    const callID = part.callID ?? part.id;
+    const matches = byCallID.get(callID) ?? [];
+    if (matches.length) {
+      disputed.add(matches[0].id);
+      disputed.add(part.id);
+    }
+    matches.push(part);
+    byCallID.set(callID, matches);
+  }
+  const excludeCandidates = new Set();
+  const confirmedByPart = new Map();
+  for (const [id, call] of calls) {
+    const matches = byCallID.get(id) ?? [];
+    const [part] = matches;
+    const direct = byID.get(id);
+    if (!part && !direct && call.userID !== userID) continue;
+    const projectedContent = part?.state.content ?? part?.state.output;
+    if (call.conflict || call.userID !== userID || matches.length !== 1 || direct && direct !== part || part.conflict
+        || part.state.status !== 'completed' || part.messageID !== call.messageID || part.name !== call.tool
+        || skillReadTarget(part.name, part.state.input) !== call.target
+        || projectedContent !== undefined && call.fingerprint !== undefined
+          && skillReadFingerprint(projectedContent) !== call.fingerprint) {
+      if (direct) disputed.add(direct.id);
+      for (const match of matches) disputed.add(match.id);
+      for (const path of call.verifiedPaths) excludeCandidates.add(path);
+    } else if (call.evidence) {
+      confirmedByPart.set(part.id, call.evidence.map((entry) => ({ ...entry, id: part.id })));
+    }
+  }
+  const reads = parts.flatMap(({ id }) => disputed.has(id) ? [] : confirmedByPart.get(id) ?? []);
+  for (const id of disputed) {
+    for (const { path } of confirmedByPart.get(id) ?? []) excludeCandidates.add(path);
+  }
+  return { reads, disputed, excludeCandidates };
+}
+
+export async function confirmedSkillRead(call, project, catalog, before, after) {
+  const { id, tool, input, result } = call;
+  if (call.status !== 'completed' || !possibleSkillRead(tool, input)
+      || typeof id !== 'string' || !id || id.length > 256 || !before || !after) return [];
+  const stable = after.filter((entry) => typeof entry.hash === 'string' && entry.hash
+    && typeof entry.snapshot_hash === 'string' && entry.snapshot_hash
+    && before.some((previous) => previous.path === entry.path && previous.hash === entry.hash
+      && previous.snapshot_hash === entry.snapshot_hash));
+  const text = skillReadText(result?.content);
+  if (text === undefined) return [];
+  if (tool === 'skill') {
+    const evidence = await verifiedSkills([{
+      type: 'assistant', content: [{
+        type: 'tool', id, name: tool, state: { status: 'completed', input, content: [{ type: 'text', text }] },
+      }],
+    }], catalog, stable);
+    return evidence.map((entry) => ({ ...entry, id }));
+  }
+  const requested = resolve(project, input.filePath ?? input.path);
+  try {
+    const matches = stable.filter((entry) => entry.path === requested);
+    const projectPath = relative(project, requested);
+    if (!matches.length && projectPath && projectPath !== '..'
+        && !projectPath.startsWith('..' + sep) && !isAbsolute(projectPath)) {
+      // The session root can be an OS alias, such as /var on macOS.
+      // Resolve only that root. Nested symlinks still need linked enrollment.
+      const rooted = resolve(await realpath(project), projectPath);
+      matches.push(...stable.filter((entry) => entry.path === rooted));
+    }
+    if (!matches.length && stable.some((entry) => entry.linked === true)) {
+      const canonical = await realpath(requested);
+      matches.push(...stable.filter((entry) => entry.linked === true && entry.path === canonical));
+    }
+    if (matches.length !== 1) return [];
+    const { path, hash, snapshot_hash } = matches[0];
+    const bytes = await readFile(path);
+    if (hash !== createHash('sha256').update(bytes).digest('hex')
+        || !Buffer.from(text, 'utf8').equals(bytes)) return [];
+    return [{ path, hash, snapshot_hash, id }];
+  } catch {
+    return [];
+  }
 }
 
 export async function consumeWithReconnect(subscribe, consume, signal, {

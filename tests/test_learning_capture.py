@@ -395,7 +395,8 @@ class LearningCaptureTests(unittest.TestCase):
             ]
             transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
             self.assertEqual(capture.completed_tool_events(str(transcript), 's', 't'), [
-                {'id': 'cmd-1', 'tool': 'tool', 'status': 'unknown', 'completed': True, 'countable': False},
+                {'id': 'cmd-1', 'tool': 'tool', 'status': 'unknown', 'completed': True, 'countable': False,
+                 'native_conflict': True},
                 {'id': 'mcp-1', 'tool': 'mcp', 'status': 'error', 'completed': True},
             ])
 
@@ -512,7 +513,7 @@ class LearningCaptureTests(unittest.TestCase):
                              'transcript_path': str(rollout), 'last_assistant_message': 'answer'})
             assistant = next(call.args[2] for call in observe.call_args_list if call.args[2]['role'] == 'assistant')
             self.assertEqual(assistant['tool_events'], [
-                {'id': 'command-1', 'tool': 'command', 'status': 'unknown', 'completed': True,
+            {'id': 'command-1', 'tool': 'command', 'status': 'unknown', 'completed': True, 'origin': 'transcript',
                  'native_command': {'command': ['echo transient'], 'output': 'bounded result',
                                     'exit_code': 0, 'start': 1796824800000000000,
                             'end': 1796824801000000000, 'cwd': '/tmp/project', 'cwd_explicit': True}},

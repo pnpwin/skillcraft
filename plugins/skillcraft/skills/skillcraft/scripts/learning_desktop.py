@@ -85,6 +85,8 @@ def _record_pair(config, profile, session, turn, prompt, answer, stamp):
 
 
 def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None, live_stop=False):
+    from scripts import learning_journal
+
     if not all(text and text.strip() for text in (prompt, answer)):
         return False
     extended = learning.retain_task_content(config['automation']) and not observation_kind(prompt, config)
@@ -96,7 +98,7 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
     key = ('codex', session, turn)
     rows = {row['role']: row for row in db.execute(
         'SELECT seq,role,excerpt,bindings FROM messages WHERE harness=? AND session=? AND turn=?', key)}
-    if ('abandoned' in rows or len(rows) == 2 or (rows and not allow_partial)
+    if ('abandoned' in rows or learning_journal.cancelled(db, key) or len(rows) == 2 or (rows and not allow_partial)
             or ('assistant' in rows and rows['assistant']['bindings'] != '{}')
             or db.execute('SELECT 1 FROM observed_turns WHERE harness=? AND session=? AND turn=?', key).fetchone()):
         return False
@@ -131,6 +133,8 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
     db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
     db.execute('INSERT INTO observed_turns(harness,session,turn,prompt,answer) VALUES (?,?,?,?,?)',
                (*key, user, assistant))
+    learning_journal.record(db, config, key, origin='desktop_text',
+                            facts={'journal': {'client': 'codex_desktop'}}, feedback=False)
     return True
 
 

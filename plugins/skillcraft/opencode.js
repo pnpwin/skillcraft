@@ -9,9 +9,10 @@ import { fallback as serviceRegistration, Service } from '@opencode/client/servi
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, homeSkillcraftPackage, initialCursor, learningEventPhase,
+  completedModelSteps, completedToolEvents, confirmedNewUserTurn, confirmedSkillRead, consumeWithReconnect, homeLearningModel, homeSkillcraftPackage, initialCursor, learningEventPhase,
   inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
-  pendingBeforeToolUse, reconcileProjection, selectTurn, spawnBounded, startSchedulerLifecycle, turnsAfter, verifiedSkills,
+  pendingBeforeToolUse, possibleSkillRead, projectionAnchor, projectionCatalog, reconciledSkillReads, reconcileProjection, selectTurn,
+  skillReadFingerprint, skillReadTarget, spawnBounded, startSchedulerLifecycle, turnsAfter, turnUsage, verifiedSkills,
 } from './src/opencode/learning.js';
 
 const skillID = Skill.ID.make('skillcraft');
@@ -60,13 +61,31 @@ function pythonExecutable() {
   return existsSync(candidate) ? candidate : (process.env.PYTHON || 'python3');
 }
 
-export async function observe(input) {
+async function observeReceipt(input) {
   const result = await spawnBounded(pythonExecutable(), ['-B', learningPath, 'observe'], {
     cwd: input.project,
-    stdio: ['pipe', 'ignore', 'ignore'],
-    env: process.env,
-  }, { input: JSON.stringify(input) });
-  return result?.code === 0;
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { ...process.env, SKILLCRAFT_CAPTURE_RECEIPT: '2' },
+  }, { input: JSON.stringify(input), captureStdout: true });
+  if (result?.code !== 0) return null;
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function acceptedReceipt(receipt, role) {
+  return receipt?.status === 'inserted' || receipt?.status === 'duplicate'
+    || role === 'abandoned' && receipt?.status === 'abandoned';
+}
+
+function excludedReceipt(receipt) {
+  return receipt?.status === 'rejected' && receipt.reason === 'excluded';
+}
+
+export async function observe(input) {
+  return acceptedReceipt(await observeReceipt(input), input.role);
 }
 
 function projectInventoryArgs(project) {
@@ -88,14 +107,27 @@ export async function inventory(project) {
   }
 }
 
-function sessionState(messages, includePending = false, inboxID) {
+function pendingTurns(receipt) {
+  if (receipt?.status !== 'ok') return [];
+  return receipt.pending_turns ?? (receipt.pending ? [receipt.pending] : []);
+}
+
+function sessionState(messages, receipt, options) {
+  const { cursor, recovered } = projectionAnchor(messages, receipt, options);
   return {
-    cursor: initialCursor(messages, includePending, inboxID),
+    cursor,
+    historyTail: recovered ? undefined : cursor,
+    retry: new Set(pendingTurns(receipt)),
+    accepted: new Set(receipt?.status === 'ok' && receipt.cursor && receipt.cursor_abandoned !== true ? [receipt.cursor] : []),
     completed: new Set(),
     pendingSeen: new Set(),
-    abandoned: new Map(),
+    excluded: new Set(),
+    abandoned: new Map(receipt?.status === 'ok' && receipt.cursor && receipt.cursor_abandoned === true
+      ? [[receipt.cursor, true]] : []),
+    abandonReasons: new Map(),
     userWrites: new Map(),
     baselines: new Map(),
+    readCalls: new Map(),
     pendingBaseline: null,
   };
 }
@@ -180,53 +212,107 @@ async function rememberStart({ session, messages }, state, event, readMessages) 
 
 function recordUser(project, sessionID, turn, scopeRoot, state) {
   const userID = turn.user.id;
-  if (state.abandoned.has(userID)) return false;
   if (state.userWrites.has(userID)) return state.userWrites.get(userID);
-  const write = observe(withScopeRoot({
+  const targetTurn = state.accepted.has(turn.targetTurn) ? turn.targetTurn : undefined;
+  const write = observeReceipt(withScopeRoot({
     project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
-    text: messageText(turn.user), loaded: [], target_turn: turn.targetTurn, defer_feedback: true,
+    text: messageText(turn.user), loaded: [], target_turn: targetTurn, defer_feedback: true,
     artifact_snapshot: pendingBeforeToolUse(turn),
-    diagnostic: turn.targetTurn ? undefined : 'No immediately preceding completed assistant turn is available for feedback association.',
-  }, scopeRoot)).finally(() => state.userWrites.delete(userID));
+    diagnostic: targetTurn ? undefined : 'No immediately preceding captured assistant turn is available for feedback association.',
+  }, scopeRoot)).then((receipt) => {
+    if (excludedReceipt(receipt)) excludeTurn(state, userID);
+    return receipt;
+  }).finally(() => state.userWrites.delete(userID));
   state.userWrites.set(userID, write);
   return write;
 }
 
-async function closeAbandonments(project, sessionID, scopeRoot, state) {
-  for (const [turn, closed] of state.abandoned) {
-    if (closed) continue;
-    await state.userWrites.get(turn);
-    if (!await observe(withScopeRoot({
-      project, harness: 'opencode', session: sessionID, turn, role: 'abandoned', text: '', loaded: [],
-    }, scopeRoot))) return false;
-    state.abandoned.set(turn, true);
-    state.baselines.delete(turn);
-  }
-  return true;
+function journalFacts(turn, { reads, excludeCandidates }, timeline) {
+  const usage = turnUsage(timeline);
+  const started = turn.user.time?.created;
+  const finished = turn.final?.time?.completed;
+  return {
+    client: 'opencode',
+    ...(Number.isSafeInteger(started) && started > 0 ? { started_at_ms: started } : {}),
+    ...(Number.isSafeInteger(finished) && finished > 0 ? { finished_at_ms: finished } : {}),
+    ...(reads.length ? { reads } : {}),
+    ...(usage ? { usage } : {}),
+    ...(excludeCandidates.size ? { exclude_candidates: [...excludeCandidates].map((path) => ({ path })) } : {}),
+  };
 }
 
-async function captureProjection(ctx, { session, messages }, state,
-                                 { pendingOnly = false, scopeRoot } = {}) {
+function forgetTurn(state, userID) {
+  state.baselines.delete(userID);
+  state.abandonReasons.delete(userID);
+  for (const [id, pending] of state.readCalls) {
+    if (pending.userID === userID) state.readCalls.delete(id);
+  }
+}
+
+function excludeTurn(state, userID) {
+  forgetTurn(state, userID);
+  state.accepted.delete(userID);
+  state.excluded.add(userID);
+  state.historyTail = undefined;
+}
+
+function captureProjection(ctx, projection, state, options) {
+  const prior = state.captureInFlight ?? Promise.resolve();
+  const capture = prior.catch(() => {}).then(() => captureTurns(ctx, projection, state, options));
+  state.captureInFlight = capture;
+  return capture.finally(() => {
+    if (state.captureInFlight === capture) delete state.captureInFlight;
+  });
+}
+
+async function captureTurns(ctx, { session, messages }, state,
+                                 { terminal = false, scopeRoot } = {}) {
   const sessionID = session.id;
   const project = session.location.directory;
-  if (!await closeAbandonments(project, sessionID, scopeRoot, state)) return;
-  const now = await inventory(project);
-  if (!now) return;
   await reconcileProjection(messages, state, async (turn) => {
-    if (pendingOnly && turn.final) return false;
-    const bound = baselineForTurn(state, turn.user.id, messages);
+    const userID = turn.user.id;
+    const bound = turn.abandoned ? null : baselineForTurn(state, userID, messages);
+    const userReceipt = await recordUser(project, sessionID, turn, scopeRoot, state);
+    if (excludedReceipt(userReceipt)) return true;
+    if (!acceptedReceipt(userReceipt, 'user')) return false;
+    if (!turn.final && !turn.abandoned) return true;
+    // OpenCode can persist tool parts on the final assistant message as well.
+    const nativeTimeline = turn.final && !turn.abandoned ? [...turn.segment, turn.final] : turn.segment;
+    const evidence = reconciledSkillReads(nativeTimeline, state.readCalls, userID);
+    let catalog;
+    try {
+      catalog = await projectionCatalog(ctx, project, [turn.user, ...nativeTimeline], evidence);
+    } catch {
+      // Preserve the pending turn until its exclusions can be checked.
+      return false;
+    }
+    for (const read of evidence.reads) evidence.excludeCandidates.delete(read.path);
+    if (turn.abandoned) {
+      const receipt = await observeReceipt(withScopeRoot({
+        project, harness: 'opencode', session: sessionID, turn: userID, role: 'abandoned',
+        text: '', loaded: [], diagnostic: state.abandonReasons.get(userID) ?? 'OpenCode execution failed.',
+        tool_events: completedToolEvents(turn.segment, project),
+        capture_facts: { journal: journalFacts({ ...turn, final: null }, evidence, nativeTimeline) },
+      }, scopeRoot));
+      if (excludedReceipt(receipt)) {
+        excludeTurn(state, userID);
+        return true;
+      }
+      const closed = acceptedReceipt(receipt, 'abandoned');
+      if (closed) forgetTurn(state, userID);
+      return closed;
+    }
+    const now = await inventory(project);
     const baselineByPath = new Map((bound || []).map((entry) => [entry.path, entry.snapshot_hash]));
     const stable = now ? now.filter((entry) => baselineByPath.get(entry.path) === entry.snapshot_hash) : [];
-    // OpenCode can persist tool parts on the final assistant message as well.
-    const nativeTimeline = turn.final ? [...turn.segment, turn.final] : turn.segment;
     let loaded = [];
     let diagnostic;
     if (!bound || !now) {
       diagnostic = 'No live skill inventory baseline was available for this OpenCode turn; captured without skill attribution.';
-    } else if (turn.final) {
+    } else {
       try {
-        const catalog = await ctx.skill.list({ location: { directory: project } });
-        loaded = await verifiedSkills(nativeTimeline, catalog.data, stable);
+        loaded = await verifiedSkills(nativeTimeline, catalog, stable, evidence);
+        for (const read of loaded) evidence.excludeCandidates.delete(read.path);
         diagnostic = loaded.length ? undefined : stable.length < now.length
           ? 'The enrolled skill package changed during the turn; message captured without skill attribution.'
           : 'No readable native skill attachment matching the current installed skill body was confirmed in the persisted OpenCode session projection.';
@@ -235,21 +321,29 @@ async function captureProjection(ctx, { session, messages }, state,
         return false;
       }
     }
-    const userRecorded = await recordUser(project, sessionID, turn, scopeRoot, state);
-    if (!userRecorded) return false;
-    if (!turn.final) return true;
     const toolEvents = completedToolEvents(nativeTimeline, project);
-    const assistantRecorded = await observe(withScopeRoot({
+    const receipt = await observeReceipt(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
       text: messageText(turn.final), loaded, diagnostic,
       tool_events: toolEvents,
-      capture_facts: { available: (bound ?? []).slice(0, 128)
-        .map((entry) => basename(dirname(entry.path))) },
+      capture_facts: {
+        available: (bound ?? []).slice(0, 128).map((entry) => basename(dirname(entry.path))),
+        journal: journalFacts(turn, evidence, nativeTimeline),
+      },
       model_steps: completedModelSteps(nativeTimeline),
     }, scopeRoot));
-    if (assistantRecorded) state.baselines.delete(turn.user.id);
+    if (excludedReceipt(receipt)) {
+      excludeTurn(state, userID);
+      return true;
+    }
+    const assistantRecorded = acceptedReceipt(receipt, 'assistant');
+    if (assistantRecorded) {
+      forgetTurn(state, turn.user.id);
+      state.accepted.add(turn.user.id);
+      state.historyTail = undefined;
+    }
     return assistantRecorded;
-  });
+  }, { terminal });
 }
 
 async function listSessions(ctx) {
@@ -286,6 +380,7 @@ export default Plugin.define({
     });
     const abort = new AbortController();
     const sessions = new Map();
+    const initializing = new Map();
     const confirmedTurns = new Map();
     const modelsByTurn = new Map();
     const bootstrapInFlight = new Set();
@@ -301,6 +396,46 @@ export default Plugin.define({
       return { session, messages: await ctx.session.context({ sessionID }) };
     };
     const readMessages = async (sessionID) => (await inspectSession(sessionID))?.messages;
+    const ensureSession = async ({ session, messages }, options = {}) => {
+      const sessionID = session.id;
+      const project = session.location.directory;
+      let state = sessions.get(sessionID);
+      if (!state) {
+        if (!initializing.has(sessionID)) {
+          const pending = observeReceipt({ project, opencode_cursor: sessionID }).then((receipt) => {
+            const created = sessionState(messages, receipt, options);
+            sessions.set(sessionID, created);
+            return created;
+          }).finally(() => initializing.delete(sessionID));
+          initializing.set(sessionID, pending);
+        }
+        state = await initializing.get(sessionID);
+      }
+      const hasUser = (id) => messages.some((message) => message.type === 'user' && message.id === id);
+      const cursor = state.cursor;
+      if (cursor && !hasUser(cursor)) {
+        const receipt = await observeReceipt({ project, opencode_cursor: sessionID });
+        if (state.cursor === cursor) {
+          const { cursor: anchor, recovered } = projectionAnchor(messages, receipt, options);
+          state.cursor = anchor;
+          state.historyTail = recovered ? undefined : anchor;
+          if (receipt?.status === 'ok') {
+            for (const id of pendingTurns(receipt)) state.retry.add(id);
+            if (receipt.cursor && receipt.cursor_abandoned === true) {
+              state.abandoned.set(receipt.cursor, true);
+              state.accepted.delete(receipt.cursor);
+            } else if (receipt.cursor) {
+              state.accepted.add(receipt.cursor);
+            }
+          }
+        }
+      } else if (options.admittedID && options.admittedID === state.historyTail && hasUser(options.admittedID)) {
+        // Startup can see an admitted live prompt before its inbox event.
+        state.cursor = initialCursor(messages, false, options.admittedID);
+        state.historyTail = undefined;
+      }
+      return state;
+    };
     const maybeBootstrapHome = (project) => {
       if (homeBootstrap || abort.signal.aborted) return;
       homeBootstrap = (async () => {
@@ -358,21 +493,9 @@ export default Plugin.define({
       if (!hasModel && lateModel) await maybeBootstrap(sessionID, userID, lateModel);
     };
     const promptRegistration = await ctx.session.hook('prompt', async (input) => {
-      const known = sessions.get(input.sessionID);
-      if (known && known.cursor !== input.messageID) return;
       try {
         const projection = await inspectSession(input.sessionID);
-        if (!projection) return;
-        const state = sessions.get(input.sessionID);
-        if (!state) {
-          // Anchor before this admitted prompt if the event stream is still catching up.
-          sessions.set(input.sessionID, sessionState(projection.messages, false, input.messageID));
-        } else if (state.cursor === input.messageID) {
-          const admitted = selectTurn(projection.messages);
-          if (admitted?.user.id === input.messageID && pendingBeforeToolUse(admitted)) {
-            state.cursor = initialCursor(projection.messages, false, input.messageID);
-          }
-        }
+        if (projection) await ensureSession(projection, { admittedID: input.messageID });
       } catch {
         // The event subscriber still handles prompts that the hook cannot inspect.
       }
@@ -399,14 +522,68 @@ export default Plugin.define({
           const start = projection.messages.findIndex((message) => message.id === pending.user.id);
           await captureProjection(ctx, { ...projection, messages: projection.messages.slice(0, start) }, state, { scopeRoot });
         }
-        if (!state.pendingSeen.has(`${pending.user.id}/pending`)) {
+        if (!state.excluded.has(pending.user.id) && !state.pendingSeen.has(`${pending.user.id}/pending`)) {
           // A fast provider can write an artifact before the async start event is handled.
-          if (await closeAbandonments(project, input.sessionID, scopeRoot, state)) {
-            await recordUser(project, input.sessionID, pending, scopeRoot, state);
-          }
+          await recordUser(project, input.sessionID, pending, scopeRoot, state);
         }
       } catch {
         // Learning observation failures must leave the native request available.
+      }
+    });
+    const beforeRead = await ctx.tool.hook('execute.before', async (input) => {
+      if (!possibleSkillRead(input.tool, input.input)) return;
+      const state = sessions.get(input.sessionID);
+      const { id, messageID, tool } = input;
+      if (!state || typeof messageID !== 'string' || typeof id !== 'string' || !id || id.length > 256) return;
+      try {
+        const projection = await inspectSession(input.sessionID);
+        if (!projection) return;
+        const pending = turnsAfter(projection.messages, state.cursor).filter((candidate) => !candidate.final);
+        const turn = pending.find((candidate) => candidate.segment.some((message) => message.id === input.messageID))
+          ?? pending.find((candidate) => candidate.user.id === confirmedTurns.get(input.sessionID));
+        if (!turn || state.excluded.has(turn.user.id)) return;
+        const project = projection.session.location.directory;
+        const target = skillReadTarget(tool, input.input);
+        const userID = turn.user.id;
+        const existing = state.readCalls.get(id);
+        if (existing) {
+          if (existing.userID !== userID || existing.messageID !== messageID
+              || existing.tool !== tool || existing.target !== target) existing.conflict = true;
+          return;
+        }
+        const call = { userID, project, messageID, tool, target, verifiedPaths: new Set() };
+        state.readCalls.set(id, call);
+        const versions = await inventory(project);
+        call.versions = versions;
+      } catch {
+        // An unavailable snapshot never interferes with the native tool.
+      }
+    });
+    const afterRead = await ctx.tool.hook('execute.after', async (input) => {
+      const state = sessions.get(input.sessionID);
+      const call = state?.readCalls.get(input.id);
+      if (!call) return;
+      if (input.status !== 'completed' || input.messageID !== call.messageID || input.tool !== call.tool
+          || skillReadTarget(input.tool, input.input) !== call.target) {
+        // Keep the conflict for the lifetime of the turn, including a duplicate
+        // terminal hook arriving after its successful result.
+        call.conflict = true;
+        return;
+      }
+      const fingerprint = skillReadFingerprint(input.result?.content);
+      if (call.fingerprint !== undefined && call.fingerprint !== fingerprint) call.conflict = true;
+      call.fingerprint = fingerprint;
+      if (!call.versions?.length) return;
+      try {
+        const catalog = input.tool === 'skill'
+          ? (await ctx.skill.list({ location: { directory: call.project } })).data : [];
+        const versions = await inventory(call.project);
+        const evidence = await confirmedSkillRead(input, call.project, catalog, call.versions, versions);
+        for (const { path } of evidence) call.verifiedPaths.add(path);
+        if (call.evidence && JSON.stringify(call.evidence) !== JSON.stringify(evidence)) call.conflict = true;
+        if (evidence.length) call.evidence = evidence;
+      } catch {
+        // Missing or changed evidence leaves the read unbound.
       }
     });
     const reconcileAll = async () => {
@@ -415,16 +592,10 @@ export default Plugin.define({
         if (!session.id || session.parentID || session.metadata?.skillcraft === true) continue;
         const projection = await inspectSession(session.id);
         if (!projection) continue;
-        let state = sessions.get(session.id);
-        if (!state) {
-          // Establish a durable start anchor on first sight; never backfill history.
-          state = sessionState(projection.messages);
-          sessions.set(session.id, state);
-        } else {
-          await captureProjection(ctx, projection, state, {
-            scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
-          });
-        }
+        const state = await ensureSession(projection);
+        await captureProjection(ctx, projection, state, {
+          scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
+        });
       }
     };
     void consumeWithReconnect(
@@ -435,20 +606,25 @@ export default Plugin.define({
         const sessionID = event.data.sessionID;
         const projection = await inspectSession(sessionID);
         if (!projection) return;
-        let state = sessions.get(sessionID);
-        if (!state) {
-          state = sessionState(projection.messages, phase === 'start', event.data.inboxID);
-          sessions.set(sessionID, state);
-        }
+        const state = await ensureSession(projection, {
+          includePending: phase === 'start', admittedID: phase === 'start' ? event.data.inboxID : undefined,
+        });
         if (phase === 'abandon') {
           // A persisted final answer or an older, already reconciled turn
           // cannot be abandoned by a late terminal event.
           const confirmed = confirmedTurns.get(sessionID);
           const pending = turnsAfter(projection.messages, state.cursor).filter((turn) => !turn.final);
-          const current = confirmed ? pending.find((turn) => turn.user.id === confirmed) : pending.at(-1);
+          const active = pending.filter((turn) => turn.failed || turn.segment.some((message) => message.type === 'assistant'));
+          const current = confirmed ? pending.find((turn) => turn.user.id === confirmed)
+            : active.length === 1 ? active[0] : undefined;
           if (current) {
-            if (!state.abandoned.has(current.user.id)) state.abandoned.set(current.user.id, false);
+            if (!state.abandoned.has(current.user.id)) {
+              state.abandoned.set(current.user.id, false);
+              state.abandonReasons.set(current.user.id, event.type === 'session.execution.interrupted'
+                ? 'OpenCode execution was interrupted.' : 'OpenCode execution failed.');
+            }
             await captureProjection(ctx, projection, state, {
+              terminal: true,
               scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
             });
             confirmedTurns.delete(sessionID);
@@ -475,7 +651,6 @@ export default Plugin.define({
           }
           const current = selectTurn(projection.messages);
           if (current && !current.final) await captureProjection(ctx, projection, state, {
-            pendingOnly: true,
             scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
           });
         } else {
@@ -487,6 +662,7 @@ export default Plugin.define({
             bootstrapAttempted.delete(turnKey);
           }
           await captureProjection(ctx, projection, state, {
+            terminal: true,
             scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
           });
         }
@@ -499,6 +675,8 @@ export default Plugin.define({
       abort.abort();
       void promptRegistration.dispose();
       void modelRegistration.dispose();
+      void beforeRead.dispose();
+      void afterRead.dispose();
       confirmedTurns.clear();
       modelsByTurn.clear();
       bootstrapAttempted.clear();

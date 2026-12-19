@@ -1,0 +1,265 @@
+"""Copy minimal task receipts, retaining the Hermes source identity across replay."""
+from contextlib import closing
+import re
+import sqlite3
+
+from scripts.learning_journal import DIGEST, ORIGINS, USAGE, _digest, _event, _id, _integer
+from scripts.learning_journal_schema import VERSION, enabled, installed
+
+
+def _profile(db):
+    if installed(db):
+        entry = db.execute('SELECT journal_id FROM outcome_schema WHERE id=1 AND version=?', (VERSION,)).fetchone()
+        if entry and isinstance(entry[0], str) and re.fullmatch('[a-f0-9]{32}', entry[0]):
+            return entry[0]
+    return None
+
+
+def _owner_matches(db, source, profile, *, claim=False):
+    """Bind the journal once. A stale copy must not restore expired data."""
+    scope = _digest(source.get('scope'), str(source['root']))
+    owner = _digest(str(source['state']))
+    if claim:
+        db.execute('INSERT OR IGNORE INTO outcome_mirrors VALUES(?,?,?)', (scope, profile, owner))
+    row = db.execute('SELECT owner FROM outcome_mirrors WHERE scope_id=? AND profile_id=?',
+                     (scope, profile)).fetchone()
+    return row is None or row[0] == owner
+
+
+def reconcile_owner(db, hermes, source):
+    """Reject copied journals before importing anything. Remove superseded receipts."""
+    # The import also carries ordinary observations and scheduler stubs.
+    # Honor an existing binding when outcome tracking is paused.
+    if not installed(db):
+        return True
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+    profile = _profile(hermes) if hermes is not None else None
+    if hermes is not None and installed(hermes) and not profile:
+        raise ValueError('The selected Hermes outcome journal has no supported identity')
+    # Even a rejected clone can displace an earlier journal at the same
+    # authorized location. Retract that owner's old receipts before returning.
+    accepted = not profile or _owner_matches(db, source, profile, claim=True)
+    scope = _digest(source.get('scope'), str(source['root']))
+    owner = _digest(str(source['state']))
+    if profile and accepted:
+        # An older profile had no journal ID. Adopt its existing stubs
+        # at this location once, without replaying them as new activity.
+        db.execute('UPDATE outcome_mirror_messages SET profile_id=? WHERE profile_id=?',
+                   (profile, _digest('location', str(source['state']))))
+    # Keep only the opaque enrollment binding after a journal is removed
+    # or replaced. Native session IDs can be shared by unrelated profiles.
+    for old, in db.execute("""SELECT profile_id FROM outcome_mirrors
+                              WHERE scope_id=? AND owner=? AND profile_id!=?""",
+                           (scope, owner, profile or '')).fetchall():
+        db.execute("""DELETE FROM outcome_attempts WHERE origin='hermes_mirror'
+                      AND task IN (SELECT id FROM outcome_tasks WHERE scope_id=? AND profile_id=?)""",
+                   (scope, old))
+    return accepted
+
+
+def pending(db, config, session):
+    """Retry only an approved session whose last completed pair was not committed."""
+    from scripts.learning import config_for
+
+    profile = _profile(db)
+    if not config.get('auto_import') or not enabled(config) or not profile:
+        return {}
+    last = db.execute("""
+        SELECT m.turn,a.id FROM messages m JOIN outcome_attempts a ON a.answer_seq=m.seq
+        WHERE m.harness='hermes' AND m.session=? AND m.role='assistant' AND a.state='completed'
+          AND a.origin='live' ORDER BY m.seq DESC LIMIT 1""", (session,)).fetchone()
+    if not last or not isinstance(last[0], str) or not last[0] or len(last[0]) > 256:
+        return {}
+    target = config_for(config['root'], _clock_only=True)
+    if not target or target['root'] != config['root'] or not enabled(target):
+        return {}
+    path = target['state'] / 'journal.sqlite'
+    if path.resolve() != path or (path.exists() and not path.is_file()):
+        return {}
+    if path.is_file():
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as shared:
+            if installed(shared) and not _owner_matches(shared, config, profile):
+                return {}
+            if installed(shared) and shared.execute("""
+                    SELECT 1 FROM outcome_attempts WHERE id=? AND origin='hermes_mirror'
+                    AND user_seq IS NOT NULL AND answer_seq IS NOT NULL""", (last[1],)).fetchone():
+                return {}
+    return {'sync_pending': True, 'sync_pending_turn': last[0]}
+
+
+def _hash(value):
+    return value if isinstance(value, str) and DIGEST.fullmatch(value) else None
+
+
+def _approved_reads(hermes, attempt, source, target):
+    """Never infer a version from the file at import time."""
+    from scripts.learning import same_approved_source, skill_source
+
+    result = []
+    for row in hermes.execute('SELECT * FROM outcome_reads WHERE attempt=?', (attempt,)):
+        name = row['skill']
+        src, dst = source['skills'].get(name), target['skills'].get(name)
+        if not src or not dst or not same_approved_source(src, dst):
+            return None
+        identity = _digest(str(skill_source(target, dst)))
+        if identity != row['source_id'] or not _hash(row['read_id']):
+            return None
+        basis = row['basis']
+        if basis not in ('bound', 'snapshot', 'missing', 'unconfirmed'):
+            return None
+        version = _hash(row['version']) if basis in ('bound', 'snapshot') else None
+        result.append((attempt, identity, name, version, row['read_id'], basis))
+    return result
+
+
+def shared_session(db, hermes, source, session):
+    """Keep distinct profiles' message and retention anchors separate on ID collisions."""
+    if not session or not installed(db):
+        return session
+    location = _digest('location', str(source['state']))
+    profile = _profile(hermes) or location
+    # The original message stubs may outlive their mirrored outcome. Keep
+    # their ownership until deletion, even when all other receipts expire.
+    alias = 'hermes-profile:' + _digest(profile, session)
+    legacy = 'hermes-profile:' + _digest(location, session)
+    owners = dict(db.execute("""
+        SELECT DISTINCT m.session,x.profile_id FROM messages m
+        JOIN outcome_mirror_messages x ON x.seq=m.seq
+        WHERE m.harness='hermes' AND m.session IN (?,?,?)""", (session, alias, legacy)))
+    for candidate in (alias, legacy):
+        if owners.get(candidate) == profile:
+            return candidate
+    if owners.get(session, profile) == profile:
+        return session
+    if alias in owners:
+        raise ValueError('The Hermes session cannot be attributed to one profile')
+    return alias
+
+
+def _copy_event(db, event, messages, retained):
+    key, kind, origin, status = (event[k] for k in ('event_id', 'kind', 'origin', 'status'))
+    attempt = event['attempt']
+    if not _hash(key):
+        return
+    if kind == 'terminal' and origin == 'live' and status == 'completed':
+        _event(db, attempt, key, kind, origin, status)
+    elif kind == 'verdict' and origin in ('feedback', 'task_check', 'artifact'):
+        if status not in ('success', 'failure', 'correction'):
+            return
+        review = event['review_seq']
+        seq = None
+        if origin == 'feedback':
+            if review not in messages:
+                return
+            seq, reviewer, session = messages[review]
+            if key != _digest('feedback', reviewer) or session != event['native_session']:
+                return
+            if seq is not None:
+                db.execute("""UPDATE outcome_events SET review_seq=? WHERE attempt=? AND kind='verdict'
+                              AND event_id=? AND origin='feedback' AND review_seq IS NULL""", (seq, attempt, key))
+        _event(db, attempt, key, kind, origin, status, artifact=_hash(event['artifact']), review_seq=seq)
+        retained.add((attempt, key))
+    elif kind == 'action' and origin in ORIGINS:
+        area, operation = event['area'], event['operation']
+        if (status not in ('ok', 'error', 'unknown', 'denied', 'timeout', 'unavailable', 'conflict')
+                or area not in ('file', 'tests', 'tool', 'git', 'data', 'wiki', 'issue', 'slides')
+                or operation not in ('call', 'read', 'change', 'compute', 'check')):
+            return
+        _event(db, attempt, key, kind, origin, status, area=area, operation=operation,
+               completed=int(event['completed'] == 1), retry_of=_hash(event['retry_of']))
+
+
+def mirror(db, hermes, source, target, session, destination):
+    """No new messages, bindings, scheduling, or publication evidence on this path."""
+    if not installed(db):
+        return
+    profile = _profile(hermes)
+    if destination:
+        owner = profile or _digest('location', str(source['state']))
+        db.execute("""INSERT OR IGNORE INTO outcome_mirror_messages
+                      SELECT seq,? FROM messages WHERE harness='hermes' AND session=?""",
+                   (owner, destination))
+    if not profile:
+        return
+    scope = _digest(source.get('scope'), str(source['root']))
+    previous = {row[0] for row in db.execute("""
+        SELECT a.id FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
+        WHERE t.profile_id=? AND t.scope_id=? AND a.origin='hermes_mirror'
+          AND (? IS NULL OR t.session_id=?)""", (profile, scope, session, _id(session)))}
+    if not enabled(source) or not enabled(target):
+        # Pausing measurements stops new copies, never the expiry of old
+        # receipts. Compare only the keys already held by this destination.
+        for attempt in previous:
+            if not hermes.execute("SELECT 1 FROM outcome_attempts WHERE id=? AND origin='live' "
+                                  "AND state='completed'", (attempt,)).fetchone():
+                db.execute("DELETE FROM outcome_attempts WHERE id=? AND origin='hermes_mirror'", (attempt,))
+                continue
+            for key, in db.execute("SELECT event_id FROM outcome_events WHERE attempt=? AND kind='verdict'",
+                                   (attempt,)).fetchall():
+                if not hermes.execute("SELECT 1 FROM outcome_events WHERE attempt=? AND kind='verdict' "
+                                      "AND event_id=?", (attempt, key)).fetchone():
+                    db.execute("DELETE FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?",
+                               (attempt, key))
+        return
+    copied, messages, retained = set(), {}, set()
+    pairs = hermes.execute("""
+        SELECT a.*,t.native_id,t.session_id,u.session,u.turn
+        FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
+        JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+        WHERE t.scope_id=? AND t.profile_id=? AND t.harness='hermes' AND a.origin='live'
+          AND a.state='completed' AND a.client='hermes' AND u.harness='hermes' AND v.harness='hermes'
+          AND u.role='user' AND v.role='assistant' AND u.session=v.session AND u.turn=v.turn
+          AND (? IS NULL OR u.session=?) ORDER BY v.seq""", (scope, profile, session, session))
+    for row in pairs:
+        attempt, task = row['id'], row['task']
+        sid, tid = _id(row['session']), _id(row['turn'])
+        if (not sid or not tid or sid != row['session_id'] or tid != row['turn_id'] or not _hash(task)
+                or attempt != _digest(scope, profile, 'hermes', sid, tid) or not _integer(row['ordinal'])):
+            continue
+        reads = _approved_reads(hermes, attempt, source, target)
+        if reads is None:
+            continue
+        shared = dict(db.execute("""SELECT role,seq FROM messages
+            WHERE harness='hermes' AND session=? AND turn=?""", (destination, row['turn'])))
+        user, answer = shared.get('user'), shared.get('assistant')
+        db.execute('INSERT OR IGNORE INTO outcome_tasks VALUES(?,?,?,?,?,?)',
+                   (task, scope, profile, 'hermes', sid, _hash(row['native_id'])))
+        if not db.execute("""SELECT 1 FROM outcome_tasks WHERE id=? AND scope_id=? AND profile_id=?
+                             AND harness='hermes' AND session_id=?""", (task, scope, profile, sid)).fetchone():
+            continue
+        reason = row['reason'] if row['reason'] in ('missing_snapshot', 'unbound_read') else None
+        stats = [_integer(row[k]) for k in ('started_at_ms', 'finished_at_ms', *USAGE, 'tool_calls')]
+        db.execute("""INSERT OR IGNORE INTO outcome_attempts(
+            id,task,ordinal,user_seq,answer_seq,turn_id,client,origin,state,reason,started_at_ms,finished_at_ms,
+            input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,tool_calls,skipped)
+            VALUES(?,?,?,?,?,?,'hermes','hermes_mirror','completed',?,?,?,?,?,?,?,?,?)""",
+                   (attempt, task, row['ordinal'], user, answer, tid, reason, *stats, _integer(row['skipped']) or 0))
+        if not db.execute("""SELECT 1 FROM outcome_attempts WHERE id=? AND task=? AND origin='hermes_mirror'""",
+                          (attempt, task)).fetchone():
+            continue
+        # A manual, evidence-only import may precede the live message sync.
+        if user and answer:
+            db.execute("""UPDATE outcome_attempts SET user_seq=?, answer_seq=?
+                          WHERE id=? AND answer_seq IS NULL""", (user, answer, attempt))
+        db.executemany('INSERT OR IGNORE INTO outcome_reads VALUES(?,?,?,?,?,?)', reads)
+        copied.add(attempt)
+        messages[row['user_seq']] = user, attempt, row['session']
+    # Keep feedback order across attempts even when all turns arrive together.
+    if copied:
+        for event in hermes.execute("""
+                SELECT e.*,u.session AS native_session FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
+                JOIN messages u ON u.seq=a.user_seq
+                WHERE u.harness='hermes' AND (? IS NULL OR u.session=?) ORDER BY e.seq""", (session, session)):
+            if event['attempt'] in copied:
+                _copy_event(db, event, messages, retained)
+    # A later import reflects removal of a source attempt or its proof. A
+    # manual import has no shared message rows to supply a deletion trigger.
+    db.executemany("DELETE FROM outcome_attempts WHERE id=? AND origin='hermes_mirror'",
+                   ((attempt,) for attempt in previous - copied))
+    for attempt in previous & copied:
+        for event in db.execute("SELECT event_id FROM outcome_events WHERE attempt=? AND kind='verdict'",
+                                (attempt,)).fetchall():
+            if (attempt, event[0]) not in retained:
+                db.execute("DELETE FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?",
+                           (attempt, event[0]))
