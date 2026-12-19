@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in, local experience collection for SkillCraft."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -1122,7 +1122,8 @@ def retain_task_content(automation):
 
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
-            model_steps=0, defer_feedback=False, tool_events=None, capture_facts=None, artifact_snapshot=True, scope_root=None):
+            model_steps=0, defer_feedback=False, tool_events=None, capture_facts=None, artifact_snapshot=True,
+            scope_root=None, arm_on_completion=False):
     recover_on_completion = (role == 'assistant' and hermes_home is None and harness in {'codex', 'opencode'}
                              and (scope_root is None or str(Path(project).resolve()) == scope_root))
     try:
@@ -1228,12 +1229,25 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                                (session, uid)).fetchone()
             target_turn = (prior['turn'] if latest and prior and latest['role'] == 'assistant'
                            and latest['turn'] == prior['turn'] else None)
-        message = db.execute(
-            'INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
-            'VALUES (?,?,?,?,?,?,?,?)',
-            (harness, session, turn, role, json.dumps(labels), sanitize(diagnostic) if diagnostic else None,
-             case_key, excerpt),
-        )
+        activity = nullcontext()
+        if role == 'assistant':
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
+            user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
+                              (harness, session, turn)).fetchone()
+            if hermes_home is not None and user is None:
+                # Preserve the incomplete observation without treating a lone
+                # profile reply as a confirmed live completion in either scope.
+                from scripts.learning_scheduler import historical_messages
+
+                activity = historical_messages(db)
+        with activity:
+            message = db.execute(
+                'INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
+                'VALUES (?,?,?,?,?,?,?,?)',
+                (harness, session, turn, role, json.dumps(labels), sanitize(diagnostic) if diagnostic else None,
+                 case_key, excerpt),
+            )
         inserted = message.rowcount
         if inserted and role == 'user' and auto:
             expire_task_prompts(db, harness, session)
@@ -1262,8 +1276,6 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
 
             close_artifact_turn(config, harness, session, turn)
         if inserted and role == 'assistant':
-            user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
-                              (harness, session, turn)).fetchone()
             paired = user is not None
             if paired and hermes_home is not None and harness == 'hermes':
                 _record_hermes_view_receipts(db, session, tool_events)
@@ -1377,6 +1389,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             and config.get('learning_permissions', {}).get('background', True)
             and (paired or not inserted)):
         learning_home.dispatch(config)
+    if arm_on_completion and inserted and role == 'assistant' and (hermes_home is None or paired):
+        from scripts.learning_scheduler import arm
+
+        arm(project, hermes_home)
     return bool(inserted)
 
 
@@ -1737,33 +1753,36 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         WHERE a.harness='hermes' AND a.session=? AND a.role='assistant'
                         ORDER BY a.seq
                     """, (completed_session,))
-                inserted_messages = 0
-                fresh_turn = False
-                if activity_enabled:
-                    for pair in pairs:
-                        user_inserted = db.execute(
+                from scripts.learning_scheduler import historical_messages
+
+                with historical_messages(db):
+                    inserted_messages = 0
+                    fresh_turn = False
+                    if activity_enabled:
+                        for pair in pairs:
+                            user_inserted = db.execute(
+                                "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                                "VALUES ('hermes',?,?, 'user','{}')", (completed_session, pair['turn']),
+                            ).rowcount
+                            assistant_inserted = db.execute(
+                                "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                                "VALUES ('hermes',?,?, 'assistant','{}')", (completed_session, pair['turn']),
+                            ).rowcount
+                            inserted_messages += user_inserted + assistant_inserted
+                            calls = pair['tool_calls']
+                            if (user_inserted and assistant_inserted and type(calls) is int
+                                    and 0 <= calls <= 2**31 - 1):
+                                fresh_turn = True
+                                activity_checkpoint(
+                                    db, 'hermes', completed_session, pair['turn'], message_added=2,
+                                    turn_added=True, tool_calls_added=calls,
+                                )
+                    elif pairs:
+                        inserted_messages = db.executemany(
                             "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                            "VALUES ('hermes',?,?, 'user','{}')", (completed_session, pair['turn']),
+                            "VALUES ('hermes',?,?,?,'{}')",
+                            ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
                         ).rowcount
-                        assistant_inserted = db.execute(
-                            "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                            "VALUES ('hermes',?,?, 'assistant','{}')", (completed_session, pair['turn']),
-                        ).rowcount
-                        inserted_messages += user_inserted + assistant_inserted
-                        calls = pair['tool_calls']
-                        if (user_inserted and assistant_inserted and type(calls) is int
-                                and 0 <= calls <= 2**31 - 1):
-                            fresh_turn = True
-                            activity_checkpoint(
-                                db, 'hermes', completed_session, pair['turn'], message_added=2,
-                                turn_added=True, tool_calls_added=calls,
-                            )
-                elif pairs:
-                    inserted_messages = db.executemany(
-                        "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                        "VALUES ('hermes',?,?,?,'{}')",
-                        ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
-                    ).rowcount
                 if inserted_messages and target.get('activity_v1') is None:
                     checkpoint |= queue_message_checkpoint(db)
                 if fresh_turn:
@@ -2707,10 +2726,7 @@ def main(argv=None):
                         print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
-            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot)
-            if inserted and payload.get('role') == 'assistant':
-                from scripts.learning_scheduler import arm
-                arm(payload['project'], home)
+            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot, arm_on_completion=True)
             if home is not None or receipt:
                 print(json.dumps({'inserted': inserted}))
             return 0

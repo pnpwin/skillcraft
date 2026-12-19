@@ -80,7 +80,7 @@ def fixture_worker(stage, argv):
 
 
 class SchedulerCrashTest(unittest.TestCase):
-    def run_scenario(self, stage):
+    def run_scenario(self, stage, *, backfill=False):
         original_wake = learning.wake
         original_spawn = subprocess.Popen
         case = fixtures.TaskReviewTests()
@@ -107,6 +107,16 @@ class SchedulerCrashTest(unittest.TestCase):
         # Simulate the passage of idle time without waiting or starting a timer.
         with patch.object(scheduler.time, 'time', return_value=time.time() - 100):
             scheduler._note_activity(case.config)
+        if backfill:
+            from scripts.learning_desktop import _insert_pair
+
+            # A reserved example changes the journal without introducing a
+            # second eligible training topic or adding to the worker's budget.
+            reserved = read_json(case.project / 'evals/holdout.json')['evals'][0]['prompt']
+            with learning.connection(case.config) as db:
+                for expected in (True, False):
+                    self.assertIs(_insert_pair(db, case.config, 'archive', 'older', reserved,
+                                               'An old answer.', allow_partial=True), expected)
 
         def rows(table):
             return [tuple(row) for row in case.db.execute(f'SELECT id,status FROM {table} ORDER BY id')]
@@ -239,6 +249,9 @@ class SchedulerCrashTest(unittest.TestCase):
 
     def test_publication_denied(self):
         self.run_scenario('deny')
+
+    def test_overdue_worker_after_desktop_recovery_uses_one_draft_and_no_publication(self):
+        self.run_scenario('deny', backfill=True)
 
     def test_revocation_after_exchange_rolls_back_without_new_work(self):
         self.run_scenario('revoke')
