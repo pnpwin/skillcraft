@@ -116,10 +116,16 @@ class DesktopRecoveryTests(unittest.TestCase):
                                              'user', text, [], defer_feedback=True))
 
     def test_exact_orphan_stop_restores_a_pair_once_without_new_authority(self):
-        self.send()
-        self.send()
+        from scripts import learning_scheduler
+
+        with mock.patch.object(learning_scheduler.time, 'time', return_value=1800000000) as clock:
+            self.send()
+            clock.return_value += 30
+            self.send()
         self.assertEqual(self.counts(), [2, 1, 0, 0, 0])
         with learning.connection(self.cfg) as db:
+            self.assertEqual(learning_scheduler._message_seq(db), 2)
+            self.assertEqual(learning_scheduler._idle_activity(db, self.cfg, {}, 1800001000)[1], 1800000000)
             self.assertEqual(tuple(db.execute('SELECT prompt,answer FROM observed_turns').fetchone()),
                              ('Explain the plan', 'Completed.'))
 

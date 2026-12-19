@@ -1298,8 +1298,16 @@ The registry stores canonical paths, profile identity and scheduling
 metadata. Treat its paths and diagnostic output as private. Each pass
 reloads the approval, checks journal identity, deadlines, quiet time and
 locks, and defers busy scopes. A journal with no activity timestamp waits
-one idle interval after first observation. A worker launched by the scheduler
-checks the journal again at startup. If a message arrived during launch,
+one idle interval after first observation. The idle clock follows live messages,
+including a verified current Desktop Stop and a new Hermes completion in an
+auto-importing profile. Desktop scans, history imports, copies of Hermes
+pairs and duplicate deliveries leave the clock unchanged. The scheduler
+stores two sequence numbers for the latest stretch of recovered messages.
+It treats older journals without this metadata conservatively. In scheduler
+status, `last_message_seq` tracks live activity and can trail the journal.
+
+A worker launched by the scheduler checks the journal again at startup.
+If a live message arrived during launch,
 the worker leaves the task pending and reports `idle_wait` without using a
 model attempt. A later retry deadline takes precedence. Periodic Review runs in the
 shared scope. Hermes profile tasks keep separate journals.

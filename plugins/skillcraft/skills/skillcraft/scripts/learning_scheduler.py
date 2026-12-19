@@ -52,13 +52,13 @@ def _standard_timer_allowed():
     return scheduler_mode() in ('new', 'standard') and not _launchagent_active()
 
 
-def start(config):
+def start(config, *, profile_completion=False):
     if not register(config):
         return
     state = config['state']
     if not (state / 'journal.sqlite').is_file():
         return
-    _note_activity(config)
+    _note_activity(config, profile_completion=profile_completion)
     if ensure_fallback() or _launchagent_active():
         return
     from scripts.learning_agent_lifecycle import report_failure, scheduler_mode
@@ -285,11 +285,22 @@ def _load(root, home):
 def arm(project, home):
     root = Path(project).resolve()
     config = _load(root, home)
-    if config and home is not None:
-        # Imports and profile-local task receipts have separate journals.
-        shared = _load(root, None)
-        if shared:
-            start(shared)
+    if home is not None:
+        # A newly inserted native completion arms the two scopes *before*
+        # sync-hermes copies any pairs. A later sync can also replay a backlog.
+        if config:
+            shared = _load(root, None)
+            if shared:
+                start(shared, profile_completion=True)
+        else:
+            # An A/B requirement can disable profile-local task work without
+            # disabling sync. Only record time in the existing shared journal.
+            from scripts.learning_profile import connected_policies, profile_context
+
+            scope = profile_context(root, home)
+            connected = scope and connected_policies(scope)
+            if connected and policy(connected[0]):
+                _note_activity(connected[0], profile_completion=True)
     if config:
         start(config)
 
@@ -382,13 +393,44 @@ def _table(db, table):
 
 
 def _message_seq(db):
-    return db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0] if _table(db, 'messages') else 0
+    """Return the last live sequence, including unclassified legacy messages."""
+    if not _table(db, 'messages'):
+        return 0
+    if not _table(db, 'scheduler_backfill'):
+        return db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0]
+    return db.execute(
+        'SELECT COALESCE(b.live_seq, m.latest) FROM (SELECT COALESCE(MAX(seq),0) AS latest FROM messages) m '
+        'LEFT JOIN scheduler_backfill b ON b.id=1 AND b.through_seq=m.latest'
+    ).fetchone()[0]
 
 
-def _note_activity(config):
+@contextmanager
+def historical_messages(db):
+    """Append only non-live messages inside one write transaction.
+
+    messages.seq is AUTOINCREMENT. Remember just the end of the historical
+    suffix and the live position before it. The next live insert invalidates
+    the suffix automatically. Reads cost one index lookup even after a long import.
+    """
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+    db.execute('CREATE TABLE IF NOT EXISTS scheduler_backfill '
+               '(id INTEGER PRIMARY KEY CHECK(id=1), through_seq INTEGER NOT NULL, live_seq INTEGER NOT NULL)')
+    live = _message_seq(db)
+    changes = db.total_changes
+    yield
+    if db.total_changes == changes:
+        return
+    latest = db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0]
+    if latest != live:
+        db.execute('INSERT OR REPLACE INTO scheduler_backfill VALUES (1,?,?)', (latest, live))
+
+
+def _note_activity(config, *, profile_completion=False):
     """Record the time of a new message when a native completion arms the timer."""
     identity = registry.scope(config)
     now = time.time()
+    record = _registered_scope(config) or {}
     try:
         path = _journal(Path(identity['state']))
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
@@ -396,15 +438,20 @@ def _note_activity(config):
             seq = _message_seq(db)
             db.execute('CREATE TABLE IF NOT EXISTS scheduler_activity '
                        '(id INTEGER PRIMARY KEY CHECK(id=1), message_seq INTEGER NOT NULL, observed_at REAL NOT NULL)')
-            row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
-            if row and row[0] == seq:
-                now = row[1]
-            else:
-                db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
-    except (OSError, sqlite3.OperationalError):
-        # A concurrent writer or unavailable volume is handled by the next tick.
+            if not profile_completion:
+                # The durable tick can observe a prompt before its native timer.
+                now = _activity_time(db, record, seq, now)
+            db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
+    except sqlite3.OperationalError:
+        # A busy project journal has no live row for a profile completion.
+        # Keep its time in the existing registration, preserving the sequence.
+        if profile_completion and record:
+            _update(identity, {'last_activity_at': now}, activity=True)
         return
-    _update(identity, {'last_message_seq': seq, 'last_activity_at': now}, activity=True)
+    except OSError:
+        return
+    if record:
+        _update(identity, {'last_message_seq': seq, 'last_activity_at': now}, activity=True)
 
 
 def _update(identity, fields, *, activity=False, snapshot=None):
@@ -412,7 +459,7 @@ def _update(identity, fields, *, activity=False, snapshot=None):
         record = scopes.get(registry.key(identity))
         if record is None or any(record.get(field) != value for field, value in identity.items()):
             return
-        if activity and record.get('last_activity_at', 0) > fields.get('last_activity_at', 0):
+        if activity and (record.get('last_activity_at') or 0) > fields.get('last_activity_at', 0):
             return
         if snapshot is not None:
             fields = fields.copy()
@@ -662,14 +709,24 @@ def _timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc) if value is not None else None
 
 
-def _idle_activity(db, config, record, now):
-    seq = _message_seq(db)
+def _activity_time(db, record, seq, now):
     last_activity = record.get('last_activity_at') if record.get('last_message_seq') == seq else None
     if _table(db, 'scheduler_activity'):
         row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
         if row and row[0] == seq:
             last_activity = max(last_activity or 0, row[1])
-    last_activity = min(last_activity, now) if last_activity is not None else now
+    return min(last_activity, now) if last_activity is not None else now
+
+
+def _idle_activity(db, config, record, now):
+    # Pin a single read snapshot. The first backfill can create its marker
+    # and append rows between the legacy schema check and the sequence read.
+    db.execute('SAVEPOINT scheduler_idle')
+    try:
+        seq = _message_seq(db)
+        last_activity = _activity_time(db, record, seq, now)
+    finally:
+        db.execute('RELEASE scheduler_idle')
     idle_until = last_activity + 60 * policy(config)['idle_minutes']
     return seq, last_activity, idle_until
 

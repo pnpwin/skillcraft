@@ -195,9 +195,9 @@ flowchart TD
     SWAP -->|No or owner changed the directory| BLOCKEDSWAP["Preserve both copies for inspection"]
     SWAP -->|Verified exchange| RESTORESWAP["Restore the previous revision without calling a model"]
     SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
-    TICK --> RECHECK{"Current approval, quiet interval and lock available?"}
+    TICK --> RECHECK{"Current approval, quiet interval since live activity and lock available?"}
     RECHECK -->|No| WAIT
-    RECHECK -->|Yes| QUIET{"Still idle and past retry deadline at worker startup?"}
+    RECHECK -->|Yes| QUIET{"Still idle after excluding historical deliveries and past the retry deadline at worker startup?"}
     QUIET -->|Yes| DUE
     QUIET -->|No| WAIT
     RECHECK -->|Eligible retry| RETRY

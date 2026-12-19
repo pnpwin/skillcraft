@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts import learning, learning_after_turn, learning_scheduler as scheduler
+from scripts import learning, learning_after_turn, learning_desktop, learning_scheduler as scheduler
 from scripts.learning_scheduler import registry
 
 
@@ -136,6 +136,148 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.check('idle_wait')['last_message_seq'], 2)
         self.now += 60
         self.check('started')
+
+    def test_recovery_keeps_live_deadline_across_reopens_and_partial_pairs(self):
+        config = self.config()
+        config['automation']['scheduler']['idle_minutes'] = 3
+        with learning.connection(config) as db:
+            for role in ('user', 'assistant'):
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('codex','a','first',?,'{}')", (role,))
+        record = {'last_message_seq': 2, 'last_activity_at': 500}
+
+        def check(now, seq, deadline, count):
+            with learning.connection(config) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], count)
+                current, activity, due = scheduler._idle_activity(db, config, record, now)
+                self.assertEqual((current, due), (seq, deadline))
+                record.update(last_message_seq=current, last_activity_at=activity)
+
+        check(1000, 2, 680, 2)
+        for now, turn, inserted, count in ((1000, 'old', True, 4), (1050, 'old', False, 4),
+                                           (1060, 'older', True, 6)):
+            with learning.connection(config) as db:
+                self.assertIs(learning_desktop._insert_pair(
+                    db, config, 'a', turn, 'question', 'answer', allow_partial=True), inserted)
+            check(now, 2, 680, count)
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings,excerpt) "
+                       "VALUES('codex','a','new','user','{}','question')")
+        check(1070, 7, 1250, 7)
+        with learning.connection(config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'new', 'question', 'answer', allow_partial=True))
+        check(1080, 7, 1250, 8)
+
+    def test_backfill_and_timer_redelivery_after_first_tick_do_not_delay_worker(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        first = self.check('idle_wait')
+        self.now += 60
+        with learning.connection(config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'old', 'question', 'answer', allow_partial=True))
+        scheduler.arm(config['root'], None)
+        self.assertEqual(self.check('started')['last_activity_at'], first['last_activity_at'])
+        with learning.connection(config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'older', 'question', 'answer', allow_partial=True))
+        self.assertFalse(scheduler.defer_worker(config))
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_live_prompt_amid_backfill_still_defers_scheduled_child(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        self.check('started')
+        with learning.connection(config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'old', 'question', 'answer', allow_partial=True))
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                       "VALUES('codex','a','new','user','{}')")
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'older', 'question', 'answer', allow_partial=True))
+        self.assertTrue(scheduler.defer_worker(config))
+        status = scheduler.status(config)
+        self.assertEqual(status['last_message_seq'], 4)
+        self.assertEqual(status['next_due_at'], scheduler._timestamp(self.now + 60).isoformat())
+        self.now += 60
+        self.assertFalse(scheduler.defer_worker(config))
+
+    def test_timer_serves_due_work_once_after_history_and_observes_next_live_stop(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        with learning.connection(config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'history', 'question', 'answer', allow_partial=True))
+        with (learning.private_worker_file(config['state'] / 'timer.lock') as lock,
+              patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+              patch.object(scheduler, '_wait_for_idle', side_effect=[True, False])):
+            scheduler.serve(config['root'], None, os.dup(lock.fileno()))
+        self.wake.assert_called_once_with(config, scheduler=True)
+        self.assertFalse(scheduler.defer_worker(config))
+        with learning.connection(config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, config, 'a', 'live', 'question', 'answer', allow_partial=False, live_stop=True))
+        self.assertTrue(scheduler.defer_worker(config))
+        self.assertEqual(scheduler.status(config)['last_message_seq'], 5)
+
+    def test_busy_shared_journal_does_not_lose_native_profile_activity(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.start(config)
+        self.now += 65
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            scheduler._note_activity(config, profile_completion=True)
+        self.assertTrue(scheduler.defer_worker(config))
+        with learning.connection(config) as db, scheduler.historical_messages(db):
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                       "VALUES('hermes','s','current','assistant','{}')")
+        self.now += 59
+        self.assertTrue(scheduler.defer_worker(config))
+        self.now += 1
+        self.assertFalse(scheduler.defer_worker(config))
+
+    def test_history_append_rolls_back_with_the_pair_and_legacy_journals_stay_read_only(self):
+        config = self.config()
+        path = self.journal(config)
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            with learning.connection(config) as db:
+                db.execute('BEGIN IMMEDIATE')
+                self.assertTrue(learning_desktop._insert_pair(
+                    db, config, 'a', 'history', 'question', 'answer', allow_partial=True))
+                raise ValueError('interrupted')
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            self.assertEqual(scheduler._message_seq(db), 1)
+            self.assertFalse(scheduler._table(db, 'scheduler_backfill'))
+            self.assertEqual(scheduler._idle_activity(db, config, {}, self.now)[2], self.now + 60)
+
+    def test_first_backfill_commits_during_a_legacy_idle_read(self):
+        config = self.config()
+        path = self.journal(config)
+        record = {'last_message_seq': 1, 'last_activity_at': self.now - 80}
+        original_table = scheduler._table
+        with learning.connection(config) as writer, closing(sqlite3.connect(path)) as reader:
+            writer.execute('PRAGMA journal_mode=WAL')
+
+            def commit_between_reads(db, table):
+                result = original_table(db, table)
+                if table == 'scheduler_backfill' and db is reader and not result:
+                    with writer:
+                        self.assertTrue(learning_desktop._insert_pair(
+                            writer, config, 'a', 'history', 'question', 'answer', allow_partial=True))
+                return result
+
+            with patch.object(scheduler, '_table', side_effect=commit_between_reads):
+                self.assertEqual(scheduler._idle_activity(reader, config, record, self.now)[2], self.now - 20)
+            self.assertFalse(reader.in_transaction)
+            self.assertEqual(reader.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 3)
+            self.assertEqual(scheduler._idle_activity(reader, config, record, self.now)[2], self.now - 20)
 
     def test_new_prompt_between_tick_and_worker_restarts_idle(self):
         self.check_worker_start(profile=False)

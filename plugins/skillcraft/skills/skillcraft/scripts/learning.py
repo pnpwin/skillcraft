@@ -1737,33 +1737,36 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         WHERE a.harness='hermes' AND a.session=? AND a.role='assistant'
                         ORDER BY a.seq
                     """, (completed_session,))
-                inserted_messages = 0
-                fresh_turn = False
-                if activity_enabled:
-                    for pair in pairs:
-                        user_inserted = db.execute(
+                from scripts.learning_scheduler import historical_messages
+
+                with historical_messages(db):
+                    inserted_messages = 0
+                    fresh_turn = False
+                    if activity_enabled:
+                        for pair in pairs:
+                            user_inserted = db.execute(
+                                "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                                "VALUES ('hermes',?,?, 'user','{}')", (completed_session, pair['turn']),
+                            ).rowcount
+                            assistant_inserted = db.execute(
+                                "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
+                                "VALUES ('hermes',?,?, 'assistant','{}')", (completed_session, pair['turn']),
+                            ).rowcount
+                            inserted_messages += user_inserted + assistant_inserted
+                            calls = pair['tool_calls']
+                            if (user_inserted and assistant_inserted and type(calls) is int
+                                    and 0 <= calls <= 2**31 - 1):
+                                fresh_turn = True
+                                activity_checkpoint(
+                                    db, 'hermes', completed_session, pair['turn'], message_added=2,
+                                    turn_added=True, tool_calls_added=calls,
+                                )
+                    elif pairs:
+                        inserted_messages = db.executemany(
                             "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                            "VALUES ('hermes',?,?, 'user','{}')", (completed_session, pair['turn']),
+                            "VALUES ('hermes',?,?,?,'{}')",
+                            ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
                         ).rowcount
-                        assistant_inserted = db.execute(
-                            "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                            "VALUES ('hermes',?,?, 'assistant','{}')", (completed_session, pair['turn']),
-                        ).rowcount
-                        inserted_messages += user_inserted + assistant_inserted
-                        calls = pair['tool_calls']
-                        if (user_inserted and assistant_inserted and type(calls) is int
-                                and 0 <= calls <= 2**31 - 1):
-                            fresh_turn = True
-                            activity_checkpoint(
-                                db, 'hermes', completed_session, pair['turn'], message_added=2,
-                                turn_added=True, tool_calls_added=calls,
-                            )
-                elif pairs:
-                    inserted_messages = db.executemany(
-                        "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                        "VALUES ('hermes',?,?,?,'{}')",
-                        ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
-                    ).rowcount
                 if inserted_messages and target.get('activity_v1') is None:
                     checkpoint |= queue_message_checkpoint(db)
                 if fresh_turn:
