@@ -454,11 +454,9 @@ def _note_activity(config, *, profile_approved=None):
     def still_approved():
         if profile_approved:
             return profile_approved()
-        if config.get('task_profile') is not None:
-            current = _load(config['root'], config['task_profile'])
-            return (current and registry.scope(current) == identity
-                    and current.get('fingerprint') == config.get('fingerprint'))
-        return True
+        current = _load(config['root'], config.get('task_profile'))
+        return (current and registry.scope(current) == identity
+                and current.get('fingerprint') == config.get('fingerprint'))
 
     record = _registered_scope(config) or {}
     try:

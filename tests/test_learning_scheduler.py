@@ -276,6 +276,26 @@ class SchedulerTests(unittest.TestCase):
         with learning.connection(config) as db:
             self.assertEqual(db.execute('SELECT observed_at FROM scheduler_activity').fetchone()[0], self.now)
 
+    def test_revoked_project_cannot_record_a_delayed_completion(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.register(config)
+        before = path.read_bytes()
+        del self.configs[config['root'], None]
+        scheduler.start(config)
+        self.assertEqual(path.read_bytes(), before)
+        self.agent.assert_not_called()
+        self.assertNotIn('last_activity_at', scheduler._registered_scope(config))
+
+    def test_project_revoked_before_registry_update_cannot_start_a_timer(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        with patch.object(scheduler, '_load', side_effect=[config, None]):
+            scheduler.start(config)
+        self.agent.assert_not_called()
+        self.assertNotIn('last_activity_at', scheduler._registered_scope(config))
+
     def test_revoked_profile_cannot_record_a_delayed_completion(self):
         config = self.config(profile=True)
         path = self.journal(config)
