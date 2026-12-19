@@ -414,7 +414,7 @@ def learning_policy_source(path, *, allow_defaults, hermes_home=None):
     return authored
 
 
-def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=None):
+def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=None, _clock_only=False):
     if os.environ.get(INTERNAL) == '1' and not trusted_internal:
         return None
     path = Path(project).resolve()
@@ -507,10 +507,13 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         discovery_home = discovery_hermes_home(root, raw, scope, selection, hermes_home)
         if managed and raw.get('_managed_hermes_profile') is not None:
             discovery_home = Path(raw['_managed_hermes_profile'])
-        skills = selected_skills(root, raw, scope, selection, linked_roots, hermes_home=discovery_home)
+        # A scheduler clock recheck needs the current policy and approval marker,
+        # never a skill inventory. Do not traverse skill trees under writer locks.
+        skills = {} if _clock_only else selected_skills(
+            root, raw, scope, selection, linked_roots, hermes_home=discovery_home)
         excluded = list(dict.fromkeys((*raw.get('exclude', []), *owner_options.get('exclude', []))))
         excluded_sources = {name: settings for name, settings in skills.items() if name in excluded}
-        if selection == 'all' and raw.get('exclude'):
+        if not _clock_only and selection == 'all' and raw.get('exclude'):
             discoverable = selected_skills(root, {**raw, 'exclude': []}, scope, selection,
                                            linked_roots, hermes_home=discovery_home)
             excluded_sources.update((name, discoverable[name]) for name in excluded if name in discoverable)

@@ -270,14 +270,14 @@ def ready(db, config, *, now=None, include_queue=True):
     return False
 
 
-def _load(root, home):
+def _load(root, home, *, clock_only=False):
     if home is None:
         from scripts.learning import config_for
-        config = config_for(root, trusted_internal=True)
+        config = config_for(root, trusted_internal=True, _clock_only=clock_only)
     else:
         from scripts.learning_profile import profile_context, profile_policy
         context = profile_context(root, home)
-        config = context and profile_policy(context)
+        config = context and profile_policy(context, clock_only=clock_only)
     if config and config['root'] == root and policy(config):
         return config
     return None
@@ -292,12 +292,12 @@ def arm(project, home):
         from scripts.learning_profile import connected_policies, profile_context
 
         scope = profile_context(root, home)
-        connected = scope and connected_policies(scope)
+        connected = scope and connected_policies(scope, clock_only=bool(config))
         if connected and policy(connected[0]):
             shared, _ = connected
 
             def approved():
-                current = connected_policies(scope)
+                current = connected_policies(scope, clock_only=True)
                 return (current and policy(current[0]) and current[0]['state'] == shared['state']
                         and current[0]['fingerprint'] == shared['fingerprint'])
 
@@ -308,7 +308,7 @@ def arm(project, home):
                 # sync. Only record time in the existing shared journal.
                 _note_activity(shared, profile_approved=approved)
         # A shared writer may have blocked while this profile was disabled.
-        config = _load(root, home)
+        config = _load(root, home, clock_only=True)
     if config:
         start(config)
 
@@ -454,7 +454,7 @@ def _note_activity(config, *, profile_approved=None):
     def still_approved():
         if profile_approved:
             return profile_approved()
-        current = _load(config['root'], config.get('task_profile'))
+        current = _load(config['root'], config.get('task_profile'), clock_only=True)
         return (current and registry.scope(current) == identity
                 and current.get('fingerprint') == config.get('fingerprint'))
 

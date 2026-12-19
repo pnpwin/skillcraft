@@ -85,6 +85,19 @@ class DesktopRecoveryTests(unittest.TestCase):
             return [db.execute('SELECT count(*) FROM ' + name).fetchone()[0] for name in
                     ('messages', 'observed_turns', 'observations', 'pending_feedback', 'artifact_turn_snapshots')]
 
+    def test_clock_rechecks_consent_without_scanning_skills_under_locks(self):
+        from scripts import learning_scheduler as scheduler
+
+        with learning.connection(self.cfg):
+            pass
+        self.assertTrue(scheduler.register(self.cfg))
+        with mock.patch.object(learning, 'selected_skills', side_effect=AssertionError('catalog under lock')):
+            scheduler._note_activity(self.cfg)
+            before = scheduler._registered_scope(self.cfg)['last_activity_at']
+            self.config.write_text(json.dumps({**self.policy, 'enabled': False}))
+            self.assertIs(scheduler._note_activity(self.cfg), False)
+            self.assertEqual(scheduler._registered_scope(self.cfg)['last_activity_at'], before)
+
     def test_suggestion_does_not_reset_idle_or_create_a_pending_prompt(self):
         from scripts import learning_scheduler as scheduler
 
