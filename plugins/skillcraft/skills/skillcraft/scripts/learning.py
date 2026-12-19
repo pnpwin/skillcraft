@@ -1195,9 +1195,13 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             final_exists = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                                       key).fetchone()
             if not final_exists:
+                from scripts.learning_scheduler import preserve_live_activity
+
                 finish_task_prompt(db, *key)
-                had_prompt = db.execute("DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
-                                        key).rowcount
+                with preserve_live_activity(db):
+                    had_prompt = db.execute(
+                        "DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'", key
+                    ).rowcount
                 db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
                 had_snapshot = db.execute('DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
                                           key).rowcount
@@ -1241,9 +1245,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             if hermes_home is not None and user is None:
                 # Preserve the incomplete observation without treating a lone
                 # profile reply as a confirmed live completion in either scope.
-                from scripts.learning_scheduler import historical_messages
+                from scripts.learning_scheduler import preserve_live_activity
 
-                activity = historical_messages(db)
+                activity = preserve_live_activity(db)
         with activity:
             message = db.execute(
                 'INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
@@ -1756,9 +1760,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         WHERE a.harness='hermes' AND a.session=? AND a.role='assistant'
                         ORDER BY a.seq
                     """, (completed_session,))
-                from scripts.learning_scheduler import historical_messages
+                from scripts.learning_scheduler import preserve_live_activity
 
-                with historical_messages(db):
+                with preserve_live_activity(db):
                     inserted_messages = 0
                     fresh_turn = False
                     if activity_enabled:

@@ -106,7 +106,7 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
             return False
     # A verified current Stop supplies a live signal even if Submit was lost.
     # Scans and explicit imports can only complete the historical record.
-    with nullcontext() if live_stop else learning_scheduler.historical_messages(db):
+    with nullcontext() if live_stop else learning_scheduler.preserve_live_activity(db):
         for role, excerpt, original, case in data:
             if role in rows:
                 seq = rows[role]['seq']

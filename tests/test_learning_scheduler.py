@@ -241,7 +241,7 @@ class SchedulerTests(unittest.TestCase):
             writer.execute('BEGIN IMMEDIATE')
             scheduler._note_activity(config, profile_approved=lambda: True)
         self.assertTrue(scheduler.defer_worker(config))
-        with learning.connection(config) as db, scheduler.historical_messages(db):
+        with learning.connection(config) as db, scheduler.preserve_live_activity(db):
             db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
                        "VALUES('hermes','s','current','assistant','{}')")
         self.now += 59

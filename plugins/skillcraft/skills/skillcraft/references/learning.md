@@ -1302,9 +1302,11 @@ one idle interval after first observation. The idle clock follows live messages,
 including a verified current Desktop Stop and a new Hermes completion in an
 auto-importing profile. Desktop scans, history imports, copies of Hermes
 pairs and duplicate deliveries leave the clock unchanged. The scheduler
-stores two sequence numbers for the latest stretch of recovered messages.
+stores two sequence numbers, the journal maximum and the last live position.
 It treats older journals without this metadata conservatively. In scheduler
-status, `last_message_seq` tracks live activity and can trail the journal.
+status, `last_message_seq` can trail the journal after recovery or exceed its
+maximum after an excluded turn. Removing the prompt clears its content while
+preserving the fact that the user was active.
 
 A worker launched by the scheduler checks the journal again at startup.
 If a live message arrived during launch,

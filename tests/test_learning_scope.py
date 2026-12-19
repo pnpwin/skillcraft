@@ -337,6 +337,47 @@ class LearningScopeTests(unittest.TestCase):
         with learning.connection(config) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
 
+    def test_excluded_prompt_cleanup_preserves_idle_time_across_recovery_orders(self):
+        from scripts import learning_scheduler as scheduler
+        from scripts.learning_defaults import PREFERENCES
+
+        self.make_skill(self.project, 'skip')
+        profile = self.home / '.hermes'
+        profile.mkdir()
+        learning.native_inventory(self.project, 'hermes', 'test:model', hermes_home=profile)
+        write_json(self.home / PREFERENCES, {'exclude': ['skip']})
+        config = learning.config_for(self.project, hermes_home=profile)
+        inventory = learning.source_inventory(config)
+
+        def recover(turn):
+            # An unrelated reply without a prompt is retained as history.
+            self.assertTrue(learning.observe(self.project, 'hermes', 'other', turn, 'assistant',
+                                             'Unpaired reply.', [], hermes_home=profile))
+
+        previous = 0
+        with patch.object(learning, 'wake') as wake:
+            for turn in ('before', 'between', 'after', 'none'):
+                with self.subTest(recovery=turn):
+                    if turn == 'before':
+                        recover(turn)
+                    self.assertTrue(learning.observe(self.project, 'hermes', 'live', turn, 'user',
+                                                     'Private prompt.', [], hermes_home=profile))
+                    with learning.connection(config) as db:
+                        live, at, due = scheduler._idle_activity(db, config, {}, 500)
+                    self.assertGreater(live, previous)
+                    previous = live
+                    if turn == 'between':
+                        recover(turn)
+                    self.assertFalse(learning.observe(self.project, 'hermes', 'live', turn, 'assistant',
+                                                      'Private answer.', inventory, hermes_home=profile))
+                    if turn == 'after':
+                        recover(turn)
+                    with learning.connection(config) as db:
+                        record = {'last_message_seq': live, 'last_activity_at': at}
+                        self.assertEqual(scheduler._idle_activity(db, config, record, 550), (live, at, due))
+                        self.assertFalse(db.execute("SELECT 1 FROM messages WHERE session='live'").fetchone())
+            wake.assert_not_called()
+
     def test_live_hermes_clock_survives_delayed_sync_with_or_without_profile_work(self):
         from scripts import learning_scheduler as scheduler
         from scripts.learning_automation import automatic_policy

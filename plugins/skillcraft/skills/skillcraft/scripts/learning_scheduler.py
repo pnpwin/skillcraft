@@ -413,17 +413,15 @@ def _message_seq(db):
 
 
 @contextmanager
-def historical_messages(db):
-    """Append only non-live messages inside one write transaction.
+def preserve_live_activity(db):
+    """Keep the live position across history imports and prompt cleanup.
 
-    messages.seq is AUTOINCREMENT. Remember just the end of the historical
-    suffix and the live position before it. The next live insert invalidates
-    the suffix automatically. Reads cost one index lookup even after a long import.
+    Record it alongside the new journal maximum in the same transaction.
+    Deleting an excluded prompt can leave live_seq above that maximum.
+    AUTOINCREMENT ensures the next new live row supersedes both positions.
     """
     if not db.in_transaction:
         db.execute('BEGIN IMMEDIATE')
-    db.execute('CREATE TABLE IF NOT EXISTS scheduler_backfill '
-               '(id INTEGER PRIMARY KEY CHECK(id=1), through_seq INTEGER NOT NULL, live_seq INTEGER NOT NULL)')
     live = _message_seq(db)
     changes = db.total_changes
     yield
@@ -431,6 +429,8 @@ def historical_messages(db):
         return
     latest = db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0]
     if latest != live:
+        db.execute('CREATE TABLE IF NOT EXISTS scheduler_backfill '
+                   '(id INTEGER PRIMARY KEY CHECK(id=1), through_seq INTEGER NOT NULL, live_seq INTEGER NOT NULL)')
         db.execute('INSERT OR REPLACE INTO scheduler_backfill VALUES (1,?,?)', (latest, live))
 
 
