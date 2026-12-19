@@ -484,7 +484,8 @@ def _note_activity(config, *, profile_approved=None):
     except OSError:
         return
     if record:
-        _update(identity, {'last_message_seq': seq, 'last_activity_at': now}, activity=True)
+        return _update(identity, {'last_message_seq': seq, 'last_activity_at': now},
+                       activity=True, approved=still_approved)
 
 
 def _update(identity, fields, *, activity=False, snapshot=None, approved=None):

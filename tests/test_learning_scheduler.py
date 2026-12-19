@@ -263,6 +263,19 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertFalse(scheduler.defer_worker(config))
 
+    def test_revocation_after_sqlite_commit_blocks_registry_update_and_timer(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 65
+        allowed = iter((True, False))
+        with patch.object(scheduler, 'ensure_fallback') as fallback:
+            scheduler.start(config, profile_approved=lambda: next(allowed))
+        fallback.assert_not_called()
+        self.assertEqual(scheduler._registered_scope(config)['last_activity_at'], self.now - 65)
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute('SELECT observed_at FROM scheduler_activity').fetchone()[0], self.now)
+
     def test_revoked_profile_cannot_record_a_delayed_completion(self):
         config = self.config(profile=True)
         path = self.journal(config)
