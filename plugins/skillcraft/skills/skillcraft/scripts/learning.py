@@ -1231,7 +1231,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                            and latest['turn'] == prior['turn'] else None)
         activity = nullcontext()
         if role == 'assistant':
-            db.execute('BEGIN IMMEDIATE')
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
                               (harness, session, turn)).fetchone()
             if hermes_home is not None and user is None:
