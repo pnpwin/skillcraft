@@ -79,10 +79,9 @@ def _record_pair(config, profile, session, turn, prompt, answer, stamp):
         if not latest or latest['fingerprint'] != config['fingerprint'] or _approval_stamp(latest) != stamp:
             return False
         inserted = _insert_pair(db, config, session, turn, prompt, answer, allow_partial=False, live_stop=True)
-    if inserted and learning_scheduler.policy(latest):
-        # Record the observed time after commit without arming another worker.
-        learning_scheduler._note_activity(latest)
-    return inserted
+        if inserted and learning_scheduler.policy(latest):
+            learning_scheduler.record_live_stop(db)
+        return inserted
 
 
 def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None, live_stop=False):

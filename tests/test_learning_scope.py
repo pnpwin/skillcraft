@@ -371,6 +371,10 @@ class LearningScopeTests(unittest.TestCase):
                 clock.return_value += 65
                 payload = dict(project=str(project), harness='hermes', session='session', turn='T1',
                                loaded=[], artifact_snapshot=False)
+                orphan = cli('observe', payload={**payload, 'turn': 'orphan', 'role': 'assistant',
+                                                 'text': 'A reply with no captured prompt.'})
+                self.assertTrue(orphan['inserted'])
+                self.assertFalse(scheduler.defer_worker(shared))
                 for role in ('user', 'assistant'):
                     result = cli('observe', payload={**payload, 'role': role, 'text': f'Example {role}.'})
                     self.assertTrue(result['inserted'])

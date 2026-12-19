@@ -1122,7 +1122,8 @@ def retain_task_content(automation):
 
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
-            model_steps=0, defer_feedback=False, tool_events=None, capture_facts=None, artifact_snapshot=True, scope_root=None):
+            model_steps=0, defer_feedback=False, tool_events=None, capture_facts=None, artifact_snapshot=True,
+            scope_root=None, arm_on_completion=False):
     recover_on_completion = (role == 'assistant' and hermes_home is None and harness in {'codex', 'opencode'}
                              and (scope_root is None or str(Path(project).resolve()) == scope_root))
     try:
@@ -1377,6 +1378,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             and config.get('learning_permissions', {}).get('background', True)
             and (paired or not inserted)):
         learning_home.dispatch(config)
+    if arm_on_completion and inserted and role == 'assistant' and (hermes_home is None or paired):
+        from scripts.learning_scheduler import arm
+
+        arm(project, hermes_home)
     return bool(inserted)
 
 
@@ -2710,10 +2715,7 @@ def main(argv=None):
                         print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
-            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot)
-            if inserted and payload.get('role') == 'assistant':
-                from scripts.learning_scheduler import arm
-                arm(payload['project'], home)
+            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot, arm_on_completion=True)
             if home is not None or receipt:
                 print(json.dumps({'inserted': inserted}))
             return 0

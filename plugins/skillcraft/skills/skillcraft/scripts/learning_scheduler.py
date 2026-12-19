@@ -52,13 +52,14 @@ def _standard_timer_allowed():
     return scheduler_mode() in ('new', 'standard') and not _launchagent_active()
 
 
-def start(config, *, profile_completion=False):
+def start(config, *, profile_approved=None):
     if not register(config):
         return
     state = config['state']
     if not (state / 'journal.sqlite').is_file():
         return
-    _note_activity(config, profile_completion=profile_completion)
+    if _note_activity(config, profile_approved=profile_approved) is False:
+        return
     if ensure_fallback() or _launchagent_active():
         return
     from scripts.learning_agent_lifecycle import report_failure, scheduler_mode
@@ -288,19 +289,24 @@ def arm(project, home):
     if home is not None:
         # A newly inserted native completion arms the two scopes *before*
         # sync-hermes copies any pairs. A later sync can also replay a backlog.
-        if config:
-            shared = _load(root, None)
-            if shared:
-                start(shared, profile_completion=True)
-        else:
-            # An A/B requirement can disable profile-local task work without
-            # disabling sync. Only record time in the existing shared journal.
-            from scripts.learning_profile import connected_policies, profile_context
+        from scripts.learning_profile import connected_policies, profile_context
 
-            scope = profile_context(root, home)
-            connected = scope and connected_policies(scope)
-            if connected and policy(connected[0]):
-                _note_activity(connected[0], profile_completion=True)
+        scope = profile_context(root, home)
+        connected = scope and connected_policies(scope)
+        if connected and policy(connected[0]):
+            shared, _ = connected
+
+            def approved():
+                current = connected_policies(scope)
+                return (current and policy(current[0]) and current[0]['state'] == shared['state']
+                        and current[0]['fingerprint'] == shared['fingerprint'])
+
+            if config:
+                start(shared, profile_approved=approved)
+            else:
+                # Strict A/B can disable local task work without disabling
+                # sync. Only record time in the existing shared journal.
+                _note_activity(shared, profile_approved=approved)
     if config:
         start(config)
 
@@ -426,26 +432,41 @@ def historical_messages(db):
         db.execute('INSERT OR REPLACE INTO scheduler_backfill VALUES (1,?,?)', (latest, live))
 
 
-def _note_activity(config, *, profile_completion=False):
+def _save_clock(db, seq, now):
+    db.execute('CREATE TABLE IF NOT EXISTS scheduler_activity '
+               '(id INTEGER PRIMARY KEY CHECK(id=1), message_seq INTEGER NOT NULL, observed_at REAL NOT NULL)')
+    db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
+
+
+def record_live_stop(db):
+    """Keep the observed time with the verified Desktop pair, without starting a worker."""
+    _save_clock(db, _message_seq(db), time.time())
+
+
+def _note_activity(config, *, profile_approved=None):
     """Record the time of a new message when a native completion arms the timer."""
     identity = registry.scope(config)
+    if not identity or Path(config['state']).absolute() != Path(identity['state']):
+        return
     now = time.time()
     record = _registered_scope(config) or {}
     try:
         path = _journal(Path(identity['state']))
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
             db.execute('BEGIN IMMEDIATE')
+            if profile_approved and not profile_approved():
+                return False
             seq = _message_seq(db)
-            db.execute('CREATE TABLE IF NOT EXISTS scheduler_activity '
-                       '(id INTEGER PRIMARY KEY CHECK(id=1), message_seq INTEGER NOT NULL, observed_at REAL NOT NULL)')
-            if not profile_completion:
+            if not profile_approved:
                 # The durable tick can observe a prompt before its native timer.
                 now = _activity_time(db, record, seq, now)
-            db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
+            _save_clock(db, seq, now)
     except sqlite3.OperationalError:
         # A busy project journal has no live row for a profile completion.
         # Keep its time in the existing registration, preserving the sequence.
-        if profile_completion and record:
+        if profile_approved and not profile_approved():
+            return False
+        if profile_approved and record:
             _update(identity, {'last_activity_at': now}, activity=True)
         return
     except OSError:
@@ -714,7 +735,10 @@ def _activity_time(db, record, seq, now):
     if _table(db, 'scheduler_activity'):
         row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
         if row and row[0] == seq:
-            last_activity = max(last_activity or 0, row[1])
+            # A profile completion can advance only the registry clock if
+            # SQLite is busy. The durable sequence can itself be ahead of the
+            # registry after an interruption. Neither clock may move backwards.
+            last_activity = max(record.get('last_activity_at') or 0, row[1])
     return min(last_activity, now) if last_activity is not None else now
 
 

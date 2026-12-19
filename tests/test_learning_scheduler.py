@@ -230,10 +230,16 @@ class SchedulerTests(unittest.TestCase):
         config = self.config()
         path = self.journal(config)
         scheduler.start(config)
+        # A previous process committed a new live row and clock but exited
+        # before it could advance the registry's sequence.
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                       "VALUES('codex','a','second','assistant','{}')")
+            db.execute('UPDATE scheduler_activity SET message_seq=2 WHERE id=1')
         self.now += 65
         with closing(sqlite3.connect(path)) as writer:
             writer.execute('BEGIN IMMEDIATE')
-            scheduler._note_activity(config, profile_completion=True)
+            scheduler._note_activity(config, profile_approved=lambda: True)
         self.assertTrue(scheduler.defer_worker(config))
         with learning.connection(config) as db, scheduler.historical_messages(db):
             db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
@@ -242,6 +248,32 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(scheduler.defer_worker(config))
         self.now += 1
         self.assertFalse(scheduler.defer_worker(config))
+
+    def test_shared_clock_rechecks_profile_approval_after_waiting_for_a_writer(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.start(config)
+        self.now += 65
+        before = path.read_bytes()
+        for busy in (False, True):
+            with self.subTest(busy=busy), closing(sqlite3.connect(path)) as writer:
+                if busy:
+                    writer.execute('BEGIN IMMEDIATE')
+                self.assertIs(scheduler._note_activity(config, profile_approved=lambda: False), False)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(scheduler.defer_worker(config))
+
+    def test_direct_clock_update_rejects_a_redirected_state_directory(self):
+        config = self.config()
+        scheduler.register(config)
+        other = self.config('other')
+        journal = self.journal(other)
+        config['state'].symlink_to(other['state'], target_is_directory=True)
+        before = journal.read_bytes()
+        scheduler._note_activity(config)
+        scheduler._note_activity(config, profile_approved=lambda: True)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertIsNone(scheduler.status(other).get('last_activity_at'))
 
     def test_history_append_rolls_back_with_the_pair_and_legacy_journals_stay_read_only(self):
         config = self.config()
