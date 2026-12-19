@@ -462,7 +462,9 @@ def _note_activity(config, *, profile_approved=None):
     try:
         path = _journal(Path(identity['state']))
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
-            db.execute('BEGIN IMMEDIATE')
+            # In rollback mode a reader can delay COMMIT. Wait for it before
+            # validating consent. WAL readers can continue during this write.
+            db.execute('BEGIN EXCLUSIVE')
             if not still_approved():
                 return False
             now = time.time()
@@ -471,7 +473,9 @@ def _note_activity(config, *, profile_approved=None):
                 # The durable tick can observe a prompt before its native timer.
                 now = _activity_time(db, record, seq, now)
             _save_clock(db, seq, now)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
+        if (getattr(error, 'sqlite_errorcode', 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return False
         # A busy project journal has no live row for a profile completion.
         # Keep its time in the existing registration, preserving the sequence.
         if profile_approved and record:
@@ -480,7 +484,7 @@ def _note_activity(config, *, profile_approved=None):
             return False
         return
     except OSError:
-        return
+        return False
     if record:
         return _update(identity, {'last_message_seq': seq, 'last_activity_at': now},
                        activity=True, approved=still_approved)

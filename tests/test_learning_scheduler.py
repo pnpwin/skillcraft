@@ -287,6 +287,37 @@ class SchedulerTests(unittest.TestCase):
         self.agent.assert_not_called()
         self.assertNotIn('last_activity_at', scheduler._registered_scope(config))
 
+    def test_clock_write_waits_for_rollback_journal_readers_before_approval(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.register(config)
+        connect = sqlite3.connect
+        with closing(connect(path)) as reader:
+            reader.execute('PRAGMA journal_mode=DELETE')
+            reader.execute('BEGIN')
+            reader.execute('SELECT COUNT(*) FROM messages').fetchone()
+            with (patch.object(sqlite3, 'connect', side_effect=lambda *a, **kw: connect(*a, **{**kw, 'timeout': 0})),
+                  patch.object(scheduler, '_save_clock', wraps=scheduler._save_clock) as save):
+                scheduler._note_activity(config)
+            save.assert_not_called()
+        self.assertNotIn('last_activity_at', scheduler._registered_scope(config))
+
+    def test_journal_disappearing_during_arm_does_not_start_a_timer(self):
+        config = self.config()
+        path = self.journal(config)
+        validate = scheduler._journal
+
+        def drop_enrollment(state):
+            del self.configs[config['root'], None]
+            path.unlink()
+            return validate(state)
+
+        with patch.object(scheduler, '_journal', side_effect=drop_enrollment):
+            scheduler.start(config)
+        self.assertFalse(path.exists())
+        self.agent.assert_not_called()
+        self.assertNotIn('last_activity_at', scheduler._registered_scope(config))
+
     def test_project_revoked_before_registry_update_cannot_start_a_timer(self):
         config = self.config()
         self.journal(config)
