@@ -1,5 +1,8 @@
 import json
+import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -214,6 +217,53 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual('blocked', report['status'], report)
         self.assertEqual([queued['witness']], [r[0] for r in self.db.execute('SELECT witness FROM after_turn_attempts')])
         self.assertEqual('done', self.db.execute('SELECT status FROM after_turn_queue').fetchone()[0])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX process exit status')
+    def test_interrupted_codex_version_check_preserves_the_original_task_and_budget(self):
+        from scripts import codex_runner
+        from scripts.learning_reflection import FIELDS
+
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        key = queued['id']
+
+        def execute(prompt, output, model, **kwargs):
+            if not interrupted.called:
+                return codex_runner.run_request({'schema_version': 1, 'mode': 'optimizer',
+                                                 'model': {'id': 'offline-test-model'},
+                                                 'directory': str(self.root), 'output': str(output)})
+            output.mkdir(parents=True)
+            proposal = dict.fromkeys(FIELDS, '')
+            proposal.update(decision='skip', reason='No reusable change', matches=[], source_ids=[])
+            (output / 'response.txt').write_text(json.dumps(proposal))
+            (output / 'run.json').write_text(json.dumps({'status': 'completed'}))
+            return {'status': 'completed'}
+
+        def process(now):
+            return run_batch(self.config, self.db, after_turn_id=key, now=now, update=lambda *_: None)
+
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch.dict(os.environ, {'CODEX_API_KEY': 'fixture'}, clear=True),
+              patch.object(codex_runner.shutil, 'which', return_value='/test/codex'),
+              patch.object(codex_runner, '_OtelCollector', **{'return_value.server_port': 9000}),
+              patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                  [], -signal.SIGTERM, '', '')) as interrupted,
+              patch('scripts.runtime.run_model', side_effect=execute) as model):
+            first = process(self.now)
+            self.assertEqual('service_unavailable', first['status'])
+            self.assertEqual([key], status(self.db, now=self.now)['queue_ids'])
+            self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+            later = self.now + timedelta(minutes=1)
+            second = process(later)
+            self.assertEqual('done', second['status'], second)
+            self.assertEqual('nothing_to_save', second['items'][0]['result']['status'])
+            self.assertEqual(1, status(self.db, now=later)['attempts_24h'])
+            self.assertEqual([(key, 'done')], [tuple(row) for row in self.db.execute(
+                'SELECT id,status FROM after_turn_queue')])
+            self.assertEqual(2, model.call_count)
 
     def test_service_preflight_recovery_leaves_an_uncharged_early_attempt_pending(self):
         run_batch(self.config, self.db, now=self.now)

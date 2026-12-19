@@ -14,7 +14,7 @@ TRANSIENT = re.compile(r'\b(?:429|502|503|504|timed? out|timeout|temporarily una
 
 WAITING_STATUSES = {
     'authorization_required': 'Authorize the approved model profile for background Reflect',
-    'service_unavailable': 'Start the approved OpenCode service for background Reflect',
+    'service_unavailable': 'Check the approved Codex CLI or start the enrolled OpenCode service for background Reflect',
 }
 
 

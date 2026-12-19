@@ -1331,14 +1331,18 @@ delay the next native completion. Reflect rechecks the approved inputs
 and permissions before resuming the item. Other items can finish during
 the first pass. With retries disabled, the normal schedule still applies.
 
-If OpenCode service discovery returns no endpoint, background Reflect
-reports `service_unavailable`. Start the service in the enrolled profile.
+Background Reflect reports `service_unavailable` if OpenCode service
+discovery returns no endpoint or if the Codex CLI version check times out
+or receives a termination signal before App Server starts. For OpenCode,
+start the service in the enrolled profile. For Codex, check that
+`codex --version` completes in the approved environment.
 An after-turn task that has not reached the model stays pending without
 using an attempt. With `retry_transient_errors` enabled, the scheduler
 backs off and resumes unfinished work after the idle interval. With
 retries disabled, wait for the ordinary schedule or run a manual review.
 A failed attempt that already reached the model still counts. Other preflight
-failures, including incompatible service configuration, keep their own
+failures, including an invalid version response, a missing executable,
+denied access or incompatible service configuration, keep their own
 diagnostic and do not trigger this recovery path.
 
 With `retry_transient_errors` enabled, a confirmed Codex transport failure

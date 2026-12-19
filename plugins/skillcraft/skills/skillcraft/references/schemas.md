@@ -258,7 +258,13 @@ Statuses:
 - `completed`: terminal success, admitted prompt confirmed, owned work finished.
 - `preflight_error` covers setup problems before execution. A Codex run
   missing the configured login source also records
-  `error_code: "authorization_required"` in `run.json`.
+  `error_code: "authorization_required"` in `run.json`. A timeout or
+  interruption of `codex --version` before App Server starts records
+  `error_code: "service_unavailable"`. Recognized POSIX signals are
+  HUP, INT, TERM and KILL, including launcher exits of 128 plus the signal
+  number. If the runner itself receives SIGTERM during this check, it
+  records the same result before propagating the exit. Other nonzero
+  exits and malformed version responses keep the ordinary preflight error.
 - `failed` records a failed Codex turn. A confirmed transient connection
   failure adds `error_code: "transient_transport"`. The runner omits the
   provider's error text from the saved turn event and run result.

@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -10,6 +12,50 @@ from scripts import codex_runner
 
 
 class CodexRunnerTests(unittest.TestCase):
+    def test_runner_termination_during_version_check_records_preflight_and_still_exits(self):
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(codex_runner.shutil, "which", return_value="/test/codex"),
+              patch.object(subprocess, "run", side_effect=SystemExit(128 + signal.SIGTERM)),
+              patch.object(subprocess, "Popen") as start):
+            output = Path(root) / "result"
+            with self.assertRaises(SystemExit) as stopped:
+                codex_runner.run_request({"schema_version": 1, "operation": "probe", "mode": "quality",
+                                          "directory": root, "output": str(output)})
+            self.assertEqual(128 + signal.SIGTERM, stopped.exception.code)
+            start.assert_not_called()
+            result = json.loads((output / "run.json").read_text())
+            self.assertEqual("preflight_error", result["status"])
+            self.assertEqual("service_unavailable", result["error_code"])
+
+    def test_interrupted_version_probe_is_distinct_from_a_broken_installation(self):
+        cases = [
+            (subprocess.TimeoutExpired(["codex", "--version"], 15), "service_unavailable"),
+            (subprocess.CompletedProcess([], 0, "other-cli 1.0", ""), None),
+            (subprocess.CompletedProcess([], 1, "", "private fixture"), None),
+            (PermissionError("permission denied"), None),
+            (FileNotFoundError("binary missing"), None),
+        ]
+        if os.name == "posix":
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+                for code in (-sig, 128 + sig):
+                    cases.append((subprocess.CompletedProcess([], code, "", "private fixture"), "service_unavailable"))
+            cases.append((subprocess.CompletedProcess([], -signal.SIGSEGV, "", ""), None))
+        for outcome, expected in cases:
+            with (self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root,
+                  patch.object(codex_runner.shutil, "which", return_value="/test/codex"),
+                  patch.object(subprocess, "run", side_effect=[outcome]),
+                  patch.object(subprocess, "Popen") as start):
+                output = Path(root) / "result"
+                result = codex_runner.run_request({"schema_version": 1, "operation": "probe", "mode": "quality",
+                                                   "directory": root, "output": str(output)})
+                start.assert_not_called()
+                self.assertEqual("preflight_error", result["status"])
+                self.assertIsNone(result["thread_id"])
+                self.assertIsNone(result["turn_id"])
+                saved = (output / "run.json").read_text()
+                self.assertNotIn("private fixture", saved)
+                self.assertEqual(expected, json.loads(saved).get("error_code"))
+
     def test_only_confirmed_failed_turn_transport_errors_are_retryable(self):
         for kind in ("httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"):
             for code in (None, 429, 502, 503, 504, 401, 403, 400, 200, "503"):
