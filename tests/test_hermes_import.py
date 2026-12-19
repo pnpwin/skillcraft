@@ -131,6 +131,8 @@ class HermesImportTest(unittest.TestCase):
         self.assertEqual(signals[1]['reproducible'], 0)
 
     def test_automatic_sync_only_imports_finished_feedback_and_model_steps_once(self):
+        from scripts import learning_scheduler
+
         self.run_cli('--hermes-home', str(self.profile), 'enable', str(self.project), '--auto-import')
         def observe(turn, role, text, **kwargs):
             return learning.observe(self.project, 'hermes', 'session', turn, role, text,
@@ -153,6 +155,8 @@ class HermesImportTest(unittest.TestCase):
         self.assertEqual(sync()['duplicates'], 1)
         self.wake.assert_called_once()
         with learning.connection(self.target) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 4)
+            self.assertEqual(learning_scheduler._message_seq(db), 0)
             row = db.execute('SELECT kind,note FROM evidence').fetchone()
             self.assertEqual(row['kind'], 'success')
             self.assertNotIn('private', row['note'])

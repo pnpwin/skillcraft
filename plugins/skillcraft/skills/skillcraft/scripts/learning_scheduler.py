@@ -52,13 +52,14 @@ def _standard_timer_allowed():
     return scheduler_mode() in ('new', 'standard') and not _launchagent_active()
 
 
-def start(config):
+def start(config, *, profile_approved=None):
     if not register(config):
         return
     state = config['state']
     if not (state / 'journal.sqlite').is_file():
         return
-    _note_activity(config)
+    if _note_activity(config, profile_approved=profile_approved) is False:
+        return
     if ensure_fallback() or _launchagent_active():
         return
     from scripts.learning_agent_lifecycle import report_failure, scheduler_mode
@@ -269,14 +270,14 @@ def ready(db, config, *, now=None, include_queue=True):
     return False
 
 
-def _load(root, home):
+def _load(root, home, *, clock_only=False):
     if home is None:
         from scripts.learning import config_for
-        config = config_for(root, trusted_internal=True)
+        config = config_for(root, trusted_internal=True, _clock_only=clock_only)
     else:
         from scripts.learning_profile import profile_context, profile_policy
         context = profile_context(root, home)
-        config = context and profile_policy(context)
+        config = context and profile_policy(context, clock_only=clock_only)
     if config and config['root'] == root and policy(config):
         return config
     return None
@@ -285,11 +286,29 @@ def _load(root, home):
 def arm(project, home):
     root = Path(project).resolve()
     config = _load(root, home)
-    if config and home is not None:
-        # Imports and profile-local task receipts have separate journals.
-        shared = _load(root, None)
-        if shared:
-            start(shared)
+    if home is not None:
+        # A newly inserted native completion arms the two scopes *before*
+        # sync-hermes copies any pairs. A later sync can also replay a backlog.
+        from scripts.learning_profile import connected_policies, profile_context
+
+        scope = profile_context(root, home)
+        connected = scope and connected_policies(scope, clock_only=bool(config))
+        if connected and policy(connected[0]):
+            shared, _ = connected
+
+            def approved():
+                current = connected_policies(scope, clock_only=True)
+                return (current and policy(current[0]) and current[0]['state'] == shared['state']
+                        and current[0]['fingerprint'] == shared['fingerprint'])
+
+            if config:
+                start(shared, profile_approved=approved)
+            else:
+                # Strict A/B can disable local task work without disabling
+                # sync. Only record time in the existing shared journal.
+                _note_activity(shared, profile_approved=approved)
+        # A shared writer may have blocked while this profile was disabled.
+        config = _load(root, home, clock_only=True)
     if config:
         start(config)
 
@@ -382,37 +401,103 @@ def _table(db, table):
 
 
 def _message_seq(db):
-    return db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0] if _table(db, 'messages') else 0
+    """Return the last live sequence, including unclassified legacy messages."""
+    if not _table(db, 'messages'):
+        return 0
+    if not _table(db, 'scheduler_backfill'):
+        return db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0]
+    return db.execute(
+        'SELECT COALESCE(b.live_seq, m.latest) FROM (SELECT COALESCE(MAX(seq),0) AS latest FROM messages) m '
+        'LEFT JOIN scheduler_backfill b ON b.id=1 AND b.through_seq=m.latest'
+    ).fetchone()[0]
 
 
-def _note_activity(config):
+@contextmanager
+def preserve_live_activity(db):
+    """Keep the live position across history imports and prompt cleanup.
+
+    Record it alongside the new journal maximum in the same transaction.
+    Deleting an excluded prompt can leave live_seq above that maximum.
+    AUTOINCREMENT ensures the next new live row supersedes both positions.
+    """
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+    live = _message_seq(db)
+    changes = db.total_changes
+    yield
+    if db.total_changes == changes:
+        return
+    latest = db.execute('SELECT COALESCE(MAX(seq),0) FROM messages').fetchone()[0]
+    if latest != live:
+        db.execute('CREATE TABLE IF NOT EXISTS scheduler_backfill '
+                   '(id INTEGER PRIMARY KEY CHECK(id=1), through_seq INTEGER NOT NULL, live_seq INTEGER NOT NULL)')
+        db.execute('INSERT OR REPLACE INTO scheduler_backfill VALUES (1,?,?)', (latest, live))
+
+
+def _save_clock(db, seq, now):
+    db.execute('CREATE TABLE IF NOT EXISTS scheduler_activity '
+               '(id INTEGER PRIMARY KEY CHECK(id=1), message_seq INTEGER NOT NULL, observed_at REAL NOT NULL)')
+    db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
+
+
+def record_live_stop(db):
+    """Keep the observed time with the verified Desktop pair, without starting a worker."""
+    _save_clock(db, _message_seq(db), time.time())
+
+
+def _note_activity(config, *, profile_approved=None):
     """Record the time of a new message when a native completion arms the timer."""
     identity = registry.scope(config)
-    now = time.time()
+    if not identity or Path(config['state']).absolute() != Path(identity['state']):
+        return False
+
+    def still_approved():
+        if profile_approved:
+            return profile_approved()
+        current = _load(config['root'], config.get('task_profile'), clock_only=True)
+        return (current and registry.scope(current) == identity
+                and current.get('fingerprint') == config.get('fingerprint'))
+
+    record = _registered_scope(config) or {}
     try:
         path = _journal(Path(identity['state']))
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
-            db.execute('BEGIN IMMEDIATE')
+            # In rollback mode a reader can delay COMMIT. Wait for it before
+            # validating consent. WAL readers can continue during this write.
+            db.execute('BEGIN EXCLUSIVE')
+            if not still_approved():
+                return False
+            now = time.time()
             seq = _message_seq(db)
-            db.execute('CREATE TABLE IF NOT EXISTS scheduler_activity '
-                       '(id INTEGER PRIMARY KEY CHECK(id=1), message_seq INTEGER NOT NULL, observed_at REAL NOT NULL)')
-            row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
-            if row and row[0] == seq:
-                now = row[1]
-            else:
-                db.execute('INSERT OR REPLACE INTO scheduler_activity VALUES (1,?,?)', (seq, now))
-    except (OSError, sqlite3.OperationalError):
-        # A concurrent writer or unavailable volume is handled by the next tick.
+            if not profile_approved:
+                # The durable tick can observe a prompt before its native timer.
+                now = _activity_time(db, record, seq, now)
+            _save_clock(db, seq, now)
+    except sqlite3.OperationalError as error:
+        if (getattr(error, 'sqlite_errorcode', 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return False
+        # A busy project journal has no live row for a profile completion.
+        # Keep its time in the existing registration, preserving the sequence.
+        if profile_approved and record:
+            return _update(identity, {'last_activity_at': time.time()}, activity=True, approved=still_approved)
+        if not still_approved():
+            return False
         return
-    _update(identity, {'last_message_seq': seq, 'last_activity_at': now}, activity=True)
+    except OSError:
+        return False
+    if record:
+        return _update(identity, {'last_message_seq': seq, 'last_activity_at': now},
+                       activity=True, approved=still_approved)
 
 
-def _update(identity, fields, *, activity=False, snapshot=None):
+def _update(identity, fields, *, activity=False, snapshot=None, approved=None):
     with registry.edit() as scopes:
+        if approved and not approved():
+            return False
         record = scopes.get(registry.key(identity))
         if record is None or any(record.get(field) != value for field, value in identity.items()):
             return
-        if activity and record.get('last_activity_at', 0) > fields.get('last_activity_at', 0):
+        if activity and (record.get('last_activity_at') or 0) > fields.get('last_activity_at', 0):
             return
         if snapshot is not None:
             fields = fields.copy()
@@ -662,14 +747,27 @@ def _timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc) if value is not None else None
 
 
-def _idle_activity(db, config, record, now):
-    seq = _message_seq(db)
+def _activity_time(db, record, seq, now):
     last_activity = record.get('last_activity_at') if record.get('last_message_seq') == seq else None
     if _table(db, 'scheduler_activity'):
         row = db.execute('SELECT message_seq,observed_at FROM scheduler_activity WHERE id=1').fetchone()
         if row and row[0] == seq:
-            last_activity = max(last_activity or 0, row[1])
-    last_activity = min(last_activity, now) if last_activity is not None else now
+            # A profile completion can advance only the registry clock if
+            # SQLite is busy. The durable sequence can itself be ahead of the
+            # registry after an interruption. Neither clock may move backwards.
+            last_activity = max(record.get('last_activity_at') or 0, row[1])
+    return min(last_activity, now) if last_activity is not None else now
+
+
+def _idle_activity(db, config, record, now):
+    # Pin a single read snapshot. The first backfill can create its marker
+    # and append rows between the legacy schema check and the sequence read.
+    db.execute('SAVEPOINT scheduler_idle')
+    try:
+        seq = _message_seq(db)
+        last_activity = _activity_time(db, record, seq, now)
+    finally:
+        db.execute('RELEASE scheduler_idle')
     idle_until = last_activity + 60 * policy(config)['idle_minutes']
     return seq, last_activity, idle_until
 

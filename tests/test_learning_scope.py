@@ -337,6 +337,106 @@ class LearningScopeTests(unittest.TestCase):
         with learning.connection(config) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
 
+    def test_excluded_prompt_cleanup_preserves_idle_time_across_recovery_orders(self):
+        from scripts import learning_scheduler as scheduler
+        from scripts.learning_defaults import PREFERENCES
+
+        self.make_skill(self.project, 'skip')
+        profile = self.home / '.hermes'
+        profile.mkdir()
+        learning.native_inventory(self.project, 'hermes', 'test:model', hermes_home=profile)
+        write_json(self.home / PREFERENCES, {'exclude': ['skip']})
+        config = learning.config_for(self.project, hermes_home=profile)
+        inventory = learning.source_inventory(config)
+
+        def recover(turn):
+            # An unrelated reply without a prompt is retained as history.
+            self.assertTrue(learning.observe(self.project, 'hermes', 'other', turn, 'assistant',
+                                             'Unpaired reply.', [], hermes_home=profile))
+
+        previous = 0
+        with patch.object(learning, 'wake') as wake:
+            for turn in ('before', 'between', 'after', 'none'):
+                with self.subTest(recovery=turn):
+                    if turn == 'before':
+                        recover(turn)
+                    self.assertTrue(learning.observe(self.project, 'hermes', 'live', turn, 'user',
+                                                     'Private prompt.', [], hermes_home=profile))
+                    with learning.connection(config) as db:
+                        live, at, due = scheduler._idle_activity(db, config, {}, 500)
+                    self.assertGreater(live, previous)
+                    previous = live
+                    if turn == 'between':
+                        recover(turn)
+                    self.assertFalse(learning.observe(self.project, 'hermes', 'live', turn, 'assistant',
+                                                      'Private answer.', inventory, hermes_home=profile))
+                    if turn == 'after':
+                        recover(turn)
+                    with learning.connection(config) as db:
+                        record = {'last_message_seq': live, 'last_activity_at': at}
+                        self.assertEqual(scheduler._idle_activity(db, config, record, 550), (live, at, due))
+                        self.assertFalse(db.execute("SELECT 1 FROM messages WHERE session='live'").fetchone())
+            wake.assert_not_called()
+
+    def test_live_hermes_clock_survives_delayed_sync_with_or_without_profile_work(self):
+        from scripts import learning_scheduler as scheduler
+        from scripts.learning_automation import automatic_policy
+
+        self.enterContext(patch.object(scheduler, '_launchagent_active', return_value=True))
+        self.enterContext(patch.object(learning, 'wake', return_value=None))
+        self.enterContext(patch.dict(os.environ, {'SKILLCRAFT_CAPTURE_RECEIPT': '1'}))
+        clock = self.enterContext(patch.object(scheduler.time, 'time'))
+
+        def cli(*args, payload=None):
+            output = io.StringIO()
+            with redirect_stdout(output), patch('sys.stdin', io.StringIO(json.dumps(payload))):
+                self.assertEqual(learning.main(['--hermes-home', str(profile), *args]), 0)
+            return json.loads(output.getvalue())
+
+        for require_ab in (False, True):
+            with self.subTest(require_ab=require_ab):
+                clock.return_value = 1800000000
+                project, profile = self.project / str(require_ab), self.home / f'profile-{require_ab}'
+                project.mkdir()
+                config = automatic_policy('project', 'codex', 'test-model')
+                config['automation'].update(auto_apply=False, ab_before_apply=require_ab,
+                                            scheduler={'idle_minutes': 1})
+                write_json(project / learning.CONFIG, config)
+                self.enable(project)
+                cli('enable', str(project), '--auto-import')
+                shared = learning.config_for(project)
+                with learning.connection(shared) as db:
+                    db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                               "VALUES('codex','a','first','assistant','{}')")
+                scheduler.start(shared)
+                clock.return_value += 65
+                payload = dict(project=str(project), harness='hermes', session='session', turn='T1',
+                               loaded=[], artifact_snapshot=False)
+                orphan = cli('observe', payload={**payload, 'turn': 'orphan', 'role': 'assistant',
+                                                 'text': 'A reply with no captured prompt.'})
+                self.assertTrue(orphan['inserted'])
+                self.assertFalse(scheduler.defer_worker(shared))
+                local = learning.config_for(project, hermes_home=profile)
+                with learning.connection(local) as db:
+                    self.assertEqual(scheduler._message_seq(db), 0)
+                for role in ('user', 'assistant'):
+                    result = cli('observe', payload={**payload, 'role': role, 'text': f'Example {role}.'})
+                    self.assertTrue(result['inserted'])
+                self.assertTrue(scheduler.defer_worker(shared))
+                clock.return_value += 5
+                cli('sync-hermes', str(project), 'session')
+                clock.return_value += 10
+                result = cli('observe', payload={**payload, 'role': 'assistant', 'text': 'Example assistant.'})
+                self.assertFalse(result['inserted'])
+                cli('sync-hermes', str(project), 'session')
+                with learning.connection(shared) as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 3)
+                    self.assertEqual(scheduler._message_seq(db), 1)
+                clock.return_value += 44
+                self.assertTrue(scheduler.defer_worker(shared))
+                clock.return_value += 1
+                self.assertFalse(scheduler.defer_worker(shared))
+
     def test_managed_hermes_import_works_with_periodic_schema_initialization(self):
         profile = self.home / '.hermes'
         profile.mkdir()

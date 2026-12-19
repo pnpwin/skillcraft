@@ -37,8 +37,8 @@ def profile_context(project, profile):
     return {'root': root, 'state': state, 'task_profile': profile}
 
 
-def profile_policy(scope):
-    """Use the shared project approval and prove this profile is still connected."""
+def connected_policies(scope, *, clock_only=False):
+    """Return both approvals for an auto-importing profile at the same root."""
     from scripts.learning import config_for
     from scripts.learning_automation import permits
 
@@ -46,13 +46,28 @@ def profile_policy(scope):
     if profile_context(root, profile) != scope:
         return None
     try:
-        local = config_for(root, hermes_home=profile, trusted_internal=True)
-        shared = config_for(root, trusted_internal=True)
-        if (not shared or not local or shared['scope'] != 'project'
+        local = config_for(root, hermes_home=profile, trusted_internal=True, _clock_only=clock_only)
+        shared = config_for(root, trusted_internal=True, _clock_only=clock_only)
+        if (not shared or not local
                 or shared['root'] != root or local['root'] != root or local['state'] != scope['state']
                 or local['fingerprint'] != shared['fingerprint'] or not local['auto_import']
                 or not permits(shared, 'background') or not permits(local, 'background')
                 or 'sessions' not in local['sources'] or 'sessions' not in shared['sources']):
+            return None
+        return shared, local
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def profile_policy(scope, *, clock_only=False):
+    """Authorize profile-local task Reflect only for a connected project."""
+    connected = connected_policies(scope, clock_only=clock_only)
+    if not connected:
+        return None
+    shared, local = connected
+    profile = scope['task_profile']
+    try:
+        if shared['scope'] != 'project':
             return None
         policy = shared.get('automation') or {}
         models = (local.get('automation') or {}).get('harnesses', {})

@@ -85,6 +85,19 @@ class DesktopRecoveryTests(unittest.TestCase):
             return [db.execute('SELECT count(*) FROM ' + name).fetchone()[0] for name in
                     ('messages', 'observed_turns', 'observations', 'pending_feedback', 'artifact_turn_snapshots')]
 
+    def test_clock_rechecks_consent_without_scanning_skills_under_locks(self):
+        from scripts import learning_scheduler as scheduler
+
+        with learning.connection(self.cfg):
+            pass
+        self.assertTrue(scheduler.register(self.cfg))
+        with mock.patch.object(learning, 'selected_skills', side_effect=AssertionError('catalog under lock')):
+            scheduler._note_activity(self.cfg)
+            before = scheduler._registered_scope(self.cfg)['last_activity_at']
+            self.config.write_text(json.dumps({**self.policy, 'enabled': False}))
+            self.assertIs(scheduler._note_activity(self.cfg), False)
+            self.assertEqual(scheduler._registered_scope(self.cfg)['last_activity_at'], before)
+
     def test_suggestion_does_not_reset_idle_or_create_a_pending_prompt(self):
         from scripts import learning_scheduler as scheduler
 
@@ -116,10 +129,16 @@ class DesktopRecoveryTests(unittest.TestCase):
                                              'user', text, [], defer_feedback=True))
 
     def test_exact_orphan_stop_restores_a_pair_once_without_new_authority(self):
-        self.send()
-        self.send()
+        from scripts import learning_scheduler
+
+        with mock.patch.object(learning_scheduler.time, 'time', return_value=1800000000) as clock:
+            self.send()
+            clock.return_value += 30
+            self.send()
         self.assertEqual(self.counts(), [2, 1, 0, 0, 0])
         with learning.connection(self.cfg) as db:
+            self.assertEqual(learning_scheduler._message_seq(db), 2)
+            self.assertEqual(learning_scheduler._idle_activity(db, self.cfg, {}, 1800001000)[1], 1800000000)
             self.assertEqual(tuple(db.execute('SELECT prompt,answer FROM observed_turns').fetchone()),
                              ('Explain the plan', 'Completed.'))
 

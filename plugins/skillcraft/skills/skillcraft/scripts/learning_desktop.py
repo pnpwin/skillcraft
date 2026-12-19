@@ -1,5 +1,5 @@
 """Reconcile local Codex Desktop text without inferring native hook evidence."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -9,7 +9,7 @@ import re
 import stat
 from time import monotonic
 
-from scripts import learning, learning_home
+from scripts import learning, learning_home, learning_scheduler
 from scripts.codex_history import is_suggestion_request
 from scripts.learning_history import _excerpt
 from scripts.learning_observations import finish_task_prompt, observation_kind, retained_text, save_task_text
@@ -78,10 +78,13 @@ def _record_pair(config, profile, session, turn, prompt, answer, stamp):
         latest = _policy(str(config['root']), profile)
         if not latest or latest['fingerprint'] != config['fingerprint'] or _approval_stamp(latest) != stamp:
             return False
-        return _insert_pair(db, config, session, turn, prompt, answer, allow_partial=False)
+        inserted = _insert_pair(db, config, session, turn, prompt, answer, allow_partial=False, live_stop=True)
+        if inserted and learning_scheduler.policy(latest):
+            learning_scheduler.record_live_stop(db)
+        return inserted
 
 
-def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None):
+def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None, live_stop=False):
     if not all(text and text.strip() for text in (prompt, answer)):
         return False
     extended = learning.retain_task_content(config['automation']) and not observation_kind(prompt, config)
@@ -101,21 +104,24 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
     for role, excerpt, original, _ in data:
         if role in rows and rows[role]['excerpt'] not in (excerpt, retained_text(original)):
             return False
-    for role, excerpt, original, case in data:
-        if role in rows:
-            seq = rows[role]['seq']
-            if role == 'user':
-                finish_task_prompt(db, *key, keep=extended)
-        else:
-            seq = db.execute(
-                'INSERT INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
-                'VALUES (?,?,?,?,?,?,?,?)',
-                (*key, role, '{}', 'Recovered Desktop text only. No skill or tool evidence.', case, excerpt),
-            ).lastrowid
-        if extended:
-            table = 'task_prompts' if role == 'user' else 'task_answers'
-            if not db.execute(f'SELECT 1 FROM {table} WHERE seq=?', (seq,)).fetchone():
-                save_task_text(db, seq, role, original, excerpt)
+    # A verified current Stop supplies a live signal even if Submit was lost.
+    # Scans and explicit imports can only complete the historical record.
+    with nullcontext() if live_stop else learning_scheduler.preserve_live_activity(db):
+        for role, excerpt, original, case in data:
+            if role in rows:
+                seq = rows[role]['seq']
+                if role == 'user':
+                    finish_task_prompt(db, *key, keep=extended)
+            else:
+                seq = db.execute(
+                    'INSERT INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
+                    'VALUES (?,?,?,?,?,?,?,?)',
+                    (*key, role, '{}', 'Recovered Desktop text only. No skill or tool evidence.', case, excerpt),
+                ).lastrowid
+            if extended:
+                table = 'task_prompts' if role == 'user' else 'task_answers'
+                if not db.execute(f'SELECT 1 FROM {table} WHERE seq=?', (seq,)).fetchone():
+                    save_task_text(db, seq, role, original, excerpt)
     # Backfill appends to the journal. Arrival order alone cannot establish
     # a reply link. Only a native predecessor can corroborate adjacency.
     from scripts.learning_dialogue import record_target
