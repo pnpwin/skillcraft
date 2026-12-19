@@ -257,7 +257,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, judge_revision,
                                          selected_files, verify_revision_receipt)
 
-    from scripts.learning_profile import reload_policy, require_publication_policy
+    from scripts.learning_profile import confirmation_lock, reload_policy, require_publication_policy
 
     current = reload_policy(config)
     policy = (current or {}).get('automation') or {}
@@ -340,13 +340,15 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
         verify_revision_receipt(latest, settings, source, snapshot, receipt, scheduled=True, **stamp)
         return receipt
 
-    write_consent = require_publication_policy(config)
     if (candidate.get('lesson') or {}).get('home_inference'):
-        if (route_consent is None or route_confirmation is None or write_consent is not None
+        if (route_consent is None or route_confirmation is None or config.get('task_profile') is not None
                 or config.get('scope') != 'home'):
             raise ValueError('Inferred publication requires both original enrollment checks')
         write_consent = route_consent
         approval['confirmation_guard'] = route_confirmation
+    else:
+        write_consent = require_publication_policy(config)
+        approval['confirmation_guard'] = lambda: confirmation_lock(config)
     if publication_check is not None:
         original_check = write_consent
 
@@ -520,7 +522,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
 
                     current, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
                     if current['status'] == 'applying' and _candidate_already_written(config, current):
-                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                           require_directory_identity=True)
                 raise
             finish_creation_recovery(applied)
             return {'status': 'applied', 'candidate': applied, 'recovered': True}
@@ -709,7 +712,8 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                   collision_roots=collisions, target=Path(candidate['target_path']))
         except (OSError, ValueError) as error:
             return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
-    if (config.get('automation') or {}).get('ab_before_apply') is False:
+    if ((config.get('automation') or {}).get('ab_before_apply') is False
+            or config.get('learning_permissions', {}).get('comparison') is False):
         return {'status': 'awaiting_checks', 'candidate': candidate, 'ab': 'skipped',
                 'reason': 'Automatic A/B is disabled. The staged draft is available for manual verification.'}
     if not splits["holdout"]:
@@ -1277,12 +1281,15 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
         if conflict:
             item["skip_reason"] = "ambiguous_existing_skill"
             item["related_skill"] = conflict
+    from scripts.learning_retries import WAITING_STATUSES
+
     processed = {
         (row["operation"], row["name"], row["topic"], row["row_ids"])
         for row in db.execute("SELECT operation,name,topic,row_ids,result FROM learning_batch_items "
                               "WHERE status='done' AND scope_hash=?", (scope_hash,))
         if not (row['operation'] in {'reflect', 'reflect-verify'} and row['result'] and
-                json.loads(row['result']).get('status') in {'reflection_preflight_error', 'awaiting_review'})
+                json.loads(row['result']).get('status') in {
+                    'reflection_preflight_error', 'awaiting_review', *WAITING_STATUSES})
     }
     def unprocessed(items):
         return [item for item in items if (
@@ -1384,6 +1391,34 @@ def _report(batch, items, config=None, db=None):
     return report
 
 
+def _resume_preflight(state, batch_id, slot, reason):
+    from scripts.learning_retries import WAITING_STATUSES, preflight_wait
+
+    if reason not in WAITING_STATUSES or not slot or slot in {'.', '..'} or Path(slot).name != slot:
+        raise ValueError('Invalid scheduled preflight slot or reason')
+    directory = Path(state).resolve(strict=True) / 'batches' / str(batch_id) / slot
+    if directory.resolve() != directory:
+        raise ValueError('Unsafe saved scheduled preflight directory')
+    output = directory / 'reflector'
+
+    def unstarted(attempt):
+        run = attempt / 'run.json'
+        if run.is_symlink():
+            raise ValueError('Unsafe saved scheduled preflight result')
+        return run.is_file() and preflight_wait(read_json(run)) == reason
+
+    previous = output.with_name(output.name + '.' + reason.replace('_', '-'))
+    if output.is_symlink() or previous.is_symlink():
+        raise ValueError('Unsafe saved scheduled preflight path')
+    if not unstarted(output):
+        return
+    if previous.exists():
+        if not unstarted(previous):
+            raise ValueError('Saved scheduled preflight changed')
+        shutil.rmtree(previous)
+    output.rename(previous)
+
+
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
               after_turn_id=None, retry_lesson=None, automatic_retry=False):
     """Run or resume one scheduled batch; `update` performs approved model work.
@@ -1394,6 +1429,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     The worker supplies `reload_config` to check enrollment before each model run.
     """
     from threading import Event
+    from scripts.learning_retries import WAITING_STATUSES, waiting_status
+    from scripts.learning_scheduler import RETRY_DELAYS, policy as scheduler_policy
     from scripts.runtime import model_consent
 
     automation = config.get("automation", {})
@@ -1504,8 +1541,22 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 from scripts.learning_task_receipts import consume_wakes
 
                 consume_wakes(db, config, planned)
+            if scheduled:
+                # Even an empty Hermes scan consumes the scheduled opportunity.
+                # Commit it with the plan or the no-evidence result below.
+                interval = automation.get("interval_days", 7)
+                next_due = _stamp(_utc(now) + timedelta(days=interval))
+                db.execute(
+                    "UPDATE learning_automation_schedule SET next_due_at=?,last_started_at=?,updated_at=? WHERE id=1",
+                    (next_due, stamp, stamp),
+                )
             if (reflect_topic is not None or (profile_tasks and not catchup_only) or pair_only) and not planned:
                 # A checked input may now be waiting for its second example.
+                if after_turn_id is not None:
+                    # The exact queued evidence is gone or already consumed.
+                    # Leave later turns and the underlying observations intact.
+                    db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=? AND status='pending'",
+                               (stamp, after_turn_id))
                 db.commit()
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
@@ -1538,34 +1589,27 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     db.execute("UPDATE learning_batch_items SET status='blocked' WHERE batch_id=?", (batch_id,))
                     db.commit()
                     return {'status': 'deferred_budget', 'items': []}
-            if scheduled:
-                interval = automation.get("interval_days", 7)
-                next_due = _stamp(_utc(now) + timedelta(days=interval))
-                db.execute(
-                    "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) "
-                    "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET next_due_at=excluded.next_due_at,last_started_at=excluded.last_started_at,updated_at=excluded.updated_at",
-                    (next_due, stamp, stamp),
-                )
             db.commit()
             batch = db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone()
         else:
             batch_id = batch["id"]
         focused_review = batch["manual_topic"] is not None
+        retry_preflight = not focused_review and (scheduler_policy(config) or {}).get('retry_transient_errors')
         # A recovered retry shares the manual topic format. Older automatic
         # retries can also be identified by their persisted attempt reservation.
-        requires_continuous = batch['schedule_kind'] == 'automatic_retry'
-        if ((batch['manual_topic'] or '').startswith('retry-lesson:') and not requires_continuous
-                and _table_exists(db, 'after_turn_attempts')):
+        retry_reservation = None
+        if (batch['manual_topic'] or '').startswith('retry-lesson:') and _table_exists(db, 'after_turn_attempts'):
             from scripts.learning_replay import PREFIX
             witness = PREFIX + batch['manual_topic'].removeprefix('retry-lesson:')
-            requires_continuous = db.execute(
-                'SELECT 1 FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
-            ).fetchone() is not None
+            retry_reservation = db.execute(
+                'SELECT witness FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
+            ).fetchone()
+        requires_continuous = batch['schedule_kind'] == 'automatic_retry' or retry_reservation is not None
 
         # Mappings are rebuilt from durable row IDs so interrupted runs resume
         # the same evidence set even if newer observations arrived meanwhile.
         for item_row in db.execute(
-                "SELECT * FROM learning_batch_items WHERE batch_id=? AND status!='done' ORDER BY ordinal",
+                "SELECT * FROM learning_batch_items WHERE batch_id=? AND status IN ('pending','running') ORDER BY ordinal",
                 (batch_id,)).fetchall():
             db.execute(
                 "UPDATE learning_batch_items SET status='running',error=NULL,updated_at=? WHERE id=?",
@@ -1643,10 +1687,19 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             try:
                 from scripts.learning_retries import retry_policy
 
+                prior = json.loads(item_row['result'] or '{}').get('status') if item_row['status'] == 'pending' else None
+                if prior in WAITING_STATUSES:
+                    if not retry_preflight:
+                        db.execute("UPDATE learning_batch_items SET status='done',updated_at=? WHERE id=?",
+                                   (_stamp(), item_row['id']))
+                        db.commit()
+                        continue
+                    _resume_preflight(config['state'], batch_id, item_row['name'], prior)
                 active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
                                            (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
+                reservation = active_queue or retry_reservation
                 with model_consent(require_approval), retry_policy(
-                        config, db, batch_id, active_queue[0] if active_queue else None):
+                        config, db, batch_id, reservation['witness'] if reservation else None):
                     if operation == 'reflect':
                         from scripts.learning_reflection import evaluate, reflect
 
@@ -1698,10 +1751,22 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                         else:
                             result = update(item_row["name"], settings, rows, batch_id)
                 status = result.get("status", "candidate_created") if isinstance(result, dict) else "candidate_created"
+                preflight_pending = (retry_preflight and operation == 'reflect' and status in WAITING_STATUSES
+                                     and not result.get('started_attempt'))
+                saved = {"status": status, "candidate": result}
+                if preflight_pending and status == 'authorization_required':
+                    # The worker may exit after committing this item but before reporting to the registry.
+                    saved['retry_at'] = time.time() + RETRY_DELAYS[-1]
                 db.execute(
-                    "UPDATE learning_batch_items SET status='done',result=?,updated_at=? WHERE id=?",
-                    (_json({"status": status, "candidate": result}), _stamp(), item_row["id"]),
+                    "UPDATE learning_batch_items SET status=?,result=?,updated_at=? WHERE id=?",
+                    ('pending' if preflight_pending else 'done',
+                     _json(saved), _stamp(), item_row["id"]),
                 )
+                # A missing login can be specific to one profile. Give the
+                # remaining independent items their usual turn in this pass.
+                if preflight_pending and status == 'service_unavailable':
+                    db.commit()
+                    break
             except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
                 db.execute(
                     "UPDATE learning_batch_items SET status='blocked',error=?,updated_at=? WHERE id=?",
@@ -1712,23 +1777,36 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         items = db.execute("SELECT * FROM learning_batch_items WHERE batch_id=? ORDER BY ordinal", (batch_id,)).fetchall()
         unfinished = any(row["status"] in {"pending", "running"} for row in items)
         result_statuses = []
+        started_attempt = False
+        pending_waits = set()
         for row in items:
             if row["status"] == "blocked":
                 result_statuses.append("blocked")
             elif row["result"]:
                 try:
-                    result_statuses.append(json.loads(row["result"]).get("status"))
+                    result = json.loads(row["result"])
+                    result_statuses.append(result.get("status"))
+                    if row['status'] == 'pending' and result.get('status') in WAITING_STATUSES:
+                        pending_waits.add(result['status'])
+                    candidate = result.get("candidate")
+                    started_attempt |= isinstance(candidate, dict) and candidate.get("started_attempt") is True
                 except (TypeError, ValueError):
                     pass
-        status = ("running" if unfinished else
+        waiting = waiting_status(result_statuses)
+        status = ((waiting_status(pending_waits) or "running") if unfinished else
+                  waiting if waiting else
                   "blocked" if "blocked" in result_statuses else
                   "blocked" if "reflection_preflight_error" in result_statuses else
                   "interrupted" if "interrupted" in result_statuses else
                   "awaiting_checks" if "awaiting_checks" in result_statuses else "done")
         batch_obj = dict(db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone())
         report = _report({**batch_obj, "status": status, "updated_at": _stamp()}, items, config, db)
+        if status in WAITING_STATUSES and retry_reservation and not report['resources']['summary']['model_runs']:
+            from scripts.learning_after_turn import release_attempt
+
+            release_attempt(db, retry_reservation['witness'], batch_id)
         db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
-                   (status, _stamp(), _json(report), batch_id))
+                   ('running' if unfinished else status, _stamp(), _json(report), batch_id))
         if not unfinished and batch['manual_topic'] is None and batch['schedule_kind'] != 'catchup':
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
@@ -1736,10 +1814,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             from scripts.learning_activity import settle
             settle(db, items)
         if not unfinished and batch['after_turn_id'] is not None:
-            budget_deferred = any(row['result'] and json.loads(row['result']).get('status') == 'deferred_budget'
-                                  for row in items)
-            db.execute("UPDATE after_turn_queue SET status=?,updated_at=? WHERE id=?",
-                       ('pending' if budget_deferred else 'done', _stamp(), batch['after_turn_id']))
+            if status in WAITING_STATUSES and not started_attempt:
+                db.execute("UPDATE after_turn_queue SET status='pending',attempt_batch_id=NULL,updated_at=? WHERE id=?",
+                           (_stamp(), batch['after_turn_id']))
+            else:
+                db.execute("UPDATE after_turn_queue SET status=?,updated_at=? WHERE id=?",
+                           ('pending' if 'deferred_budget' in result_statuses else 'done',
+                            _stamp(), batch['after_turn_id']))
         if (not profile_tasks and not unfinished and batch['manual_topic'] is None and _table_exists(db, 'learning_lessons')
                 and _table_exists(db, 'after_turn_queue')):
             from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX

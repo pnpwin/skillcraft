@@ -1,5 +1,6 @@
 """Owner-authorized publication for exact linked skill sources."""
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 
 from scripts.learning_promotion import (
-    _changed_files, _matches_tree, promote, requires_code_verification, rollback,
+    _changed_files, _matches_tree, promote, recover_exchange, requires_code_verification, rollback,
     tree_modes, write_recovery_record,
 )
 from scripts.utils import read_json, tree_hash
@@ -297,6 +298,7 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
 
         pending = current['state'] / 'linked-pending.json'
         promotion = promote(source, candidate, version, config['state'],
+                            track_directory_identity=True,
                             expected_candidate_hash=candidate_hash,
                             expected_source_modes=metadata['source_modes'],
                             expected_candidate_modes=metadata['candidate_modes'],
@@ -305,7 +307,7 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
             check_policy()
             catalogs = _catalog(current, name, settings, source, harnesses, candidate_hash)
             check_policy()
-            if not _matches_tree(source, candidate_hash, metadata['candidate_modes']):
+            if not recover_exchange(source, promotion, config['state'], require_directory_identity=True):
                 raise ValueError('The linked skill changed during catalog verification')
             result.update(status='applied', catalogs=catalogs, promotion=promotion)
             write_recovery_record(directory / 'publication.json', result)
@@ -313,6 +315,7 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
             # Every failed verification (including malformed native receipts)
             # must restore the exact prior tree. Process loss is handled by resume.
             reverted = rollback(source, promotion, config['state'],
+                                require_directory_identity=True,
                                 record_path=directory / 'catalog-rollback.json')
             result.update(status='blocked', reason=str(error), rollback=reverted)
             write_recovery_record(directory / 'publication.json', result)
@@ -331,7 +334,7 @@ def rollback_reflect(config, identity):
         return _rollback_record(config, directory)
 
 
-def _rollback_record(config, directory):
+def _rollback_record(config, directory, *, automatic=False):
     if directory.resolve(strict=True) != directory:
         raise ValueError('Linked rollback requires a private publication record')
     proposal_path = directory / 'proposal.json'
@@ -343,10 +346,16 @@ def _rollback_record(config, directory):
     current, source, grant = current_source(config, name, settings)
     if grant['mode'] != AUTO_APPLY or str(source) != record['source'] or grant['source'] != record['alias']:
         raise ValueError('Linked rollback requires current approval for the original source')
-    return _restore_snapshot(current, directory, source, record)
+    return _restore_snapshot(current, directory, source, record, automatic=automatic)
 
 
-def _restore_snapshot(current, directory, source, record):
+def _matches_proposal(proposal, promotion):
+    return all(promotion.get(key) == proposal[field] for key, field in (
+        ('source', 'source'), ('before_hash', 'source_hash'), ('after_hash', 'candidate_hash'),
+        ('before_modes', 'source_modes'), ('after_modes', 'candidate_modes')))
+
+
+def _restore_snapshot(current, directory, source, record, *, automatic=False, defer_owner_edit=False):
     promotion_path = directory / 'promotion.json'
     if promotion_path.is_symlink() or not promotion_path.is_file():
         raise ValueError('No linked publication swap was recorded')
@@ -355,26 +364,87 @@ def _restore_snapshot(current, directory, source, record):
     if (backup.parent != current['state'] / 'snapshots' or backup.resolve(strict=True) != backup
             or promotion['backup_hash'] != record['source_hash']):
         raise ValueError('Linked rollback backup is outside the verified private state')
-    if (promotion['source'] != record['source'] or promotion['before_hash'] != record['source_hash']
-            or promotion['after_hash'] != record['candidate_hash']
-            or promotion['before_modes'] != record['source_modes']
-            or promotion['after_modes'] != record['candidate_modes']):
+    if not _matches_proposal(record, promotion):
         raise ValueError('Linked rollback record differs from the verified proposal')
     if _matches_tree(source, promotion['before_hash'], promotion['before_modes']):
         return {'status': 'already_restored', 'source': str(source)}
-    return rollback(source, promotion, current['state'], record_path=directory / 'rollback.json')
+    if defer_owner_edit and promotion.get('directory_identity'):
+        from scripts.learning_promotion import directory_identity
+
+        if (directory_identity(source) != promotion['directory_identity']
+                or not _matches_tree(source, promotion['after_hash'], promotion['after_modes'])):
+            # The linked marker still prevents another swap. Leave this tree
+            # alone while the worker handles separately authorized tasks.
+            return None
+    return rollback(source, promotion, current['state'], record_path=directory / 'rollback.json',
+                    require_directory_identity=automatic)
 
 
-def recover_pending(scope):
-    """Under the worker lock, only undo an unverified, previously authorized exchange."""
+def _read_linked_receipt(path):
+    from scripts.learning_defaults import _owner_file
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    contents = _owner_file(path) if info.st_nlink == 1 else None
+    if contents is None:
+        raise ValueError('Unsafe linked publication receipt')
+    receipt = json.loads(contents[0])
+    if not isinstance(receipt, dict):
+        raise ValueError('Invalid linked publication receipt')
+    return receipt
+
+
+def terminal_publication(directory, proposal, promotion):
+    """Verify a terminal linked result against its proposal and durable swaps."""
+    result = _read_linked_receipt(directory / 'publication.json')
+    if result is None:
+        return None
+    if (not proposal or proposal.get('mode') != AUTO_APPLY or not promotion
+            or not promotion.get('directory_identity') or not _matches_proposal(proposal, promotion)):
+        raise ValueError('Terminal linked publication has no matching promotion record')
+
+    swap_fields = ('source', 'before_hash', 'after_hash', 'before_modes', 'after_modes',
+                   'directory_identity', 'exchange_stage')
+    source = promotion['source']
+    after_hash = promotion['after_hash']
+    if result.get('status') == 'applied':
+        checked = result.get('promotion')
+        catalogs = result.get('catalogs')
+        if (isinstance(checked, dict) and all(checked.get(key) == promotion[key] for key in swap_fields)
+                and isinstance(catalogs, dict) and catalogs
+                and all(isinstance(item, dict) and item.get('harness') == harness
+                        and item.get('verified') is True and item.get('target_path') == source
+                        and item.get('target_hash') == after_hash and item.get('loaded_hash') == after_hash
+                        for harness, item in catalogs.items())):
+            return result
+    if result.get('status') == 'blocked':
+        restored = result.get('rollback')
+        if isinstance(restored, dict) and restored.get('source') == source:
+            if restored.get('status') == 'already_restored':
+                target = Path(source)
+                if (target.resolve(strict=True) == target
+                        and _matches_tree(target, promotion['before_hash'], promotion['before_modes'])):
+                    return result
+            elif (restored.get('before_hash') == after_hash and restored.get('after_hash') == promotion['before_hash']
+                  and restored.get('before_modes') == promotion['after_modes']
+                  and restored.get('after_modes') == promotion['before_modes'] and restored.get('directory_identity')):
+                for filename in ('catalog-rollback.json', 'rollback.json'):
+                    saved = _read_linked_receipt(directory / filename)
+                    if saved and all(restored.get(key) == saved[key] for key in swap_fields):
+                        return result
+    raise ValueError('Invalid terminal linked publication receipt')
+
+
+def _pending_exchange(scope):
     from scripts.learning import learning_state
     from scripts.learning_defaults import _owner_file
-    import json
 
     state = scope['state']
     pending = state / 'linked-pending.json'
     if not pending.is_file() or state != learning_state(scope['root']):
-        return []
+        return None
     intent = json.loads(_owner_file(pending)[0])
     directory = state / intent['record']
     if (intent['root'] != str(scope['root']) or directory.resolve(strict=True) != directory
@@ -385,16 +455,53 @@ def recover_pending(scope):
     if (sha256(proposal).hexdigest() != intent['proposal_sha256'] or record['mode'] != AUTO_APPLY
             or record['source'] != intent['source']):
         raise ValueError('Linked publication intent does not match the reviewed proposal')
+    return directory, record
+
+
+def _withheld(scope, directory, record):
+    name = record['skill']
+    if directory.parent.name != 'linked-patches' and directory.name != name:
+        raise ValueError('Linked recovery skill differs from its revision')
+    settings = scope.get('skills', {}).get(name)
+    return ('skills' in scope and (scope.get('automation') or {}).get('auto_apply')
+            and (settings is None or settings.get('auto_apply') is False))
+
+
+def withdrawn_patch(scope):
+    """Identify a withdrawn Reflect patch independently of scheduled revision rows."""
+    exchange = _pending_exchange(scope)
+    if exchange is not None:
+        directory, record = exchange
+        if directory.parent.name == 'linked-patches' and _withheld(scope, directory, record):
+            return record['skill']
+    return None
+
+
+def recover_pending(scope):
+    """Under the worker lock, only undo an unverified, previously authorized exchange."""
+    exchange = _pending_exchange(scope)
+    if exchange is None:
+        return []
+    directory, record = exchange
+    pending = scope['state'] / 'linked-pending.json'
     publication = directory / 'publication.json'
     restored = []
-    if _owner_file(publication) is None and _owner_file(directory / 'promotion.json') is not None:
+    promotion = _read_linked_receipt(directory / 'promotion.json')
+    if terminal_publication(directory, record, promotion) is None:
         source = Path(record['source'])
         if source.resolve(strict=True) != source:
             raise ValueError('Linked recovery source must remain canonical')
-        receipt = _restore_snapshot(scope, directory, source, record)
-        write_recovery_record(publication, {'status': 'blocked', 'rollback': receipt,
-                                            'reason': 'Interrupted linked publication restored the previous version'})
-        restored.append(directory.name)
+        if promotion is None:
+            if not _matches_tree(source, record['source_hash'], record['source_modes']):
+                raise ValueError('Missing linked exchange receipt for a changed source')
+        else:
+            deferred = _withheld(scope, directory, record)
+            receipt = _restore_snapshot(scope, directory, source, record, automatic=True, defer_owner_edit=deferred)
+            if receipt is None:
+                return []
+            write_recovery_record(publication, {'status': 'blocked', 'rollback': receipt,
+                                                'reason': 'Interrupted linked publication restored the previous version'})
+            restored.append(directory.name)
     pending.unlink(missing_ok=True)
     return restored
 
@@ -406,17 +513,17 @@ def resume(config, name, settings, directory):
     with enrollment_lock(config['root']):
         _, source, _ = current_source(config, name, settings)
         publication = directory / 'publication.json'
-        if publication.is_symlink() or directory.resolve(strict=True) != directory:
+        if directory.resolve(strict=True) != directory:
             raise ValueError('Linked publication recovery requires a private record')
-        if publication.is_file():
-            result = read_json(publication)
-            promotion = result.get('promotion')
-            if result['status'] == 'applied' and (
-                    promotion['source'] != str(source)
-                    or not _matches_tree(source, promotion['after_hash'], promotion['after_modes'])):
+        proposal = _read_linked_receipt(directory / 'proposal.json')
+        promotion = _read_linked_receipt(directory / 'promotion.json')
+        result = terminal_publication(directory, proposal, promotion)
+        if result is not None:
+            if promotion['source'] != str(source) or (result['status'] == 'applied' and not recover_exchange(
+                    source, promotion, config['state'], require_directory_identity=True)):
                 raise ValueError('The completed linked publication is no longer active')
             return result
-        restored = _rollback_record(config, directory)
+        restored = _rollback_record(config, directory, automatic=True)
         result = {'status': 'blocked', 'reason': 'Interrupted linked publication restored the previous version',
                   'rollback': restored}
         write_recovery_record(publication, result)

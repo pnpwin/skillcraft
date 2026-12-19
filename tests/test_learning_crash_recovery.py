@@ -13,6 +13,9 @@ from tests.revision_review_fixtures import approve
 
 class ScheduledPublicationRecovery(unittest.TestCase):
     def setUp(self):
+        # These fixtures exercise catalog evidence and filesystem receipts in
+        # isolation. The scheduler crash tests use an enrolled owner policy.
+        self.enterContext(patch.object(learning_worker, '_require_scheduled_catalog_approval'))
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.db = sqlite3.connect(":memory:")
@@ -128,7 +131,7 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         after_hash = learning_promotion._tree_hash(candidate)
         state = self.root / "state"
         promotion = learning_promotion.promote(source, candidate, before_hash, state,
-                                               expected_candidate_hash=after_hash)
+                                               expected_candidate_hash=after_hash, track_directory_identity=True)
         attempt = self.root / "attempt"
         attempt.mkdir()
         cases = [{"id": "approved-case", "group": "approved-family", "protect": True,
@@ -266,7 +269,7 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         (candidate / "SKILL.md").write_text("after", encoding="utf-8")
         candidate_hash = learning_promotion._tree_hash(candidate)
         promotion = learning_promotion.promote(source, candidate, before_hash, self.root / "state",
-                                               expected_candidate_hash=candidate_hash)
+                                               expected_candidate_hash=candidate_hash, track_directory_identity=True)
         report = {"policy_hash": "policy", "promotion": promotion}
         config = {"fingerprint": "policy", "root": self.root, "state": self.root / "state"}
         settings = {"harnesses": {"codex": {"model": "unused"}}}
@@ -293,7 +296,7 @@ class ScheduledPublicationRecovery(unittest.TestCase):
                 (candidate / 'SKILL.md').write_text('after')
                 after = learning_promotion._tree_hash(candidate)
                 state = root / 'state'
-                promotion = learning_promotion.promote(source, candidate, before, state)
+                promotion = learning_promotion.promote(source, candidate, before, state, track_directory_identity=True)
                 attempt = root / 'attempt'
                 attempt.mkdir()
                 binary = root / 'codex'
@@ -329,6 +332,86 @@ class ScheduledPublicationRecovery(unittest.TestCase):
                     self.assertEqual('applied', report['status'])
                     self.assertEqual(after, learning_promotion._tree_hash(source))
 
+    def test_interrupted_script_requires_identity_for_automatic_rollback(self):
+        source = self.root / 'skill'
+        source.mkdir()
+        attempt = self.root / 'attempt'
+        attempt.mkdir()
+        candidate = {'id': 'example-id', 'name': 'example', 'status': 'applying',
+                     'source_path': str(source), 'target_path': str(source),
+                     'source_hash': 'before', 'candidate_hash': 'after'}
+        report = {'scheduled': True, 'status': 'publishing_script', 'candidate_id': candidate['id'],
+                  'policy_hash': 'previous', 'before': 'before', 'candidate_hash': 'after'}
+        (attempt / 'report.json').write_text(json.dumps(report))
+        with (patch.object(learning_worker, 'source_matches_report', return_value=True),
+              patch('scripts.learning_candidates.load_candidate', return_value=(candidate, None)),
+              patch('scripts.learning_candidates.rollback_candidate', side_effect=ValueError('changed')) as restore):
+            status = learning_worker.recover_attempt(attempt, source, self.root / 'state', name='example',
+                                                     config={'fingerprint': 'changed'}, settings={'auto_apply': False})
+        self.assertEqual('blocked', status)
+        self.assertIs(restore.call_args.kwargs.get('require_directory_identity'), True)
+
+    def test_interrupted_catalog_rollback_does_not_adopt_an_identical_copy(self):
+        import shutil
+
+        source, candidate = self.root / 'skill', self.root / 'candidate'
+        for path, text in ((source, 'before'), (candidate, 'after')):
+            path.mkdir()
+            (path / 'SKILL.md').write_text(text)
+        state = self.root / 'state'
+        promotion = learning_promotion.promote(source, candidate, learning_promotion._tree_hash(source),
+                                               state, track_directory_identity=True)
+        attempt = self.root / 'attempt'
+        attempt.mkdir()
+        receipt = learning_promotion.rollback(source, promotion, state, require_directory_identity=True,
+                                              record_path=attempt / 'catalog-rollback.json')
+        self.assertEqual(learning_promotion.directory_identity(source), receipt.get('directory_identity'))
+        saved = self.root / 'previous'
+        source.rename(saved)
+        shutil.copytree(saved, source)
+        before = source.stat().st_ino
+        report = {'scheduled': True, 'promotion': promotion, 'policy_hash': 'old'}
+        with self.assertRaisesRegex(ValueError, 'rollback_identity_mismatch'):
+            learning_worker.finish_scheduled_promotion({'state': state}, {}, source, report, attempt)
+        self.assertEqual(before, source.stat().st_ino)
+
+        # A failed rollback check must not fall through to replaying the
+        # original activation intent against an owner's identical replacement.
+        staged = attempt / 'candidate'
+        candidate.rename(staged)
+        report.update(status='verifying_catalog', candidate=str(staged), source_canonical=str(source.resolve()))
+        intent = {'before_hash': promotion['before_hash'], 'after_hash': promotion['after_hash'],
+                  'candidate_modes': promotion['after_modes']}
+        for filename, record in [('report', report), ('promotion', promotion), ('activation-intent', intent)]:
+            (attempt / f'{filename}.json').write_text(json.dumps(record))
+        with patch.object(learning_promotion, 'promote', side_effect=ValueError('unexpected promotion')) as activate:
+            self.assertEqual('blocked', learning_worker.recover_attempt(attempt, source.resolve(), state))
+            activate.assert_not_called()
+        self.assertIn('rollback', json.loads((attempt / 'report.json').read_text())['reason'])
+        self.assertEqual(before, source.stat().st_ino)
+
+    def test_failed_scheduled_catalog_preserves_identical_owner_copy(self):
+        import shutil
+
+        source, candidate = self.root / 'skill', self.root / 'candidate'
+        for path, text in ((source, 'before'), (candidate, 'after')):
+            path.mkdir()
+            (path / 'SKILL.md').write_text(text)
+        config = {'fingerprint': 'policy', 'root': self.root, 'state': self.root / 'state'}
+        promotion = learning_promotion.promote(source, candidate, learning_promotion._tree_hash(source),
+                                               config['state'], track_directory_identity=True)
+        report = {'scheduled': True, 'policy_hash': 'policy', 'promotion': promotion}
+        installed = self.root / 'installed'
+        source.rename(installed)
+        shutil.copytree(installed, source)
+        attempt = self.root / 'attempt'
+        attempt.mkdir()
+        settings = {'harnesses': {'codex': {'model': 'unused'}}}
+        with (patch('scripts.learning_candidates.native_catalog_probe', side_effect=ValueError('unavailable')),
+              self.assertRaisesRegex(ValueError, 'rollback_identity_mismatch')):
+            learning_worker.finish_scheduled_promotion(config, settings, source, report, attempt)
+        self.assertEqual(learning_promotion._tree_hash(installed), learning_promotion._tree_hash(source))
+
     def test_catalog_failure_preserves_external_third_hash(self):
         source = self.root / "skill"
         source.mkdir()
@@ -337,7 +420,8 @@ class ScheduledPublicationRecovery(unittest.TestCase):
         candidate = self.root / "candidate"
         candidate.mkdir()
         (candidate / "SKILL.md").write_text("after", encoding="utf-8")
-        promotion = learning_promotion.promote(source, candidate, before_hash, self.root / "state")
+        promotion = learning_promotion.promote(source, candidate, before_hash, self.root / "state",
+                                               track_directory_identity=True)
         (source / "SKILL.md").write_text("external edit", encoding="utf-8")
         external_hash = learning_promotion._tree_hash(source)
         report = {"policy_hash": "policy", "promotion": promotion}

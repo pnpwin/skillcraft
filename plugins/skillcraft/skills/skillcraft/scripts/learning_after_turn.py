@@ -108,13 +108,21 @@ def pending(db):
     return db.execute("SELECT 1 FROM after_turn_queue WHERE status='pending' LIMIT 1").fetchone() is not None
 
 
-def budget_available(db, *, now=None):
+def budget_resume_at(db, *, now=None):
+    """Return the first free slot in the rolling window, or None if ready."""
     ensure_schema(db)
     from datetime import datetime
     current = datetime.fromisoformat(_stamp(now).replace('Z', '+00:00'))
     cutoff = _stamp(current - timedelta(seconds=WINDOW_SECONDS))
-    return db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?',
-                      (cutoff,)).fetchone()[0] < MAX_ATTEMPTS_PER_WINDOW
+    row = db.execute('SELECT reserved_at FROM after_turn_attempts WHERE reserved_at > ? '
+                     'ORDER BY reserved_at DESC LIMIT 1 OFFSET ?', (cutoff, MAX_ATTEMPTS_PER_WINDOW - 1)).fetchone()
+    if row:
+        return datetime.fromisoformat(row[0].replace('Z', '+00:00')) + timedelta(seconds=WINDOW_SECONDS)
+    return None
+
+
+def budget_available(db, *, now=None):
+    return budget_resume_at(db, now=now) is None
 
 
 def reserve_attempt(db, witness, batch_id, *, now=None):
@@ -140,6 +148,11 @@ def reserve_attempt(db, witness, batch_id, *, now=None):
                (witness, stamp, batch_id))
     db.commit()
     return 'reserved'
+
+
+def release_attempt(db, witness, batch_id):
+    """Release the reservation for a confirmed preflight without a model call."""
+    db.execute('DELETE FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id))
 
 
 def status(db, *, now=None):

@@ -3,19 +3,53 @@ import { fileURLToPath } from 'node:url';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import { fallback as serviceRegistration, Service } from '@opencode/client/service';
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, initialCursor, learningEventPhase,
+  completedModelSteps, completedToolEvents, confirmedNewUserTurn, consumeWithReconnect, homeLearningModel, homeSkillcraftPackage, initialCursor, learningEventPhase,
   inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
-  pendingBeforeToolUse, reconcileProjection, selectTurn, spawnBounded, turnsAfter, verifiedSkills,
+  pendingBeforeToolUse, reconcileProjection, selectTurn, spawnBounded, startSchedulerLifecycle, turnsAfter, verifiedSkills,
 } from './src/opencode/learning.js';
 
 const skillID = Skill.ID.make('skillcraft');
 const skillPath = fileURLToPath(new URL('./skills/skillcraft/SKILL.md', import.meta.url));
 const learningPath = fileURLToPath(new URL('./skills/skillcraft/scripts/learning.py', import.meta.url));
+const lifecyclePath = fileURLToPath(new URL('./skills/skillcraft/scripts/learning_agent_lifecycle.py', import.meta.url));
+let lifecycleStarted = false;
+
+function localClient(endpoint) {
+  return OpenCode.make({
+    baseUrl: endpoint.url,
+    headers: Service.headers(endpoint),
+    fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
+  });
+}
+
+async function checkSchedulerOnStartup() {
+  // OpenCode can set up one module for several Locations in the same service.
+  if (lifecycleStarted || process.platform !== 'darwin' || process.env.SKILLCRAFT_LEARNING_INTERNAL === '1'
+      || !existsSync(lifecyclePath)) return;
+  lifecycleStarted = true;
+  const home = await realpath(homedir());
+  const signal = AbortSignal.timeout(5000);
+  while (!signal.aborted) {
+    const endpoint = await localServiceEndpoint(serviceRegistration(), process.pid).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (endpoint) {
+      const packageSpec = await homeSkillcraftPackage(localClient(endpoint), home, process.pid, skillPath, signal);
+      if (packageSpec) {
+        startSchedulerLifecycle(lifecyclePath, packageSpec);
+        return;
+      }
+    }
+    await delay(500, undefined, { signal, ref: false });
+  }
+}
 
 function pythonExecutable() {
   const configured = process.env.SKILLCRAFT_VENV;
@@ -274,11 +308,7 @@ export default Plugin.define({
         if (home === project) return true;
         const endpoint = await localServiceEndpoint(serviceRegistration(), process.pid);
         if (!endpoint) return false;
-        const client = OpenCode.make({
-          baseUrl: endpoint.url,
-          headers: Service.headers(endpoint),
-          fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
-        });
+        const client = localClient(endpoint);
         const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
         const model = await homeLearningModel(client, home, process.pid, skillPath, signal);
         if (signal.aborted || !resolvedModelArgument(model)) return false;
@@ -464,6 +494,7 @@ export default Plugin.define({
       abort.signal,
       { onConnected: reconcileAll },
     );
+    void checkSchedulerOnStartup().catch(() => {});
     return () => {
       abort.abort();
       void promptRegistration.dispose();

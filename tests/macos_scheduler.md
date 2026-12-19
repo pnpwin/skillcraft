@@ -1,0 +1,318 @@
+# macOS scheduler acceptance for #70
+
+This manual protocol checks the installed user LaunchAgent, a real sleep and wake, a restart and GUI login, and the idle timer after removal. Run it on a disposable macOS host or VM as a dedicated temporary GUI user. Use a fresh account with no model credentials, harness sessions, SkillCraft registrations, or other SkillCraft scheduler job. Keep the fixture and the evidence under that account's home so they survive a restart.
+
+Obtain explicit approval for each sleep, restart, logout, and login before carrying it out. Use the macOS UI for those transitions. The commands below prepare the fixture and record observations. Do not run any of the install, transition, or removal steps on an everyday account.
+
+The fixture uses a synthetic interrupted Learning batch with zero items. A successful worker finishes that exact batch without calling a model or publishing a skill. Use the publication acceptance check at the end if claiming that an eligible proposal was published exactly once.
+
+On installation, inspect the plist with `plutil -p "$PLIST"`. Its program arguments must invoke the standalone verifier with isolated Python, the versioned snapshot entry point and `scheduler-tick`. Record the digest names for the verifier and snapshot. Check that the job exits successfully after login and that the expected journal row changes.
+
+## Optional agent lifecycle
+
+Use the disposable account described below and start with no existing
+SkillCraft job. Do not exercise first-run behavior from the main account
+or share the installation record between tests. No provider login is
+necessary for these checks.
+
+1. Start two installed clients concurrently. Confirm a single SkillCraft
+   dialog. Choose standard mode and restart both clients. Expect no second
+   dialog, plist or loaded job. Leave project permissions unchanged.
+2. In a fresh test account, choose autonomous mode. Confirm that
+   `scheduler-agent status` shows `installed` and `active`, then confirm
+   a successful check under the actual launchd label. Repeat the launch
+   and confirm the same runtime and no dialog.
+3. Change the installed test plugin through its native update path. Open a
+   fresh session. Verify the runtime digest changed, the verifier matches,
+   and the first check completed. Starting an older pinned sibling must
+   preserve the new runtime. Test an invalid update separately and confirm
+   the last verified job remains available.
+4. With the synthetic batch below and the standby timer active, unload
+   only the disposable job using `launchctl bootout "$DOMAIN/$LABEL"`.
+   Leave the plist intact. Do not invoke a tick, arm a timer or open a
+   new chat. Require one warning and a single completed batch after idle.
+   Run `scheduler-agent install` and check for successful handover.
+5. Remove one of two plugins. Keep the other installed across two checks
+   and expect no prompt. Remove the last plugin. Test OpenCode with the
+   package cache still present. After two checks accept removal and confirm
+   that the job and plist are gone and that the journals are intact. Repeat
+   in fresh fixtures with a decline and a reinstall while the dialog is open.
+   Both must preserve the job.
+
+## Provider-backed checks
+
+Run these checks separately from the empty-batch fixture. Use disposable
+profiles and a distinct project and journal for each client. Keep the
+private evidence on a volume that survives a restart. Multiple projects
+can share a scheduled pass. Record a separate result for each project.
+
+1. Enable capture and background work with comparison and publication
+   disabled. Install the same revision in Codex CLI, local Codex in Desktop, OpenCode
+   V2 and Hermes. Verify hooks. Track the Hermes profile and shared journal
+   separately.
+2. Use one tool iteration for the after-turn trigger. Hold the
+   disposable journal's worker lock before collecting a new turn and stop
+   only its idle timer, or hold the timer lock to simulate timer loss.
+   Record which method was used. Run a synthetic file read through each
+   native client. Check the actual model result and paired message IDs.
+   Save the pending task ID, last message
+   sequence, activity time, deadline, budget, policy hash and draft count.
+3. Before installing the job, check the [runner prerequisites](../plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login).
+   Verify that the OpenCode bundle and recorded Node path are in the private
+   runtime and that service discovery works with the job's HOME and PATH.
+   Confirm the Hermes executable resolves and its enrolled profile has a
+   valid provider login. Check the Desktop app server uses the test profile.
+4. Release the locks before the first eligible check. Run the sleep and
+   restart phases below with fresh turns and separate approval for each
+   transition. After wake or GUI login, leave the clients idle. Do not send
+   another message or invoke a manual tick. Record the first eligible check,
+   worker start, provider outcome and matching draft or reason for omission.
+   A closed queue row alone does not establish a successful model call.
+5. Observe two more passes. Require one terminal result per original task,
+   no duplicate task in the shared Hermes journal and no comparison or
+   publication. Report any delayed service startup or login failure
+   separately. Remove only the test services, sign out disposable profiles
+   and verify journal integrity. Retain sanitized counts and timings.
+
+## Set up the test account
+
+Use Bash for the commands. Set `CHECKOUT` to an absolute path to the exact SkillCraft revision or candidate checkout, and `TEST_PYTHON` to an absolute path to a trusted Python 3.11 or newer. Copy the skill into the disposable account. Keep the copy private and leave all production installations untouched.
+
+```bash
+umask 077
+set -o pipefail
+RUN="$HOME/skillcraft-scheduler-test"
+mkdir "$RUN"
+cp -R "$CHECKOUT/plugins/skillcraft/skills/skillcraft" "$RUN/skillcraft"
+git -C "$CHECKOUT" rev-parse HEAD > "$RUN/checkout.txt"
+git -C "$CHECKOUT" status --porcelain >> "$RUN/checkout.txt"
+tar -cf - -C "$RUN" skillcraft | shasum -a 256 > "$RUN/source-archive.sha256"
+printf 'export TEST_PYTHON=%q\n' "$TEST_PYTHON" > "$RUN/session.sh"
+cat >> "$RUN/session.sh" <<'ENV'
+umask 077
+set -o pipefail
+export RUN="$HOME/skillcraft-scheduler-test"
+export SKILL="$RUN/skillcraft"
+export PROJECT="$RUN/project"
+export LABEL="org.skillcraft.learning.scheduler"
+export DOMAIN="gui/$(id -u)"
+export PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+sc() { "$TEST_PYTHON" -B "$SKILL/scripts/learning.py" "$@"; }
+ENV
+. "$RUN/session.sh"
+
+sw_vers > "$RUN/os.txt"
+uname -m >> "$RUN/os.txt"
+"$TEST_PYTHON" -VV > "$RUN/python.txt"
+"/bin/launchctl" print "$DOMAIN" > /dev/null
+test ! -e "$PLIST" && test ! -L "$PLIST"
+test ! -e "$HOME/.local/share/skillcraft/scheduler/registry.json"
+test ! -L "$HOME/.local/share/skillcraft/scheduler/registry.json"
+"/bin/launchctl" print "$DOMAIN/$LABEL" > "$RUN/service-before.txt" 2>&1
+```
+
+The last command must fail because the service does not exist in the already verified GUI domain. Inspect the error. Stop if a service or plist exists, the GUI domain is inaccessible, or the account has previously used the scheduler. Keep the copied source archive hash alongside the commit ID and dirty status. Record the version and profile of any harness used in the test. The synthetic fixture needs no harness login.
+
+```bash
+mkdir -p "$PROJECT/.skillcraft"
+git -C "$PROJECT" init -q
+cat > "$PROJECT/.skillcraft/learning.json" <<'JSON'
+{
+  "schema_version": 1,
+  "enabled": true,
+  "scope": "project",
+  "selection": "all",
+  "sources": [],
+  "automation": {
+    "reflect": true,
+    "create": true,
+    "improve": false,
+    "auto_apply": false,
+    "ab_before_apply": false,
+    "interval_days": 365,
+    "permissions": {
+      "capture": false,
+      "background": true,
+      "comparison": false,
+      "publication": false
+    },
+    "scheduler": {"enabled": true, "idle_minutes": 3, "drain_queue": true}
+  }
+}
+JSON
+sc enable "$PROJECT" > "$RUN/enrollment.json"
+sc status "$PROJECT" > "$RUN/project-before.json"
+sc scheduler-agent status > "$RUN/agent-before.json"
+sc scheduler-tick --dry-run > "$RUN/tick-before.json"
+shasum -a 256 "$PROJECT/.skillcraft/learning.json" > "$RUN/hashes.sha256"
+```
+
+Verify that the project scheduler is registered, background work is allowed, and the agent is absent. The registration can precede journal creation. Confirm that there is only one scope.
+
+## Prepare a recoverable batch
+
+Save the helper below as `$RUN/fixture.py`. It initializes the regular schedule well beyond this test and inserts a synthetic interrupted batch. Each phase deliberately gives that batch a new ID. The synthetic message gives the test a new idle window without opening a native chat. The helper also reads the journal and can re-arm the fallback using the same function called by the native completion path.
+
+```python
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+sys.path.insert(0, os.environ["SKILL"])
+from scripts import learning, learning_batch, learning_scheduler
+
+config = learning.config_for(Path(os.environ["PROJECT"]))
+assert config and learning_scheduler.policy(config), "Fixture policy is not approved"
+assert config["learning_permissions"] == {
+    "capture": False,
+    "background": True,
+    "comparison": False,
+    "publication": False,
+}
+journal = config["state"] / "journal.sqlite"
+action = sys.argv[1]
+if action == "seed":
+    phase = sys.argv[2]
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat()
+    with learning.connection(config) as db:
+        learning_batch._ensure_schema(db)
+        assert not db.execute("SELECT 1 FROM learning_batches WHERE status='running'").fetchone()
+        db.execute(
+            "INSERT OR REPLACE INTO learning_automation_schedule "
+            "(id,next_due_at,last_started_at,updated_at) VALUES(1,?,?,?)",
+            ((now + timedelta(days=365)).isoformat(), stamp, stamp),
+        )
+        db.execute(
+            "INSERT INTO messages(harness,session,turn,role,bindings) "
+            "VALUES('test','macos-scheduler',?,'assistant','{}')",
+            (phase,),
+        )
+        cursor = db.execute(
+            "INSERT INTO learning_batches(status,created_at,updated_at,schedule_kind) "
+            "VALUES('running',?,?,'scheduled')",
+            (stamp, stamp),
+        )
+        batch_id = cursor.lastrowid
+    learning_scheduler._note_activity(config)
+    print(json.dumps({"phase": phase, "batch_id": batch_id, "seeded_utc": stamp}))
+elif action == "read":
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        print(json.dumps({
+            "batches": db.execute(
+                "SELECT id,status,created_at,updated_at FROM learning_batches ORDER BY id"
+            ).fetchall(),
+            "scheduled_items": db.execute("SELECT COUNT(*) FROM learning_batch_items").fetchone()[0],
+            "integrity": db.execute("PRAGMA quick_check").fetchall(),
+        }))
+elif action == "arm":
+    learning_scheduler.arm(config["root"], None)
+else:
+    raise SystemExit("Expected seed, read, or arm")
+```
+
+Record before and after each transition. Use a new capture name each time. The dry-run command reports eligibility and leaves the working state alone. Do not run `scheduler-tick` without `--dry-run` during the live phases, since a manual tick could produce the result attributed to launchd.
+
+```bash
+cat >> "$RUN/session.sh" <<'ENV'
+fixture() { "$TEST_PYTHON" -B "$RUN/fixture.py" "$@"; }
+capture() {
+    local phase="$1"
+    date -u '+%Y-%m-%dT%H:%M:%SZ' > "$RUN/$phase.time"
+    sysctl -n kern.boottime > "$RUN/$phase.boot"
+    stat -f '%Su' /dev/console > "$RUN/$phase.console"
+    /bin/launchctl print "$DOMAIN/$LABEL" > "$RUN/$phase.service" 2>&1 || true
+    sc scheduler-agent status > "$RUN/$phase.agent.json"
+    sc status "$PROJECT" > "$RUN/$phase.project.json"
+    fixture read > "$RUN/$phase.journal.json"
+}
+ENV
+. "$RUN/session.sh"
+fixture seed awake > "$RUN/awake.seed.json"
+```
+
+## Exercise the agent and the system transitions
+
+Install only in the temporary user. Verify the printed service label, GUI domain, plist path, interval, and arguments. Read back the executable and snapshot paths. The snapshot path must be outside the copied source and the actual tick argument must be `scheduler-tick`.
+
+```bash
+sc scheduler-agent install | tee "$RUN/install.json"
+/usr/bin/plutil -lint "$PLIST"
+/usr/bin/plutil -p "$PLIST" > "$RUN/plist.txt"
+shasum -a 256 "$PLIST" >> "$RUN/hashes.sha256"
+"$TEST_PYTHON" -B - "$PLIST" >> "$RUN/hashes.sha256" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import plistlib
+import sys
+
+job = plistlib.loads(Path(sys.argv[1]).read_bytes())
+args = job["ProgramArguments"]
+assert args[-6:-3] == ["-I", "-S", "-B"] and args[-1] == "scheduler-tick"
+verifier, script = map(Path, args[-3:-1])
+assert verifier.name == f"verify-{script.parents[1].name}.py"
+assert verifier.read_bytes() == script.with_name("learning_launchagent.py").read_bytes()
+for path in (verifier, script):
+    print(sha256(path.read_bytes()).hexdigest(), path)
+PY
+capture awake-before
+mv "$SKILL" "$RUN/displaced-skillcraft"
+```
+
+Once the idle deadline passes, wait for the next two 60-second checks and allow the local worker to finish. While the source is displaced, record the service state without using the CLI from that source. Restore the copied source, then capture the journal.
+
+```bash
+/bin/launchctl print "$DOMAIN/$LABEL" > "$RUN/displaced.service"
+mv "$RUN/displaced-skillcraft" "$SKILL"
+capture awake-after
+```
+
+Expect one loaded service, an increased launchd run counter, a later scheduler `last_check_at` and `last_completed_at`, and the same fixture batch ID with status `done` in the journal. Record the actual elapsed time and last exit status. Check that the job remains attached even when launchd shows no running process between ticks.
+
+For real sleep and wake, seed a new batch with `fixture seed sleep > "$RUN/sleep.seed.json"` and run `capture sleep-before`. Enter sleep from the macOS UI before the three-minute deadline. Leave the host asleep past the recorded deadline, then wake it. Use the host's sleep and wake timestamps to verify the interval. After the next checks, record the journal and the matching power-management events.
+
+```bash
+/usr/bin/pmset -g log | awk '/Entering Sleep state|Wake from/ { print }' | tail -n 8 > "$RUN/sleep.events"
+capture sleep-after
+```
+
+The boot time should be unchanged and the same pending batch should complete without a new chat. A batch that completed before sleep does not exercise recovery. Keep the sleep and wake timestamps local and publish only the relevant elapsed time.
+
+For a real restart, seed `fixture seed restart > "$RUN/restart.seed.json"` and run `capture restart-before`. Restart from the macOS UI before the deadline. After the separately approved GUI login to the test account, source `"$HOME/skillcraft-scheduler-test/session.sh"` in Terminal. Leave the harnesses closed. Do not reinstall, kickstart the job, or run a manual tick. Run `capture restart-after` once the idle deadline and next checks have passed. Require a changed boot time, automatic loading of the same plist and snapshot, and completion of the same pending batch. For a logout and login on the same boot, repeat with a distinct `login` batch and require a verified logout plus a new GUI login while the boot time stays the same.
+
+For each phase, compare the state again after two additional ticks. Require exactly one completion for the seeded batch ID, zero new batch rows, zero scheduled items, and a clean journal integrity result. Correlate IDs and UTC times against launchd and the scheduler. A new launchd run or a preview result alone cannot show that work completed.
+
+## Remove and verify the fallback
+
+Complete the active test batch before removal. Save the registry record and journal row summary. Run the normal remove command, confirm that the plist and GUI service are absent, and compare the prior batch IDs and policy SHA-256. Removal preserves the registry, journal, and private snapshot. Use the same user and GUI domain for installation and removal.
+
+```bash
+capture remove-before
+sc scheduler-agent remove | tee "$RUN/remove.json"
+capture remove-after
+test ! -e "$PLIST" && test ! -L "$PLIST"
+shasum -a 256 "$PROJECT/.skillcraft/learning.json"
+fixture seed fallback > "$RUN/fallback.seed.json"
+```
+
+Inspect the user's process list for a single `learning.py idle-timer` for the disposable project and check that the mechanism is `idle-timer`. Removal should rearm eligible journals without another event.
+
+```bash
+ps -ax -o uid=,pid=,command= | awk -v uid="$(id -u)" -v project="$PROJECT" '
+    $1 == uid && /learning[.]py idle-timer/ && index($0, project) { print }
+' > "$RUN/fallback.processes"
+```
+
+Let the new pending batch reach its deadline and run `capture fallback-after`. Require the same batch ID completed once and no active LaunchAgent. To verify process loss separately, seed a distinct `fallback-restart` batch and capture it before its deadline. Terminate only the recorded disposable idle timer PID after confirming its UID, command, and project, then re-arm it through `fixture arm` or the eligible native completion path. Require a different timer PID and completion of the same queued work after re-arming.
+
+After preserving the evidence, stop the test user's remaining timer after the same identity check, and remove the disposable account through the agreed cleanup process. Keep a summary with version, architecture, approved transitions, per-phase timestamps and outcomes, fixture IDs, and hashes. Exclude raw journals and absolute private paths.
+
+## Scope of the evidence
+
+This procedure is a manual acceptance gate. The repository unit tests simulate launchctl. A plist lint and an isolated CLI launch on a test registry do not establish GUI registration, sleep recovery, or behavior across a real restart. Record unavailable transitions and failed or inconclusive phases explicitly.
+
+The zero-item fixture checks resumption and duplicate worker completion with zero publication. To claim an allowed proposal publishes at most once, use a separately approved synthetic proposal and its offline validation in a disposable catalog. Freeze the proposal, policy, expected before and after hashes, and queue ID. Repeat the same delivery across the chosen interruption and subsequent ticks. Require a single terminal publication for that queue ID and exact after hash, a matching native catalog entry, and no new publication on replay. Report this check as pending if it was not run.

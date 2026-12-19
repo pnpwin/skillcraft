@@ -318,6 +318,69 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(saved[0]['lesson_id'], saved[1]['retry_of'])
         self.assertEqual('unmeasured', saved[1]['benefit'])
 
+    def test_automatic_replay_charges_transport_retries_and_stops_at_budget(self):
+        case = self.fixture(existing=True, native=True)
+        case.capture('west')
+        case.capture('east')
+        with patch('scripts.learning_reflection._draft', side_effect=ValueError(
+                'The complete current instructions of the covering skill were unavailable to compare')):
+            case.batch()
+        self.assertIsNotNone(learning_replay.automatic_lesson(case.config, case.db))
+
+        def failed(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            result = {'harness': 'codex', 'status': 'failed', 'error_code': 'transient_transport'}
+            write_json(output / 'run.json', result)
+            return result
+
+        def retry(*args, **kwargs):
+            return learning_retries.run(failed, *args, **kwargs)
+
+        with (patch('scripts.runtime.run_model', side_effect=retry), patch('time.sleep'),
+              patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 2)):
+            report = learning_worker.work(case.config)
+        self.assertEqual('blocked', report['status'], report)
+        self.assertEqual(2, report['resources']['summary']['model_runs'])
+        self.assertEqual(2, learning_after_turn.status(case.db)['attempts_24h'])
+
+    def test_automatic_replay_waiting_preflight_preserves_only_unused_attempt(self):
+        cases = [(status, started) for status in ('authorization_required', 'service_unavailable')
+                 for started in (False, True)]
+        for waiting, started in cases:
+            with self.subTest(waiting=waiting, started=started):
+                case = self.fixture(existing=True, native=True)
+                case.capture('west')
+                case.capture('east')
+                with patch('scripts.learning_reflection._draft', side_effect=ValueError(
+                        'The complete current instructions of the covering skill were unavailable to compare')):
+                    case.batch()
+                lesson = learning_replay.automatic_lesson(case.config, case.db)
+                self.assertIsNotNone(lesson)
+
+                def unavailable(prompt, output, model, **kwargs):
+                    if started:
+                        prior = output.with_name(output.name + '.retry-1')
+                        prior.mkdir(parents=True)
+                        write_json(prior / 'run.json', {'status': 'provider_error', 'error': '503'})
+                    output.mkdir(parents=True)
+                    result = {'status': 'preflight_error', 'error_code': waiting}
+                    write_json(output / 'run.json', result)
+                    return result
+
+                learning_worker.wake.reset_mock()
+                with patch('scripts.runtime.run_model', side_effect=unavailable) as model:
+                    report = learning_worker.work(case.config)
+                model.assert_called_once()
+                learning_worker.wake.assert_not_called()
+                self.assertEqual(waiting, report['status'], report)
+                self.assertEqual(int(started), learning_after_turn.status(case.db)['attempts_24h'])
+                self.assertEqual(None if started else lesson, learning_replay.automatic_lesson(case.config, case.db))
+                if not started:
+                    restored = learning_worker.work(case.config)
+                    self.assertEqual('applied_checked', restored['items'][0]['result']['status'], restored)
+                    self.assertEqual(1, learning_after_turn.status(case.db)['attempts_24h'])
+                    self.assertIsNone(learning_replay.automatic_lesson(case.config, case.db))
+
     def test_bad_quote_reextracted_once_for_existing_or_new_skill(self):
         for existing in (True, False):
             with self.subTest(existing=existing):
@@ -419,6 +482,31 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(3, report['summary']['model_runs'])
         self.assertEqual(39, report['summary']['tokens']['total'])
 
+    def test_codex_transport_failure_retries_under_existing_attempt_budget(self):
+        case = self.fixture()
+        attempt = case.config['state'] / 'batches/42/test/reflector'
+        failure = {'harness': 'codex', 'status': 'failed', 'error_code': 'transient_transport',
+                   'error': 'Codex turn did not complete successfully'}
+        for change in ({'status': 'artifact_error'}, {'status': 'snapshot_error'}, {'harness': 'hermes'},
+                       {'error_code': None}, {'status': 'preflight_error'}):
+            self.assertFalse(learning_retries.transient({**failure, **change}))
+        answers = iter([failure, {'status': 'completed'}])
+
+        def execute(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            answer = next(answers)
+            write_json(output / 'run.json', answer)
+            return answer
+
+        with learning_retries.retry_policy(case.config, case.db, 42, 'test-turn'), patch('time.sleep') as sleep:
+            result = learning_retries.run(execute, 'test', attempt, 'demo', mode='optimizer')
+        self.assertEqual('completed', result['status'])
+        sleep.assert_called_once_with(2)
+        self.assertEqual(failure, json.loads((attempt.with_name('reflector.retry-1') / 'run.json').read_text()))
+        self.assertEqual(1, case.db.execute(
+            "SELECT count(*) FROM after_turn_attempts WHERE batch_id=42 AND witness LIKE 'test-turn:retry:%'"
+        ).fetchone()[0])
+
     def test_reviewer_costs_and_target_selection_are_counted_once(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         review = state / 'candidates/name/task-review-1'
@@ -440,15 +528,23 @@ class ContinuousTests(unittest.TestCase):
 
         case = self.fixture(policy={'scheduler': {'idle_minutes': 1}})
         timer_lock = case.config['state'] / 'timer.lock'
-        with learning.private_worker_file(timer_lock) as lock:
+        now = learning_scheduler.time.time()
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with (learning.private_worker_file(timer_lock) as lock,
+              patch.object(learning_scheduler.time, 'time', side_effect=lambda: now),
+              patch.object(learning_scheduler, '_launchagent_active', return_value=False)):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with patch('subprocess.Popen') as spawn:
                 learning_scheduler.start(case.config)
                 spawn.assert_not_called()
             with (patch.object(learning_scheduler, '_load', side_effect=[case.config, case.config, None]),
-                  patch.object(learning_scheduler.time, 'sleep') as sleep, patch.object(learning, 'wake') as wake):
+                  patch.object(learning_scheduler.time, 'sleep', side_effect=advance) as sleep,
+                  patch.object(learning, 'wake') as wake):
                 learning_scheduler.serve(case.project, None, os.dup(lock.fileno()))
-                wake.assert_called_once_with(case.config)
+                wake.assert_called_once_with(case.config, scheduler=True)
                 self.assertEqual([60, 60], [call.args[0] for call in sleep.call_args_list])
 
     def test_semantic_pair_does_not_consume_a_holdout(self):

@@ -69,6 +69,15 @@ def opencode_runner_executable(runner):
     raise RuntimeError('OpenCode runner dependencies are missing; install the OpenCode plugin or run npm ci in scripts/opencode-runner/')
 
 
+def opencode_runner_command(runner):
+    from scripts.scheduler_opencode import snapshot_command
+
+    scheduled = snapshot_command(runner)
+    if scheduled:
+        return scheduled
+    return [str(opencode_runner_executable(runner)), str(runner / 'src/main.ts')]
+
+
 def rules(skill_id=None):
     result = [{'action': '*', 'resource': '*', 'effect': 'deny'}]
     for resource in ['inputs', 'inputs/*', 'outputs', 'outputs/*']:
@@ -275,15 +284,25 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     write_json(output / 'fixtures.json', fixture_hashes)
     write_json(output / 'profile.json', settings)
     write_json(output / 'profile-source.json', read_json(profile) if profile else None)
-    if harness == 'hermes':
-        command = [sys.executable, '-B', '-m', 'scripts.hermes_runner', str(output / 'request.json')]
-    elif harness == 'codex':
-        command = [sys.executable, '-B', '-m', 'scripts.codex_runner', str(output / 'request.json')]
+    runner_env = None
+    if harness in {'hermes', 'codex'}:
+        if sys.flags.isolated and sys.flags.no_site:
+            # Isolated Python omits the package root from the module search path.
+            command = [sys.executable, '-I', '-S', '-B', str(ROOT / 'scripts' / f'{harness}_runner.py')]
+        else:
+            command = [sys.executable, '-B', '-m', f'scripts.{harness}_runner']
+        command.append(str(output / 'request.json'))
     else:
+        from scripts.scheduler_opencode import is_snapshot
+
         runner = ROOT / 'scripts/opencode-runner'
-        command = [str(opencode_runner_executable(runner)), str(runner / 'src/main.ts'), str(output / 'request.json')]
+        command = [*opencode_runner_command(runner), str(output / 'request.json')]
+        if is_snapshot(runner):
+            runner_env = {key: value for key, value in os.environ.items()
+                          if key not in {'NODE_OPTIONS', 'NODE_PATH'}}
     require_model_consent()
-    proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    proc = subprocess.Popen(command, cwd=ROOT, env=runner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
     try:
         stdout, stderr = proc.communicate(timeout=timeout + 90)
     except (subprocess.TimeoutExpired, KeyboardInterrupt):

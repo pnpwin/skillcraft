@@ -1,9 +1,13 @@
 import json
+import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -134,6 +138,349 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual(("meeting-actions", queued["id"]), tuple(batch[1:]))
         self.assertEqual("done", saved["status"])
         self.assertEqual(batch["id"], saved["batch_id"])
+
+    def test_empty_early_entry_releases_the_next_entry_without_an_attempt(self):
+        queued = enqueue_observations(self.db, [
+            self.add_observation(), self.add_observation(topic='other', session='other')], now=self.now)
+        first, second = [row['id'] for row in queued]
+        self.db.execute("UPDATE after_turn_queue SET row_ids='[]' WHERE id=?", (first,))
+        self.db.execute(
+            "INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) VALUES(1,?,?,?)",
+            ("2026-01-08T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"))
+        self.db.commit()
+        result = run_batch(self.config, self.db, after_turn_id=first, now=self.now)
+        self.assertEqual('no_evidence', result['status'])
+        self.assertEqual([second], status(self.db, now=self.now)['queue_ids'])
+        self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+        self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
+
+    def test_authorization_preflight_leaves_early_work_for_the_next_worker(self):
+        run_batch(self.config, self.db, now=self.now)
+        row = self.add_observation()
+        queued, = enqueue_observations(self.db, [row], now=self.now)
+        queue_id = queued['id']
+
+        def state():
+            return tuple(self.db.execute("SELECT status,attempt_batch_id FROM after_turn_queue WHERE id=?",
+                                         (queue_id,)).fetchone())
+
+        def save_run(prompt, output, model, **kwargs):
+            run = outcomes.pop(0)
+            output.mkdir(parents=True)
+            (output / 'run.json').write_text(json.dumps(run))
+            return run
+
+        def unexpected_update(*args):
+            self.fail('The early batch must use Reflect')
+
+        outcomes = [
+            {'status': 'preflight_error', 'error_code': 'authorization_required', 'error': 'private fixture'},
+            {'status': 'transport_error', 'error': 'request started and then failed'},
+        ]
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime.run_model', side_effect=save_run) as model):
+            first = run_batch(self.config, self.db, after_turn_id=queue_id, now=self.now, update=unexpected_update)
+            self.assertEqual('authorization_required', first['status'], first)
+            self.assertEqual('authorization_required', first['items'][0]['result']['status'])
+            self.assertNotIn('private fixture', json.dumps(first))
+            self.assertEqual(('pending', None), state())
+            self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+
+            second = run_batch(self.config, self.db, after_turn_id=queue_id, now=self.now, update=unexpected_update)
+            self.assertEqual('blocked', second['status'])
+            self.assertNotEqual(first['batch_id'], second['batch_id'])
+            self.assertEqual(('done', second['batch_id']), state())
+            self.assertEqual(1, status(self.db, now=self.now)['attempts_24h'])
+            self.assertEqual(2, model.call_count)
+
+    def test_login_lost_on_retry_keeps_charge_for_the_started_call(self):
+        self.config['continuous_v1'] = True
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        outcomes = iter([
+            {'harness': 'codex', 'status': 'failed', 'error_code': 'transient_transport'},
+            {'status': 'preflight_error', 'error_code': 'authorization_required'},
+        ])
+
+        def execute(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            run = next(outcomes)
+            (output / 'run.json').write_text(json.dumps(run))
+            return run
+
+        with (patch('scripts.runtime.require_model_consent'), patch('time.sleep'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime._run_once', side_effect=execute) as model):
+            report = run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=lambda *_: None)
+        self.assertEqual(2, model.call_count)
+        self.assertEqual('blocked', report['status'], report)
+        self.assertEqual([queued['witness']], [r[0] for r in self.db.execute('SELECT witness FROM after_turn_attempts')])
+        self.assertEqual('done', self.db.execute('SELECT status FROM after_turn_queue').fetchone()[0])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX process exit status')
+    def test_interrupted_codex_version_check_preserves_the_original_task_and_budget(self):
+        from scripts import codex_runner
+        from scripts.learning_reflection import FIELDS
+
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        key = queued['id']
+
+        def execute(prompt, output, model, **kwargs):
+            if not interrupted.called:
+                return codex_runner.run_request({'schema_version': 1, 'mode': 'optimizer',
+                                                 'model': {'id': 'offline-test-model'},
+                                                 'directory': str(self.root), 'output': str(output)})
+            output.mkdir(parents=True)
+            proposal = dict.fromkeys(FIELDS, '')
+            proposal.update(decision='skip', reason='No reusable change', matches=[], source_ids=[])
+            (output / 'response.txt').write_text(json.dumps(proposal))
+            (output / 'run.json').write_text(json.dumps({'status': 'completed'}))
+            return {'status': 'completed'}
+
+        def process(now):
+            return run_batch(self.config, self.db, after_turn_id=key, now=now, update=lambda *_: None)
+
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch.dict(os.environ, {'CODEX_API_KEY': 'fixture'}, clear=True),
+              patch.object(codex_runner.shutil, 'which', return_value='/test/codex'),
+              patch.object(codex_runner, '_OtelCollector', **{'return_value.server_port': 9000}),
+              patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                  [], -signal.SIGTERM, '', '')) as interrupted,
+              patch('scripts.runtime.run_model', side_effect=execute) as model):
+            first = process(self.now)
+            self.assertEqual('service_unavailable', first['status'])
+            self.assertEqual([key], status(self.db, now=self.now)['queue_ids'])
+            self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+            later = self.now + timedelta(minutes=1)
+            second = process(later)
+            self.assertEqual('done', second['status'], second)
+            self.assertEqual('nothing_to_save', second['items'][0]['result']['status'])
+            self.assertEqual(1, status(self.db, now=later)['attempts_24h'])
+            self.assertEqual([(key, 'done')], [tuple(row) for row in self.db.execute(
+                'SELECT id,status FROM after_turn_queue')])
+            self.assertEqual(2, model.call_count)
+
+    def test_service_preflight_recovery_leaves_an_uncharged_early_attempt_pending(self):
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+
+        def execute(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            (output / 'run.json').write_text(json.dumps({
+                'status': 'preflight_error', 'error_code': 'service_unavailable', 'error': 'private fixture',
+            }))
+            raise SystemExit(73)
+
+        def reenter():
+            return run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now,
+                             update=lambda *_: None)
+
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime.run_model', side_effect=execute) as model):
+            with self.assertRaises(SystemExit):
+                reenter()
+            self.assertEqual(1, status(self.db, now=self.now)['attempts_24h'])
+            report = reenter()
+        model.assert_called_once()
+        self.assertEqual('service_unavailable', report['status'], report)
+        self.assertNotIn('private fixture', json.dumps(report))
+        self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+        row = self.db.execute('SELECT status,attempt_batch_id FROM after_turn_queue').fetchone()
+        self.assertEqual(('pending', None), tuple(row))
+
+    def test_recovered_service_preflight_refunds_only_the_retry(self):
+        self.assert_service_preflight_refunds_only_the_retry(interrupt=True)
+
+    def test_service_preflight_refunds_only_the_retry(self):
+        self.assert_service_preflight_refunds_only_the_retry(interrupt=False)
+
+    def assert_service_preflight_refunds_only_the_retry(self, *, interrupt):
+        self.config['continuous_v1'] = True
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        outcomes = iter([
+            {'status': 'provider_error', 'error': 'HTTP 503', 'session_id': 'synthetic'},
+            {'status': 'preflight_error', 'error_code': 'service_unavailable'},
+        ])
+
+        def execute(prompt, output, model, **kwargs):
+            output.mkdir(parents=True)
+            run = next(outcomes)
+            (output / 'run.json').write_text(json.dumps(run))
+            if interrupt and run['status'] == 'preflight_error':
+                raise SystemExit(73)
+            return run
+
+        def reenter():
+            return run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now,
+                             update=lambda *_: None)
+
+        with (patch('scripts.runtime.require_model_consent'), patch('time.sleep'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime._run_once', side_effect=execute) as model):
+            if interrupt:
+                with self.assertRaises(SystemExit):
+                    reenter()
+                self.assertEqual(2, status(self.db, now=self.now)['attempts_24h'])
+            report = reenter()
+        self.assertEqual(2, model.call_count)
+        self.assertEqual('service_unavailable', report['status'], report)
+        self.assertEqual([queued['witness']], [row[0] for row in self.db.execute('SELECT witness FROM after_turn_attempts')])
+        self.assertEqual('done', self.db.execute('SELECT status FROM after_turn_queue').fetchone()[0])
+
+    def test_scheduled_reflect_resumes_only_the_waiting_item_and_bounds_artifacts(self):
+        self.check_scheduled_preflight('service_unavailable')
+
+    def test_scheduled_reflect_resumes_after_login_without_early_queue(self):
+        self.check_scheduled_preflight('authorization_required')
+
+    def check_scheduled_preflight(self, reason):
+        from scripts.learning_scheduler import ready
+
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
+        rows = [self.add_observation(topic=topic) for topic in ('first', 'second')]
+        plan = [{'operation': 'reflect', 'name': row['topic'], 'topic': row['topic'],
+                 'source_table': 'observations', 'rows': [row]} for row in rows]
+        outcomes = iter([
+            {'status': 'nothing_to_save'},
+            *[{'status': reason} for _ in range(3)],
+            {'status': 'nothing_to_save'},
+        ])
+        calls = []
+
+        def reflect(config, db, topic, rows, batch_id, slot, **kwargs):
+            calls.append((batch_id, topic))
+            result = next(outcomes)
+            output = self.state / 'batches' / str(batch_id) / slot / 'reflector'
+            output.mkdir(parents=True)
+            run = ({'status': 'preflight_error', 'error_code': reason}
+                   if result['status'] == reason else {'status': 'completed'})
+            (output / 'run.json').write_text(json.dumps(run))
+            return result
+
+        with (patch('scripts.learning_batch._plan', return_value=plan) as planner,
+              patch('scripts.learning_reflection.reflect', side_effect=reflect)):
+            reports = []
+            for attempt in range(4):
+                now = self.now + timedelta(minutes=15 * attempt)
+                self.assertTrue(ready(self.db, self.config, now=now))
+                reports.append(run_batch(self.config, self.db, now=now, update=lambda *_: None))
+                if attempt < 3:
+                    self.assertEqual('running', self.db.execute('SELECT status FROM learning_batches').fetchone()[0])
+                    self.assertIsNone(self.db.execute('SELECT last_completed_at FROM learning_automation_schedule').fetchone()[0])
+            self.assertFalse(ready(self.db, self.config, now=now))
+            self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0])
+        planner.assert_called_once()
+        batch_id = reports[0]['batch_id']
+        self.assertEqual([(batch_id, 'first'), *[(batch_id, 'second')] * 4], calls)
+        self.assertEqual([reason] * 3 + ['done'], [report['status'] for report in reports])
+        artifact = self.state / 'batches' / str(batch_id) / 'second'
+        self.assertEqual({'reflector', 'reflector.' + reason.replace('_', '-')}, {path.name for path in artifact.iterdir()})
+        self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+
+    def test_scheduled_login_resume_rechecks_approval(self):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True}
+        row = self.add_observation()
+        plan = [{'operation': 'reflect', 'name': 'demo', 'topic': row['topic'],
+                 'source_table': 'observations', 'rows': [row]}]
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', return_value={'status': 'authorization_required'}) as call):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=15),
+                               update=lambda *_: None, reload_config=lambda: None)
+        call.assert_called_once()
+        self.assertEqual(first['batch_id'], second.get('batch_id'))
+        self.assertEqual('approval_changed', second['items'][0]['result']['status'])
+        self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+
+    def test_scheduled_auth_wait_preserves_terminal_siblings(self):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True}
+        rows = [self.add_observation(topic=t) for t in ('broken', 'login', 'other')]
+        plan = [{'operation': 'reflect', 'name': r['topic'], 'topic': r['topic'],
+                 'source_table': 'observations', 'rows': [r]} for r in rows]
+        outcomes = [ValueError('bad input'), {'status': 'authorization_required'},
+                    {'status': 'nothing_to_save'}, {'status': 'nothing_to_save'}]
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', side_effect=outcomes) as call):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            self.assertEqual('authorization_required', first['status'])
+            self.assertEqual(['blocked', 'pending', 'done'], [r['status'] for r in first['items']])
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=15), update=lambda *_: None)
+        self.assertEqual(first['batch_id'], second['batch_id'])
+        self.assertEqual('blocked', second['status'])
+        self.assertEqual(['broken', 'login', 'other', 'login'], [c.args[2] for c in call.call_args_list])
+
+    def test_scheduled_auth_wait_respects_disabled_retries(self):
+        self.check_terminal_auth_wait(retry=False, started=False)
+
+    def test_scheduled_auth_wait_after_a_started_attempt_is_terminal(self):
+        self.check_terminal_auth_wait(retry=True, started=True)
+
+    def check_terminal_auth_wait(self, *, retry, started):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': retry}
+        row = self.add_observation()
+        plan = [{'operation': 'reflect', 'name': 'demo', 'topic': row['topic'],
+                 'source_table': 'observations', 'rows': [row]}]
+        result = {'status': 'authorization_required', 'started_attempt': started}
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', return_value=result) as call):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=15), update=lambda *_: None)
+        self.assertEqual('authorization_required', first['status'])
+        self.assertEqual('not_due', second['status'])
+        call.assert_called_once()
+
+    def test_service_preflight_uses_only_the_canonical_batch_slot(self):
+        from scripts.learning_batch import _resume_preflight
+
+        batch = self.state / 'batches/1'
+        batch.mkdir(parents=True)
+        (batch / 'linked').symlink_to(self.root, target_is_directory=True)
+        for slot in ('linked', '.', '..', str(self.root), 'nested/item'):
+            with self.subTest(slot=slot), self.assertRaises(ValueError):
+                _resume_preflight(self.state, 1, slot, 'service_unavailable')
+        folder = batch / 'local/reflector'
+        folder.mkdir(parents=True)
+        (folder / 'run.json').symlink_to(self.root / 'missing')
+        with self.assertRaises(ValueError):
+            _resume_preflight(self.state, 1, 'local', 'service_unavailable')
+        self.assertTrue(folder.is_dir())
+
+    def test_scheduled_service_preflight_with_retries_disabled_preserves_cadence(self):
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': False}
+        row = self.add_observation()
+        planned = [{'operation': 'reflect', 'name': 'demo', 'topic': row['topic'],
+                    'source_table': 'observations', 'rows': [row]}]
+        with (patch('scripts.learning_batch._plan', return_value=planned),
+              patch('scripts.learning_reflection.reflect', return_value={'status': 'service_unavailable'}) as reflect):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            second = run_batch(self.config, self.db, now=self.now + timedelta(minutes=1), update=lambda *_: None)
+        self.assertEqual('service_unavailable', first['status'])
+        self.assertEqual('not_due', second['status'])
+        reflect.assert_called_once()
+
+    def test_empty_hermes_scan_moves_the_deadline_without_a_synthetic_batch(self):
+        from scripts.learning_scheduler import ready
+
+        self.config.update(task_profile=self.root, continuous_v1=True, activity_v1=True)
+        with patch("scripts.learning_batch._plan", return_value=[]):
+            self.assertTrue(ready(self.db, self.config, now=self.now))
+            report = run_batch(self.config, self.db, now=self.now)
+        self.assertEqual('no_evidence', report['status'])
+        self.assertFalse(ready(self.db, self.config, now=self.now + timedelta(minutes=1)))
+        self.assertTrue(ready(self.db, self.config, now=self.now + timedelta(days=7)))
+        self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
 
     def test_scheduled_due_takes_precedence_over_early_queue(self):
         row = self.add_observation()

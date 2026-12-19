@@ -135,7 +135,9 @@ repairs and persistent owner corrections. Publication requires `reflect`,
 `auto_apply` and the applicable `create` or `improve` permission. A later
 independent A/B measures benefit. [Continuous Learning](references/configuration.md#continuous-learning)
 queues complex tasks and possible corrections after completion. An idle timer
-drains eligible work. Use status to check reuse and measured first-pass results.
+or the [optional macOS LaunchAgent](references/learning.md#resuming-after-login)
+drains eligible work. Check `status` for current permissions, scheduler state,
+reuse and measured first-pass results. Install a login job only on owner request.
 The due batch takes precedence and ranks
 accumulated evidence and staged candidates. Every draft gets checks for format, scope, collisions,
 and hashes. With `ab_before_apply: true`

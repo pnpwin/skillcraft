@@ -16,6 +16,11 @@ from tests.test_learning_capture import capture
 
 
 class DesktopRecoveryTests(unittest.TestCase):
+    suggestion = ('This is an app-generated request for a suggested next user message. '
+                  'The user did not write this message.\n\n'
+                  'Your suggestion will appear in the user’s empty message composer.\n\n'
+                  'Predict the single message this user is most likely to type next.')
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(mock.patch.object(Path, 'home', return_value=self.home))
@@ -79,6 +84,36 @@ class DesktopRecoveryTests(unittest.TestCase):
         with learning.connection(self.cfg) as db:
             return [db.execute('SELECT count(*) FROM ' + name).fetchone()[0] for name in
                     ('messages', 'observed_turns', 'observations', 'pending_feedback', 'artifact_turn_snapshots')]
+
+    def test_suggestion_does_not_reset_idle_or_create_a_pending_prompt(self):
+        from scripts import learning_scheduler as scheduler
+
+        with learning.connection(self.cfg) as db:
+            before = scheduler._message_seq(db)
+        self.assertFalse(learning.observe(self.project, 'codex', self.session, self.turn,
+                                          'user', self.suggestion, [], defer_feedback=True))
+        with learning.connection(self.cfg) as db:
+            self.assertEqual(scheduler._message_seq(db), before)
+        self.assertEqual(self.counts(), [0] * 5)
+
+    def test_suggestion_cannot_be_restored_by_stop(self):
+        self.rows[3][1]['content'][0]['text'] = self.suggestion
+        self.send()
+        self.assertEqual(self.counts(), [0] * 5)
+
+    def test_suggestion_cannot_be_restored_by_reconciliation(self):
+        self.rows[3][1]['content'][0]['text'] = self.suggestion
+        self.write_rollout([self.rows[0], *self.completed_rows()])
+        self.reconcile()
+        self.assertEqual(self.counts(), [0] * 5)
+
+    def test_suggestion_discussion_and_other_clients_still_capture(self):
+        for i, (harness, text) in enumerate((
+                ('codex', 'Explain this template:\n' + self.suggestion),
+                ('codex', self.suggestion.split('\n')[0] + '\nWhy does this happen?'),
+                ('opencode', self.suggestion))):
+            self.assertTrue(learning.observe(self.project, harness, self.session, str(i),
+                                             'user', text, [], defer_feedback=True))
 
     def test_exact_orphan_stop_restores_a_pair_once_without_new_authority(self):
         self.send()

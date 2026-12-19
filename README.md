@@ -45,6 +45,16 @@ require paired tests, such as selection optimization and consolidation, wait
 while A/B is off. Existing explicit policies retain their settings. See
 [Learning defaults and exclusions](plugins/skillcraft/skills/skillcraft/references/learning.md#automatic-learning-after-activation).
 
+On macOS the first trusted plugin session offers **autonomous mode** once
+per user. **Use standard mode** keeps the built-in timer. **Enable autonomous
+mode** installs and verifies one optional login agent shared by all clients.
+It can resume approved work without a new chat. The choice does not change
+Learning permissions. SkillCraft refreshes its working copy when an updated
+plugin starts, switches to the timer and warns you on failure, and offers
+removal after the last registered installation disappears.
+[Switch modes or check the agent](plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login)
+without editing configuration files.
+
 **Codex CLI or local Codex in ChatGPT desktop**
 
 ```sh
@@ -150,6 +160,12 @@ The Git plugin can run Learning as soon as the harness activates it and can
 find Python 3.11 or newer. The OpenCode Git plugin supplies its runner
 dependencies through the package install.
 
+On macOS, Desktop may start hooks with an older system Python even when
+your terminal uses Python 3.11 or later. If Codex capture reports
+`python_3_11_required`, use the environment below. Run the setup with
+Python 3.11 or later and keep the default environment location so Desktop
+can find it without a shell export.
+
 To use a separate Python environment, set `SKILLCRAFT` to the absolute directory
 containing `SKILL.md`. In a standalone installation this is typically
 `$PWD/.agents/skills/skillcraft`.
@@ -235,13 +251,17 @@ each call. A legacy list of explicit sources stays closed. Check
 Symlinks require separate permissions and never join this list.
 A completed task with 10 tool calls, a correction or a repair
 can trigger Reflect immediately. Each scope has 100 early reservations per rolling
-24 hours. An idle timer can drain the queue after the chat closes. Daily Reflect
+24 hours. An idle timer can drain the queue after the chat closes. The optional
+[macOS LaunchAgent](plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login)
+checks for due work after login without waiting for another turn. Daily Reflect
 reviews up to 10 candidates per batch with up to two catch-up batches. Existing
 policies keep their explicit intervals and limits. Continuous Learning is on
 by default for new Reflect enrollments. Set `"continuous_learning": false`
 in `~/.config/skillcraft/learning-defaults.json` to turn it off for all
 scopes while keeping ordinary Reflect. Earlier enrollments retain their
 background permissions until the owner enables continuous processing.
+Owners can [control capture, background work, comparisons and publication separately](plugins/skillcraft/skills/skillcraft/references/configuration.md#learning-permissions).
+The [macOS test procedure](tests/macos_scheduler.md) covers sleep, login and removal.
 See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/configuration.md#continuous-learning)
 for cross-session grouping, retries, linked proposals and version-level outcomes.
 
@@ -354,6 +374,13 @@ npm --prefix "$SKILLCRAFT/scripts/opencode-runner" run check
 "$SKILLCRAFT/scripts/opencode-runner/node_modules/.bin/tsx" --test tests/opencode/*.test.mts
 ```
 
+After updating the OpenCode runner lockfile, run
+`python3 scripts/generate_scheduler_opencode_integrity.py` from the repository
+root. The generator downloads the pinned npm archives and verifies their
+SHA-512 integrity before writing `scripts/opencode-runner/scheduler-integrity.json`
+under the skill. Review and commit the manifest with the lockfile. Scheduler
+installation and startup use the packaged manifest offline.
+
 Each experiment needs a new workspace outside the skill, for example
 `.agents/skillcraft-workspaces/`. Commands detect Codex, OpenCode, or Hermes
 from unambiguous native session signals. Use `--harness codex`,
@@ -444,7 +471,9 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 ├── .agents/plugins/marketplace.json     # Codex marketplace
 ├── .github/workflows/ci.yml
 ├── .github/workflows/release.yml
-├── scripts/release.py
+├── scripts/
+│   ├── generate_scheduler_opencode_integrity.py
+│   └── release.py
 ├── plugins/skillcraft/
 │   ├── .codex-plugin/plugin.json        # Codex manifest
 │   ├── hooks/

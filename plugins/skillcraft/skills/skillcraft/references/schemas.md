@@ -1,5 +1,47 @@
 # Version 1 contracts
 
+## Learning permissions and scheduler
+
+An optional `automation.permissions` object accepts boolean `capture`,
+`background`, `comparison` and `publication` fields. The managed equivalent
+is a top-level `permissions` preference. See [policy precedence](configuration.md#learning-permissions).
+The `permissions` field in Learning status reports the policy source and
+effective scope limits. Checkpoint-only and approval-pending scopes expose
+the source and capture state without implying automation grants.
+
+The private scheduler registry has `schema_version: 1` and a `scopes` map
+keyed by the canonical root, journal kind and optional Hermes profile. It
+binds each registration to its expected state directory. A missing entry
+confers no authority. The registry does not contain prompts or commands.
+`scheduler-tick` returns the mechanism, `dry_run` and a `scopes` list.
+A scope reports its reason and may include ISO timestamps, the message
+sequence, oldest pending task age in seconds and a worker outcome.
+Missing measurements are null. A registry error can set a top-level
+`reason` with an empty list. The scope's `status.scheduler` also reports
+`registered`. A successful handoff has reason `started`. Only journal
+receipts establish the actual batch or publication result.
+
+`scheduler-agent status` returns `supported`, `installed`, `active` and
+`label`. On macOS, `mode` reports the selected `standard` or `autonomous`
+mode when the private record can be read. An inactive agent may have a
+`reason`. A `warning` can accompany an active previous version after an
+unsuccessful refresh. The private installation record contains client paths,
+the mode and verified hashes. It is separate from project policies and the
+journal registry. A scheduler receipt identifies the runtime that completed
+the check. It conveys no permission to run a task.
+
+Automatic promotions record the directory identity alongside tree hashes
+and modes. An automatic creation can also include `promotion.origin`.
+Recovery of an unfinished scheduled creation checks the recorded directory
+against the installed or archived tree. A legacy record without enough evidence
+to attribute the tree stays available for inspection. Recovery reports
+`publication_rolled_back` on restoration or `publication_recovery_blocked`
+when automatic restoration would be ambiguous.
+If background analysis remains authorized while publication is disabled,
+an individual task or creation needing inspection can report
+`publication_recovery: publication_recovery_blocked` alongside the ordinary
+scheduling result. A pending shared publication still takes precedence.
+
 ## Agent Skills and harness compliance result
 
 New executor and request records carry `harness` (`codex` or `opencode`). Codex
@@ -214,7 +256,18 @@ fixture hashes, last durable sequence, environment audit, error and cancellation
 Statuses:
 
 - `completed`: terminal success, admitted prompt confirmed, owned work finished.
-- `preflight_error`: version, catalog or isolation problem before execution.
+- `preflight_error` covers setup problems before execution. A Codex run
+  missing the configured login source also records
+  `error_code: "authorization_required"` in `run.json`. A timeout or
+  interruption of `codex --version` before App Server starts records
+  `error_code: "service_unavailable"`. Recognized POSIX signals are
+  HUP, INT, TERM and KILL, including launcher exits of 128 plus the signal
+  number. If the runner itself receives SIGTERM during this check, it
+  records the same result before propagating the exit. Other nonzero
+  exits and malformed version responses keep the ordinary preflight error.
+- `failed` records a failed Codex turn. A confirmed transient connection
+  failure adds `error_code: "transient_transport"`. The runner omits the
+  provider's error text from the saved turn event and run result.
 - `execution_error`: provider/model/agent execution failed.
 - `permission_blocked`, `question_blocked`: interactive execution cannot proceed.
 - `timeout`, `cancelled`, `interrupted`: incomplete execution, cancellation recorded.

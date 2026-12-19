@@ -9,7 +9,7 @@ import subprocess
 from tempfile import mkdtemp
 
 from scripts.learning import config_for, sanitize
-from scripts.learning_automation import automation_approval
+from scripts.learning_automation import automation_approval, permits
 from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
@@ -172,11 +172,8 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
             require_model_consent()
             guard()
             with approved_runner(config, harness, route, skill_name=entry['name']):
-                automation = config.get('automation') or {}
                 editable = settings.get('editable') or []
-                text_only = bool(automation.get('auto_apply')
-                                 and settings.get('auto_apply') is not False
-                                 and any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable))
+                text_only = any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable)
                 result = run_model(prompt, attempt, model, mode='optimizer', harness=harness,
                                    timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
                                    text_only=text_only)
@@ -503,7 +500,7 @@ def _experience_sources(config, db, name, version):
 def _plans(config, db, policy):
     from scripts.learning_description import opportunities
 
-    pair = config['automation'].get('ab_before_apply') is True
+    pair = permits(config, 'comparison')
     improve = policy['mode'] == 'improve' and config['automation']['improve']
     active = dict(_active_sources(config))
     groups = {}
@@ -781,7 +778,8 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
             return False
         guard()
         restored = rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
-                                      enrolled_source=live, expected_revision=record.get('record_revision', 0))
+                                      enrolled_source=live, expected_revision=record.get('record_revision', 0),
+                                      require_directory_identity=True)
     if restored.get('status') != 'rolled_back' or tree_hash(live) != latest['before_hash']:
         raise ValueError('Periodic rollback did not restore the audited predecessor')
     entry.update(status='rolled_back', regression_action='rolled_back', restored_hash=latest['before_hash'])
@@ -798,7 +796,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         _require_current(config, publish=True, reload_config=reload_config, skill_name=name)
 
     guard()
-    if config['automation'].get('ab_before_apply') is not True:
+    if not permits(config, 'comparison'):
         raise ValueError('Periodic A/B is disabled')
     if reason := plan.get('blocked_reason'):
         raise ValueError(reason)
@@ -843,8 +841,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     inputs_hash = fingerprint([{key: value for key, value in case.items() if key != 'files'} for case in cases])
     from scripts.compliance import runner_hash
 
-    strict_script_audit = bool((config.get('automation') or {}).get('auto_apply')
-                               and (config.get('automation') or {}).get('ab_before_apply') is True
+    strict_script_audit = bool(permits(config, 'comparison')
                                and (_has_scripts(current) or (previous and _has_scripts(previous))))
     static_evaluator_hash = (digest(Path(__file__).with_name('learning_script_ab.py'))
                              if strict_script_audit else None)
@@ -1047,7 +1044,7 @@ def run_review(config, db, review_id, *, reload_config=None):
                  'outcomes': plan.get('outcomes') or {},
                  'status': 'checking', 'audit': {}}
         report['items'][index:index + 1] = [entry]
-        pair = config['automation'].get('ab_before_apply') is True
+        pair = permits(config, 'comparison')
         static = plan.get('evidence_review') or plan.get('outcome_only') or not pair
         try:
             if static:

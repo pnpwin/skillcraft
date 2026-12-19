@@ -10,6 +10,7 @@ import stat
 from time import monotonic
 
 from scripts import learning, learning_home
+from scripts.codex_history import is_suggestion_request
 from scripts.learning_history import _excerpt
 from scripts.learning_observations import finish_task_prompt, observation_kind, retained_text, save_task_text
 
@@ -283,6 +284,8 @@ class DesktopTurn:
                 return [part['text'] for part in row['payload']['content'] if part.get('type') == part_type]
 
             prompt = '\n\n'.join(text for offset in self.prompt for text in parts(offset, 'input_text'))
+            if is_suggestion_request(prompt):
+                return None
             answer = _visible_answer(''.join(parts(self.answer, 'output_text')))
             return (self.identity, prompt, answer, self.attachment) if prompt and answer else None
         finally:
@@ -518,7 +521,7 @@ def _desktop_prompt(event, session, turn, project, profile, stamp):
                             or (text != answer and _visible_answer(text) != answer)):
                         return None
                     finished = True
-        return prompt if finished else None
+        return prompt if finished and prompt and not is_suggestion_request(prompt) else None
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
@@ -547,7 +550,8 @@ def diagnostics(project):
     stages = {'hook', 'inventory', 'prompt', 'stop', 'abandon', 'orphan_stop', 'reconcile', 'tool'}
     reasons = {
         'timeout', 'nonzero_exit', 'launch_failed', 'invalid_receipt', 'invalid_payload',
-        'script_unavailable', 'capture_failed', 'not_inserted', 'python_unavailable', 'state_unavailable',
+        'script_unavailable', 'capture_failed', 'not_inserted', 'python_unavailable', 'python_3_11_required',
+        'state_unavailable',
         'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
         'scan_pending', 'reconciled', 'recovered', 'skipped',
     }

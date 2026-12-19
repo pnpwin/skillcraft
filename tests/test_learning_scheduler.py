@@ -1,0 +1,607 @@
+"""Disposable tests for durable Learning scheduling."""
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from scripts import learning, learning_after_turn, learning_scheduler as scheduler
+from scripts.learning_scheduler import registry
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict('os.environ', {'HOME': str(self.home)}))
+        self.configs = {}
+        self.now = 1800000000
+        self.enterContext(patch.object(scheduler.time, 'time', side_effect=lambda: self.now))
+        self.agent = self.enterContext(patch.object(scheduler, '_launchagent_active', return_value=True))
+        self.wake = self.enterContext(patch.object(learning, 'wake', return_value=object()))
+        self.enterContext(patch.object(scheduler, '_load', side_effect=self.load))
+
+    def load(self, root, profile):
+        return self.configs.get((root, profile))
+
+    def config(self, name='project', *, profile=False, periodic=False):
+        root = self.home / name
+        root.mkdir(exist_ok=True)
+        hermes = self.home / 'hermes-profile' if profile else None
+        if hermes:
+            hermes.mkdir(exist_ok=True)
+        automation = {'reflect': True, 'create': False, 'improve': False,
+                      'scheduler': {'enabled': True, 'idle_minutes': 1, 'drain_queue': True}}
+        if periodic:
+            automation['periodic_review'] = {'mode': 'audit', 'enabled': True, 'interval_days': 1}
+        config = {'root': root, 'state': learning.learning_state(root, hermes), 'scope': 'project',
+                  'activity_v1': True, 'continuous_v1': True, 'automation': automation,
+                  'task_profile': hermes, 'hermes': profile}
+        self.configs[root, hermes] = config
+        return config
+
+    def journal(self, config, *, queued=True):
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','1','assistant','{}')")
+            if queued:
+                learning_after_turn.ensure_schema(db)
+                stamp = scheduler._timestamp(self.now).isoformat()
+                db.execute(
+                    "INSERT INTO after_turn_queue(witness,topic,row_ids,source_harness,source_session,"
+                    "source_turn,created_at,updated_at) VALUES('completed-activity:sample','sample','[]','test','a','1',?,?)",
+                    (stamp, stamp),
+                )
+        return config['state'] / 'journal.sqlite'
+
+    def check(self, reason, *, dry_run=False):
+        report = scheduler.tick(dry_run=dry_run)
+        self.assertEqual(len(report['scopes']), 1, report)
+        self.assertEqual(report['scopes'][0]['reason'], reason, report)
+        return report['scopes'][0]
+
+    def test_malformed_registration_rejects_live_and_dry_run_without_writes(self):
+        config = self.config()
+        scheduler.register(config)
+        path = registry.directory() / 'registry.json'
+        original = json.loads(path.read_text())
+        record, = original['scopes'].values()
+        for change in ({'root': None}, {'registered_at': 'invalid'}, {'last_started_at': float('inf')},
+                       {'profile': 'relative'}, {'last_message_seq': []}, {'state': '/'}, {'root': '/other'}):
+            with self.subTest(change=change):
+                edited = {**original, 'scopes': {registry.key(record): {**record, **change}}}
+                path.write_text(json.dumps(edited))
+                for dry_run in (True, False):
+                    self.assertEqual('registry_unavailable_or_invalid', scheduler.tick(dry_run=dry_run).get('reason'))
+                self.assertEqual(edited, json.loads(path.read_text()))
+        self.wake.assert_not_called()
+
+    def test_registration_is_private_and_never_creates_a_journal(self):
+        config = self.config()
+        scheduler.register(config)
+        self.assertFalse(config['state'].exists())
+        self.assertEqual(registry.directory().stat().st_mode & 0o777, 0o700)
+        self.assertEqual((registry.directory() / 'registry.json').stat().st_mode & 0o777, 0o600)
+        self.journal(self.config('unregistered'))
+        self.check('scope_or_journal_unavailable')
+        self.assertFalse(config['state'].exists())
+        self.wake.assert_not_called()
+
+    def test_first_observation_of_a_legacy_message_starts_the_idle_interval(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.register(config)
+        before = path.read_bytes()
+        self.assertIsNone(self.check('idle_wait', dry_run=True)['last_started_at'])
+        self.assertIsNone(scheduler.status(config)['last_activity_at'])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((registry.directory() / 'tick.lock').exists())
+        observed = self.check('idle_wait')['last_activity_at']
+
+        self.now += 59
+        self.check('idle_wait')
+        self.wake.assert_not_called()
+        self.now += 1
+        report = self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+        self.assertEqual(report['last_activity_at'], observed)
+        self.assertEqual(report['last_message_seq'], 1)
+        self.assertEqual(report['oldest_task_age_seconds'], 60)
+        self.assertIsNone(report['last_completed_at'])
+
+    def test_recorded_activity_survives_a_lost_timer(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.arm(config['root'], None)
+        self.assertFalse((path.parent / 'timer.lock').exists())
+
+        self.now += 59
+        self.check('idle_wait')
+        self.now += 1
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+        scheduler.record_worker(config, {'status': 'done'})
+        self.assertEqual(scheduler.status(config)['last_worker_result'], 'completed')
+
+    def test_new_messages_reset_idle_without_a_native_timer(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.arm(config['root'], None)
+        self.now += 100
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','2','user','{}')")
+        self.assertEqual(self.check('idle_wait')['last_message_seq'], 2)
+        self.now += 60
+        self.check('started')
+
+    def test_new_prompt_between_tick_and_worker_restarts_idle(self):
+        self.check_worker_start(profile=False)
+
+    def test_profile_completion_between_tick_and_worker_restarts_idle(self):
+        self.check_worker_start(profile=True)
+
+    def check_worker_start(self, *, profile):
+        config = self.config(profile=profile)
+        path = self.journal(config)
+        scheduler.start(config)
+        scheduler.record_worker(config, {'status': 'service_unavailable'})
+        self.now += 60
+        dispatched = self.check('started')
+        # A committed prompt can precede arm(). A completed turn can also
+        # update both activity timestamps before the child reads the journal.
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','2',?,'{}')",
+                       ('assistant' if profile else 'user',))
+        if profile:
+            scheduler.start(config)
+        self.wake.reset_mock()
+        with learning.private_worker_file(path.with_name('worker.lock')) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            args = SimpleNamespace(scheduler=True, project=config['root'], lock_fd=os.dup(lock.fileno()))
+            try:
+                learning._run_worker(args, config['task_profile'], lambda: self.fail('ran during new activity'))
+                with self.assertRaises(OSError):
+                    os.fstat(args.lock_fd)
+            finally:
+                try:
+                    os.close(args.lock_fd)
+                except OSError:
+                    pass
+        status = scheduler.status(config)
+        self.assertEqual(status['reason'], 'idle_wait')
+        self.assertEqual(status['last_message_seq'], 2)
+        self.assertEqual(status['next_due_at'], scheduler._timestamp(self.now + 60).isoformat())
+        self.assertEqual(status['last_worker_result'], 'service_unavailable')
+        self.assertEqual(status['retry_at'], dispatched['retry_at'])
+        self.assertIsNone(status['last_completed_at'])
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute('SELECT status FROM after_turn_queue').fetchall(), [('pending',)])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()[0], 0)
+        self.now += 59
+        self.check('idle_wait')
+        self.wake.assert_not_called()
+        self.now += 1
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_late_parent_report_preserves_worker_retry_deferral(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        previous, = registry.read().values()
+        launched = self.now
+        scheduler.record_worker(config, {'status': 'authorization_required'})
+        blocked = scheduler.status(config)
+        self.now += 1
+        self.assertTrue(scheduler.defer_worker(config))
+        scheduler._update(registry.scope(config), {
+            'last_started_at': launched, 'last_check_at': launched,
+            'reason': 'started', 'next_due_at': launched,
+        }, snapshot=previous)
+        deferred = scheduler.status(config)
+        self.assertEqual(deferred['last_started_at'], scheduler._timestamp(launched).isoformat())
+        self.assertEqual(deferred['reason'], 'retry_wait')
+        self.assertEqual(deferred['next_due_at'], blocked['retry_at'])
+        self.assertEqual(deferred['last_worker_result'], 'authorization_required')
+        self.assertIsNone(deferred['last_completed_at'])
+        self.now = launched + scheduler.RETRY_DELAYS[-1]
+        self.assertFalse(scheduler.defer_worker(config))
+
+    def test_clock_correction_does_not_freeze_last_check(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.check('idle_wait')
+        self.now -= 30
+        self.check('idle_wait')
+        self.assertEqual(scheduler.status(config)['last_check_at'], scheduler._timestamp(self.now).isoformat())
+
+    def test_live_wal_is_diagnosed_without_stale_results_or_writes(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.arm(config['root'], None)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            with db:
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','2','user','{}')")
+            self.assertTrue(path.with_name('journal.sqlite-wal').exists())
+            self.now += 60
+
+            def files():
+                return {p.relative_to(self.home): (p.read_bytes(), p.stat().st_mtime_ns)
+                        for p in self.home.rglob('*') if p.is_file()}
+
+            before = files()
+            self.check('live_wal_read_only_snapshot_unavailable', dry_run=True)
+            self.assertEqual(files(), before)
+            self.assertEqual(self.check('idle_wait')['last_message_seq'], 2)
+            self.wake.assert_not_called()
+
+    def test_fairness_and_active_worker_cap(self):
+        first, second = self.config('one'), self.config('two')
+        for config in (first, second):
+            self.journal(config)
+            scheduler.arm(config['root'], None)
+        self.now += 60
+        with learning.private_worker_file(first['state'] / 'worker.lock') as worker_lock:
+            start = scheduler.tick()
+            self.assertEqual([scope['reason'] for scope in start['scopes']], ['started', 'tick_capacity'])
+            fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.wake.return_value = None
+            self.assertEqual({scope['reason'] for scope in scheduler.tick()['scopes']}, {'tick_capacity'})
+        self.wake.return_value = object()
+        scheduler.record_worker(first)
+        self.now += 1
+        follow = scheduler.tick()
+        self.assertEqual([scope['root'] for scope in follow['scopes']], [str(second['root']), str(first['root'])])
+        self.assertEqual([scope['reason'] for scope in follow['scopes']], ['started', 'tick_capacity'])
+
+    def test_worker_survives_tick_exit_before_start_was_recorded(self):
+        first, second = self.config('one'), self.config('two')
+        for config in (first, second):
+            self.journal(config)
+            scheduler.start(config)
+        self.now += 60
+        # A child inherits worker.lock before the parent updates the registry.
+        with learning.private_worker_file(first['state'] / 'worker.lock') as worker_lock:
+            fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(scheduler.status(first)['last_started_at'])
+            for diagnostic in (True, False):
+                report = scheduler.tick(dry_run=diagnostic)
+                self.assertEqual(report['scopes'][1]['reason'], 'tick_capacity')
+                self.wake.assert_not_called()
+        self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'started')
+
+    def test_revoked_profile_recovery_requires_private_profile_context(self):
+        config = self.config(profile=True)
+        self.journal(config)
+        scheduler.start(config)
+        self.configs.clear()
+        config['state'].chmod(0o755)
+        with patch('scripts.learning.staged_candidates') as candidates:
+            (config['state'] / 'candidates').mkdir()
+            self.check('scope_or_journal_invalid')
+            candidates.assert_not_called()
+            self.wake.assert_not_called()
+
+    def test_timer_lock_coalesces_fallback_and_durable_tick(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.arm(config['root'], None)
+        self.now += 60
+        with learning.private_worker_file(config['state'] / 'timer.lock') as timer:
+            fcntl.flock(timer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.check('timer_busy')
+            self.check('timer_busy', dry_run=True)
+            self.wake.assert_not_called()
+        self.check('started')
+
+    def test_existing_worker_lock_mode_is_accepted_without_changing_permissions(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.start(config)
+        worker_path = path.with_name('worker.lock')
+        self.now += 60
+        with worker_path.open('a') as worker_lock:
+            worker_path.chmod(0o644)
+            fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.check('worker_busy', dry_run=True)
+            self.wake.assert_not_called()
+        self.check('would_start', dry_run=True)
+        self.assertEqual(worker_path.stat().st_mode & 0o777, 0o644)
+
+    def test_periodic_needs_no_queue_and_runs_only_on_shared_journal(self):
+        for config in (self.config(periodic=True), self.config(periodic=True, profile=True)):
+            self.journal(config, queued=False)
+            scheduler.start(config)
+        self.now += 60
+        result = scheduler.tick(dry_run=True)
+        self.assertEqual({row['journal_kind']: row['reason'] for row in result['scopes']},
+                         {'project': 'would_start', 'hermes': 'not_due'})
+        self.wake.assert_not_called()
+
+    def test_revocation_and_symlinked_paths_stop_scheduler(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        config['learning_permissions'] = {'background': False}
+        self.check('policy_unavailable_or_disabled')
+        del config['learning_permissions']
+        state = config['state']
+        target = state.with_name('replacement')
+        state.rename(target)
+        state.symlink_to(target, target_is_directory=True)
+        self.check('scope_or_journal_invalid')
+        self.wake.assert_not_called()
+
+    def test_temporarily_unavailable_journal_is_retried_without_recreating_it(self):
+        config = self.config()
+        journal = self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        moved = journal.with_suffix('.offline')
+        journal.rename(moved)
+        self.check('scope_or_journal_unavailable')
+        self.assertFalse(journal.exists())
+        self.assertTrue(scheduler.status(config)['registered'])
+        moved.rename(journal)
+        self.now += 30
+        self.check('retry_wait')
+        self.now += 30
+        self.check('started')
+
+    def test_after_turn_deadline_tracks_the_existing_attempt_window(self):
+        config = self.config()
+        path = self.journal(config)
+        scheduler.start(config)
+        queue = learning_after_turn
+        stamp = queue._stamp(scheduler._timestamp(self.now))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executemany("INSERT INTO after_turn_attempts VALUES(?,?,?)",
+                           [(f'attempt-{i}', stamp, i) for i in range(queue.MAX_ATTEMPTS_PER_WINDOW)])
+        self.now += queue.WINDOW_SECONDS - 1
+        deadline = scheduler._timestamp(self.now + 1).isoformat()
+        self.assertEqual(self.check('budget_wait', dry_run=True)['next_due_at'], deadline)
+        self.assertEqual(self.check('budget_wait')['next_due_at'], deadline)
+        self.wake.assert_not_called()
+        self.now += 1
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_worker_outcome_classifies_retry_and_authorization_without_details(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        self.check('started')
+        scheduler.record_worker(config, {'status': 'provider_error', 'error': '503 private fixture'})
+        self.check('retry_wait')
+        self.now += 60
+        self.check('started')
+        self.now += 1
+        scheduler.record_worker(config, {'periodic_review': {'items': [
+            {'result': {'status': 'provider_error', 'error': 'HTTP 401 private fixture'}},
+        ]}})
+        report = self.check('retry_wait')
+        self.assertEqual(report['last_worker_result'], 'authorization_required')
+        self.assertNotIn('private fixture', json.dumps(registry.read()))
+
+    def test_background_worker_reports_authorization_and_clears_it_after_reflect(self):
+        # Exercise outcome reporting independently of dispatch timing.
+        self.enterContext(patch.object(scheduler, 'defer_worker', return_value=False))
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        result = {'status': 'authorization_required', 'items': [{
+            'operation': 'reflect', 'result': {'status': 'authorization_required'},
+        }]}
+        done = {'status': 'awaiting_checks', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1, 'failed_runs': 0, 'unknown_outcomes': 0}},
+        }}
+        ordinary = SimpleNamespace(scheduler=False, lock_fd=3, project=config['root'])
+        scheduled = SimpleNamespace(scheduler=True, lock_fd=3, project=config['root'])
+
+        self.assertEqual(result, learning._run_worker(ordinary, None, lambda: result, worker_config=config))
+        first = scheduler.status(config)
+        self.assertEqual('authorization_required', first['last_worker_result'])
+        self.assertIsNotNone(first['retry_at'])
+        with learning.connection(config) as db:
+            self.assertFalse(scheduler.preflight_deferred(db, config))
+        self.now += 60
+        learning._run_worker(ordinary, None, lambda: result, worker_config=config)
+        learning._run_worker(ordinary, None, lambda: {'status': 'not_due', 'items': []}, worker_config=config)
+        self.assertEqual(first, scheduler.status(config))
+        learning._run_worker(ordinary, None, lambda: done, worker_config=config)
+        recovered = scheduler.status(config)
+        self.assertEqual('completed', recovered['last_worker_result'])
+        self.assertIsNone(recovered['retry_at'])
+
+        learning._run_worker(scheduled, None, lambda: result)
+        self.assertEqual('authorization_required', scheduler.status(config)['last_worker_result'])
+        waiting = scheduler.status(config)
+        for empty in ({'status': 'not_due', 'items': []}, {'status': 'no_evidence'},
+                      {'status': 'done', 'items': []}, {'learning': {'status': 'not_due'}}):
+            learning._run_worker(scheduled, None, lambda: empty)
+            self.assertEqual(waiting, scheduler.status(config))
+        learning._run_worker(scheduled, None, lambda: done)
+        self.assertEqual('completed', scheduler.status(config)['last_worker_result'])
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+
+        # A distinct failure must still be reported as such, never as success.
+        learning._run_worker(scheduled, None, lambda: result)
+        other_preflight = {'status': 'blocked', 'items': [{
+            'operation': 'reflect', 'result': {'status': 'reflection_preflight_error', 'reason': 'Fixture 401 missing'},
+        }]}
+        learning._run_worker(scheduled, None, lambda: other_preflight)
+        self.assertEqual('blocked', scheduler.status(config)['last_worker_result'])
+
+    def test_native_worker_respects_scheduled_login_retry_and_new_activity(self):
+        self.check_scheduled_login_retry(interrupted=False)
+
+    def test_scheduled_login_deadline_survives_loss_of_worker_report(self):
+        self.check_scheduled_login_retry(interrupted=True)
+
+    def check_scheduled_login_retry(self, *, interrupted):
+        from scripts import learning_worker
+        from scripts.learning_observations import SCHEMA
+
+        config = self.config()
+        config.update(skills={}, approval={}, automation_inputs={})
+        config['automation'].update(create=True, improve=True, interval_days=7,
+                                    max_candidates_per_batch=3, auto_apply=False, ab_before_apply=False,
+                                    harnesses={'codex': {'model': 'offline-test-model'}})
+        path = self.journal(config, queued=False)
+        scheduler.start(config)
+        self.now += 60
+        with learning.connection(config) as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO observations(witness,harness,session,turn,kind,topic,independent,excerpt,details) "
+                       "VALUES('demo','codex','a','1','correction','demo','one','fixture','{}')")
+            row = db.execute('SELECT * FROM observations').fetchone()
+        plan = [{'operation': 'reflect', 'name': 'demo', 'topic': 'demo',
+                 'source_table': 'observations', 'rows': [row]}]
+
+        def run(*, scheduled=False):
+            with learning.private_worker_file(path.with_name('worker.lock')) as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                args = SimpleNamespace(scheduler=scheduled, project=config['root'], lock_fd=os.dup(lock.fileno()))
+                return learning._run_worker(args, None, learning_worker.work, config,
+                                            lock_fd=args.lock_fd, worker_config=config)
+
+        with (patch.object(learning, 'config_for', return_value=config),
+              patch('scripts.learning_home.dispatch'),
+              patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.learning_reflection.reflect', side_effect=[
+                  {'status': 'authorization_required'}, {'status': 'authorization_required'},
+                  {'status': 'nothing_to_save'}]) as reflect):
+            if interrupted:
+                # The journal committed but the worker exited before reporting to the registry.
+                with patch.object(scheduler, 'record_worker'):
+                    first = run(scheduled=True)
+            else:
+                first = run(scheduled=True)
+            self.assertEqual('authorization_required', first['status'])
+            deadline = self.now + 900
+            self.assertEqual(None if interrupted else scheduler._timestamp(deadline).isoformat(),
+                             scheduler.status(config)['retry_at'])
+            self.now = deadline - 1
+            self.check('retry_wait')
+            self.assertEqual(learning._SCHEDULED_DEFERRED, run(scheduled=True))
+            self.assertEqual('not_due', run()['status'])
+            with learning.connection(config) as db:
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('test','a','2','assistant','{}')")
+            scheduler._note_activity(config)
+            self.now += 1
+            self.check('idle_wait')
+            self.assertEqual('not_due', run()['status'])
+            reflect.assert_called_once()
+            self.now += 59
+            self.check('started')
+            # A native worker wins the lock after idle. If login is still missing,
+            # the already dispatched scheduler child must see the new deadline.
+            retry = run()
+            self.assertEqual('authorization_required', retry['status'])
+            self.assertEqual(first['batch_id'], retry['batch_id'])
+            self.assertEqual(scheduler._timestamp(self.now + 900).isoformat(), scheduler.status(config)['retry_at'])
+            self.assertEqual(learning._SCHEDULED_DEFERRED, run(scheduled=True))
+            self.assertEqual(2, reflect.call_count)
+            self.now += 900
+            resumed = run(scheduled=True)
+            self.assertEqual(first['batch_id'], resumed['batch_id'])
+            self.assertEqual('done', resumed['status'])
+            self.assertEqual(3, reflect.call_count)
+
+    def test_service_wait_uses_backoff_and_idle_without_forgetting_pending_work(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        self.check('started')
+        self.wake.reset_mock()
+        waiting = {'status': 'service_unavailable', 'reason': 'private fixture'}
+        scheduler.record_worker(config, waiting)
+        wait_until = self.now + 60
+        first = self.check('retry_wait')
+        self.assertEqual('service_unavailable', first['last_worker_result'])
+        self.assertEqual(scheduler._timestamp(wait_until).isoformat(), first['retry_at'])
+        self.assertNotIn('private fixture', json.dumps(registry.read()))
+        self.now += 59
+        scheduler.record_worker(config, waiting, scheduled=False)
+        scheduler.record_worker(config, {'status': 'not_due', 'items': []})
+        self.check('retry_wait')
+        with learning.connection(config) as db:
+            self.assertTrue(scheduler.preflight_deferred(db, config))
+        self.wake.assert_not_called()
+        self.now += 1
+        with learning.connection(config) as db:
+            self.assertFalse(scheduler.preflight_deferred(db, config))
+        self.check('started')
+
+        scheduler.record_worker(config, waiting)
+        self.assertEqual(scheduler._timestamp(self.now + 120).isoformat(), scheduler.status(config)['retry_at'])
+        self.now += 110
+        with learning.connection(config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('test','a','2','assistant','{}')")
+        scheduler._note_activity(config)
+        self.now += 10
+        self.check('idle_wait')
+        self.now += 50
+        self.check('started')
+        scheduler.record_worker(config, {'status': 'done', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1}},
+        }})
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+
+    def test_service_wait_does_not_drain_the_early_queue_with_retries_disabled(self):
+        config = self.config()
+        config['automation']['scheduler']['retry_transient_errors'] = False
+        self.journal(config)
+        scheduler.start(config)
+        scheduler.record_worker(config, {'status': 'service_unavailable'})
+        self.now += scheduler.RETRY_DELAYS[-1] + 1
+        self.check('not_due')
+        self.assertFalse(scheduler.service_queue_allowed(config))
+        with learning.connection(config) as db:
+            self.assertEqual(1, learning_after_turn.status(db)['pending'])
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+        self.wake.assert_not_called()
+
+    def test_manual_work_clears_previous_authorization_after_reflect(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        manual = SimpleNamespace(scheduler=False, lock_fd=None, project=config['root'])
+        blocked = {'status': 'authorization_required', 'items': []}
+        done = {'status': 'awaiting_checks', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1, 'failed_runs': 0, 'unknown_outcomes': 0}},
+        }}
+
+        learning._run_worker(manual, None, lambda: blocked, worker_config=config)
+        learning._run_worker(manual, None, lambda: done, worker_config=config)
+        self.assertIsNone(scheduler.status(config).get('last_worker_result'))
+
+        scheduler.record_worker(config, blocked)
+        first = scheduler.status(config)
+        self.assertEqual('authorization_required', first['last_worker_result'])
+        self.assertGreater(scheduler.registry.read()[registry.key(registry.scope(config))]['retry_at'], self.now)
+        self.now += 60
+        learning._run_worker(manual, None, lambda: blocked, worker_config=config)
+        learning._run_worker(manual, None, lambda: {'status': 'not_due', 'items': []}, worker_config=config)
+        learning._run_worker(manual, None, lambda: {
+            'status': 'done', 'items': [{'operation': 'reflect', 'result': {'status': 'no_evidence'}}],
+        }, worker_config=config)
+        self.assertEqual(first, scheduler.status(config))
+        learning._run_worker(manual, None, lambda: done, worker_config=config)
+        recovered = scheduler.status(config)
+        self.assertEqual('completed', recovered['last_worker_result'])
+        self.assertIsNone(recovered['retry_at'])
+
+
+if __name__ == '__main__':
+    unittest.main()

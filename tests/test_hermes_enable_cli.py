@@ -58,7 +58,7 @@ class HermesEnableCliTest(unittest.TestCase):
         self.assertEqual(context.register_skill.call_args.args[1],
                          plugin / 'skills/skillcraft/SKILL.md')
         self.assertEqual({call.args[0] for call in context.register_hook.call_args_list},
-                         {'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
+                         {'on_session_open', 'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
                           'on_skill_lifecycle'})
         adapter = sys.modules[name + '.src.hermes.hermes_learning']
         self.assertTrue(adapter.SCRIPT.is_file())

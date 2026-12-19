@@ -339,20 +339,30 @@ def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now
         validate_inputs(config, rows)
     except (OSError, KeyError, TypeError, ValueError):
         return None, {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
-    if attempt.exists():
+    discovery_witness = witness + ':discovery'
+    saved_attempt = attempt.exists()
+    if saved_attempt:
         saved = read_json(attempt / 'request.json') if (attempt / 'request.json').is_file() else {}
         run = read_json(attempt / 'run.json') if (attempt / 'run.json').is_file() else {}
         if saved.get('prompt') != prompt or saved.get('harness') != harness:
             return None, {'status': 'blocked', 'reason': 'Saved discovery input does not match the cohort'}
     else:
         with approved_runner(config, harness, runner, skill_name=skill):
-            reservation = reserve_attempt(db, witness + ':discovery', batch_id, now=now)
+            reservation = reserve_attempt(db, discovery_witness, batch_id, now=now)
             if reservation == 'limit':
                 return None, {'status': 'deferred_budget', 'reason': 'The Reflect model-attempt limit is full'}
             if reservation != 'reserved':
                 return None, {'status': 'blocked', 'reason': 'This cohort already used its discovery attempt'}
             run = run_model(prompt, attempt, model, mode='optimizer', harness=harness, timeout=timeout,
                             output_schema=RESPONSE_SCHEMA, text_only=True)
+    from scripts.learning_retries import WAITING_STATUSES, preflight_wait, release_unstarted_attempt
+
+    if waiting := preflight_wait(run):
+        started = release_unstarted_attempt(db, discovery_witness, attempt_batch_id if saved_attempt else batch_id,
+                                            attempt, retry_base=witness)
+        if not (started and waiting == 'authorization_required'):
+            return None, {'status': waiting, 'reason': WAITING_STATUSES[waiting],
+                          **({'started_attempt': True} if started else {})}
     if run.get('status') != 'completed':
         return None, {'status': 'blocked', 'reason': 'The approved hypothesis model did not complete'}
     try:

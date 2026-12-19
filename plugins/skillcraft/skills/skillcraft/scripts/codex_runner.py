@@ -18,10 +18,14 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
+
+if __name__ == '__main__' and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 SERVER_TIMEOUT = 30
@@ -66,6 +70,40 @@ def _safe_event(event: dict) -> dict:
     if isinstance(turn, dict):
         result["turn"] = {k: turn[k] for k in ("id", "status") if isinstance(turn.get(k), str)}
     return result
+
+
+def _transient_transport(error):
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    if not isinstance(info, dict) or len(info) != 1:
+        return False
+    kind, details = next(iter(info.items()))
+    if kind not in {"httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"}:
+        return False
+    if not isinstance(details, dict) or "httpStatusCode" not in details:
+        return False
+    code = details["httpStatusCode"]
+    return code is None or (type(code) is int and code in (429, 502, 503, 504))
+
+
+def _retryable_turn(turn, thread_id, notifications):
+    """Classify a failed turn in memory. Provider text must stay out of artifacts."""
+    if turn.get("status") != "failed" or not thread_id or not turn.get("id"):
+        return False
+    terminal = turn.get("error")
+    reconnect = False
+    for event in notifications:
+        params = event.get("params") or {}
+        if (event.get("method") != "error" or params.get("threadId") != thread_id
+                or params.get("turnId") != turn["id"]):
+            continue
+        if params.get("willRetry") is False and turn.get("error") is None:
+            terminal = params.get("error")
+        elif params.get("willRetry") is True and _transient_transport(params.get("error")):
+            reconnect = True
+    # Codex 0.178 can report a typed reconnect followed by this untyped terminal error.
+    if reconnect and isinstance(terminal, dict) and terminal.get("codexErrorInfo") == "other":
+        return terminal.get("message") == "stream disconnected before completion: error sending request"
+    return _transient_transport(terminal)
 
 
 def _safe_start_error(message: str) -> str:
@@ -250,11 +288,24 @@ def _find_skill_events(value):
     return found
 
 
+class VersionCheckInterrupted(RuntimeError):
+    """The CLI version check was interrupted before App Server startup."""
+
+
 def _read_cli_version(binary, cwd, env):
-    result = subprocess.run([str(binary), "--version"], cwd=cwd, env=env,
-                            text=True, capture_output=True, timeout=15)
+    try:
+        result = subprocess.run([str(binary), "--version"], cwd=cwd, env=env,
+                                text=True, capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        raise VersionCheckInterrupted("Codex CLI version check timed out") from exc
+    # A launcher can report 128 + signal instead of the direct child's negative status.
+    if os.name == "posix" and any(result.returncode in (-sig, 128 + sig)
+                                  for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGKILL)):
+        raise VersionCheckInterrupted(f"Codex CLI version check interrupted (exit {result.returncode})")
+    if result.returncode:
+        raise RuntimeError(f"Codex CLI version check failed (exit {result.returncode})")
     fields = result.stdout.strip().split(maxsplit=2)
-    if result.returncode != 0 or len(fields) < 2 or fields[0] != "codex-cli":
+    if len(fields) < 2 or fields[0] != "codex-cli":
         raise RuntimeError("Could not read the Codex CLI version from codex --version")
     return fields[1]
 
@@ -370,6 +421,10 @@ def _environment(candidate, skills, controlled, version, mode="quality", *, cata
             "background": background, "plugins": [], "configuration_fingerprint": fingerprint, **evidence}
 
 
+class AuthorizationRequired(ValueError):
+    """The isolated runner has no configured source of authorization."""
+
+
 def _isolated_home(*, catalog_only=False):
     root = Path(tempfile.mkdtemp(prefix="skillcraft-codex-home-"))
     home = root / "codex"
@@ -383,9 +438,9 @@ def _isolated_home(*, catalog_only=False):
             shutil.copy2(source_path / "auth.json", home / "auth.json")
             os.chmod(home / "auth.json", 0o600)
         else:
-            raise ValueError("SKILLCRAFT_CODEX_HOME must point to an authorized Codex home with auth.json")
+            raise AuthorizationRequired("SKILLCRAFT_CODEX_HOME must point to an authorized Codex home with auth.json")
     elif not os.environ.get("CODEX_API_KEY"):
-        raise ValueError("Provide an authorized SKILLCRAFT_CODEX_HOME or invocation-scoped CODEX_API_KEY")
+        raise AuthorizationRequired("Provide an authorized SKILLCRAFT_CODEX_HOME or invocation-scoped CODEX_API_KEY")
     return root, home
 
 
@@ -587,7 +642,7 @@ def run_request(r):
         required = _TEXT_FEATURES
     started = time.monotonic()
     run_id = r.get("run_id") or uuid.uuid4().hex
-    status, error = "preflight_error", None
+    status, error, error_code = "preflight_error", None, None
     thread_id = turn_id = None
     messages = []
     explicit_confirmed = None
@@ -599,6 +654,7 @@ def run_request(r):
     rpc = None
     env_result = None
     version = None
+    termination = None
     items = []
     try:
         isolated_root, isolated_home = _isolated_home(catalog_only=operation == "probe")
@@ -619,7 +675,15 @@ def run_request(r):
                "CODEX_HOME": str(isolated_home), "TMPDIR": str(isolated_root)}
         if operation != "probe" and os.environ.get("CODEX_API_KEY"):
             env["CODEX_API_KEY"] = os.environ["CODEX_API_KEY"]
-        version = _read_cli_version(codex_binary, r["directory"], env)
+        try:
+            version = _read_cli_version(codex_binary, r["directory"], env)
+        except SystemExit as exc:
+            # main() turns SIGTERM into SystemExit. Persist proof that App Server
+            # never started before propagating that same termination to the caller.
+            if exc.code != 128 + signal.SIGTERM:
+                raise
+            termination = exc
+            raise VersionCheckInterrupted("Runner terminated during Codex CLI version check") from exc
         command = [str(codex_binary)]
         if r.get("text_only"):
             command += ["--disable", "shell_tool", "--disable", "code_mode",
@@ -727,8 +791,11 @@ def run_request(r):
                         if isinstance(item, dict) and item.get("id") not in seen_items:
                             seen_items.add(item.get("id"))
                             items.append(item)
-                    if event.get("method") == "turn/completed" and (event.get("params") or {}).get("turn", {}).get("id") == turn_id:
+                    if (event.get("method") == "turn/completed"
+                            and (event.get("params") or {}).get("threadId") == thread_id
+                            and event["params"].get("turn", {}).get("id") == turn_id):
                         done = event["params"]["turn"]
+                        break
                 if done:
                     break
                 time.sleep(0.1)
@@ -819,8 +886,14 @@ def run_request(r):
         _json(output / "usage.json", usage)
         _json(output / "telemetry.json", telemetry)
         _json(output / "timing.json", {"total_duration_seconds": time.monotonic() - started})
+        if status == "failed" and _retryable_turn(done, thread_id, rpc.notifications):
+            error_code = "transient_transport"
     except Exception as exc:
         error = str(exc)
+        if isinstance(exc, AuthorizationRequired):
+            error_code = "authorization_required"
+        elif isinstance(exc, VersionCheckInterrupted):
+            error_code = "service_unavailable"
         if status == "running":
             status = "transport_error"
         if not (output / "environment.json").exists():
@@ -866,7 +939,11 @@ def run_request(r):
               "evidence_hashes": {name: _sha(output / name) for name in
         ("messages.json", "response.txt", "environment.json", "events.jsonl", "telemetry.json", "usage.json", "timing.json", "transcript.md", "codex_attachment.json")
                   if (output / name).is_file()}}
+    if error_code:
+        result["error_code"] = error_code
     _json(output / "run.json", result)
+    if termination is not None:
+        raise termination
     return result
 
 

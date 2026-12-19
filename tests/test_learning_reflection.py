@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -367,6 +368,29 @@ class LearningReflectionTests(unittest.TestCase):
         result = self.reflect_with_model(row, self.proposal(row), calls)
         self.assertEqual("reflection_preflight_error", result["status"])
         self.assertEqual([], calls)
+
+    def test_codex_preflight_distinguishes_missing_authorization(self):
+        row = self.add_turn()
+        for batch, env, expected in (
+            (17, {}, "authorization_required"),
+            (18, {"SKILLCRAFT_CODEX_HOME": str(self.home)}, "authorization_required"),
+            (19, {"CODEX_API_KEY": "synthetic-placeholder"}, "reflection_preflight_error"),
+        ):
+            with (self.subTest(batch=batch),
+                patch.dict(os.environ, {
+                    "HOME": str(self.home), "PATH": os.environ.get("PATH", ""),
+                    "SKILLCRAFT_TEMP": str(self.state), "TMPDIR": str(self.state),
+                    "SKILLCRAFT_CODEX": str(self.root / "no-codex-binary"), **env,
+                }, clear=True),
+                patch("scripts.runtime.require_model_consent"),
+                patch("scripts.learning_worker.approved_runner", return_value=nullcontext()),
+            ):
+                result = learning_reflection.reflect(self.config, self.db, row["topic"], [row], batch, "item-1")
+                run_file = self.state / "batches" / str(batch) / "item-1" / "reflector" / "run.json"
+                run = json.loads(run_file.read_text())
+                self.assertEqual(run["status"], "preflight_error")
+                self.assertEqual(result["status"], expected)
+                self.assertNotIn(run["error"], json.dumps(result))
 
     def test_reapproved_holdout_does_not_reenter_reflection_via_a_prior_lesson(self):
         earlier = self.add_turn(index=1, prompt="Build the proprietary fixture with independent blue notes.")
@@ -1214,7 +1238,8 @@ class LearningReflectionTests(unittest.TestCase):
         from scripts.learning_basic import review
         from scripts.learning_history import _store_observations, history_observations
 
-        self.config.update(fingerprint='policy-1', automation_inputs={})
+        (self.root / '.skillcraft').mkdir()  # The final receipt takes the actual enrollment lock.
+        self.config.update(fingerprint='policy-1', automation_inputs={}, excluded_skills=[])
         self.config['automation'].update(ab_before_apply=False, auto_apply=True)
         instruction = ('For future sessions, when preparing meeting action lists, '
                        'always preserve the owner label and include source dates.')
@@ -1247,6 +1272,7 @@ class LearningReflectionTests(unittest.TestCase):
         with (patch('scripts.learning.config_for', return_value=self.config),
               patch('scripts.learning_history._scope', return_value=self.config),
               patch('scripts.learning_automation.automation_approval', return_value={}),
+              patch('scripts.learning_profile.automation_approval', return_value={}),
               patch('scripts.learning_batch.approved_catalog_probe', return_value=catalog),
               patch('scripts.runtime.require_model_consent'),
               patch('scripts.learning_batch.create_candidate', side_effect=AssertionError('A/B is disabled')),

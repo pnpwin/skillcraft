@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { open, readFile, realpath } from 'node:fs/promises';
+import { userInfo } from 'node:os';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -32,7 +33,7 @@ export async function localServiceEndpoint(path, pid) {
   }
 }
 
-export async function homeLearningModel(client, directory, pid, skillPath, signal) {
+export async function homeSkillcraftPackage(client, directory, pid, skillPath, signal) {
   const options = { signal };
   // The plugin context is bound to the project even when it receives a Location
   // argument. Use the same native server's HTTP client to inspect Home.
@@ -55,9 +56,37 @@ export async function homeLearningModel(client, directory, pid, skillPath, signa
   const matches = skills.data.filter((skill) => skill.id === 'skillcraft');
   // The caller runs Python from its own package. Bind it to the package
   // registered in Home so a project override cannot supply those bytes.
-  if (matches.length !== 1 || matches[0].path !== skillPath) return null;
-  const model = await client.model.default(input, options);
+  return matches.length === 1 && matches[0].path === skillPath ? active[0].source.target : null;
+}
+
+export async function homeLearningModel(client, directory, pid, skillPath, signal) {
+  if (!await homeSkillcraftPackage(client, directory, pid, skillPath, signal)) return null;
+  const model = await client.model.default({ location: { directory } }, { signal });
   return model.location.directory === directory ? model.data : null;
+}
+
+export function startSchedulerLifecycle(script, packageSpec) {
+  const candidates = [
+    resolve(userInfo().homedir, '.local/share/skillcraft/venv/bin/python'),
+    '/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3',
+  ];
+  const python = candidates.find((candidate) => {
+    try {
+      if (!statSync(candidate).isFile()) return false;
+      accessSync(candidate, constants.X_OK);
+      return true;
+    } catch { return false; }
+  });
+  if (!python) return;
+  const env = { PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', SKILLCRAFT_PLUGIN_SPEC: packageSpec };
+  for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  const child = spawn(python, ['-I', '-S', '-B', script, 'opencode'], {
+    cwd: '/', env, stdio: 'ignore', detached: true,
+  });
+  child.on('error', () => {});
+  child.unref();
 }
 
 export const learningEventTypes = [

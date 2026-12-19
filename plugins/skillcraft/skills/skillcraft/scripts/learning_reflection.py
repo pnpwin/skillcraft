@@ -1670,8 +1670,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         if len(evidence) != count:
             return {'status': 'needs_review', 'reason': 'Approved independent repair evidence changed'}
         legacy_attempt = config['state'] / 'batches' / str(attempt_batch_id) / slot / 'experience'
-        started = db.execute('SELECT 1 FROM after_turn_attempts WHERE witness=?', (early_witness + ':discovery',)).fetchone()
-        combined_experience = not (started or legacy_attempt.exists())
+        discovery_reservation = db.execute('SELECT batch_id FROM after_turn_attempts WHERE witness=?',
+                                           (early_witness + ':discovery',)).fetchone()
+        has_legacy_attempt = legacy_attempt.exists()
+        combined_experience = not (discovery_reservation or has_legacy_attempt)
         if combined_experience:
             from scripts.learning_experience_publish import allowed
 
@@ -1684,7 +1686,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 return {'status': 'needs_review', 'reason': 'Approved independent repair evidence changed'}
             hypothesis = {'episodes': episodes}
         else:
-            hypothesis, stop = discover(config, db, rows, early_witness, batch_id, attempt_batch_id, slot, now=now)
+            discovery_batch_id = attempt_batch_id
+            if not has_legacy_attempt:
+                # Waiting can clear the queue's reflector pointer after
+                # separate discovery already finished and spent its attempt.
+                discovery_batch_id = int(discovery_reservation[0])
+            state = config['state'].resolve(strict=True)
+            previous = state / 'batches' / str(discovery_batch_id) / slot / 'experience'
+            if (not slot or slot in {'.', '..'} or Path(slot).name != slot
+                    or previous.resolve() != previous
+                    or any((previous / name).is_symlink() for name in ('run.json', 'request.json', 'response.txt'))):
+                return {'status': 'blocked', 'reason': 'Unsafe saved discovery path'}
+            hypothesis, stop = discover(config, db, rows, early_witness, batch_id, discovery_batch_id, slot, now=now)
             if stop:
                 return stop
         from scripts.learning_history import _excerpt
@@ -2154,7 +2167,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             validate_inputs(config, rows)
         except (OSError, KeyError, TypeError, ValueError):
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
-    if attempt.exists():
+    saved_attempt = attempt.exists()
+    if saved_attempt:
         run = read_json(attempt / 'run.json') if (attempt / 'run.json').is_file() else {}
         if run.get('status') == 'completed':
             saved = read_json(attempt / 'request.json') if (attempt / 'request.json').is_file() else {}
@@ -2178,9 +2192,33 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             if tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed:
                 run_options['text_only'] = True
             run = run_model(prompt, attempt, optimizer_model, **run_options)
-        if early_witness and run.get('status') == 'preflight_error':
-            db.execute('DELETE FROM after_turn_attempts WHERE witness=?', (early_witness,))
     if run.get('status') == 'preflight_error':
+        from scripts.learning_retries import WAITING_STATUSES, preflight_wait, release_unstarted_attempt
+
+        waiting = preflight_wait(run)
+        if waiting:
+            reservation_batch_id = attempt_batch_id if saved_attempt else batch_id
+            if saved_attempt and early_witness and attempt_batch_id != batch_id:
+                # Legacy discovery can pin the reflector directory to an older
+                # batch even when this batch reserved the new reflector call.
+                owner = db.execute(
+                    'SELECT batch_id FROM after_turn_attempts WHERE witness=? AND batch_id IN (?,?)',
+                    (early_witness, attempt_batch_id, batch_id),
+                ).fetchone()
+                if owner:
+                    reservation_batch_id = owner[0]
+            started = release_unstarted_attempt(db, early_witness, reservation_batch_id, attempt)
+            if not (early_witness and started and waiting == 'authorization_required'):
+                return {'status': waiting, 'lesson_id': identity, 'reason': WAITING_STATUSES[waiting],
+                        **({'started_attempt': True} if started else {})}
+        if early_witness and any(attempt.parent.glob(f'{attempt.name}.retry-*')):
+            # The first call ran. A later preflight cannot make the whole lesson unstarted.
+            return {'status': 'blocked', 'lesson_id': identity,
+                    'reason': 'A reflection call failed and its retry could not start. Check the approved model profile.'}
+        if early_witness and not saved_attempt:
+            from scripts.learning_after_turn import release_attempt
+
+            release_attempt(db, early_witness, attempt_batch_id if saved_attempt else batch_id)
         return {'status': 'reflection_preflight_error', 'lesson_id': identity,
                 'reason': 'Reflection did not start; check the approved model profile'}
     if run.get('status') != 'completed':
@@ -2777,7 +2815,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 if candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
                     # Restore the exact enrolled revision even when the policy changed after the swap.
                     source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
-                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source)
+                    rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], enrolled_source=source,
+                                       require_directory_identity=True)
                 raise
         experience = (lesson.get('experience_hypothesis') is True
                       or candidate_lesson.get('experience_hypothesis') is True)
@@ -2787,7 +2826,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 or source_rows != {item['id'] for item in rows}
                 or not experience_publish_allowed(config, row['topic'], candidate['name'], kind=candidate['kind'])):
             if not focused_review and candidate['status'] == 'applying' and _candidate_already_written(config, candidate):
-                rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                rollback_candidate(candidate_id=candidate_id, state_dir=config['state'], require_directory_identity=True)
             return {**result, 'status': 'awaiting_review',
                     'reason': 'The inferred repair needs an independent behavior check'}
         review_only_history = (
@@ -2827,7 +2866,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             if from_home_route and pending_write:
                 enrolled_source = Path(candidate['source_path'])
                 rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
-                                   enrolled_source=enrolled_source)
+                                   enrolled_source=enrolled_source, require_directory_identity=True)
             raise
         script_paths = _candidate_script_paths(candidate, snapshot)
         reference_paths = _candidate_reference_paths(candidate, snapshot)
@@ -2877,6 +2916,10 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         if task_review and candidate['status'] == 'applied_checked':
             # Only the lesson journal is pending. Do not enter either apply path again.
             result.update(status='applied_checked', ab='skipped', candidate=candidate)
+        elif (config['automation'].get('ab_before_apply') is True
+              and config['automation'].get('permissions', {}).get('comparison') is False):
+            result.update(status='awaiting_review', ab='skipped',
+                          reason='Policy requires A/B but comparison is disabled')
         elif from_home_route and config['automation'].get('ab_before_apply') is not False:
             result.update(status='awaiting_review',
                           reason='The home policy requires A/B for this cross-scope lesson')
@@ -2972,7 +3015,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             except (OSError, ValueError, RuntimeError) as error:
                 if task_review and pending_write and _candidate_already_written(config, candidate):
                     rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
-                                       enrolled_source=Path(candidate['source_path']))
+                                       enrolled_source=Path(candidate['source_path']), require_directory_identity=True)
                 result.update(status='needs_review', reason=sanitize(str(error))[:350])
         elif experience:
             settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
@@ -3022,7 +3065,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                         inferred_route=inferred_route))
                 except (OSError, ValueError, RuntimeError) as error:
                     if pending_write and _candidate_already_written(config, candidate):
-                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'])
+                        rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                           require_directory_identity=True)
                     result.update(status='needs_review', reason=sanitize(str(error))[:350])
             else:
                 result.update(publish(config, db, rows, lesson, candidate, promotion_guard=publication_guard))

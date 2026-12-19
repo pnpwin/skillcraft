@@ -1,9 +1,11 @@
 import argparse
 from contextlib import redirect_stdout
+import fcntl
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -89,13 +91,38 @@ class HermesLearningTest(unittest.TestCase):
         text = 'I verified it works.'
         self.start(turn, text, conversation_history=[prior, {'role': 'user', 'content': text}])
 
+    def test_local_open_dispatches_before_first_turn_and_without_enrollment(self):
+        self.home.mkdir()
+        lifecycle = self.owner / 'learning_agent_lifecycle.py'
+        lifecycle.touch()
+        with patch.object(hermes_learning, 'SCRIPT', self.owner / 'learning.py'), \
+                patch.object(hermes_learning.sys, 'platform', 'darwin'), \
+                patch.dict(os.environ, {'HOME': str(self.owner), 'PRIVATE_TEST_TOKEN': 'fixture'}, clear=True), \
+                patch.object(hermes_learning.subprocess, 'Popen', side_effect=OSError) as launch:
+            for platform in ('cli', 'tui', 'desktop'):
+                self.hooks['on_session_open'](platform=platform, reason='resume', session_id='private-id')
+            self.hooks['on_session_open'](platform='telegram', reason='create')
+            self.hooks['on_session_open'](platform='cli', reason='reconnect')
+            with patch.dict(os.environ, {'SKILLCRAFT_LEARNING_INTERNAL': '1'}):
+                self.hooks['on_session_open'](platform='cli', reason='create')
+        self.assertEqual(launch.call_count, 3)
+        self.assertEqual(launch.call_args.args[0], [
+            hermes_learning.sys.executable, '-I', '-S', '-B', str(lifecycle), 'hermes',
+        ])
+        self.assertEqual(launch.call_args.kwargs, {
+            'cwd': '/', 'start_new_session': True, 'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL,
+            'env': {'HOME': str(self.owner), 'HERMES_HOME': str(self.home),
+                    'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'},
+        })
+
     def test_registered_skill_and_confirmed_success_are_deduplicated(self):
         name, path = self.context.register_skill.call_args.args
         self.assertEqual(name, 'skillcraft')
         self.assertTrue(path.is_file())
         self.assertTrue((path.parent / 'references/learning.md').is_file())
         self.assertEqual(set(self.hooks), {
-            'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
+            'on_session_open', 'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
             'on_skill_lifecycle',
         })
         manifest = yaml.safe_load(Path(skillcraft.__file__).with_name('plugin.yaml').read_text())
@@ -682,6 +709,48 @@ class HermesLearningTest(unittest.TestCase):
             self.assertEqual(json.loads((self.project / learning.CONFIG).read_text()), changed)
             self.assertEqual(self.command('status')['approvals']['profile_approval']['status'], 'current')
 
+    def test_shared_recovery_keeps_current_profile_approval(self):
+        root = str(self.project)
+        with redirect_stdout(StringIO()):
+            learning.main(['enable', root])
+        self.command('enable', '--auto-import')
+        shared = learning.learning_state(self.project) / 'enabled'
+        profile = learning.learning_state(self.project, self.home) / 'enabled'
+        before = profile.read_bytes()
+        for problem in ('missing', 'invalid', 'stale'):
+            with self.subTest(problem=problem):
+                if problem == 'missing':
+                    shared.unlink()
+                else:
+                    write_json(shared, {'config_sha256': '0' * 64 if problem == 'stale' else 'invalid'})
+                approvals = self.command('status')['approvals']
+                self.assertEqual(problem, approvals['shared_approval']['status'])
+                command = shlex.split(approvals['remedial_command'])
+                self.assertEqual(command, ['$SKILLCRAFT_VENV/bin/python', '$SKILLCRAFT/scripts/learning.py',
+                                           'enable', root])
+                with redirect_stdout(StringIO()):
+                    learning.main(command[2:])
+                self.assertEqual(before, profile.read_bytes())
+                current = self.command('status')['approvals']
+                self.assertIsNone(current['remedial_command'])
+                self.assertTrue(current['profile_approval']['auto_import'])
+
+    def test_missing_shared_approval_respects_existing_profile_import_choice(self):
+        with redirect_stdout(StringIO()):
+            learning.main(['enable', str(self.project)])
+        self.command('enable', '--auto-import')
+        (learning.learning_state(self.project) / 'enabled').unlink()
+        profile = learning.learning_state(self.project, self.home) / 'enabled'
+        for choice in (True, False, None):
+            with self.subTest(previous_import=choice):
+                if choice is None:
+                    profile.unlink()
+                else:
+                    write_json(profile, {'config_sha256': '0' * 64, 'auto_import': choice})
+                command = self.command('status')['approvals']['remedial_command']
+                self.assertIn('&&', command)
+                self.assertEqual('--auto-import' in shlex.split(command), choice is True)
+
     def test_profile_refresh_fails_closed_when_profile_approval_was_revoked(self):
         owner = self.project.parent / 'owner'
         owner.mkdir(exist_ok=True)
@@ -911,6 +980,11 @@ class HermesLearningTest(unittest.TestCase):
         with patch.dict(os.environ, HOME=str(owner)), redirect_stdout(StringIO()):
             self.assertEqual(learning.main(['enable', str(self.project)]), 0)
             self.command('enable', '--auto-import')
+            # Inspect the queued checkpoint before a detached worker can consume
+            # it or reopen the temporary journal during fixture teardown.
+            target = learning.config_for(self.project)
+            lock = self.enterContext(learning.private_worker_file(target['state'] / 'worker.lock'))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.start('first')
             self.view('first')
             for step in range(1, 15):
@@ -920,7 +994,6 @@ class HermesLearningTest(unittest.TestCase):
 
             self.feedback('interrupted', reply)
             self.emit('post_api_request', 'interrupted', api_call_count=1)
-            target = learning.config_for(self.project)
             with learning.connection(target) as db:
                 self.assertEqual(db.execute('SELECT SUM(steps) FROM model_steps').fetchone()[0], 14)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM evidence').fetchone()[0], 0)

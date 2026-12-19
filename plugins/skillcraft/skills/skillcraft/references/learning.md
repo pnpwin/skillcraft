@@ -334,10 +334,13 @@ hermes -p work skillcraft enable "$PWD" --refresh-profile
 ```
 
 This command requires both prior approval records to exist. It preserves the
-profile's automatic-import choice and the shared policy's model settings. If
-the shared approval is current and only the profile hash is stale, use the
-profile refresh command shown by `status`; if an approval is missing or invalid,
-enroll that scope again through its normal owner flow.
+profile's automatic-import choice and the shared policy's model settings.
+If only the shared approval needs repair, `status` suggests enabling shared
+Learning alone. This leaves the current profile and its import choice intact.
+When the profile needs enrollment, review the suggested command. It includes
+`--auto-import` only if a readable prior profile approval recorded that choice.
+For a missing or invalid profile approval, explicitly choose whether to enable
+automatic import.
 
 Open a local chat in the project and ask Hermes to use `skill_view` to read the
 enrolled skill. After checking the answer, reply `I verified it works.`,
@@ -964,6 +967,11 @@ If the full independent review exceeds its input budget, publication stops.
 A new independent example can support another review. Recoverable errors allow one focused retry.
 For an explicit retry of a saved suggestion, see the command below.
 
+Codex capture, Desktop recovery and history import skip the known Desktop
+request for a suggested next message. Its header and follow-up instructions
+identify the template. An exact copy sent by a user is indistinguishable
+when the client supplies no origin metadata. Existing journal rows stay intact.
+
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
 session. Large transcripts resume in slices on later callbacks. Recovery
@@ -989,6 +997,11 @@ does not start a model or publish. Later runs can send the recovered
 text to the configured model provider. Redaction is best effort. Use only
 turns approved for that scope and provider. See `codex_capture` in `status` and the bounded local diagnostic log
 under `$PLUGIN_DATA/learning-capture/diagnostics.jsonl` for hook outcomes.
+If the hook reports `python_3_11_required`, create a virtual environment
+with Python 3.11 or later in `$HOME/.local/share/skillcraft/venv` and
+retry with a new turn. If `SKILLCRAFT_VENV` is set, the hook uses that
+environment exclusively. A missing interpreter there reports `python_unavailable`.
+Check which Python the app can start even if the terminal already works.
 
 The existing `reflect`, `auto_apply` and applicable `create` or `improve`
 permissions govern publication. Two independent tasks with matching checks on
@@ -1206,6 +1219,203 @@ draft. To check it immediately, use `verify-now` with independent cases. The
 `lessons` section of `preview` links the source turns, candidate, batch IDs and
 verification. The batch resource reports count reflection and evaluation when
 each runs.
+
+#### Resuming after login
+
+Standard mode runs the built-in idle timer while its process survives.
+On macOS the first trusted local plugin session offers autonomous mode in
+a separate system dialog. Codex CLI and local Codex in Desktop share the
+same choice with OpenCode V2 and Hermes. The dialog requires a signed-in
+GUI session. Closing it, choosing **Use standard mode** or letting it time
+out keeps the timer. A later client launch will retry an unavailable dialog.
+
+**Enable autonomous mode** installs one optional LaunchAgent and waits for
+its first successful scheduler check. The installer stores the decision and
+installation identities privately under the user's Application Support
+directory. A verified existing agent counts as an earlier opt-in. The choice
+never changes scope permissions, enables A/B or authorizes new publications.
+Standalone users can switch modes with the commands below. No settings
+file needs editing.
+
+Use a trusted installation with a stable Python 3.11+ interpreter. Inspect
+the [Learning permissions](configuration.md#learning-permissions) first.
+Installation can immediately start already due work in any eligible
+registered scope, including model calls or authorized publication.
+
+Check this project's permissions and preview due work across all registered
+scopes before installing the agent.
+
+```bash
+python3 "$SKILLCRAFT/scripts/learning.py" status "$PROJECT"
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-tick --dry-run
+```
+
+To opt in later or repair an installation, install the agent and check its status.
+
+```bash
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent install
+python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent status
+```
+
+Check both `installed` and `active`. The job
+`org.skillcraft.learning.scheduler` uses a private snapshot under
+`~/Library/Application Support/SkillCraft/Scheduler` and a plist in
+`~/Library/LaunchAgents`. A standalone verifier checks the snapshot digest
+before each scheduled invocation. A modified snapshot blocks startup.
+The first trusted launch of an updated plugin refreshes the private copy.
+The helper checks the active Codex cache registration, the OpenCode Home Git
+package and settings, or the owner-controlled Hermes profile. A project copy
+cannot opt in. Each client's first trusted profile supplies its updates.
+An alternate profile cannot silently replace the shared runtime. An older
+pinned client cannot downgrade a newer release. A failed replacement
+restores the previous verified job when possible. The job starts at login
+and checks once per minute.
+During sleep or logout, work waits in the journal. The job uses a minimal
+environment without shell-only credentials. Check the provider login in
+each enrolled profile before relying on unattended work.
+
+For OpenCode, install the locked runner dependencies in the trusted skill
+before installing the agent. For a standalone copy use
+`npm ci --ignore-scripts --prefix "$SKILLCRAFT/scripts/opencode-runner"`.
+The installer looks for Node.js in the Homebrew and system binary directories.
+It checks the locally installed esbuild and runtime dependencies against
+the packaged digests before building the runner. The snapshot records the
+resolved Node path and hash. The verifier covers the bundle and the Node
+record. The runner checks the installed Node binary before use. The snapshot excludes
+`node_modules` and never searches parent directories for a replacement runner.
+When updating from another client, SkillCraft can keep an already verified
+OpenCode bundle with matching source and lockfiles. If those inputs have
+changed, launch the updated OpenCode plugin with its dependencies present.
+Use `scheduler-agent install` for a standalone copy after changing Python
+or Node. Codex and Hermes can run without this bundle.
+OpenCode also needs its authenticated service to be discoverable at login.
+The LaunchAgent does not sign in or start that service.
+
+Enrollment and native scheduling register eligible scopes in
+`~/.local/share/skillcraft/scheduler/registry.json`. Existing scopes join
+on their next native event or renewed enrollment. There is no disk scan.
+The registry stores canonical paths, profile identity and scheduling
+metadata. Treat its paths and diagnostic output as private. Each pass
+reloads the approval, checks journal identity, deadlines, quiet time and
+locks, and defers busy scopes. A journal with no activity timestamp waits
+one idle interval after first observation. A worker launched by the scheduler
+checks the journal again at startup. If a message arrived during launch,
+the worker leaves the task pending and reports `idle_wait` without using a
+model attempt. A later retry deadline takes precedence. Periodic Review runs in the
+shared scope. Hermes profile tasks keep separate journals.
+
+Use `scheduler-tick` for one live pass, including on other supported
+platforms where `scheduler-agent status` reports `supported: false`.
+A dry run never starts a worker or records the start of an idle interval.
+Run a live pass to establish the first observation when activity has no
+timestamp. For a live SQLite WAL a dry run can return
+`live_wal_read_only_snapshot_unavailable` to avoid changing shared memory
+or reporting stale rows. In `status PATH` inspect `scheduler` for the
+last check, start and completion, oldest task age, next deadline, retry
+time, reason and last worker result. Resolve `authorization_required` in
+the enrolled provider profile. If Codex has no configured login when
+Reflect checks the profile, the after-turn task stays pending. No model
+attempt is charged for this check. Once the login is available, the next
+eligible pass can resume the task. If a call already started, its attempt
+still counts even if a retry cannot sign in.
+
+With `retry_transient_errors` enabled, a scheduled Reflect item that
+could not start because the login was missing stays in its original batch.
+It needs no separate after-turn entry. The scheduler checks again after
+15 minutes and the required idle period. A native completion cannot start
+that retry early. The journal stores the deadline with the item, so it
+survives an interruption before the worker reports to the scheduler.
+Each failed scheduled login check starts another wait. A missing login
+on an after-turn task alone does not
+delay the next native completion. Reflect rechecks the approved inputs
+and permissions before resuming the item. Other items can finish during
+the first pass. With retries disabled, the normal schedule still applies.
+
+Background Reflect reports `service_unavailable` if OpenCode service
+discovery returns no endpoint or if the Codex CLI version check times out
+or receives a termination signal before App Server starts. For OpenCode,
+start the service in the enrolled profile. For Codex, check that
+`codex --version` completes in the approved environment.
+An after-turn task that has not reached the model stays pending without
+using an attempt. With `retry_transient_errors` enabled, the scheduler
+backs off and resumes unfinished work after the idle interval. With
+retries disabled, wait for the ordinary schedule or run a manual review.
+A failed attempt that already reached the model still counts. Other preflight
+failures, including an invalid version response, a missing executable,
+denied access or incompatible service configuration, keep their own
+diagnostic and do not trigger this recovery path.
+
+With `retry_transient_errors` enabled, a confirmed Codex transport failure
+can trigger up to two retries within the current run. Check the batch
+outcome as well as the queue. A `done` queue item can have a `blocked`
+batch after the last attempt. Restoring connectivity does not replay a
+closed batch. When the after-turn queue reports
+`budget_wait`, the next deadline includes the first release of an attempt
+in the existing rolling window. Other eligible work can run sooner.
+A started worker is only a handoff.
+Check the batch and publication receipts before counting a success.
+
+An empty scheduled Hermes scan advances its next deadline without
+creating a batch. When an early entry has no remaining evidence, only
+that entry is retired. Later entries retain their own queue positions.
+
+If authorization changes during publication, the scheduler can restore the
+previous state of a verified, unfinished automatic change. A recovery pass
+cannot start new work under a revoked policy. If the operation cannot be
+attributed safely or the target has changed, `publication_recovery_blocked`
+requires inspection of the original journal and target. Preserve both until
+the interrupted operation has been reconciled.
+
+For a scheduled revision of a local skill, the worker checks the owner's
+approval again after native catalog verification. If the worker stops
+midway, the scheduler checks the original journal entry, approval record
+and directory exchange. This also covers disabling automatic publication
+for one skill or excluding it while other skills remain eligible.
+Recovery restores the previous tree only when the installed directory,
+contents and permissions still match the recorded change. A manual
+replacement with identical bytes still requires inspection.
+If you excluded that skill or disabled its automatic publication, a
+manual edit can stay under review while other authorized work runs.
+Check `publication_recovery` as well as the scheduler's dispatch status.
+An ambiguous linked publication keeps its recovery marker for inspection.
+
+A dry run can report `live_wal_read_only_snapshot_unavailable` while
+SQLite has committed changes in its write-ahead log. A regular tick can
+read those changes without waiting for a checkpoint. Preserve the journal
+and its sidecar files.
+
+While eligible journals exist, a detached timer watches the opted-in
+agent without taking a journal lock in standby. A missing job, a failed
+exit, an invalid snapshot or three missed minute checks trigger fallback.
+The shared timer and timers restarted by agent removal use the same
+minimal HOME and PATH as the login job. They do not inherit client
+credentials or profile overrides. If the saved scheduler mode is unreadable
+or its directory permissions are unsafe, the standard timer stays off.
+Python model runners keep the scheduler's isolated startup settings.
+SkillCraft sends a macOS notification once per outage. A healthy agent
+resumes scheduling under the same worker locks. If the private copy is
+damaged, the timer can resume from an independent private copy with the
+same verified digest, without loading the mutable plugin cache. This copy
+does not register another login job. If no trusted copy remains, SkillCraft warns and
+stops, even if a new client event arrives. Repair the installation from
+a trusted copy or explicitly switch to standard mode.
+macOS notification settings can hide a warning. Use `scheduler-agent status`
+to check availability and the reported reason.
+
+The private job checks the installations registered by trusted plugin launches
+even when no journals are due. It checks OpenCode Home and Codex
+registrations because package caches can outlive an uninstall. After consecutive
+checks find no remaining installation, **Remove agent** unloads the job and
+deletes its plist. **Keep agent** leaves it installed. A fresh registration
+before confirmation cancels removal. Disabled plugins that are still installed
+do not count as removed.
+
+To switch back at any time, run `python3 "$SKILLCRAFT/scripts/learning.py" scheduler-agent remove`.
+Removal unloads the job and removes its plist. It preserves journals,
+registry entries and runtime snapshots that workers may still use.
+The command rearms timers for eligible journals. Later plugin launches respect that choice.
+
+#### Batch timing
 
 The scheduler persists `next_due_at` from the last batch start and
 `interval_days`. The default is one day with Reflect and seven days

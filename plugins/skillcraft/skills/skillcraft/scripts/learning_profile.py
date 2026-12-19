@@ -40,6 +40,7 @@ def profile_context(project, profile):
 def profile_policy(scope):
     """Use the shared project approval and prove this profile is still connected."""
     from scripts.learning import config_for
+    from scripts.learning_automation import permits
 
     root, profile = scope['root'], scope['task_profile']
     if profile_context(root, profile) != scope:
@@ -50,6 +51,7 @@ def profile_policy(scope):
         if (not shared or not local or shared['scope'] != 'project'
                 or shared['root'] != root or local['root'] != root or local['state'] != scope['state']
                 or local['fingerprint'] != shared['fingerprint'] or not local['auto_import']
+                or not permits(shared, 'background') or not permits(local, 'background')
                 or 'sessions' not in local['sources'] or 'sessions' not in shared['sources']):
             return None
         policy = shared.get('automation') or {}
@@ -138,16 +140,30 @@ def _same_selection(shared, local):
     return shared == local
 
 
+def confirmation_lock(config):
+    """Keep the final approval check and the catalog receipt in one enrollment."""
+    from scripts.learning import enrollment_lock
+    from scripts.learning_defaults import _enrollment_lock
+
+    if config.get('managed_defaults'):
+        return _enrollment_lock(learning_state(config['root']))
+    return enrollment_lock(config['root'])
+
+
 def require_publication_policy(config):
-    """Return a final write check bound to both approvals and the shared target."""
-    if config.get('task_profile') is None:
-        return None
+    """Bind the swap and the final receipt to the current enrollment."""
+    from scripts.learning_automation import permits
 
     def check(record):
         current = reload_policy(config)
-        if (not current or current['fingerprint'] != config['fingerprint']
-                or current['approval'] != config['approval']
-                or current['automation_inputs'] != config['automation_inputs']):
+        if (not current or current['root'] != config['root'] or current['state'] != config['state']
+                or current['fingerprint'] != config['fingerprint']
+                or current.get('approval') != config.get('approval')
+                or current.get('automation_inputs') != config.get('automation_inputs')
+                or not current.get('automation') or not permits(current, 'background')
+                or not permits(current, 'publication')
+                or (config.get('continuous_v1') and not current.get('continuous_v1'))
+                or automation_approval(current) != current.get('automation_inputs')):
             raise ValueError('Shared or Hermes profile approval changed before publication')
         policy = current['automation']
         name = record['name']
@@ -157,24 +173,33 @@ def require_publication_policy(config):
             settings = current['skills'].get(name)
             if (not policy.get('improve') or not settings or settings.get('auto_apply') is False
                     or 'linked_target' in settings or settings != config['skills'].get(name)
-                    or not _same_selection(settings, current['profile_skills'].get(name))
+                    or (config.get('task_profile') is not None
+                        and not _same_selection(settings, current['profile_skills'].get(name)))
                     or str(skill_source(current, settings)) != record['target_path']):
-                raise ValueError('Target skill is no longer enrolled for Hermes revision')
+                raise ValueError('Target skill is no longer enrolled for revision')
         elif not policy.get('create') or name in current['skills']:
             # A successfully swapped tree now appears in automatic discovery.
             settings = current['skills'].get(name)
             if (not policy.get('create') or not settings
                     or record['status'] not in {'applying', 'applied_checked', 'applied_verified'}
                     or str(skill_source(current, settings)) != record['target_path']):
-                raise ValueError('Target skill is no longer approved for Hermes creation')
+                raise ValueError('Target skill is no longer approved for creation')
 
     return check
 
 
 def _unfinished_task_items(db):
+    # Early queue entries and automatic retries also store their topic in
+    # manual_topic. Older journals may predate either scheduling column.
+    columns = {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}
+    automatic = ['b.manual_topic IS NULL']
+    if 'after_turn_id' in columns:
+        automatic.append('b.after_turn_id IS NOT NULL')
+    if 'schedule_kind' in columns:
+        automatic.append("b.schedule_kind='automatic_retry'")
     return db.execute(
         "SELECT i.* FROM learning_batch_items i JOIN learning_batches b ON i.batch_id=b.id "
-        "WHERE b.status='running' AND b.manual_topic IS NULL AND i.status IN ('pending','running') "
+        f"WHERE b.status='running' AND ({' OR '.join(automatic)}) AND i.status IN ('pending','running') "
         "AND i.operation IN ('reflect','reflect-verify')"
     ).fetchall()
 

@@ -55,6 +55,20 @@ def tree_modes(root: Path) -> str:
     return digest.hexdigest()
 
 
+def directory_identity(path: Path) -> dict | None:
+    """Identify a directory across renames without following a symlink."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    identity = {"device": info.st_dev, "inode": info.st_ino}
+    if hasattr(info, "st_birthtime"):
+        identity["birthtime"] = info.st_birthtime
+    return identity
+
+
 def _matches_tree(path: Path, expected_hash: str, expected_modes: str | None = None) -> bool:
     return _tree_hash(path) == expected_hash and (expected_modes is None or tree_modes(path) == expected_modes)
 
@@ -310,19 +324,26 @@ def write_recovery_record(record_path: Path | None, record: dict) -> None:
         raise
 
 
-def _verify_exchange(source: Path, stage: Path, record: dict) -> None:
+def _verify_exchange(source: Path, stage: Path, record: dict, *, expected_displaced_identity=None,
+                     expected_active_identity=None, restore_displaced=True) -> None:
     try:
-        displaced_matches = _matches_tree(stage, record["before_hash"], record.get("before_modes"))
+        displaced_matches = ((expected_displaced_identity is None or
+                              directory_identity(stage) == expected_displaced_identity)
+                             and _matches_tree(stage, record["before_hash"], record.get("before_modes")))
     except (OSError, ValueError):
         displaced_matches = False
+    active_matches = ((expected_active_identity is None or directory_identity(source) == expected_active_identity)
+                      and _matches_tree(source, record["after_hash"], record.get("after_modes")))
     if not displaced_matches:
+        if not restore_displaced:
+            raise ValueError("promotion_conflict: displaced tree changed before recovery")
         # Preserve either tree if an editor also touched the newly active copy.
-        if not _matches_tree(source, record["after_hash"], record.get("after_modes")):
+        if not active_matches:
             raise RuntimeError(f"promotion_conflict: both trees changed; displaced tree is at {stage}")
         durable = _atomic_exchange(source, stage)
         detail = " (directory sync failed)" if durable is False else ""
         raise ValueError("source_hash_mismatch: a concurrent edit was restored after exchange" + detail)
-    if not _matches_tree(source, record["after_hash"], record.get("after_modes")):
+    if not active_matches:
         raise RuntimeError("promotion_integrity_error: promoted content hash differs")
 
 
@@ -346,7 +367,7 @@ def _valid_exchange_path(source: Path, stage: Path, state: Path, operation: str)
             and stage.name.startswith(f".{source.name}.{operation}-"))
 
 
-def recover_exchange(source: Path, record: dict, state: Path) -> bool:
+def recover_exchange(source: Path, record: dict, state: Path, *, require_directory_identity=False) -> bool:
     """Reconcile a recorded operation if its candidate is currently active."""
     source = Path(source).resolve(strict=True)
     stage = Path(record["exchange_stage"])
@@ -354,13 +375,17 @@ def recover_exchange(source: Path, record: dict, state: Path) -> bool:
         raise ValueError("promotion_record_mismatch: record does not belong to this source")
     descriptor = _lock(state)
     try:
+        identity = record.get("directory_identity") if require_directory_identity else None
+        if require_directory_identity and (not identity or directory_identity(source) != identity):
+            return False
         if not _matches_tree(source, record["after_hash"], record.get("after_modes")):
             return False
         if stage.parent == source.parent and not stage.exists() and not stage.is_symlink():
             stage = _exchange_parent(source, state) / stage.name
             if not _matches_tree(stage, record["before_hash"], record.get("before_modes")):
                 raise ValueError("promotion_archive_mismatch: archived exchange copy changed")
-        _verify_exchange(source, stage, record)
+        _verify_exchange(source, stage, record, expected_active_identity=identity,
+                         restore_displaced=not require_directory_identity)
         try:
             _fsync_directory(source.parent)
             if stage.parent != source.parent:
@@ -377,6 +402,8 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
                     record_path: Path | None = None, *,
                     expected_source_modes: str | None = None,
                     expected_candidate_modes: str | None = None,
+                    track_directory_identity: bool = False,
+                    expected_source_identity: dict | None = None,
                     before_write=None) -> dict:
     source, candidate, state = Path(source), Path(candidate), Path(state)
     for path, name in ((source, "source"), (candidate, "candidate")):
@@ -412,6 +439,10 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
     stage = _exchange_parent(source, state) / f".{source.name}.promotion-{uuid.uuid4().hex}"
     if _snapshot(candidate, stage) != candidate_hash or not _matches_tree(candidate, candidate_hash, candidate_modes):
         raise ValueError("candidate_hash_mismatch: candidate changed while staging")
+    preserve_identity = track_directory_identity or expected_source_identity is not None
+    staged_identity = directory_identity(stage) if preserve_identity else None
+    if preserve_identity and staged_identity is None:
+        raise ValueError("candidate_identity_missing: staged directory changed")
     if before_write is not None:
         try:
             before_write(source, stage)
@@ -424,13 +455,20 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
               "backup_hash": backup_hash, "candidate_snapshot": str(candidate_snapshot.resolve()),
               "candidate_hash": candidate_hash, "exchange_stage": str(stage),
               "timestamp": time.time()}
+    if track_directory_identity:
+        record["directory_identity"] = staged_identity
     write_recovery_record(record_path, record)
     if not _matches_tree(stage, candidate_hash, candidate_modes):
         raise ValueError("candidate_hash_mismatch: staged copy changed before exchange")
     if not _matches_tree(source, before_hash, before_modes):
         raise ValueError("source_hash_mismatch: source changed before exchange")
+    if preserve_identity and directory_identity(stage) != staged_identity:
+        raise ValueError("candidate_identity_mismatch: staged directory changed before exchange")
+    if expected_source_identity is not None and directory_identity(source) != expected_source_identity:
+        raise ValueError("rollback_identity_mismatch: source directory was replaced before exchange")
     durable = _atomic_exchange(source, stage)
-    _verify_exchange(source, stage, record)
+    _verify_exchange(source, stage, record, expected_displaced_identity=expected_source_identity,
+                     expected_active_identity=staged_identity)
     if durable is False:
         record["durability"] = "unknown"
     return record
@@ -441,6 +479,7 @@ def promote(source: Path, candidate: Path, expected_hash: str, state: Path, *,
             record_path: Path | None = None,
             expected_source_modes: str | None = None,
             expected_candidate_modes: str | None = None,
+            track_directory_identity: bool = False,
             before_write=None) -> dict:
     """Atomically exchange snapshots if source still matches its expected hash."""
     source, candidate, state = Path(source).absolute(), Path(candidate).absolute(), Path(state).absolute()
@@ -448,12 +487,14 @@ def promote(source: Path, candidate: Path, expected_hash: str, state: Path, *,
     try:
         return _promote_locked(source, candidate, expected_hash, state, expected_candidate_hash, record_path,
                                expected_source_modes=expected_source_modes,
-                               expected_candidate_modes=expected_candidate_modes, before_write=before_write)
+                               expected_candidate_modes=expected_candidate_modes,
+                               track_directory_identity=track_directory_identity, before_write=before_write)
     finally:
         os.close(descriptor)
 
 
-def rollback(source: Path, record: dict, state: Path, *, record_path: Path | None = None) -> dict:
+def rollback(source: Path, record: dict, state: Path, *, record_path: Path | None = None,
+             require_directory_identity: bool = False) -> dict:
     """Restore a promoted snapshot only if the live source still matches the record."""
     source, state = Path(source).absolute(), Path(state).absolute()
     descriptor = _lock(state)
@@ -461,6 +502,11 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
         if str(source.resolve()) != record.get("source"):
             raise ValueError("rollback_source_mismatch: record belongs to another source")
         _reject_symlink(source, "source")
+        identity = record.get("directory_identity") if require_directory_identity else None
+        if require_directory_identity and not identity:
+            raise ValueError("rollback_identity_missing: no recorded revision directory")
+        if identity and directory_identity(source) != identity:
+            raise ValueError("rollback_identity_mismatch: source directory was replaced")
         if not _matches_tree(source, record.get("after_hash"), record.get("after_modes")):
             raise ValueError("rollback_hash_mismatch: source changed after promotion")
         backup = Path(record.get("backup", ""))
@@ -472,6 +518,8 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
         return _promote_locked(source, backup, record.get("after_hash", ""), state,
                                backup_hash, record_path,
                                expected_source_modes=record.get("after_modes"),
-                               expected_candidate_modes=record.get("before_modes"))
+                               expected_candidate_modes=record.get("before_modes"),
+                               track_directory_identity=require_directory_identity,
+                               expected_source_identity=identity)
     finally:
         os.close(descriptor)

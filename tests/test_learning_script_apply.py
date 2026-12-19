@@ -134,12 +134,13 @@ class ScriptApplyTests(unittest.TestCase):
         for root in (self.source, self.draft):
             (root / 'SKILL.md').write_bytes(body)
         draft_skill = self.draft / 'SKILL.md'
-        draft_skill.chmod(0o755)
+        original_mode = draft_skill.stat().st_mode & 0o777
+        draft_skill.chmod(original_mode | 0o100)
         candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new')})
         with self.assertRaisesRegex(ValueError, 'cannot remove files or change existing permissions'):
             self.apply(candidate)
         self.assertEqual(tree_hash(self.source), candidate['source_hash'])
-        draft_skill.chmod(0o644)
+        draft_skill.chmod(original_mode)
         candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new')})
 
         record = self.apply(candidate, review_files={'scripts/fixture.py'})

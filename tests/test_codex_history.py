@@ -230,6 +230,16 @@ class CodexHistoryTest(unittest.TestCase):
                     })
             launch.assert_not_called()
 
+    def test_app_suggestion_is_not_imported_as_owner_text(self):
+        prompt = ("This is an app-generated request for a suggested next user message. "
+                  "The user did not write this message.\n\n"
+                  "Your suggestion will appear in the user's empty message composer.\n\n"
+                  "Predict the single message this user is most likely to type next.")
+        result, _ = self.read_with(turns=[_turn('quoted', user='Explain:\n' + prompt),
+                                          _turn('generated', user=prompt)], include_owner_input=True)
+        self.assertEqual([turn['id'] for turn in result[0]['turns']], ['quoted'])
+        self.assertIsNone(result[0]['owner_inputs'][-1]['text'])
+
     def test_reads_only_completed_original_native_turns(self):
         result, methods = self.read_with(turns=[
             _turn("turn-done"), _turn("turn-open", status="inProgress")])

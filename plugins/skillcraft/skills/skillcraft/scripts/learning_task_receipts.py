@@ -60,8 +60,9 @@ def consume_wakes(db, config, planned):
 
 
 def _eligible(config):
+    from scripts.learning_automation import capture_tasks
     policy = config.get('automation') or {}
-    return (policy.get('reflect') is True and policy.get('ab_before_apply') is False
+    return (capture_tasks(policy)
             and not config.get('automation_needs_approval') and 'sessions' in config.get('sources', ()))
 
 

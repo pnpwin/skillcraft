@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Events, isBusy } from './events.ts';
-import { connect } from './connection.ts';
+import { connect, OpenCodeServiceUnavailable } from './connection.ts';
 
 type Request = {
   schema_version: 1; operation?: 'run' | 'probe' | 'catalog_probe'; directory: string; output: string;
@@ -175,6 +175,7 @@ async function run(r: Request) {
   let promptID: string | undefined;
   let client: Client | undefined;
   let status = 'preflight_error';
+  let errorCode: 'service_unavailable' | undefined;
   let error: unknown = null;
   let cancellation: unknown = null;
   let environment: unknown = null;
@@ -270,6 +271,7 @@ async function run(r: Request) {
     }
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
+    if (e instanceof OpenCodeServiceUnavailable) errorCode = 'service_unavailable';
     if (status === 'running' || status === 'completed') status = 'transport_error';
     if (client && sessionID) {
       try { cancellation = await cancel(client, sessionID); } catch (e) { cancellation = { complete: false, error: String(e) }; }
@@ -309,7 +311,7 @@ async function run(r: Request) {
   await json(out('timing.json'), { total_duration_seconds: (Date.now() - started) / 1000 });
   const result = { schema_version: 1, run_id: r.run_id, status, session_id: sessionID ?? null, prompt_id: promptID ?? null,
     triggered: events.triggered(r.skill_id, status === 'completed'), attached: r.attach_skill === true && status === 'completed',
-    error, cancellation, last_seq: events.after, model: r.model, agent: r.agent, mode: r.mode, environment };
+    error, error_code: errorCode, cancellation, last_seq: events.after, model: r.model, agent: r.agent, mode: r.mode, environment };
   await json(out('run.json'), result);
   console.log(JSON.stringify(result));
   process.exitCode = status === 'completed' ? 0 : 1;

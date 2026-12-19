@@ -81,6 +81,21 @@ flowchart TD
     MODEL -->|No| DIRECT
 ```
 
+For an explicitly enrolled Hermes profile, `status` suggests commands for
+the owner to review. Reading status leaves both approvals unchanged.
+
+```mermaid
+flowchart TD
+    H["Compare shared and profile approvals with the current policy"] --> S{"Both stale?"}
+    S -->|Yes| R["Suggest --refresh-profile to preserve the import choice"]
+    S -->|No| A{"Shared approval current?"}
+    A -->|No| B["Suggest shared enable first"]
+    A -->|Yes| C{"Profile approval current?"}
+    B --> C
+    C -->|Yes| D["Leave the profile untouched"]
+    C -->|No| E["Suggest profile enable with --auto-import only for a recorded opt-in"]
+```
+
 ```mermaid
 flowchart TD
     A["Find the closest learning configuration"] --> PR{"Project configuration found?"}
@@ -103,10 +118,12 @@ flowchart TD
     P -->|Yes| Q["Use that profile's Hermes skills directory"]
     P -->|No| F
     Q --> F
-    F -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
-    F -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
-    F -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
-    F -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
+    F --> INTAKE{"Capture and matching source allowed?"}
+    INTAKE -->|No| WAIT
+    INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
+    INTAKE -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
+    INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
+    INTAKE -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
     HISTORY --> JOURNAL
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
@@ -130,8 +147,10 @@ flowchart TD
     UD --> JOURNAL
     OBS --> JOURNAL
     JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
-    JOURNAL --> AUTO{"Scheduled automation configured?"}
-    WORK["Explicit work command"] --> AUTO
+    JOURNAL --> WORKER{"Background analysis permitted?"}
+    WORKER -->|No| WAIT
+    WORKER -->|Yes| AUTO{"Scheduled automation configured?"}
+    WORK["Explicit work command"] --> WORKER
     HISTORY_RUN["import-history --run"] --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
     HISTORY_QUEUE --> REFLECT
     HISTORY_REPEAT["import-history --reflect-repeated"] --> HISTORY_PAIRS["Compare selected requests with their own final answers"]
@@ -151,9 +170,42 @@ flowchart TD
     CONTINUOUS -->|No| DUE
     SIGNAL -->|Yes| QUEUE["Persist turn or correction once"]
     QUEUE --> DUE
-    CONTINUOUS -->|Yes| TIMER["Idle timer with current approval"]
-    TIMER --> DUE
-    TIMER --> RETRY
+    CONTINUOUS -->|Yes| BACKGROUND{"Background work and scheduler enabled?"}
+    BACKGROUND -->|No| WAIT
+    BACKGROUND -->|Yes| REGISTER["Register the canonical scope and journal"]
+    MACSTART["First trusted macOS plugin launch"] --> CHOICE{"User enables autonomous mode?"}
+    CHOICE -->|No or dismissed| TIMER
+    CHOICE -->|Yes| INSTALLJOB["Install shared agent and verify first tick"]
+    UPDATEJOB["Updated plugin starts"] -->|Previously opted in| INSTALLJOB
+    INSTALLJOB --> SYSTEM
+    REGISTER --> SYSTEM{"macOS login agent selected?"}
+    SYSTEM -->|Yes| VERIFYJOB{"Verified copy and recent successful check?"}
+    VERIFYJOB -->|Yes| TICK["scheduler-tick at login and every minute"]
+    VERIFYJOB -->|No| ALERT["Notify once per outage"]
+    ALERT --> SAFEJOB{"Verified private runtime and interpreter available?"}
+    SAFEJOB -->|Yes| STANDBY["Use the shared timer with the login job environment"]
+    STANDBY --> RECHECK
+    SAFEJOB -->|No| WAIT
+    TICK -->|Last installation gone on consecutive checks| REMOVEJOB{"User confirms removal and still absent?"}
+    REMOVEJOB -->|Yes| UNLOAD["Unload job and preserve journals"]
+    REMOVEJOB -->|No| TICK
+    SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
+    TIMER --> RECHECK
+    TICK -->|Publication revoked during a local revision| SWAP{"Journal, intent and exchange receipts match?"}
+    SWAP -->|No or owner changed the directory| BLOCKEDSWAP["Preserve both copies for inspection"]
+    SWAP -->|Verified exchange| RESTORESWAP["Restore the previous revision without calling a model"]
+    SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
+    TICK --> RECHECK{"Current approval, quiet interval and lock available?"}
+    RECHECK -->|No| WAIT
+    RECHECK -->|Yes| QUIET{"Still idle and past retry deadline at worker startup?"}
+    QUIET -->|Yes| DUE
+    QUIET -->|No| WAIT
+    RECHECK -->|Eligible retry| RETRY
+    REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
+    REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
+    OSWAIT --> SERVICE_RETRY{"Retry transient errors?"}
+    SERVICE_RETRY -->|Yes, after backoff| RECHECK
+    SERVICE_RETRY -->|No| WAIT
     RETRY["Automatic recovery or work --retry-lesson ID"] --> ELIGIBLE{"Original unresolved task suggestion, same policy and live evidence?"}
     ELIGIBLE -->|Yes, first retry| REFLECT
     ELIGIBLE -->|No or already retried| WAIT
@@ -178,7 +230,12 @@ flowchart TD
     COVERAGE -->|Linked| LINKED["Verify source grant, patch and independent review"]
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK
-    REFLECT -->|Transient runner error| BACKOFF["Recheck consent and retry up to twice"]
+    REFLECT -->|Transient runner or connection error| BACKOFF["Recheck consent and budget before up to two retries"]
+    REFLECT -->|Codex login missing before launch| AUTHWAIT["Report authorization_required without charging a model attempt"]
+    AUTHWAIT -->|After-turn| AUTHQUEUE["Keep the early task pending"]
+    AUTHWAIT -->|Scheduled with retries| AUTHBATCH["Keep the same item and recheck approval after 15 minutes and idle time"]
+    AUTHWAIT -->|Scheduled without retries| AUTHCADENCE["Keep the normal schedule"]
+    AUTHWAIT -->|Next eligible check| RECHECK
     BACKOFF --> REFLECT
     TIMER --> AUDIT["Periodic version review and Curator"]
     AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]
@@ -203,7 +260,9 @@ flowchart TD
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
     MODE -->|Yes| QUALIFY{"Lesson evidence, editable scope, and no blocking exception?"}
-    MODE -->|No| FOCUSED{"Focused review?"}
+    MODE -->|No| COMPARE{"Automatic comparison permitted?"}
+    COMPARE -->|No| LATER
+    COMPARE -->|Yes| FOCUSED{"Focused review?"}
     FOCUSED -->|Yes| LATER["Keep the draft for scheduled A/B or verify-now"]
     FOCUSED -->|No| INDEP["Require approved independent cases and configured natural selection"]
     QUALIFY -->|Yes, new skill with scripts| BUNDLE{"Learning policy, script syntax, template bytes, and independent package review pass?"}
@@ -211,7 +270,7 @@ flowchart TD
     BUNDLE -->|No| PREVIEW
     QUALIFY -->|Yes, text| CHECKS["Check lesson evidence and precise teaching details"]
     QUALIFY -->|No| PREVIEW2["Preview; record missing evidence or required A/B"]
-    CHECKS -->|Pass and auto_apply true| RELATED{"Related correction pending or unresolved contradiction?"}
+    CHECKS -->|Pass and auto_apply and publication allowed| RELATED{"Related correction pending or unresolved contradiction?"}
     CHECKS -->|Fail or auto_apply false| PREVIEW
     RELATED -->|Yes| PREVIEW2
     RELATED -->|No, exact owner text| RECHECK["Recheck approved policy and current hashes"]

@@ -75,8 +75,11 @@ def preferences():
     snapshot = _owner_file(Path.home().resolve() / PREFERENCES)
     value = json.loads(snapshot[0]) if snapshot else {}
     if not isinstance(value, dict) or set(value) - {
-            'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'periodic_review', 'skills'}:
+            'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'periodic_review',
+            'permissions', 'skills'}:
         raise ValueError('Unsupported default Learning preferences')
+    from scripts.learning_automation import permission_settings
+    permission_settings(value.get('permissions', {}))
     if any(type(value[key]) is not bool for key in ('enabled', 'ab_before_apply', 'continuous_learning') if key in value):
         raise ValueError('Default Learning preferences must use boolean flags')
     review = value.get('periodic_review', {})
@@ -168,6 +171,8 @@ def default_snapshot(root, *, hermes_home=None):
     raw['automation']['interval_days'] = 7
     raw['automation']['max_candidates_per_batch'] = V1_MAX_CANDIDATES_PER_BATCH
     raw['automation']['ab_before_apply'] = options.get('ab_before_apply', False)
+    if 'permissions' in options:
+        raw['automation']['permissions'] = options['permissions']
     raw['automation']['periodic_review'] = {'mode': 'improve'}
     return (json.dumps(raw, ensure_ascii=False, sort_keys=True).encode(), 0o600)
 
@@ -268,4 +273,7 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
                             != owner_options.get('continuous_learning', True))):
                     raise ValueError('Default Learning policy changed during enrollment')
             write_enrollment([(marker, snapshot, contents)], verify)
+            from scripts.learning import register_enrollment
+
+            register_enrollment(root, None, {'enabled': str(root)})
     return root

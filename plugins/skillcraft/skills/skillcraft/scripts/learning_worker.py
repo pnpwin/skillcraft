@@ -882,6 +882,24 @@ def _commit_activation_cases(db, name, version, attempt, promotion):
     save_protected_cases(db, name, version, intent['protected_cases'])
 
 
+def _require_scheduled_catalog_approval(config, source, name):
+    from scripts.learning import config_for
+
+    current = config_for(config['root'], trusted_internal=True)
+    settings = current and current['skills'].get(name)
+    policy = (current or {}).get('automation') or {}
+    permissions = (current or {}).get('learning_permissions', {})
+    if (not settings or current['root'] != config['root'] or current['state'] != config['state']
+            or current['fingerprint'] != config['fingerprint'] or current.get('automation_needs_approval')
+            or current.get('approval') != config.get('approval')
+            or current.get('automation_inputs') != config.get('automation_inputs')
+            or not policy.get('auto_apply') or policy.get('ab_before_apply') is False
+            or any(permissions.get(action) is False for action in ('background', 'publication', 'comparison'))
+            or settings.get('auto_apply') is False or source_identity(current, settings) != (source, False)
+            or not approval_still_current(current, require_model_approval(current, name=name), name=name)):
+        raise ValueError('Owner publication approval changed during scheduled catalog verification')
+
+
 def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=None, name=None):
     """Require the native catalogs to confirm the promoted hash, or restore the old version."""
     from scripts.learning_candidates import native_catalog_probe, verify_catalog
@@ -891,28 +909,35 @@ def finish_scheduled_promotion(config, settings, source, report, attempt, *, db=
     report['catalogs'] = {}
     try:
         if rollback_path.is_file():
-            if not recover_exchange(source, read_json(rollback_path), config['state']):
+            if not recover_exchange(source, read_json(rollback_path), config['state'],
+                                    require_directory_identity=True):
                 raise RuntimeError('A prior native catalog check requested rollback')
             report.update(status='blocked', reason='Native catalog failed; previous version restored')
             return
         if config['fingerprint'] != report.get('policy_hash'):
             raise ValueError('Owner configuration changed before catalog verification')
+        skill_name = name or report.get('skill')
+        _require_scheduled_catalog_approval(config, source, skill_name)
         for harness, models in settings['harnesses'].items():
-            with approved_runner(config, harness, models, skill_name=name or report.get('skill')):
+            with approved_runner(config, harness, models, skill_name=skill_name):
                 probe = native_catalog_probe(config['root'], harness, {harness: models['model']})
                 evidence = verify_catalog(source, harness=harness, catalog_probe=probe)
             report['catalogs'][harness] = evidence
             if not evidence['verified'] or evidence['target_hash'] != report['promotion']['after_hash']:
                 raise ValueError(f'{harness} did not resolve the promoted version')
-        report['status'] = 'applied'
+        _require_scheduled_catalog_approval(config, source, skill_name)
+        if not recover_exchange(source, report['promotion'], config['state'], require_directory_identity=True):
+            raise ValueError('The promoted skill directory changed during catalog verification')
         if db is not None:
             if not name:
                 raise ValueError('Scheduled promotion recovery is missing its skill name')
             _commit_activation_cases(db, name, report['promotion']['after_hash'], attempt,
                                      report['promotion'])
+        report['status'] = 'applied'
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         report.update(status='blocked', reason=sanitize(str(error)))
-        report['catalog_rollback'] = rollback(source, report['promotion'], config['state'], record_path=rollback_path)
+        report['catalog_rollback'] = rollback(source, report['promotion'], config['state'],
+                                              record_path=rollback_path, require_directory_identity=True)
 
 
 def finish_scheduled_script_publication(config, settings, candidate, report, *, evidence=(), ab_inputs=None,
@@ -1085,8 +1110,9 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             write_recovery_record(attempt / 'report.json', report)
             verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes)
             automation = config.get('automation') or {}
-            text_only = bool(scheduled and automation.get('auto_apply')
-                             and settings.get('auto_apply') is not False)
+            text_only = bool(scheduled and (
+                (automation.get('auto_apply') and settings.get('auto_apply') is not False)
+                or any(Path(pattern).parts[:1] == ('scripts',) for pattern in settings.get('editable') or ())))
             with runner_environment(optimizer, optimizer_settings):
                 result = run_model(prompt, attempt / 'optimizer', optimizer_model,
                                    mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS,
@@ -1151,6 +1177,10 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 script_changes = any(Path(row['path']).parts[:1] == ('scripts',) for row in proposed['changes'])
                 if script_changes and not is_linked:
                     strict_ab = (config.get('automation') or {}).get('ab_before_apply') is not False
+                    if strict_ab and config.get('learning_permissions', {}).get('comparison') is False:
+                        report.update(status='awaiting_checks', ab='skipped',
+                                      reason='Policy requires A/B but comparison is disabled')
+                        return report
                     ab_inputs = None
                     if strict_ab:
                         ab_inputs = {
@@ -1188,7 +1218,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                    original_hash=version, candidate_hash=candidate_hash) is True
         if code_checked:
             report['code_verification'] = 'passed'
-        if scheduled and (config.get('automation') or {}).get('ab_before_apply') is False:
+        if scheduled and ((config.get('automation') or {}).get('ab_before_apply') is False
+                          or config.get('learning_permissions', {}).get('comparison') is False):
             report.update(status='awaiting_checks', ab='skipped',
                           reason='Automatic A/B is disabled. The revision is saved for manual verification.')
             return report
@@ -1353,6 +1384,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                         scheduled=scheduled, metadata_stamp=metadata_stamp)
 
             report['promotion'] = promote(source, candidate, version, config['state'],
+                                          track_directory_identity=scheduled,
                                           expected_candidate_hash=candidate_hash,
                                           expected_source_modes=source_modes,
                                           expected_candidate_modes=candidate_modes,
@@ -1405,7 +1437,8 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
             report.update(status='awaiting_checks', reason=sanitize(str(error)))
             if candidate and candidate['status'] == 'applying':
                 try:
-                    rollback_candidate(candidate_id=candidate['id'], state_dir=state, enrolled_source=source)
+                    rollback_candidate(candidate_id=candidate['id'], state_dir=state, enrolled_source=source,
+                                       require_directory_identity=True)
                 except (OSError, KeyError, TypeError, ValueError, RuntimeError) as rollback_error:
                     # Preserve any independently changed live tree.
                     report.update(status='blocked', rollback_error=sanitize(str(rollback_error)))
@@ -1462,6 +1495,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                         or tree_modes(candidate) != intent.get('candidate_modes')):
                     raise ValueError('Verified activation no longer matches the current policy or package')
                 promote(source, candidate, intent['before_hash'], state,
+                        track_directory_identity=True,
                         expected_candidate_hash=intent['after_hash'],
                         expected_source_modes=report.get('source_modes'),
                         expected_candidate_modes=intent['candidate_modes'], record_path=promotion,
@@ -1507,12 +1541,19 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
         record = read_json(promotion)
         try:
             rolled_back = attempt / 'catalog-rollback.json'
-            if report.get('scheduled') and rolled_back.is_file() and recover_exchange(source, read_json(rolled_back), state):
+            if report.get('scheduled') and rolled_back.is_file() and recover_exchange(
+                    source, read_json(rolled_back), state, require_directory_identity=True):
                 report.update(status='blocked', reason='Native catalog failed; previous version restored', recovered=True)
                 write_recovery_record(path, report)
                 return 'blocked'
-            recovered = recover_exchange(source, record, state)
+            recovered = recover_exchange(source, record, state,
+                                         require_directory_identity=bool(report.get('scheduled')))
             if not recovered:
+                # The candidate is no longer active and a rollback was already
+                # requested. Never activate it again against an unverified copy
+                # of the baseline, even if its hash and modes match.
+                if rolled_back.is_file() or rolled_back.is_symlink():
+                    raise ValueError('Unverified catalog rollback; activation was not replayed')
                 current_hash = _tree_hash(source)
                 if current_hash == record.get('before_hash'):
                     if not report.get('scheduled') or not intent_path.is_file():
@@ -1528,6 +1569,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                             or tree_modes(candidate) != checked_modes):
                         raise ValueError('Promotion was not activated and its verified candidate is unavailable')
                     record = promote(source, candidate, record['before_hash'], state,
+                                     track_directory_identity=True,
                                      expected_candidate_hash=record['after_hash'],
                                      expected_source_modes=record.get('before_modes'),
                                      expected_candidate_modes=checked_modes, record_path=promotion,
@@ -1782,6 +1824,126 @@ def scheduled_candidate(config, db, name, settings, rows, batch_id):
     return scheduled_revision(config, db, name, settings, rows, batch_id)
 
 
+def _revision_receipt(attempt, filename):
+    path = attempt / filename
+    info = path.lstat()
+    if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022):
+        raise ValueError('Unsafe scheduled revision receipt')
+    contents = read_regular(path)
+    if contents is None:
+        raise ValueError('Missing scheduled revision receipt')
+    record = json.loads(contents[0])
+    if not isinstance(record, dict):
+        raise ValueError('Invalid scheduled revision receipt')
+    return record
+
+
+def _completed_linked_revision(attempt, name, before_hash):
+    from scripts.learning_linked_publication import terminal_publication
+
+    if not (attempt / 'publication.json').is_file():
+        return False
+    try:
+        proposal = _revision_receipt(attempt, 'proposal.json')
+        intent = _revision_receipt(attempt, 'activation-intent.json')
+        promotion = _revision_receipt(attempt, 'promotion.json')
+        return (proposal['skill'] == intent['name'] == name and intent['auto_apply'] is False
+                and promotion['before_hash'] == intent['before_hash'] == before_hash
+                and intent['source'] == promotion['source'] and intent['after_hash'] == promotion['after_hash']
+                and terminal_publication(attempt, proposal, promotion) is not None)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def pending_revision_publications(state, db):
+    """Find recorded swaps belonging to unfinished scheduled revision rows."""
+    tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('revisions','checkpoints')").fetchone()[0]
+    if tables != 2:
+        return []
+    rows = db.execute("SELECT r.id,r.checkpoint,r.skill,r.version,r.path,c.witness FROM revisions r "
+                      "JOIN checkpoints c ON c.id=r.checkpoint WHERE r.status='running' "
+                      "AND c.witness LIKE 'automation:%'").fetchall()
+    pending = []
+    for revision, checkpoint, name, before_hash, path, witness in rows:
+        if (Path(name).name != name or name in {'.', '..'}
+                or not re.fullmatch(rf'automation:[0-9]+:{re.escape(name)}', witness)):
+            raise ValueError('Unsafe scheduled revision identity')
+        attempt = state / 'revisions' / str(checkpoint) / name
+        if attempt != attempt.resolve() or Path(path) != attempt:
+            raise ValueError('Scheduled revision attempt moved outside its registered path')
+        marker = attempt / 'promotion.json'
+        if (marker.exists() or marker.is_symlink()) and not _completed_linked_revision(attempt, name, before_hash):
+            pending.append((revision, name, before_hash, attempt))
+    return pending
+
+
+def recover_revoked_revision(scope, db, pending):
+    """Reconcile a recorded exchange after revocation without resuming publication."""
+    from scripts.learning_promotion import (
+        _matches_tree, _valid_exchange_path, directory_identity, recover_exchange, rollback,
+    )
+
+    revision, name, before_hash, attempt = pending
+    state = scope['state']
+
+    report = _revision_receipt(attempt, 'report.json')
+    intent = _revision_receipt(attempt, 'activation-intent.json')
+    record = _revision_receipt(attempt, 'promotion.json')
+    source = local_path(scope['root'], Path(record['source']).relative_to(scope['root']).as_posix())
+    stage = Path(record['exchange_stage'])
+    after_hash = record['after_hash']
+    before_modes, after_modes = record['before_modes'], record['after_modes']
+    backup = Path(record['backup'])
+    identity = record.get('directory_identity')
+    if (str(source) != record['source'] or not source_matches_report(source, report)
+            or report.get('source') != str(source) or report.get('skill') != name
+            or report.get('scheduled') is not True or report.get('before') != before_hash
+            or report.get('candidate_hash') != after_hash or report.get('source_modes') != before_modes
+            or intent.get('schema_version') != 1
+            or intent.get('source') != str(source) or intent.get('name') != name
+            or not report.get('policy_hash') or intent.get('policy_hash') != report['policy_hash']
+            or intent.get('passed_ab') is not True or intent.get('trigger_validation') != 'passed'
+            or intent.get('auto_apply') is not True or intent.get('before_hash') != before_hash
+            or intent.get('after_hash') != after_hash or intent.get('candidate_modes') != after_modes
+            or record['before_hash'] != before_hash or record.get('backup_hash') != before_hash
+            or not all(isinstance(value, str) and value for value in (before_hash, after_hash, before_modes, after_modes))
+            or before_hash == after_hash or not identity or not _valid_exchange_path(source, stage, state, 'promotion')
+            or backup.parent != state / 'snapshots' or backup.resolve() != backup):
+        raise ValueError('Scheduled revision receipts do not bind the same local publication')
+
+    rollback_path = attempt / 'catalog-rollback.json'
+    rollback_record = None
+    if rollback_path.exists() or rollback_path.is_symlink():
+        rollback_record = _revision_receipt(attempt, rollback_path.name)
+        if (rollback_record.get('before_hash') != after_hash or rollback_record.get('after_hash') != before_hash
+                or rollback_record.get('before_modes') != after_modes or rollback_record.get('after_modes') != before_modes
+                or not rollback_record.get('directory_identity')):
+            raise ValueError('Scheduled rollback receipt does not match the publication')
+    if not source.is_dir():
+        # A withdrawn skill may have been moved. Never recreate the path.
+        return 'needs_review'
+    if rollback_record and recover_exchange(source, rollback_record, state, require_directory_identity=True):
+        outcome = 'rolled_back'
+    elif recover_exchange(source, record, state, require_directory_identity=True):
+        rollback(source, record, state, record_path=rollback_path, require_directory_identity=True)
+        outcome = 'rolled_back'
+    elif (rollback_record is None and _matches_tree(source, before_hash, before_modes)
+          and directory_identity(stage) == identity and _matches_tree(stage, after_hash, after_modes)):
+        outcome = 'cleared'
+    else:
+        # All receipts are bound to this local skill, but its directory is
+        # no longer ours to exchange. Leave the journal row for inspection.
+        return 'needs_review'
+
+    report.update(status='blocked', reason='Owner revoked publication before the revision was confirmed',
+                  recovered=True)
+    write_recovery_record(attempt / 'report.json', report)
+    record_revision_outcome(db, revision, 'blocked', report)
+    return outcome
+
+
 def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
     from scripts.learning_experience_publish import recover_interrupted, recovery_scopes
 
@@ -1796,7 +1958,9 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
 
 def work_profile(project, profile, lock_fd):
     from scripts.learning_batch import run_batch
+    from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
+    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
 
     scope = profile_context(project, profile)
     if scope is None:
@@ -1812,33 +1976,39 @@ def work_profile(project, profile, lock_fd):
                 recover_revoked_tasks(scope)
                 return
             with connection(config) as db:
+                if preflight_deferred(db, config):
+                    return {'status': 'not_due', 'items': []}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
                 from scripts.learning_activity import PREFIX
                 from scripts.learning_scheduler import queued
                 report = run_batch(config, db, reload_config=reload_config)
-                if report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
+                allow_queue = service_queue_allowed(config)
+                if allow_queue and report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
                     task = db.execute("SELECT id FROM after_turn_queue WHERE status!='done' AND instr(witness,?)=1 "
                                       "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
                                       (PREFIX,)).fetchone()
-                    if task and report.get('status') == 'no_evidence':
-                        # An empty scheduled pass on a profile has no batch and no deadline.
-                        db.execute("UPDATE after_turn_queue SET status='done' WHERE id=?", (task[0],))
-                    elif task:
-                        run_batch(config, db, reload_config=reload_config, after_turn_id=task[0])
+                    if task:
+                        report = run_batch(config, db, reload_config=reload_config, after_turn_id=task[0])
     finally:
         if previous is None:
             os.environ.pop(INTERNAL, None)
         else:
             os.environ[INTERNAL] = previous
     # A completion delivered while this worker held the lock can be due now.
-    wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
+    if allow_queue and report.get('status') not in WAITING_STATUSES:
+        wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
+    return report
 
 
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False,
          retry_lesson=None):
     from scripts.learning_experience_publish import recover_interrupted
+    from scripts.learning_retries import WAITING_STATUSES
+    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
 
+    if config.get('learning_permissions', {}).get('background') is False:
+        raise ValueError('Background Learning is disabled by the owner')
     if config.get('automation_needs_approval'):
         with project_lock(config, lock_fd):
             recovered = recover_interrupted(config, approved=False)
@@ -1851,10 +2021,14 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         dispatch(config)
     previous = os.environ.get(INTERNAL)
     report = None
+    allow_queue = lock_fd is None or service_queue_allowed(config)
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(config, lock_fd), connection(config) as db:
             recover_interrupted(config)
+            if (lock_fd is not None and reflect_topic is None and not periodic_review_now
+                    and not retry_blocked and retry_lesson is None and preflight_deferred(db, config)):
+                return {'status': 'not_due', 'items': []}
             if retry_lesson is not None:
                 from scripts.learning import config_for
                 from scripts.learning_batch import run_batch
@@ -1904,7 +2078,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     config, db, name, settings, rows, batch_id)
                 report = run_batch(config, db, reflect_topic=reflect_topic,
                                    reload_config=reload_config, update=update)
-                if (reflect_topic is None and report.get('status') == 'not_due'
+                if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
                                                              budget_available, ensure_schema)
@@ -1923,7 +2097,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
 
                             enqueue(db, config, after_id=max(json.loads(queued['row_ids'])))
                             db.commit()
-                if (reflect_topic is None and report.get('status') == 'not_due'
+                if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and not retry_blocked and config.get('activity_v1')):
                     from scripts.learning_replay import automatic_lesson
                     from scripts.learning_scheduler import policy
@@ -1975,14 +2149,14 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                                                      budget_available, ensure_schema)
             from scripts.learning_batch import due
             ensure_schema(db)
-            pending = pending or (budget_available(db) and db.execute(
+            pending = pending or (service_queue_allowed(config) and budget_available(db) and db.execute(
                 "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
                 (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None)
             if config.get('activity_v1') is True:
                 from scripts.learning_scheduler import policy
                 drain_queue = (policy(config) or {}).get('drain_queue', False)
                 pending = pending or due(db, config['automation'], include_catchup=drain_queue)
-    if pending:
+    if pending and (report is None or report.get('status') not in WAITING_STATUSES):
         wake(config)
     if report is not None:
         return report

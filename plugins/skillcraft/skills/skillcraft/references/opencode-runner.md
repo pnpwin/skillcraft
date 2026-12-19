@@ -59,6 +59,14 @@ shared storage. Server-local file paths are not file uploads.
 Live checks used OpenCode server 2.2.7. The runner records the connected server's
 version and verifies the required V2 endpoints in `/openapi.json` before prompting.
 
+For a disposable Learning check, keep the same server running until the
+assistant event reaches the journal and the background worker finishes.
+Check for both message roles before testing recovery. In a one-shot CLI
+test the process exited before the assistant event was recorded. Register
+the test plugin in the disposable project so it stays out of the runner's
+separate workspaces. A global installation can fail the controlled
+environment check.
+
 ## Isolation profiles
 
 ### Agent Skills metadata and verified OpenCode interpretation

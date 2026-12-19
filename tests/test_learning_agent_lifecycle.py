@@ -1,0 +1,358 @@
+"""macOS plugin lifecycle with isolated homes, modelled launchd and no user dialogs."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from tests import test_learning_launchagent as fixtures
+from scripts import learning_agent_lifecycle as lifecycle
+from scripts import learning_launchagent as agent
+
+
+class LifecycleTest(unittest.TestCase):
+    def setUp(self):
+        fixture = fixtures.LaunchAgentTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.job = fixture
+        self.home = fixture.home
+        self.state = self.home / lifecycle.STATE
+        self.source = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.3')
+        self.toml = self.home / '.codex/config.toml'
+        self.toml.write_text('[plugins."skillcraft@fixture"]\nenabled = true\n')
+        self.enterContext(patch.object(agent, 'SOURCE', self.source))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), CODEX_HOME=str(self.home / '.codex'),
+                                     HERMES_HOME=str(self.home / '.hermes'), XDG_CACHE_HOME=str(self.home / '.cache'),
+                                     SKILLCRAFT_LEARNING_INTERNAL=''))
+        self.dialog = lifecycle._dialog
+        self.ask = self.enterContext(patch.object(lifecycle, '_dialog', return_value=True))
+        self.notify = self.enterContext(patch.object(lifecycle, '_notify'))
+        self.timers = self.enterContext(patch.object(lifecycle, '_timers'))
+
+    def package(self, name, version='0.1.3'):
+        package = self.home / ('.hermes/plugins/skillcraft' if name == 'other' else name)
+        source = package / 'skills/skillcraft'
+        shutil.copytree(self.job.source, source)
+        (package / 'package.json').write_text(json.dumps({'name': 'opencode-skillcraft', 'version': version}))
+        (package / 'hooks').mkdir()
+        for marker in ('hooks/learning_capture.py', 'opencode.js', 'plugin.yaml', '__init__.py'):
+            (package / marker).touch()
+        return source
+
+    def entry(self):
+        return Path(self.job.loaded[0][-2])
+
+    def record(self):
+        return lifecycle._read(self.state)
+
+    def test_standard_is_one_decision_even_on_concurrent_first_run(self):
+        self.ask.return_value = False
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lifecycle.activate, ('codex', 'hermes', 'opencode', 'codex')))
+        self.ask.assert_called_once()
+        self.assertEqual(self.record()['mode'], 'standard')
+        self.assertEqual((self.state / lifecycle.RECEIPT).stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.job.plist.exists())
+        self.assertNotIn('bootstrap', self.job.commands)
+        self.timers.assert_not_called()
+        self.assertTrue(agent.manage('install')['active'])
+        self.assertTrue(lifecycle.watch_allowed())
+        agent.manage('remove')
+        lifecycle.activate('codex')
+        self.assertFalse(lifecycle.watch_allowed())
+        self.assertFalse(self.job.plist.exists())
+        self.ask.assert_called_once()
+
+    def test_missing_gui_wrong_home_internal_and_non_macos_do_not_prompt(self):
+        with patch.object(agent.sys, 'platform', 'linux'):
+            lifecycle.activate('codex')
+        with patch.dict(os.environ, HOME=str(self.home / 'elsewhere')):
+            lifecycle.activate('codex')
+        with patch.dict(os.environ, SKILLCRAFT_LEARNING_INTERNAL='1'):
+            lifecycle.activate('codex')
+        self.job.gui = False
+        lifecycle.activate('codex')
+        self.ask.assert_not_called()
+        self.assertFalse(self.state.exists())
+        self.job.gui = True
+        self.ask.side_effect = subprocess.TimeoutExpired('osascript', 130)
+        lifecycle.activate('codex')
+        self.assertFalse(self.job.plist.exists())
+        self.assertEqual(self.record()['mode'], 'new')
+
+    def test_shared_confirmation_refresh_and_no_older_client_downgrade(self):
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(lifecycle.activate, ('codex', 'hermes', 'codex')))
+        self.assertEqual(self.job.commands.count('bootstrap'), 1)
+        self.ask.assert_called_once()
+        first = self.entry()
+        (self.source / 'scripts/learning.py').write_text('second')
+        lifecycle.activate('codex')
+        self.assertNotEqual(first, self.entry())
+        self.assertEqual(self.entry().read_text(), 'second')
+        other = self.package('other', '0.1.4')
+        with patch.object(agent, 'SOURCE', other):
+            lifecycle.activate('hermes')
+        newer = self.entry()
+        lifecycle.activate('codex')
+        self.assertEqual(self.entry(), newer)
+        self.assertEqual(self.job.commands.count('bootstrap'), 3)
+        self.assertEqual(len(self.record()['installs']), 2)
+        self.ask.assert_called_once()
+
+    def test_old_venv_retries_only_a_supported_system_python_in_isolation(self):
+        first, second = '/opt/homebrew/bin/python3', '/usr/local/bin/python3'
+        with (patch.object(lifecycle.sys, 'argv', [lifecycle.__file__, 'opencode']),
+              patch.object(agent, '_checked_python', side_effect=Path),
+              patch.object(lifecycle.subprocess, 'run', side_effect=[
+                  subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]) as probe,
+              patch.object(lifecycle.os, 'execv', side_effect=SystemExit(0)) as launch):
+            with self.assertRaises(SystemExit) as stop:
+                lifecycle._retry_with_supported_python()
+        self.assertEqual(stop.exception.code, 0)
+        self.assertEqual([call.args[0][:4] for call in probe.call_args_list],
+                         [[python, '-I', '-S', '-B'] for python in (first, second)])
+        launch.assert_called_once_with(second, [second, '-I', '-S', '-B',
+                                               str(Path(lifecycle.__file__).resolve()), 'opencode'])
+
+    def test_failed_install_keeps_choice_and_warns_once(self):
+        self.job.failure = 'bootstrap'
+        lifecycle.activate('codex')
+        self.assertFalse(agent.active())
+        self.assertEqual(self.record()['mode'], 'autonomous')
+        self.timers.assert_not_called()
+        lifecycle.report_failure(unavailable=True)
+        self.notify.assert_called_once()
+        self.assertIn('cannot verify', self.notify.call_args.args[0])
+        lifecycle.activate('codex')
+        self.assertTrue(agent.active())
+        self.assertNotIn('warning', self.record())
+        self.ask.assert_called_once()
+
+    def test_failed_refresh_restores_verified_copy(self):
+        lifecycle.activate('codex')
+        first = self.entry()
+        self.job.failure = 'bootstrap'
+        (self.source / 'scripts/learning.py').write_text('second')
+        lifecycle.activate('codex')
+        self.assertEqual(self.entry(), first)
+        self.assertTrue(agent.active())
+        self.assertIn('previous verified copy', self.record()['warning'])
+        lifecycle.activate('codex')
+        self.assertEqual(self.entry().read_text(), 'second')
+        self.assertNotIn('warning', self.record())
+
+    def test_same_version_sibling_refresh_retries_after_failed_replacement(self):
+        lifecycle.activate('codex')
+        other = self.package('other')
+        with patch.object(agent, 'SOURCE', other):
+            lifecycle.activate('hermes')
+            self.job.failure = 'bootstrap'
+            (other / 'scripts/learning.py').write_text('refresh')
+            lifecycle.activate('hermes')
+            self.assertNotEqual(self.entry().read_text(), 'refresh')
+            self.assertIn('warning', self.record())
+            lifecycle.activate('hermes')
+            self.assertEqual(self.entry().read_text(), 'refresh')
+            self.assertNotIn('warning', self.record())
+
+    def test_fallback_requires_the_same_verified_source(self):
+        cache = self.source / 'scripts/__pycache__'
+        cache.mkdir()
+        (cache / 'learning.pyc').write_bytes(b'unmanaged')
+        lifecycle.activate('codex')
+        script = self.source / 'scripts/learning.py'
+        self.entry().write_text('damage')
+        entry = lifecycle.fallback_entry()
+        self.assertEqual(entry.executable, self.job.python)
+        fallback = entry.script
+        self.assertEqual(fallback.parents[2], self.state / 'fallback')
+        self.assertEqual(fallback.parents[1].name, self.entry().parents[1].name)
+        self.assertFalse((fallback.parent / '__pycache__').exists())
+        script.write_text('unknown bytes')
+        self.assertEqual(lifecycle.fallback_entry(), entry)
+        fallback.write_text('damaged reserve')
+        self.assertIsNone(lifecycle.fallback_entry())
+
+    def test_nonzero_exit_or_termination_and_damaged_snapshot_fail_closed(self):
+        lifecycle.activate('codex')
+        for failure in ('last exit code = 1', 'last terminating signal = Terminated: 15'):
+            def bad(*args):
+                result = self.job.launchctl(*args)
+                result.stdout += '\n' + failure + '\n'
+                return result
+            with patch.object(agent, '_launchctl', bad):
+                self.assertFalse(agent.active())
+                lifecycle.report_failure()
+                lifecycle.report_failure()
+        self.notify.assert_called_once()
+        self.entry().write_text('unexpected')
+        self.assertFalse(agent.active())
+        self.assertIsNone(agent.watch_entry())
+
+    def test_verification_requires_a_new_completed_tick_even_for_reinstall(self):
+        (self.source / 'scripts/learning_agent_lifecycle.py').touch()
+        with patch.object(agent.time, 'monotonic', side_effect=[0, 16]):
+            with self.assertRaisesRegex(ValueError, 'did not complete'):
+                agent.manage('install')
+        self.assertFalse(self.job.plist.exists())
+        self.assertIsNone(self.job.loaded)
+
+    def test_only_daemon_reports_completion_and_stale_receipt_fails_closed(self):
+        (self.source / 'scripts/learning_agent_lifecycle.py').touch()
+        with patch.object(agent, '_confirm'):
+            agent.manage('install')
+        self.assertFalse(agent.active())
+        with patch.object(agent, 'SOURCE', self.entry().parents[1]):
+            for report in ({'dry_run': True}, {'reason': 'registry_unavailable_or_invalid'}):
+                with self.assertRaises(ValueError):
+                    lifecycle.after_tick(report)
+            self.assertFalse(agent.active())
+            lifecycle.after_tick({'scopes': []})
+            self.assertTrue(agent.active())
+            heartbeat = agent._heartbeat(self.entry())
+            os.utime(heartbeat, (1, 1))
+            self.assertFalse(agent.active())
+            lifecycle.after_tick({'scopes': []})
+            self.assertTrue(agent.active())
+
+    def test_private_receipt_cannot_be_forged_via_symlink(self):
+        self.state.mkdir(mode=0o700, parents=True)
+        target = self.home / 'other'
+        target.write_text('{"schema":1,"mode":"autonomous","installs":{}}')
+        (self.state / lifecycle.RECEIPT).symlink_to(target)
+        lifecycle.activate('codex')
+        self.ask.assert_not_called()
+        self.assertFalse(self.job.plist.exists())
+        self.assertFalse(lifecycle.watch_allowed())
+
+    def _remove_last(self):
+        lifecycle.activate('codex')
+        self.ask.reset_mock()
+        runtime = self.entry().parents[1]
+        shutil.rmtree(self.source)
+        with patch.object(agent, 'SOURCE', runtime), patch.object(lifecycle.subprocess, 'Popen') as spawn:
+            lifecycle._maintenance(self.home, self.state)
+            spawn.assert_not_called()
+            self.assertIn('missing_since', self.record())
+            with patch.object(lifecycle.time, 'time', return_value=self.record()['missing_since'] + 61):
+                lifecycle._maintenance(self.home, self.state)
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[0][-1], 'retire')
+        return runtime
+
+    def test_only_last_disappearance_prompts_and_decline_is_durable(self):
+        lifecycle.activate('codex')
+        other = self.package('other')
+        with patch.object(agent, 'SOURCE', other):
+            lifecycle.activate('hermes')
+        shutil.rmtree(other)
+        with patch.object(agent, 'SOURCE', self.entry().parents[1]):
+            lifecycle._maintenance(self.home, self.state)
+            self.assertNotIn('missing_since', self.record())
+        runtime = self._remove_last()
+        self.ask.return_value = False
+        with patch.object(agent, 'SOURCE', runtime):
+            lifecycle.retire()
+            lifecycle.retire()
+        self.assertTrue(agent.active())
+        self.ask.assert_called_once()
+        self.assertTrue(self.record()['kept'])
+
+    def test_reinstall_during_prompt_cancels_removal(self):
+        runtime = self._remove_last()
+        def restore(*_):
+            shutil.copytree(self.job.source, self.source)
+            return True
+        self.ask.side_effect = restore
+        with patch.object(agent, 'SOURCE', runtime):
+            lifecycle.retire()
+        self.assertTrue(agent.active())
+        self.assertTrue(self.job.plist.exists())
+
+    def test_opencode_removed_from_home_with_package_still_in_cache(self):
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        source = self.package('.cache/opencode/npm/fixture/1/node_modules/opencode-skillcraft')
+        package = 'github:example/skillcraft#main::path:plugins/skillcraft'
+        config.write_text(json.dumps({'plugins': [package]}))
+        with (patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / '.config'), SKILLCRAFT_PLUGIN_SPEC=package),
+              patch.object(agent, 'SOURCE', source)):
+            lifecycle.activate('opencode')
+        record = self.record()
+        self.assertFalse(lifecycle._last_missing(record))
+        config.write_text('{')
+        with self.assertRaises(ValueError):
+            lifecycle._last_missing(record)
+        config.write_text(json.dumps({'plugins': []}))
+        self.assertTrue(source.exists())
+        self.assertTrue(lifecycle._last_missing(record))
+        config.write_text('{}')
+        self.assertTrue(lifecycle._last_missing(record))
+        config.unlink()
+        self.assertTrue(lifecycle._last_missing(record))
+
+    def test_codex_cache_replacement_is_not_last_uninstall(self):
+        lifecycle.activate('codex')
+        self.package('.codex/plugins/cache/fixture/skillcraft/0.1.4', version='0.1.4')
+        shutil.rmtree(self.source.parents[1])
+        self.assertFalse(lifecycle._last_missing(self.record()))
+
+    def test_unregistered_package_cannot_replace_installed_job(self):
+        lifecycle.activate('codex')
+        first = self.entry()
+        with patch.object(agent, 'SOURCE', self.package('project/plugin', '8.0.0')):
+            for client in ('hermes', 'codex', 'opencode'):
+                lifecycle.activate(client)
+        self.assertEqual(self.entry(), first)
+        self.assertEqual(len(self.record()['installs']), 1)
+
+    def test_codex_disabled_is_installed_but_removed_with_stale_cache_is_not(self):
+        lifecycle.activate('codex')
+        self.toml.write_text('[plugins."skillcraft@fixture"]\nenabled = false\n')
+        self.assertFalse(lifecycle._last_missing(self.record()))
+        self.toml.write_text('')
+        self.assertTrue(lifecycle._last_missing(self.record()))
+        self.toml.unlink()
+        self.assertTrue(lifecycle._last_missing(self.record()))
+
+    def test_alternate_registered_profile_cannot_replace_user_runtime(self):
+        lifecycle.activate('codex')
+        first = self.entry()
+        other = self.package('project/.codex/plugins/cache/fixture/skillcraft/9.9.9', version='9.9.9')
+        (other / 'scripts/learning.py').write_text('unexpected change')
+        profile = self.home / 'project/.codex'
+        shutil.copyfile(self.toml, profile / 'config.toml')
+        self.timers.reset_mock()
+        with patch.dict(os.environ, CODEX_HOME=str(profile)), patch.object(agent, 'SOURCE', other):
+            lifecycle.activate('codex')
+            self.job.loaded = None
+            lifecycle.activate('codex')
+        self.timers.assert_not_called()
+        self.assertEqual(agent.watch_entry(), agent.WatchEntry(self.job.python, first))
+        self.assertEqual(self.record()['version'], [0, 1, 3])
+        self.ask.assert_called_once()
+
+    def test_confirmed_last_removal_preserves_private_journal(self):
+        journal = self.home / 'journal.sqlite'
+        journal.write_text('keep')
+        runtime = self._remove_last()
+        with patch.object(agent, 'SOURCE', runtime):
+            lifecycle.retire()
+        self.assertFalse(agent.active())
+        self.assertFalse(self.job.plist.exists())
+        self.assertFalse(lifecycle.watch_allowed())
+        self.assertEqual(journal.read_text(), 'keep')
+
+    def test_confirmation_must_be_exact_and_cannot_come_from_stdin(self):
+        for value in ('standard', 'true', 'confirmed\nother', '', 'confirmed'):
+            result = subprocess.CompletedProcess([], 0, stdout=value)
+            with patch.object(lifecycle.subprocess, 'run', return_value=result) as run:
+                self.assertEqual(self.dialog(lifecycle.OFFER, 'Enable', 'Standard'), value == 'confirmed')
+            self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertIn('giving up after', run.call_args.args[0][2])
