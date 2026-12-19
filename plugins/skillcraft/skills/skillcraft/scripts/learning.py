@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in, local experience collection for SkillCraft."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -1229,12 +1229,24 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                                (session, uid)).fetchone()
             target_turn = (prior['turn'] if latest and prior and latest['role'] == 'assistant'
                            and latest['turn'] == prior['turn'] else None)
-        message = db.execute(
-            'INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
-            'VALUES (?,?,?,?,?,?,?,?)',
-            (harness, session, turn, role, json.dumps(labels), sanitize(diagnostic) if diagnostic else None,
-             case_key, excerpt),
-        )
+        activity = nullcontext()
+        if role == 'assistant':
+            db.execute('BEGIN IMMEDIATE')
+            user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
+                              (harness, session, turn)).fetchone()
+            if hermes_home is not None and user is None:
+                # Preserve the incomplete observation without treating a lone
+                # profile reply as a confirmed live completion in either scope.
+                from scripts.learning_scheduler import historical_messages
+
+                activity = historical_messages(db)
+        with activity:
+            message = db.execute(
+                'INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
+                'VALUES (?,?,?,?,?,?,?,?)',
+                (harness, session, turn, role, json.dumps(labels), sanitize(diagnostic) if diagnostic else None,
+                 case_key, excerpt),
+            )
         inserted = message.rowcount
         if inserted and role == 'user' and auto:
             expire_task_prompts(db, harness, session)
@@ -1263,8 +1275,6 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
 
             close_artifact_turn(config, harness, session, turn)
         if inserted and role == 'assistant':
-            user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
-                              (harness, session, turn)).fetchone()
             paired = user is not None
             if paired and hermes_home is not None and harness == 'hermes':
                 _record_hermes_view_receipts(db, session, tool_events)

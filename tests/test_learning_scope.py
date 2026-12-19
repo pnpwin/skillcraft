@@ -375,6 +375,9 @@ class LearningScopeTests(unittest.TestCase):
                                                  'text': 'A reply with no captured prompt.'})
                 self.assertTrue(orphan['inserted'])
                 self.assertFalse(scheduler.defer_worker(shared))
+                local = learning.config_for(project, hermes_home=profile)
+                with learning.connection(local) as db:
+                    self.assertEqual(scheduler._message_seq(db), 0)
                 for role in ('user', 'assistant'):
                     result = cli('observe', payload={**payload, 'role': role, 'text': f'Example {role}.'})
                     self.assertTrue(result['inserted'])

@@ -263,6 +263,16 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertFalse(scheduler.defer_worker(config))
 
+    def test_revoked_profile_cannot_record_a_delayed_completion(self):
+        config = self.config(profile=True)
+        path = self.journal(config)
+        scheduler.register(config)
+        before = path.read_bytes()
+        del self.configs[config['root'], config['task_profile']]
+        self.assertIs(scheduler._note_activity(config), False)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIsNone(scheduler.status(config)['last_activity_at'])
+
     def test_direct_clock_update_rejects_a_redirected_state_directory(self):
         config = self.config()
         scheduler.register(config)

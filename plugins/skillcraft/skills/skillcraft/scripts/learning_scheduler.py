@@ -307,6 +307,8 @@ def arm(project, home):
                 # Strict A/B can disable local task work without disabling
                 # sync. Only record time in the existing shared journal.
                 _note_activity(shared, profile_approved=approved)
+        # A shared writer may have blocked while this profile was disabled.
+        config = _load(root, home)
     if config:
         start(config)
 
@@ -447,15 +449,25 @@ def _note_activity(config, *, profile_approved=None):
     """Record the time of a new message when a native completion arms the timer."""
     identity = registry.scope(config)
     if not identity or Path(config['state']).absolute() != Path(identity['state']):
-        return
-    now = time.time()
+        return False
+
+    def still_approved():
+        if profile_approved:
+            return profile_approved()
+        if config.get('task_profile') is not None:
+            current = _load(config['root'], config['task_profile'])
+            return (current and registry.scope(current) == identity
+                    and current.get('fingerprint') == config.get('fingerprint'))
+        return True
+
     record = _registered_scope(config) or {}
     try:
         path = _journal(Path(identity['state']))
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            if profile_approved and not profile_approved():
+            if not still_approved():
                 return False
+            now = time.time()
             seq = _message_seq(db)
             if not profile_approved:
                 # The durable tick can observe a prompt before its native timer.
@@ -464,10 +476,10 @@ def _note_activity(config, *, profile_approved=None):
     except sqlite3.OperationalError:
         # A busy project journal has no live row for a profile completion.
         # Keep its time in the existing registration, preserving the sequence.
-        if profile_approved and not profile_approved():
-            return False
         if profile_approved and record:
-            _update(identity, {'last_activity_at': now}, activity=True)
+            return _update(identity, {'last_activity_at': time.time()}, activity=True, approved=still_approved)
+        if not still_approved():
+            return False
         return
     except OSError:
         return
@@ -475,8 +487,10 @@ def _note_activity(config, *, profile_approved=None):
         _update(identity, {'last_message_seq': seq, 'last_activity_at': now}, activity=True)
 
 
-def _update(identity, fields, *, activity=False, snapshot=None):
+def _update(identity, fields, *, activity=False, snapshot=None, approved=None):
     with registry.edit() as scopes:
+        if approved and not approved():
+            return False
         record = scopes.get(registry.key(identity))
         if record is None or any(record.get(field) != value for field, value in identity.items()):
             return
