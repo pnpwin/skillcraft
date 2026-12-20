@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -195,13 +196,11 @@ test('the runner writes request timing after a synthetic native prompt and termi
   t.after(() => { server.closeAllConnections(); server.close(); });
   const address = server.address();
   assert.ok(address && typeof address === 'object');
+  const env = { ...process.env, HOME: root, XDG_STATE_HOME: root,
+    SKILLCRAFT_SERVER: `http://127.0.0.1:${address.port}`, SKILLCRAFT_HEADERS: '{}' };
   await promisify(execFile)(process.execPath, [
     join(runner, 'node_modules/tsx/dist/cli.mjs'), join(runner, 'src/main.ts'), request,
-  ], {
-    env: { ...process.env, HOME: root, XDG_STATE_HOME: root,
-      SKILLCRAFT_SERVER: `http://127.0.0.1:${address.port}`, SKILLCRAFT_HEADERS: '{}' },
-    timeout: 15000,
-  }).catch(async (error) => {
+  ], { env, timeout: 15000 }).catch(async (error) => {
     const result = await readFile(join(output, 'run.json'), 'utf8').catch(() => error.message);
     assert.fail(JSON.stringify({ unknown, seen, result }));
   });
@@ -220,4 +219,47 @@ test('the runner writes request timing after a synthetic native prompt and termi
   assert.deepEqual(usage.root_executor, expected);
   assert.deepEqual(usage.executor, expected);
   assert.deepEqual(unknown, []);
+
+  const gatedRequest = JSON.parse(await readFile(request, 'utf8'));
+  const direct = ['--import', join(runner, 'node_modules/tsx/dist/loader.mjs'), join(runner, 'src/main.ts'), request];
+  for (const [scenario, reply] of [['granted', '+'], ['denied', '-'], ['closed', '']] as const) {
+    await t.test(scenario, async (t) => {
+      seen.length = 0;
+      const output = join(root, scenario);
+      await writeFile(request, JSON.stringify({ ...gatedRequest, output, timeout_seconds: 2 }));
+      const child = spawn(process.execPath, [...direct, '--learning-dispatch-fd=3'],
+        { env, timeout: 15000, stdio: ['ignore', 'ignore', 'pipe', 'pipe'] });
+      t.after(() => child.kill());
+      const exited = once(child, 'close');
+      const channel = child.stdio[3];
+      assert.ok(channel && 'write' in channel && 'end' in channel);
+      const [signal] = await once(channel, 'data', { signal: AbortSignal.timeout(10000) });
+      assert.equal(signal.toString('ascii'), '?\n');
+      if (reply === '+') await delay(2100);
+      assert.equal(seen.includes(prompt), false);
+      const grantedAt = Number(process.hrtime.bigint() / 1000000n);
+      if (reply) channel.write(reply);
+      else channel.end();
+      const [code] = await exited;
+      assert.equal(code, reply === '+' ? 0 : 1, await readFile(join(output, 'run.json'), 'utf8'));
+      assert.equal(seen.filter((endpoint) => endpoint === prompt).length, reply === '+' ? 1 : 0);
+      const report = JSON.parse(await readFile(join(output, 'timing.json'), 'utf8')).request;
+      if (reply === '+') assert.ok(report.start_ms >= grantedAt);
+      else {
+        assert.equal(report, null);
+        for (const artifact of ['response.txt', 'usage.json']) {
+          await assert.rejects(readFile(join(output, artifact)), { code: 'ENOENT' });
+        }
+      }
+    });
+  }
+  await t.test('rejects a malformed CLI before connecting', async () => {
+    seen.length = 0;
+    for (const flags of [['--learning-dispach-fd=3'], ['--learning-dispatch-fd=2'],
+      ['--learning-dispatch-fd=3', '--learning-dispatch-fd=3'], ['--learning-dispatch-fd=2147483647']]) {
+      await assert.rejects(promisify(execFile)(process.execPath, [...direct, ...flags], { env, timeout: 15000 }),
+        { code: 2 });
+      assert.deepEqual(seen, []);
+    }
+  });
 });

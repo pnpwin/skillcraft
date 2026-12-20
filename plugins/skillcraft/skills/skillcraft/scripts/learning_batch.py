@@ -666,7 +666,9 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
         return {"status": "blocked", "reason": "The configured optimizer model is missing"}
     if existing_candidate is None:
         optimizer_dir = attempt / "optimizer"
-        if optimizer_dir.exists():
+        from scripts.learning_retries import retry_point
+
+        if not retry_point(optimizer_dir, prompt, model, harness) and optimizer_dir.exists():
             run_record = optimizer_dir / "run.json"
             if not (optimizer_dir / "response.txt").is_file() or not run_record.is_file():
                 return {"status": "blocked", "reason": "An incomplete optimizer attempt exists; inspect its local report"}
@@ -1240,7 +1242,7 @@ def _rank_scheduled_candidates(config, db, candidates):
 
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None, pair_only=False,
-          catchup_only=False, schedule_pass=None, defer_since=None, semantic=None):
+          catchup_only=False, schedule_pass=None, defer_since=None, semantic=None, reserved_sources=()):
     profile_tasks = config.get('task_profile') is not None
     reflection_only = reflect_topic is not None or profile_tasks or pair_only or catchup_only
     cap = limit or candidate_limit(automation)
@@ -1291,10 +1293,22 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
                 json.loads(row['result']).get('status') in {
                     'reflection_preflight_error', 'awaiting_review', *WAITING_STATUSES})
     }
+    # A suspended after-turn batch still owns its observations. Replanning
+    # them in a due batch would bypass the queue's service retry policy.
+    held = set()
+    if reflect_topic is None:
+        held = {r[0] for r in db.execute(
+            "SELECT j.value FROM learning_batches b JOIN learning_batch_items i ON i.batch_id=b.id "
+            "JOIN json_each(i.row_ids) j WHERE b.status='running' AND b.after_turn_id IS NOT NULL "
+            "AND i.source_table='observations' AND i.status IN ('pending','running') AND i.scope_hash=?",
+            (scope_hash,))}
+        held.update(reserved_sources)
+
     def unprocessed(items):
         return [item for item in items if (
             item["operation"], item["name"], item["topic"], _json(_row_ids(item["rows"]))
-        ) not in processed]
+        ) not in processed and not (held and item.get('source_table') == 'observations'
+                                    and held.intersection(_row_ids(item['rows'])))]
 
     candidates = unprocessed(candidates)
     if automation.get('reflect') and _table_exists(db, 'observations'):
@@ -1420,7 +1434,7 @@ def _resume_preflight(state, batch_id, slot, reason):
 
 
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
-              after_turn_id=None, retry_lesson=None, automatic_retry=False):
+              after_turn_id=None, retry_lesson=None, automatic_retry=False, reserved_transfers=None):
     """Run or resume one scheduled batch; `update` performs approved model work.
 
     `update(name, settings, observations, batch_id)` receives only eligible,
@@ -1429,6 +1443,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     The worker supplies `reload_config` to check enrollment before each model run.
     """
     from threading import Event
+    from scripts.learning_dispatch import Deferred
     from scripts.learning_retries import WAITING_STATUSES, waiting_status
     from scripts.learning_scheduler import RETRY_DELAYS, policy as scheduler_policy
     from scripts.runtime import ModelLaunchDenied, model_consent
@@ -1462,6 +1477,10 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if after_turn_id is not None and not config.get('continuous_v1'):
             from scripts.learning_activity import PREFIX
             if queued['witness'].startswith(PREFIX):
+                db.execute("UPDATE learning_batch_items SET status='done',result=?,updated_at=? "
+                           "WHERE status!='done' AND batch_id IN "
+                           "(SELECT id FROM learning_batches WHERE after_turn_id=? AND status='running')",
+                           (_json({'status': 'approval_changed'}), _stamp(now), after_turn_id))
                 db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?",
                            (_stamp(now), after_turn_id))
                 db.execute("UPDATE learning_batches SET status='interrupted',updated_at=? "
@@ -1476,12 +1495,32 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             return {"status": "not_due", "items": []}
         stamp = _stamp(now)
         scope_hash = _scope_hash(config)
+        reserved_sources = {source for ids in (reserved_transfers or {}).values() for source in json.loads(ids)}
         if reflect_topic is None and not profile_tasks:
             # A scheduled batch can take over a recovered early batch when its
             # due time arrives; the queued lesson remains available to that batch.
-            early = db.execute("SELECT * FROM learning_batches WHERE status='running' AND after_turn_id IS NOT NULL "
-                               "ORDER BY id LIMIT 1").fetchone()
-            if early is not None:
+            early = db.execute(
+                "SELECT * FROM learning_batches WHERE status='running' AND after_turn_id IS NOT NULL "
+                "AND after_turn_id NOT IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 1",
+                (_json(list(reserved_transfers or ())),)).fetchone()
+            from scripts import learning_dispatch
+            from scripts.learning_scheduler import service_queue_allowed
+
+            if early is not None and learning_dispatch.current() and not service_queue_allowed(config):
+                # Leave the paused early batch intact. Only the independent
+                # scheduled work is eligible during a service suspension.
+                early = None
+            if early is not None and config.get('continuous_v1') and _table_exists(db, 'after_turn_attempts') and db.execute(
+                    "SELECT 1 FROM after_turn_queue q WHERE q.id=? AND q.status!='done' AND q.batch_id=? "
+                    "AND (? OR EXISTS(SELECT 1 FROM after_turn_attempts a WHERE a.witness=q.witness "
+                    "AND a.batch_id IN (q.batch_id,q.attempt_batch_id)))",
+                    (early['after_turn_id'], early['id'], learning_dispatch.current() is not None)).fetchone():
+                # The scheduled deadline can pass during preflight or between
+                # saving a response and its lesson. Keep the same slot, evidence
+                # and approval checks. The regular pass is still due afterwards.
+                after_turn_id = early['after_turn_id']
+                reflect_topic = early['manual_topic']
+            elif early is not None:
                 db.execute("UPDATE learning_batch_items SET status='done',result=?,updated_at=? "
                            "WHERE batch_id=? AND status!='done'",
                            (_json({'status': 'scheduled_precedence'}), stamp, early['id']))
@@ -1536,7 +1575,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
                                 limit=1 if reflect_topic is not None else None, pair_only=pair_only,
                                 catchup_only=catchup_only, schedule_pass=schedule_pass, defer_since=defer_since,
-                                semantic=semantic)
+                                semantic=semantic, reserved_sources=reserved_sources)
             if reflect_topic is None and _table_exists(db, 'task_wakes'):
                 from scripts.learning_task_receipts import consume_wakes
 
@@ -1607,6 +1646,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             retry_reservation = db.execute(
                 'SELECT witness FROM after_turn_attempts WHERE witness=? AND batch_id=?', (witness, batch_id)
             ).fetchone()
+            if retry_reservation is None and batch['schedule_kind'] == 'automatic_retry':
+                from scripts import learning_dispatch
+                from scripts.learning_after_turn import reserve_attempt
+
+                if (not learning_dispatch.pending(witness, batch_id)
+                        and reserve_attempt(db, witness, batch_id, now=now) != 'reserved'):
+                    return {'status': 'deferred_budget', 'items': []}
+                retry_reservation = {'witness': witness}
         requires_continuous = batch['schedule_kind'] == 'automatic_retry' or retry_reservation is not None
 
         # Mappings are rebuilt from durable row IDs so interrupted runs resume
@@ -1707,6 +1754,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                       retry_policy(config, db, batch_id, reservation['witness'] if reservation else None),
                       timing_job(db, config, operation, 'item', item_row['id'], queued_from=queued_from,
                                  rows=rows, origin=item_row['source_table'], reload_config=reload_config)):
+                    # A saved schedule may predate the current queue owner.
+                    # Preserve its answer without starting an optimizer, judge
+                    # or comparison for a transfer that has its own wake.
+                    resume = {}
+                    if (not focused_review and reserved_sources and item_row['source_table'] == 'observations'
+                            and not reserved_sources.isdisjoint(_row_ids(rows))):
+                        resume['resume_only'] = True
                     if operation == 'reflect':
                         from scripts.learning_reflection import evaluate, reflect
 
@@ -1731,17 +1785,17 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                                         early_attempt_batch_id = queued['attempt_batch_id']
                         result = reflect(config, db, item_row['topic'], rows, batch_id, item_row['name'],
                                          early_witness=early_witness,
-                                         early_attempt_batch_id=early_attempt_batch_id, now=now)
+                                         early_attempt_batch_id=early_attempt_batch_id, now=now, **resume)
                         if result.get('candidate_id'):
                             # Preserve the staged lesson before evaluation or publication can be interrupted.
                             db.commit()
                             result = evaluate(config, db, result['lesson_id'], settings, rows, batch_id,
-                                              focused_review=focused_review)
+                                              focused_review=focused_review, **resume)
                     elif operation == 'reflect-verify':
                         from scripts.learning_reflection import evaluate
 
                         result = evaluate(config, db, item_row['topic'], settings, rows, batch_id,
-                                          focused_review=focused_review)
+                                          focused_review=focused_review, **resume)
                     else:
                         if operation == 'create' and automation.get('reflect') is True:
                             rows = _filter_reflection_holdout(config, db, rows)
@@ -1774,6 +1828,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 if preflight_pending and status == 'service_unavailable':
                     db.commit()
                     break
+            except Deferred as pause:
+                db.execute("UPDATE learning_batch_items SET status='pending',result=?,updated_at=? WHERE id=?",
+                           (_json({'status': 'dispatch_pending', 'reason': pause.reason}), _stamp(), item_row['id']))
+                if batch['after_turn_id'] and pause.reason == 'deferred_budget':
+                    # Preserve the batch and slot; let the normal budget clock
+                    # decide readiness, even if a different writer took the last slot.
+                    db.execute("UPDATE after_turn_queue SET status='pending',updated_at=? WHERE id=?",
+                               (_stamp(), batch['after_turn_id']))
+                db.commit()
+                raise
             except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
                 db.execute(
                     "UPDATE learning_batch_items SET status='blocked',error=?,updated_at=? WHERE id=?",
@@ -1786,6 +1850,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         result_statuses = []
         started_attempt = False
         pending_waits = set()
+        completed_transfers = set()
         for row in items:
             if row["status"] == "blocked":
                 result_statuses.append("blocked")
@@ -1793,6 +1858,11 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 try:
                     result = json.loads(row["result"])
                     result_statuses.append(result.get("status"))
+                    if (reserved_sources and row['status'] == 'done' and row['source_table'] == 'observations'
+                            and row['operation'] in {'reflect', 'reflect-verify'}
+                            and result.get('status') in {'nothing_to_save', 'applied_checked', 'applied_verified',
+                                                         'rolled_back'}):
+                        completed_transfers.add(tuple(json.loads(row['row_ids'])))
                     if row['status'] == 'pending' and result.get('status') in WAITING_STATUSES:
                         pending_waits.add(result['status'])
                     candidate = result.get("candidate")
@@ -1840,7 +1910,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 if queued['witness'].startswith((REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)):
                     continue
                 ids = json.loads(queued['row_ids'])
-                if not ids:
+                # The lesson may be a draft from a previous batch. Only a
+                # terminal result for this exact transfer can settle it here.
+                if not ids or (queued['id'] in (reserved_transfers or {}) and tuple(ids) not in completed_transfers):
                     continue
                 if db.execute("SELECT 1 FROM learning_lessons l,json_each(l.source_rows) s "
                               "WHERE CAST(s.value AS INTEGER)=? LIMIT 1", (ids[0],)).fetchone():

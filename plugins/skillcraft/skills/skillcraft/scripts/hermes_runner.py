@@ -21,6 +21,7 @@ if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import hermes_worker as worker
+from scripts.runner_dispatch import DispatchDenied, runner_cli, wait_for_dispatch
 from scripts.utils import digest, read_json, write_json
 
 PLUGIN = 'skillcraft_eval'
@@ -489,15 +490,20 @@ def invoke_version(launcher, cwd, env, timeout):
         return invoke(command, cwd, env, min(30, remaining))
 
 
-def invoke_chat(command, cwd, env, timeout, output, home, *, timing=None):
+def invoke_chat(command, cwd, env, timeout, output, home, *, timing=None, dispatch=None):
     """Retry once only if Hermes failed to connect before creating a session."""
     deadline = time.monotonic() + timeout
-    if timing is not None:
-        timing.update(clock='monotonic', start_ms=time.monotonic_ns() // 1_000_000)
     try:
-        return _chat_or_reconnect(command, cwd, env, timeout, output, home, deadline, timing)
-    finally:
+        deadline += wait_for_dispatch(dispatch)
         if timing is not None:
+            timing.update(clock='monotonic', start_ms=time.monotonic_ns() // 1_000_000)
+        return _chat_or_reconnect(command, cwd, env, timeout, output, home, deadline, timing, dispatch)
+    except DispatchDenied:
+        if timing is not None:
+            timing['no_dispatch'] = True
+        raise
+    finally:
+        if timing is not None and 'start_ms' in timing:
             timing['end_ms'] = time.monotonic_ns() // 1_000_000
 
 
@@ -516,13 +522,14 @@ def _gateway_rejected(code, stdout, home):
             and isinstance(result.get('tokens'), dict) and result['tokens'].get('total') == 0)
 
 
-def _chat_or_reconnect(command, cwd, env, timeout, output, home, deadline, timing):
+def _chat_or_reconnect(command, cwd, env, timeout, output, home, deadline, timing, dispatch):
     code, stdout, stderr = invoke(command, cwd, env, timeout)
     if not _gateway_rejected(code, stdout, home):
         return code, stdout, stderr
     remaining = deadline - time.monotonic()
     if remaining > 0:
         (output / 'gateway-startup-failure.jsonl').write_text(stdout, encoding='utf-8')
+        wait_for_dispatch(dispatch)
         if timing is not None:
             timing['start_ms'] = time.monotonic_ns() // 1_000_000
         code, stdout, stderr = invoke(command, cwd, env, remaining)
@@ -620,7 +627,9 @@ def stop_private_gateway(launcher, directory, env, home):
         time.sleep(min(0.15, remaining))
 
 
-def run(request):
+def run(request, *, dispatch=None):
+    if dispatch is not None and request.get('operation', 'run') != 'run':
+        raise ValueError('Learning dispatch is only supported for run')
     output, directory = Path(request['output']), Path(request['directory'])
     response = {'schema_version': 1, 'harness': 'hermes', 'status': 'runner_error',
                 'run_id': request['run_id'], 'model': request['model'], 'triggered': None}
@@ -635,7 +644,9 @@ def run(request):
     if request.get('mode') == 'trigger' and not natural:
         raise ValueError('Hermes trigger evaluation must use natural skill selection')
     block = worker.sha(worker.native_block(request).encode()) if request.get('skill_path') and not natural else None
-    write_json(output / 'request.json', {**request, 'preload_block_sha256': block})
+    request_evidence = {**request, 'preload_block_sha256': block}
+    if dispatch is None:
+        write_json(output / 'request.json', request_evidence)
     source = selected_profile()
     provider, model = request['model']['provider'], request['model']['id']
     (directory / '.tool-tmp').mkdir(mode=0o700)
@@ -701,13 +712,16 @@ def run(request):
             timing = {}
             try:
                 code, stdout, _ = invoke_chat(command, directory, env, request['timeout_seconds'], output, home,
-                                              timing=timing)
+                                              timing=timing, dispatch=dispatch)
             except subprocess.TimeoutExpired as error:
                 complete, newline, _ = (error.stdout or '').rpartition('\n')
                 if newline:
                     events.write_text(complete + newline, encoding='utf-8')
                 raise
             finally:
+                # The scheduler publishes the canonical request before granting admission.
+                if dispatch is not None and 'start_ms' in timing:
+                    write_json(output / 'request.json', request_evidence)
                 # The CLI spools output. Do not assign receipt times to buffered
                 # text, or count a gateway handshake as a provider attempt.
                 receipt = home / 'requests.jsonl'
@@ -789,18 +803,21 @@ def _terminate(signum, frame):
     raise KeyboardInterrupt
 
 
-def main():
-    request = read_json(Path(sys.argv[1]))
-    output = Path(request['output'])
-    signal.signal(signal.SIGTERM, _terminate)
-    try:
-        result = run(request)
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        status = ('timeout' if isinstance(error, subprocess.TimeoutExpired) else
-                  'cancelled' if isinstance(error, KeyboardInterrupt) else 'runner_error')
-        result = {'schema_version': 1, 'status': status,
-                  'error': '\n'.join((str(error) or status, *getattr(error, '__notes__', ()))),
-                  'run_id': request['run_id'], 'harness': 'hermes', 'triggered': None}
+def main(argv=None):
+    with runner_cli('Run a SkillCraft Hermes request', argv) as (request_path, dispatch):
+        request = read_json(request_path)
+        output = Path(request['output'])
+        signal.signal(signal.SIGTERM, _terminate)
+        try:
+            result = run(request, dispatch=dispatch)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            status = ('timeout' if isinstance(error, subprocess.TimeoutExpired) else
+                      'cancelled' if isinstance(error, KeyboardInterrupt) else 'runner_error')
+            result = {'schema_version': 1, 'status': status,
+                      'error': '\n'.join((str(error) or status, *getattr(error, '__notes__', ()))),
+                      'run_id': request['run_id'], 'harness': 'hermes', 'triggered': None}
+            if isinstance(error, DispatchDenied):
+                result['error_code'] = 'dispatch_denied'
     write_json(output / 'run.json', result)
     return 0 if result['status'] == 'completed' else 1
 

@@ -48,6 +48,12 @@ def bounded_dispatch(jobs, execute, *, workers, threshold, persist):
                 try:
                     outcome = future.result()
                 except Exception as error:
+                    from scripts.learning_dispatch import Deferred
+
+                    if isinstance(error, Deferred):
+                        states[key] = {'status': 'planned'}
+                        save()
+                        raise
                     outcome = {'complete': False, 'stage': 'orchestration', 'status': type(error).__name__, 'error': str(error)}
                 results[key] = outcome
                 states[key] = {'status': 'completed' if outcome['complete'] else 'error',

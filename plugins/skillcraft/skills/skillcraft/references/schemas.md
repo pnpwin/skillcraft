@@ -38,6 +38,33 @@ An automatic worker held at preflight returns `not_due` with
 `preflight_deferred: true`. Reporting that receipt preserves retry counters
 and the previous completion, even if a newer scheduler pass changed the reason.
 
+A running worker reports an optional `dispatch_state` independently of
+the last timer decision. While waiting it pairs `foreground_active` with
+`dispatch_resume_when` set to `foreground_clear`, or `foreground_unavailable`
+with `foreground_check_available`. After the wait it reports `resumed` or
+`stopped` with a nonnegative `dispatch_wait_ms` when available. Parallel
+checks can share a hold. These fields contain no message or model text.
+
+Before native admission a local automatic run uses `request.pending.json`.
+The parent moves the input to `request.json` before granting submission.
+The request file alone cannot prove execution. A private `retry-pending.json`
+binds a transient failure to its input, batch and retry index.
+The transient `after_turn_admissions` table associates a budget claim
+with its batch, timestamp, relative output directory and run ID. If the
+worker exits before granting the client, the next automatic worker can
+release that charge only for an exact match to the unissued input.
+An ambiguous handoff retains the charge. While the native client still
+holds the empty `.preparation.lock`, recovery waits before reusing its
+directory. A closed admission channel can leave a diagnostic `run.json`
+with `error_code: dispatch_denied`. Before the initial grant the client
+writes neither `response.txt` nor `usage.json`. If a worker exits after
+the rename, recovery requires the abandoned lock, an explicit initial
+denial for this run, no started request in native timing and no response,
+usage or gateway reconnect. Without this evidence the charge stands.
+
+An item with result `dispatch_pending` has unfinished work. Its reason distinguishes
+an unavailable service, journal contention and a full rolling budget.
+
 `scheduler-agent status` returns `supported`, `installed`, `active` and
 `label`. On macOS, `mode` reports the selected `standard` or `autonomous`
 mode when the private record can be read. An inactive agent may have a

@@ -91,6 +91,23 @@ class LaunchAgentTest(unittest.TestCase):
         self.assertFalse(self.plist.exists())
         self.assertFalse(agent.manage('remove')['active'])
 
+    def test_active_job_only_replaces_the_timer_for_its_own_registry(self):
+        from scripts import learning_scheduler as scheduler
+
+        self.assertTrue(agent.manage('install')['active'])
+        other = self.home / 'independent-home'
+        other.mkdir()
+        alias = self.home / 'alias'
+        alias.symlink_to(self.home, target_is_directory=True)
+        for root in (self.home, alias):
+            with patch.object(Path, 'home', return_value=root):
+                self.assertEqual('launchagent', scheduler._mechanism())
+        before = len(self.commands)
+        with patch.object(Path, 'home', return_value=other):
+            self.assertEqual('idle-timer', scheduler._mechanism())
+            self.assertTrue(scheduler._standard_timer_allowed())
+        self.assertEqual(before, len(self.commands))
+
     def test_status_distinguishes_plist_from_loaded_service(self):
         agent.manage('install')
         self.loaded = None

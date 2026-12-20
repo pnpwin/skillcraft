@@ -1552,11 +1552,59 @@ again in a minute. A hold spends no attempt. Capture continues, and a call
 already in progress can finish. A manual command is separate from this
 automatic wake-up check.
 
+An automatic worker checks again before preparing a run and when the
+native client is ready to send. This covers the next item, retries, judges
+and evaluation calls. During a hold the worker keeps its journal's worker
+lock, releases the database writer and rechecks the live signal and
+approval. No new user input is required to continue. A client that has
+already received permission to submit can finish, even if a new prompt
+arrives immediately afterwards. This local handoff cannot control provider
+scheduling or cancel work already submitted.
+
+When a project routes an inferred lesson to Home, the Home worker records
+the approved lesson in its own queue before checking for competing turns.
+An automatic transfer arms the approved Home schedule if necessary. A
+macOS login job serves the registry in its own home directory. A separate
+client home uses its standard timer even when that login job is active.
+If the approved scheduler is unavailable, Home retains the lesson and the
+next project completion can retry the handoff. An unavailable autonomous
+installation does not authorize starting a standard timer.
+After a competing turn, the timer can pick up the queue once Home is idle.
+With `drain_queue: false`, the receiving worker waits at dispatch instead.
+A service failure stops further submissions in that pass. If retries are
+enabled, the timer can resume that specific transfer after the retry deadline
+even with queue draining off. This does not enroll other pending imports.
+With draining off, a saved schedule can recover a completed response for
+a separate Home transfer. Any new review of that draft stays with its
+original queue entry. An interrupted, unconfirmed swap is rolled back.
+Explicit history imports keep their manual execution path.
+
+Use `status.scheduler.dispatch_state` to distinguish a waiting worker from
+a deferred worker start. `foreground_active` means a potentially competing
+turn is open. `foreground_unavailable` means a consistent check was not
+possible. `resumed` means the hold ended. `stopped` means the wait ended
+without clearance. The last wait duration is in milliseconds. Consult the
+batch result to see whether a call actually ran.
+
+The attempt budget is checked again at admission. If the last slot went
+to another task, the item stays pending until budget returns. An eligible
+worker can restart an unsubmitted client and continue a pending retry
+with its original retry number. It checks the input and previous failure
+before doing so. A completed Reflect response keeps its original batch
+when the scheduled deadline passes. A scheduled revision can resume
+before its first validation if the source, evidence, approval and evaluation
+inputs still match. An ambiguous optimizer result or an issued validation
+requires the existing recovery checks. A hold never grants comparison or
+publication permission.
+
 When available, Codex supplies the provider from the matching session
 header and OpenCode from the turn's native model. If Hermes omits the
 provider at turn start, the optional `pre_api_request` hook can identify it
 before the first response. Only an existing open turn can be updated.
 A background Codex thread can resolve its provider only after launch.
+Inside a running worker, local thread setup can proceed when all live
+routes are known. The client must still obtain clearance on the resolved
+provider or wait for every live turn if the route remains unknown.
 At wake-up an unknown provider may share any resource. Distinct known
 provider IDs can run independently. A worker can process multiple items, so
 the scheduler considers the providers of its enrolled skills, judges and

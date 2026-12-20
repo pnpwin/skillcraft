@@ -45,9 +45,16 @@ def policy(config):
 
 
 def _launchagent_active():
-    from scripts.learning_launchagent import active
+    from scripts import learning_launchagent as agent
 
-    return active()
+    if sys.platform != 'darwin':
+        return False
+    try:
+        # A login job reads only its own scheduler registry. An isolated
+        # client HOME still needs its approved standard timer.
+        return Path.home().resolve() == agent._home().resolve() and agent.active()
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _standard_timer_allowed():
@@ -57,15 +64,16 @@ def _standard_timer_allowed():
 
 
 def start(config, *, profile_approved=None):
+    """Register an approved journal and ensure its normal wake mechanism."""
     if not register(config):
-        return
+        return False
     state = config['state']
     if not (state / 'journal.sqlite').is_file():
-        return
+        return False
     if _note_activity(config, profile_approved=profile_approved) is False:
-        return
+        return False
     if ensure_fallback() or _launchagent_active():
-        return
+        return True
     from scripts.learning_agent_lifecycle import report_failure, scheduler_mode
 
     mode = scheduler_mode()
@@ -74,6 +82,8 @@ def start(config, *, profile_approved=None):
         report_failure(unavailable=True)
     elif mode in ('new', 'standard'):
         _start_idle_timer(config)
+        return True
+    return False
 
 
 def _start_idle_timer(config, *, environment=None):
@@ -236,6 +246,29 @@ def watch(descriptor):
         return
 
 
+def home_transfers(db, config):
+    """Separate the next automatic transfer from Home receipts outside general draining.
+
+    The queue owns these observations until an exact transfer or explicit
+    import finishes. A due batch must not take them over or replan them.
+    """
+    from scripts.learning_home import AUTOMATIC_RECEIPTS, TASK_PREFIX
+
+    if (config.get('scope') != 'home' or (policy(config) or {}).get('drain_queue', True)
+            or not _table(db, 'received_home_task_status') or not _table(db, 'after_turn_queue')):
+        return None, {}
+    routed, owned = None, {}
+    for row in db.execute(
+            "SELECT q.id,q.status,q.witness,q.row_ids,h.status FROM after_turn_queue q "
+            "JOIN received_home_task_status h ON h.witness=substr(q.topic,?) "
+            "WHERE instr(q.topic,?)=1 AND q.status IN ('running','pending') "
+            "ORDER BY CASE q.status WHEN 'running' THEN 0 ELSE 1 END,q.id", (len(TASK_PREFIX) + 1, TASK_PREFIX)):
+        owned[row[0]] = row[3]
+        if routed is None and row[4] in AUTOMATIC_RECEIPTS:
+            routed = row
+    return routed, owned
+
+
 def queued(db, config, *, now=None):
     from scripts.learning_after_turn import budget_available, ensure_schema
     from scripts.learning_activity import PREFIX
@@ -247,6 +280,27 @@ def queued(db, config, *, now=None):
     return bool(row and (row[0] == 'running' or budget_available(db, now=now)))
 
 
+def _dispatch_budget_at(db, now):
+    """A running batch may be paused at the rolling limit, including on retry."""
+    from scripts.learning_after_turn import budget_resume_at
+
+    if not _table(db, 'learning_batches') or not _table(db, 'learning_batch_items'):
+        return None
+    running = {row[0] for row in db.execute("SELECT id FROM learning_batches WHERE status='running'")}
+    if not running:
+        return None
+    pending = db.execute(
+        "SELECT i.batch_id,i.result FROM learning_batch_items i JOIN learning_batches b ON i.batch_id=b.id "
+        "WHERE b.status='running' AND i.status='pending' AND i.result IS NOT NULL")
+    for batch_id, raw in pending:
+        result = json.loads(raw)
+        if result.get('status') == 'dispatch_pending' and result.get('reason') == 'deferred_budget':
+            running.discard(batch_id)
+    if not running:
+        return budget_resume_at(db, now=now)
+    return None
+
+
 def ready(db, config, *, now=None, include_queue=True):
     from scripts.learning_batch import due, _utc
     from scripts.learning_replay import automatic_lesson
@@ -255,13 +309,25 @@ def ready(db, config, *, now=None, include_queue=True):
     settings = policy(config)
     if not settings:
         return False
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_batches'").fetchone() and db.execute(
-            "SELECT 1 FROM learning_batches WHERE status='running' LIMIT 1").fetchone():
-        return True
-    if due(db, automation, now=now, include_catchup=settings['drain_queue']):
-        return True
+    routed, owned = home_transfers(db, config)
+    if _dispatch_budget_at(db, now) is None:
+        if _table(db, 'learning_batches'):
+            # A paused early item keeps its running batch. Only an eligible
+            # worker or its own automatic transfer can resume it.
+            has_queue = any(row[1] == 'after_turn_id' for row in db.execute('PRAGMA table_info(learning_batches)'))
+            column = 'after_turn_id' if has_queue else 'NULL'
+            running = db.execute(f"SELECT {column} FROM learning_batches WHERE status='running'")
+            if any(row[0] is None or (include_queue and row[0] not in owned) for row in running):
+                return True
+        if due(db, automation, now=now, include_catchup=settings['drain_queue']):
+            return True
     if include_queue and settings['drain_queue'] and queued(db, config, now=now):
         return True
+    if include_queue and routed is not None:
+        from scripts.learning_after_turn import budget_available
+
+        if routed[1] == 'running' or budget_available(db, now=now):
+            return True
     if not config.get('task_profile'):
         if automation.get('periodic_review'):
             from scripts.learning_periodic_schedule import active_batch, ensure_schema
@@ -853,7 +919,7 @@ def service_queue_allowed(config):
             or (_registered_scope(config) or {}).get('last_worker_result') != 'service_unavailable')
 
 
-def preflight_deferred(db, config):
+def preflight_deferred(db, config, *, routed=False):
     """Recheck native wakes too. A deferral never increments the retry count."""
     settings = policy(config)
     if not settings:
@@ -864,7 +930,11 @@ def preflight_deferred(db, config):
         records = registry.read()
         record = _registered_scope(config, records=records) or {}
         now = time.time()
-        if wait := _foreground_wait(config, now, lambda: priority.foreground(records=records, current=config)):
+        # A routed wake owns an exact intake. If the timer cannot drain it,
+        # keep this worker and wait at dispatch instead of losing the wake.
+        can_resume = not routed or (record and settings['drain_queue'])
+        if can_resume and (wait := _foreground_wait(
+                config, now, lambda: priority.foreground(records=records, current=config))):
             if record:
                 _update(registry.scope(config), {**wait, 'last_check_at': now}, snapshot=record)
             return True
@@ -896,7 +966,10 @@ def _inspect(db, config, record, now, *, check_linked=True):
         ).fetchone()[0]
     deadlines = []
     automation = config['automation']
-    if automation.get('create') or automation.get('improve'):
+    budget_resume = _dispatch_budget_at(db, current)
+    if budget_resume is not None:
+        deadlines.append(budget_resume.timestamp())
+    elif automation.get('create') or automation.get('improve'):
         schedule = (db.execute('SELECT next_due_at,last_started_at FROM learning_automation_schedule WHERE id=1').fetchone()
                     if _table(db, 'learning_automation_schedule') else None)
         if schedule and schedule[1]:
@@ -911,10 +984,9 @@ def _inspect(db, config, record, now, *, check_linked=True):
                      or policy(config)['retry_transient_errors'])
     pending = ready(db, config, now=current, include_queue=include_queue) or (
         check_linked and (Path(config['state']) / 'linked-pending.json').is_file())
-    budget_resume = None
     if pending:
         deadlines.append(now)
-    elif oldest and include_queue and policy(config)['drain_queue']:
+    elif budget_resume is None and oldest and include_queue and policy(config)['drain_queue']:
         from scripts.learning_after_turn import budget_resume_at
 
         budget_resume = budget_resume_at(db, now=current)
@@ -1033,6 +1105,14 @@ def _public(record):
               'last_worker_result', 'last_check_at', 'last_started_at', 'last_completed_at',
               'last_activity_at', 'next_due_at', 'retry_at')
     result = {field: record.get(field) for field in fields}
+    phase = record.get('dispatch_state')
+    if phase in ('foreground_active', 'foreground_unavailable', 'resumed', 'stopped'):
+        result['dispatch_state'] = phase
+        if phase in ('foreground_active', 'foreground_unavailable'):
+            result['dispatch_resume_when'] = ('foreground_clear' if phase == 'foreground_active'
+                                               else 'foreground_check_available')
+        elif type(record.get('dispatch_wait_ms')) is int and record['dispatch_wait_ms'] >= 0:
+            result['dispatch_wait_ms'] = record['dispatch_wait_ms']
     if result['reason'] == 'foreground_active':
         result['resume_when'] = 'foreground_clear'
     if result['reason'] == 'foreground_unavailable':
@@ -1134,6 +1214,17 @@ def status(config):
         reason = 'not_registered' if policy(config) else 'policy_unavailable_or_disabled'
         return {'mechanism': mechanism, 'registered': False, 'reason': reason}
     result = {**_public(record), 'mechanism': mechanism, 'registered': True}
+    if 'dispatch_resume_when' in result:
+        from scripts.learning_dispatch import current
+
+        try:
+            active = current() or _held(Path(config['state']) / 'worker.lock')
+        except (OSError, ValueError):
+            active = None
+        if active is False:
+            # A hard exit can prevent the worker from closing its wait receipt.
+            result['dispatch_state'] = 'stopped'
+            result.pop('dispatch_resume_when')
     if not policy(config) and result['reason'] not in {
             'publication_rolled_back', 'publication_recovery_blocked', 'publication_recovery_cleared'}:
         result['reason'] = 'policy_unavailable_or_disabled'

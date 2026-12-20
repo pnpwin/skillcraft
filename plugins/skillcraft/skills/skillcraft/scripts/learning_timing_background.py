@@ -116,6 +116,9 @@ def _sample(attempt, folder, result, cancelled, job, index):
 
 def measured(once):
     """One wrapper per logical call. The existing retry loop supplies each attempt."""
+    from scripts.learning_dispatch import Deferred
+    from scripts.learning_retries import retry_number
+
     current = _JOB.get()
     if current is None:
         return once
@@ -128,6 +131,9 @@ def measured(once):
         try:
             result = once(prompt, output, model, **kwargs)
             return result
+        except Deferred:
+            result = {'status': 'not_started'}
+            raise
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -135,7 +141,7 @@ def measured(once):
             _ATTEMPT.reset(token)
             if marker:
                 try:
-                    _sample(marker, Path(output), _mapping(result), interrupted, current, index)
+                    _sample(marker, Path(output), _mapping(result), interrupted, current, max(index, retry_number()))
                 except (OSError, ValueError, TypeError, RecursionError, OverflowError):
                     # An unavailable measurement cannot turn into a model retry.
                     pass

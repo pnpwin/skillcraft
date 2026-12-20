@@ -74,13 +74,20 @@ def opencode_runner_executable(runner):
     raise RuntimeError('OpenCode runner dependencies are missing; install the OpenCode plugin or run npm ci in scripts/opencode-runner/')
 
 
-def opencode_runner_command(runner):
+def opencode_runner_command(runner, *, direct=False):
     from scripts.scheduler_opencode import snapshot_command
 
     scheduled = snapshot_command(runner)
     if scheduled:
         return scheduled
-    return [str(opencode_runner_executable(runner)), str(runner / 'src/main.ts')]
+    executable = opencode_runner_executable(runner)
+    if direct:
+        # The tsx CLI spawns a second Node process without our private socket.
+        loader = executable.parent.parent / 'tsx/dist/loader.mjs'
+        if not loader.is_file() or not (node := shutil.which('node')):
+            raise RuntimeError('Install Node.js and the locked OpenCode runner dependencies')
+        return [node, '--import', loader.resolve().as_uri(), str(runner / 'src/main.ts')]
+    return [str(executable), str(runner / 'src/main.ts')]
 
 
 def rules(skill_id=None):
@@ -144,12 +151,39 @@ def profile_settings(profile, skill_id=None, *, harness='opencode'):
 
 
 def run_model(prompt, output, model, **kwargs):
+    from scripts import learning_dispatch
     from scripts.learning_retries import run
     from scripts.learning_timing_background import measured
 
     for guard in _input_guards.get() or ():
         guard(prompt)
-    return run(measured(_run_once), prompt, output, model, **kwargs)
+    execute = measured(_run_once)
+
+    def attempt(prompt, output, model, **options):
+        learning_dispatch.before_attempt(model, options)
+        return execute(prompt, output, model, **options)
+
+    return run(attempt, prompt, output, model, **kwargs)
+
+
+def cancel_runner(proc, output, request):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        stdout, stderr = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+    if not (output / 'run.json').exists():
+        write_json(output / 'run.json', {'schema_version': 1, 'status': 'runner_lost', 'triggered': None,
+                   'error': 'Runner did not finish cancellation; inspect session.json', 'run_id': request['run_id']})
+    return stdout, stderr
 
 
 def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=None,
@@ -181,8 +215,15 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     settings = profile_settings(profile, safe_id(skill_id or Path(skill).name) if skill else None, harness=harness)
     if timeout <= 0:
         raise ValueError('timeout must be positive')
+    from scripts import learning_dispatch
+
     output = Path(output).resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    gated = operation == 'run' and learning_dispatch.current() is not None
+    run_id = uuid.uuid4().hex
+    if gated:
+        learning_dispatch.start_preparation(output, run_id)
+    else:
+        output.mkdir(parents=True, exist_ok=False)
     # Outside the project: no inherited candidate, reviewer artifacts or AGENTS.md.
     if harness == 'hermes':
         from scripts.hermes_runner import create_run_directory
@@ -267,7 +308,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         'schema_version': 1, 'operation': operation, **selection, 'directory': str(directory), 'output': str(output),
         'prompt': prompt, 'model': model_config, 'agent': agent, 'timeout_seconds': timeout,
         'mode': mode, 'skill_id': skill_id, 'attach_skill': attach, 'permissions': permissions,
-        'controlled': controlled, 'run_id': uuid.uuid4().hex,
+        'controlled': controlled, 'run_id': run_id,
         'allow_delegation': settings['allow_delegation'],
         'additional_instructions_sha256': hashlib.sha256(additional_instructions.encode('utf-8')).hexdigest()
             if additional_instructions is not None else None,
@@ -286,7 +327,8 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         request['output_schema'] = output_schema
     if text_only:
         request['text_only'] = True
-    write_json(output / 'request.json', request)
+    request_path = output / ('request.pending.json' if gated else 'request.json')
+    write_json(request_path, request)
     write_json(output / 'fixtures.json', fixture_hashes)
     write_json(output / 'profile.json', settings)
     write_json(output / 'profile-source.json', read_json(profile) if profile else None)
@@ -297,33 +339,45 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
             command = [sys.executable, '-I', '-S', '-B', str(ROOT / 'scripts' / f'{harness}_runner.py')]
         else:
             command = [sys.executable, '-B', '-m', f'scripts.{harness}_runner']
-        command.append(str(output / 'request.json'))
+        command.append(str(request_path))
     else:
         from scripts.scheduler_opencode import is_snapshot
 
         runner = ROOT / 'scripts/opencode-runner'
-        command = [*opencode_runner_command(runner), str(output / 'request.json')]
+        command = [*opencode_runner_command(runner, direct=gated), str(request_path)]
         if is_snapshot(runner):
             runner_env = {key: value for key, value in os.environ.items()
                           if key not in {'NODE_OPTIONS', 'NODE_PATH'}}
     from scripts.learning_timing_background import launched
 
     require_model_consent()
-    proc = subprocess.Popen(command, cwd=ROOT, env=runner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
-    launched(request)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout + 90)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt):
-        os.killpg(proc.pid, signal.SIGTERM)
+    if gated:
+        proc, stderr, grants = learning_dispatch.run(
+            command, request, output, model, cwd=ROOT, env=runner_env, timeout=timeout + 90)
+        if not grants:
+            if not (output / 'run.json').exists():
+                raise learning_dispatch.Deferred('service_unavailable')
+            unissued = read_json(output / 'run.json')
+            if (not isinstance(unissued, dict) or unissued.get('run_id') != run_id
+                    or unissued.get('status') == 'completed'):
+                raise ModelLaunchDenied('Invalid Learning runner result without admission')
+            # Keep the canonical request exclusively for a granted operation.
+            # An interrupted preflight has not spent a model or retry attempt.
+            from scripts.learning_retries import transient
+
+            if (unissued.get('error_code') == 'dispatch_denied' or transient(unissued)
+                    or unissued.get('status') == 'cancelled'):
+                raise learning_dispatch.Deferred('service_unavailable')
+            # Preserve actionable configuration and authorization failures.
+            return {**unissued, **selection, 'runner_hash': adapter_hash}
+    else:
+        proc = subprocess.Popen(command, cwd=ROOT, env=runner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        launched(request)
         try:
-            stdout, stderr = proc.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            stdout, stderr = proc.communicate()
-        if not (output / 'run.json').exists():
-            write_json(output / 'run.json', {'schema_version': 1, 'status': 'runner_lost', 'triggered': None,
-                       'error': 'Runner did not finish cancellation; inspect session.json', 'run_id': request['run_id']})
+            _, stderr = proc.communicate(timeout=timeout + 90)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            _, stderr = cancel_runner(proc, output, request)
     (output / 'runner.stderr').write_text(stderr, encoding='utf-8')
     if not (output / 'run.json').exists():
         write_json(output / 'run.json', {'schema_version': 1, 'status': 'runner_error', 'triggered': None,

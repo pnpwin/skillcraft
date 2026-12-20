@@ -3,8 +3,10 @@ import { appendFile, mkdir, readFile, writeFile, realpath, readdir } from 'node:
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { Socket } from 'node:net';
 import { addUsage, emptyUsage, Events, isBusy, RequestTiming } from './events.ts';
 import { connect, OpenCodeServiceUnavailable } from './connection.ts';
+import { DispatchDenied, dispatchChannel, waitForDispatch } from './dispatch.ts';
 
 type Request = {
   schema_version: 1; operation?: 'run' | 'probe' | 'catalog_probe'; directory: string; output: string;
@@ -159,13 +161,16 @@ async function cancel(client: Client, sessionID: string) {
   return { actions, remaining_jobs: remaining.map(j => j.id), complete: remaining.length === 0 };
 }
 
-async function run(r: Request) {
+async function run(r: Request, dispatch?: Socket) {
   if (r.schema_version !== 1 || !path.isAbsolute(r.directory) || !path.isAbsolute(r.output)
       || (r.operation !== 'catalog_probe' && !r.model?.id) || !r.agent || !(r.timeout_seconds > 0)) {
     throw Error('Invalid runner request');
   }
   if (r.operation !== undefined && !['run', 'probe', 'catalog_probe'].includes(r.operation)) {
     throw Error('OpenCode operation must be run, probe or catalog_probe');
+  }
+  if (dispatch && r.operation !== undefined && r.operation !== 'run') {
+    throw Error('Learning dispatch is only supported for run');
   }
   await mkdir(r.output, { recursive: true });
   const out = (name: string) => path.join(r.output, name);
@@ -175,14 +180,14 @@ async function run(r: Request) {
   let promptID: string | undefined;
   let client: Client | undefined;
   let status = 'preflight_error';
-  let errorCode: 'service_unavailable' | undefined;
+  let errorCode: 'service_unavailable' | 'dispatch_denied' | undefined;
   let error: unknown = null;
   let cancellation: unknown = null;
   let environment: unknown = null;
   let all: SessionMessageInfo[] = [];
   const childUsage: Record<string, Events['executor']> = {};
   let stopped = false;
-  const stop = () => { stopped = true; };
+  const stop = () => { stopped = true; dispatch?.destroy(); };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   const events = new Events();
@@ -209,12 +214,14 @@ async function run(r: Request) {
       sessionID = session.id;
       await json(out('session.json'), { session_id: sessionID });
       await client.session.update({ sessionID, archived: true });
+      const dispatchWait = dispatch ? await waitForDispatch(dispatch) : 0;
+      if (dispatch && stopped) throw Error('Learning dispatch was cancelled');
       requestTiming.start();
       const admitted = await client.session.prompt({ sessionID, text: r.prompt, ...(r.attach_skill ? { skills: [{ id: r.skill_id! }] } : {}) });
       promptID = admitted.id;
       await json(out('session.json'), { session_id: sessionID, prompt_id: promptID });
       status = 'running';
-      const deadline = started + r.timeout_seconds * 1000;
+      const deadline = started + r.timeout_seconds * 1000 + dispatchWait;
       let failures = 0;
       while (true) {
         if (stopped || Date.now() >= deadline) {
@@ -225,7 +232,8 @@ async function run(r: Request) {
         }
         try {
           // Bounded durable reads reconnect using the exclusive cursor; never rely on live-only subscriptions.
-          for await (const event of client.experimental.session.log({ sessionID, after: events.after, follow: false }, { signal: AbortSignal.timeout(Math.max(1, Math.min(15000, deadline - Date.now()))) })) {
+          const pollTimeout = Math.max(1, Math.min(15000, Math.ceil(deadline - Date.now())));
+          for await (const event of client.experimental.session.log({ sessionID, after: events.after, follow: false }, { signal: AbortSignal.timeout(pollTimeout) })) {
             const previousSeq = events.after;
             const accepted = events.accept(event);
             if (accepted) requestTiming.observe(event, sessionID);
@@ -284,6 +292,7 @@ async function run(r: Request) {
     requestTiming.finish(stopped ? 'cancelled' : 'error');
     error = e instanceof Error ? e.message : String(e);
     if (e instanceof OpenCodeServiceUnavailable) errorCode = 'service_unavailable';
+    if (e instanceof DispatchDenied) errorCode = 'dispatch_denied';
     if (status === 'running' || status === 'completed') status = 'transport_error';
     if (client && sessionID) {
       try { cancellation = await cancel(client, sessionID); } catch (e) { cancellation = { complete: false, error: String(e) }; }
@@ -308,9 +317,11 @@ async function run(r: Request) {
   const lastAssistant = all.filter(m => m.type === 'assistant').at(-1);
   const texts = lastAssistant?.content.filter(p => p.type === 'text').map(p => p.text) ?? [];
   await json(out('messages.json'), all);
-  await writeFile(out('response.txt'), texts.join('\n\n'));
+  // An unsubmitted session may leave diagnostics, never a placeholder answer.
+  const submitted = !dispatch || requestTiming.report() !== null;
+  if (submitted) await writeFile(out('response.txt'), texts.join('\n\n'));
   await writeFile(out('transcript.md'), `## Eval Prompt\n\n${r.prompt}\n\n## Messages\n\n` + all.map(m => `### ${m.type}\n\n\`\`\`json\n${JSON.stringify(m, null, 2)}\n\`\`\``).join('\n\n'));
-  await json(out('usage.json'), { schema_version: 1, executor, root_executor: events.executor, child_executors: childUsage,
+  if (submitted) await json(out('usage.json'), { schema_version: 1, executor, root_executor: events.executor, child_executors: childUsage,
     maintenance: events.maintenance, role: r.mode,
     projection_fallback: events.projectionFallback, maintenance_complete: !events.projectionFallback });
   await json(out('timing.json'), { total_duration_seconds: (Date.now() - started) / 1000, request: requestTiming.report() });
@@ -322,11 +333,15 @@ async function run(r: Request) {
   process.exitCode = status === 'completed' ? 0 : 1;
 }
 
+let dispatch: Socket | undefined;
 try {
-  const file = process.argv[2];
-  if (!file) throw Error('Usage: tsx src/main.ts /absolute/request.json');
-  await run(JSON.parse(await readFile(file, 'utf8')));
+  const [file, ...args] = process.argv.slice(2);
+  if (!file || file.startsWith('--')) throw Error('Usage: tsx src/main.ts /absolute/request.json');
+  dispatch = dispatchChannel(args);
+  await run(JSON.parse(await readFile(file, 'utf8')), dispatch);
 } catch (e) {
   console.error(e instanceof Error ? e.message : String(e));
   process.exitCode = 2;
+} finally {
+  dispatch?.destroy();
 }
