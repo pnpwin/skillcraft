@@ -79,6 +79,62 @@ class ArtifactEvidenceTests(unittest.TestCase):
         (outputs / 'summary.txt').write_text(text)
         write_json(outputs / 'meta.json', {'value': text})
 
+    def test_multi_skill_task_can_pass_or_fail_without_individual_credit(self):
+        from scripts.learning_journal import status
+
+        sibling = self.skill.parent / 'other'
+        sibling.mkdir()
+        (sibling / 'SKILL.md').write_text('---\nname: other\ndescription: Check details.\n---\nVerify facts.\n')
+        self.config = learning.config_for(self.project)
+        for turn, marker in [('good', 'APPROVED'), ('bad', 'MISSING')]:
+            self.write_summary(marker)
+            self.record_turn(turn=turn, status='ok')
+        with learning.connection(self.config) as db:
+            report = status(db, self.config)
+            self.assertEqual(report['ambiguous_tasks'], 2)
+            self.assertEqual(report['attributed_tasks'], 0)
+            self.assertEqual(report['current_results'], {'success': 1, 'failure': 1})
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM evidence').fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='success'").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict' "
+                                        "AND length(artifact)=64").fetchone()[0], 2)
+
+    def test_verified_second_attempt_after_no_read_never_counts_as_first(self):
+        from scripts import learning_journal, learning_outcomes
+
+        for turn in ('initial', 'retry'):
+            self.begin_artifact_turn('codex', 's', turn)
+            if turn == 'retry':
+                self.write_summary()
+            learning.observe(self.project, 'codex', 's', turn, 'assistant', 'Summary ready.',
+                             learning.source_inventory(self.config) if turn == 'retry' else [],
+                             tool_events=[{'tool': 'write', 'status': 'ok', 'id': 'w'}] if turn == 'retry' else [],
+                             capture_facts={'journal': {'task_id': 'same'}})
+        with learning.connection(self.config) as db:
+            report = learning_journal.status(db, self.config)
+            self.assertEqual((report['tasks'], report['attempts'], report['first_pass']), (1, 2, 0))
+            config = {**self.config, 'automation': {**self.config['automation'], 'reflect': True}}
+            stats = learning_outcomes.status(db, config)['versions'][0]
+            self.assertEqual(stats['measured_tasks'], 1)
+            self.assertEqual((stats['first_pass'], stats['independently_checked_first_pass']), (0, 0))
+
+    def test_corrected_checked_output_preserves_a_failed_first_pass(self):
+        from scripts.learning_journal import status
+
+        self.write_summary('MISSING')
+        self.record_turn(turn='failed', status='ok')
+        learning.observe(self.project, 'codex', 's1', 'repair', 'user', 'Create a summary from notes.md.', [],
+                         capture_facts={'journal': {'task_id': 'same'}})
+        self.write_summary()
+        learning.observe(self.project, 'codex', 's1', 'repair', 'assistant', 'Summary ready.',
+                         learning.source_inventory(self.config), tool_events=[{'tool': 'write', 'status': 'ok', 'id': 'w'}])
+        with learning.connection(self.config) as db:
+            report = status(db, self.config)
+            self.assertEqual(report['first_pass'], 0)
+            self.assertEqual(report['current_results'], {'failure': 1, 'success': 1})
+            self.assertEqual([r[0] for r in db.execute("SELECT status FROM outcome_events WHERE kind='verdict' ORDER BY seq")],
+                             ['failure', 'correction'])
+
     def test_shared_outputs_withhold_both_overlapping_native_proofs(self):
         for index, order in enumerate((('codex','opencode'), ('opencode','codex'))):
             with self.subTest(order=order):

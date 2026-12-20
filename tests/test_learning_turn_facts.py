@@ -169,6 +169,11 @@ class TurnFactsTest(unittest.TestCase):
                                                'user_turns_since_memory_review': 120})
             assistant = payloads[-1]
             self.assertEqual(assistant['tool_events'], [])
+            journal = assistant['capture_facts'].pop('journal')
+            self.assertEqual(journal.pop('client'), 'hermes')
+            self.assertEqual(journal.pop('task_id'), 'task')
+            self.assertGreaterEqual(journal.pop('finished_at_ms'), journal.pop('started_at_ms'))
+            self.assertEqual(journal, {})
             self.assertEqual(assistant['capture_facts'], {
                 'available': ['demo'], 'native_loaded': ['demo'], 'reused_after_patch': ['demo'],
                 'review_signals': {'skill_review_due': True, 'tool_iterations_since_skill_review': 15},

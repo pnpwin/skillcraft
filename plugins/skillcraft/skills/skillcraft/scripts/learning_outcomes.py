@@ -30,6 +30,66 @@ def continuous_controls(config):
     return options(automation, 'continuous_learning')
 
 
+def native_proof(row, details):
+    proof = details.get('proof')
+    if (isinstance(proof, dict) and proof.get('provenance') == 'native'
+            and proof.get('case_id') == row['case_id'] and isinstance(proof.get('input_hash'), str)
+            and isinstance(proof.get('artifacts'), dict) and proof['artifacts'] and proof.get('tool_event_hashes')
+            and (proof.get('skill'), proof.get('version')) == (row['skill'], row['version'])):
+        return proof
+    return None
+
+
+def verified_receipt(receipt, bindings):
+    facts = receipt.get('result')
+    return (receipt.get('bindings') == bindings and isinstance(facts, dict) and receipt.get('tools')
+            and isinstance(receipt.get('events'), list) and receipt.get('writer') in receipt['events']
+            and all(isinstance(facts.get(key), str) and facts[key] for key in ('family', 'input'))
+            and facts.get('checks'))
+
+
+def _reconcile_attempts(db, attempts):
+    """Late feedback may invalidate an old pass. It never grants new positive evidence."""
+    links = defaultdict(list)
+    versions = defaultdict(set)
+    ambiguous = set()
+    retried = set()
+    for row in db.execute("""
+        SELECT m.harness,m.session,m.turn,a.task,a.ordinal,a.reason,r.skill,r.source_id,r.version
+        FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
+        LEFT JOIN outcome_reads r ON r.attempt=a.id
+        WHERE a.state='completed' AND a.origin='live' ORDER BY a.task,a.ordinal"""):
+        task, key = row['task'], _key(row)
+        if row['ordinal'] > 1:
+            retried.add(task)
+        if row['reason'] in ('missing_snapshot', 'unbound_read'):
+            ambiguous.add(task)
+        if row['source_id']:
+            versions[task].add((row['skill'], row['source_id'], row['version']))
+        if key in attempts and (not links[task] or key != links[task][-1]):
+            links[task].append(key)
+    revisions = defaultdict(set)
+    for task, kind in db.execute("""
+        SELECT a.task,e.status FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
+        WHERE a.origin='live' AND e.kind='verdict' AND e.origin='feedback'
+          AND e.status IN ('failure','correction') AND e.review_seq IS NOT NULL"""):
+        revisions[task].add(kind)
+    for task, group in links.items():
+        for key in group:
+            current = attempts[key]
+            if task in ambiguous or len(versions[task]) != 1:
+                current['verdicts'].clear()
+                continue
+            # Keep each deterministic receipt on its own turn. Only the
+            # reporting identity and disqualifying feedback are shared.
+            # A prior attempt may have no skill binding, or its source may
+            # have expired. Its absence cannot make a retry a first pass.
+            if task in retried:
+                current['first_attempt'] = group[0]
+            if current['verdicts'] or key == group[0]:
+                current['verdicts'].update(revisions[task])
+
+
 def _attempts(db, config):
     """Use normalized capture and point-in-time receipts, never assistant self-reports."""
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -67,17 +127,13 @@ def _attempts(db, config):
         if not attempt or (attempt['name'], attempt['version']) != (row['skill'], row['version']):
             continue
         details = _mapping(row['details'])
-        proof = details.get('proof')
-        native = (isinstance(proof, dict) and proof.get('provenance') == 'native'
-                  and proof.get('case_id') == row['case_id'] and isinstance(proof.get('input_hash'), str)
-                  and proof.get('artifacts') and proof.get('tool_event_hashes')
-                  and (proof.get('skill'), proof.get('version')) == (row['skill'], row['version']))
+        proof = native_proof(row, details)
         feedback = (details.get('review_turn') and details['review_turn'] != row['turn']
                     and bool(row['excerpt'].strip()) and not details.get('ambiguous_use'))
-        if not (native or feedback) or details.get('historical_context') or details.get('history_import'):
+        if not (proof or feedback) or details.get('historical_context') or details.get('history_import'):
             continue
         attempt['verdicts'].add(row['kind'])
-        if native:
+        if proof:
             attempt['family'] = ('approved_case', row['topic'], row['case_id'])
             attempt['input'] = proof['input_hash']
             attempt['verified'] = True
@@ -92,11 +148,7 @@ def _attempts(db, config):
                 continue
             receipt = _mapping(row['receipt'])
             facts = receipt.get('result')
-            if (receipt.get('bindings') != {attempt['name']: attempt['version']}
-                    or not isinstance(facts, dict) or not receipt.get('tools')
-                    or not isinstance(receipt.get('events'), list) or receipt.get('writer') not in receipt['events']
-                    or not all(isinstance(facts.get(key), str) and facts[key] for key in ('family', 'input'))
-                    or not facts.get('checks')):
+            if not verified_receipt(receipt, {attempt['name']: attempt['version']}):
                 continue
             if not attempt['verified']:
                 attempt['family'] = ('checked_task', facts['family'])
@@ -104,6 +156,8 @@ def _attempts(db, config):
                 attempt['input'] = alias if isinstance(alias, str) and alias else facts['input']
             attempt['verified'] = True
             attempt['verdicts'].add('correction' if receipt.get('corrected') else 'success')
+    if attempts and {'outcome_attempts', 'outcome_reads', 'outcome_events'} <= tables:
+        _reconcile_attempts(db, attempts)
     return attempts, loaded, coverage
 
 
@@ -126,7 +180,7 @@ def checked_instruction(db, config, name, version, instruction):
     for row in matches:
         task = attempts.get(_key(row))
         if (task and task['verified'] and (task['name'], task['version']) == (name, version)
-                and task['verdicts'] == {'success'}):
+                and task['verdicts'] == {'success'} and 'first_attempt' not in task):
             return True
     return False
 
@@ -147,6 +201,8 @@ def _summarize(db, config):
     families = defaultdict(set)
     measured = defaultdict(dict)
     for turn, attempt in attempts.items():
+        if attempt.get('first_attempt', turn) != turn:
+            continue
         name, version, family = (attempt[key] for key in ('name', 'version', 'family'))
         if family is not None:
             # Fresh checked inputs count independently. Same-input user
@@ -160,14 +216,16 @@ def _summarize(db, config):
         kinds = attempt['verdicts']
         if not kinds:
             continue
-        name, version, family = (attempt[key] for key in ('name', 'version', 'family'))
+        first = attempt.get('first_attempt', turn)
+        original = attempts[first]
+        name, version, family = (original[key] for key in ('name', 'version', 'family'))
         versions[name, version]['unmeasured_loads'] -= 1
-        identity = (family, attempt['input']) if family and attempt['verified'] else (family, *turn[:2])
+        identity = (family, original['input']) if family and original['verified'] else (family, *first[:2])
         previous = measured[name, version].get(identity)
         current = {
             'family': family,
             'repeated': len(families[name, family]) > 1,
-            'bad': bool(kinds & {'failure', 'correction'}),
+            'bad': bool(kinds & {'failure', 'correction'}) or 'first_attempt' in attempt,
             'corrected': 'correction' in kinds,
             'failed': 'failure' in kinds,
             'verified': attempt['verified'],

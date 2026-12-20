@@ -268,7 +268,7 @@ def turn_facts(db, harness, session, turn, *, config=None):
     sources = set()
     tool_calls = 0
     for row in db.execute("SELECT details, kind FROM observations WHERE harness=? AND session=? AND turn=? "
-                          "AND kind IN ('turn_facts','tool') ORDER BY id LIMIT ?", (*key, MAX_EVENTS + 1)):
+                          "AND kind IN ('turn_facts','tool') ORDER BY id", key):
         detail = json.loads(row['details'])
         if source := detail.get('hermes_profile'):
             sources.add(source)

@@ -378,6 +378,12 @@ both scopes, rechecks approval during model work and before publication, and
 verifies the published skill in the profile's native catalog. Existing
 connected profiles use their current approval.
 
+After an interrupted automatic sync, reopening or continuing the same session
+lets the adapter check its last completed pair against the shared journal.
+Only the selected profile and session are eligible for this retry. Mirrored
+attempts keep their original identity. The shared copy adds no publication
+rights and no second credit for the same result.
+
 Enrollment without `--auto-import` keeps collection in the profile journal.
 To import that journal explicitly, set
 `HERMES_PROFILE_HOME` to the source profile directory (`$HOME/.hermes` for the
@@ -1458,7 +1464,10 @@ reports `interrupted`, leaving later items and scheduled batches eligible.
 Scheduled revisions edit `SKILL.md` and Markdown, text, or CSV files under
 `references/` that the skill's `editable` patterns also allow.
 
-Confirmed feedback belongs to the previous completed turn. A failed tool result
+For promotion, confirmed feedback belongs to the previous completed turn.
+The [turn journal](continuous-outcomes.md#turn-capture) can also revise an
+earlier task when explicit feedback identifies its original completed turn
+in the same session. The prior verdict remains available. A failed tool result
 can explain where a task went wrong, and a successful repeat can corroborate a
 recovery. A tool result by itself does not qualify an improvement. The journal
 records tool identifiers and categorical outcomes, with bounded redacted chat

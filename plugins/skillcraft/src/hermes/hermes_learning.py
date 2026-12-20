@@ -11,12 +11,16 @@ import re
 import subprocess
 import sys
 from threading import Lock
+from time import time_ns
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'skills/skillcraft/scripts/learning.py'
 LOCAL_SURFACES = {'cli', 'tui', 'desktop'}
 MAX_SESSIONS = 128
 MAX_SKILL_VIEW_HISTORY = 256
 RUNTIME_MODEL = re.compile(r'[A-Za-z0-9._:/#-]{1,160}\Z')
+TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')
+TOOL_STATUSES = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
+FAILED_TOOL_STATUSES = {'error', 'timeout', 'denied', 'unavailable'}
 LOG = logging.getLogger(__name__)
 
 
@@ -27,6 +31,8 @@ def run_learning(home, verb, *args, payload=None, interactive=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith('PYTHON')}
     env.update(PYTHONPATH=str(SCRIPT.parent.parent),
                PYTHONNOUSERSITE='1', PYTHONSAFEPATH='1')
+    if verb == 'observe':
+        env['SKILLCRAFT_CAPTURE_RECEIPT'] = '2'
     env.setdefault('HERMES_HOME', str(home.resolve()))
     env.setdefault('SKILLCRAFT_HERMES_PYTHON', sys.executable)
     env.pop('SKILLCRAFT_HERMES_PACKAGED', None)
@@ -93,14 +99,20 @@ def _unchanged_skill_view(view, name):
             and view.get('content_returned') is False)
 
 
-def _confirmed_skill_view(view, inventory):
+def _skill_view_path(view):
     try:
         directory = Path(view.get('skill_dir') or '.')
+        return str((directory / 'SKILL.md').resolve()) if directory.is_absolute() else None
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _confirmed_skill_view(view, inventory):
+    try:
         content = view.get('content')
-        if not directory.is_absolute() or not isinstance(content, str):
+        if not isinstance(content, str):
             return None
-        path = str((directory / 'SKILL.md').resolve())
-        entry = inventory.get(path)
+        entry = inventory.get(_skill_view_path(view))
         if entry and sha256(content.encode()).hexdigest() == entry['content_hash']:
             return entry
     except (OSError, ValueError, TypeError, RuntimeError):
@@ -266,23 +278,24 @@ def _ordered_file_calls(history, turn):
     return not pending and index == len(live)
 
 
-def _terminal_history_positions(history, user_message):
+def _terminal_history_positions(history, user_message, *, disputed_views=None):
     """Validate live terminal IDs and chronological positions from turn history."""
     if not isinstance(history, list) or not history or not isinstance(user_message, str):
-        return {}, set(), True, {}
+        return {}, set(), True, {}, {}
     # History may validate identity and order, but never supplies command data.
     users = [index for index, message in enumerate(history)
              if isinstance(message, dict) and message.get('role') == 'user']
     if not users:
-        return {}, set(), True, {}
+        return {}, set(), True, {}, {}
     turn_start = users[-1]
     if history[turn_start].get('content') != user_message:
-        return {}, set(), True, {}
+        return {}, set(), True, {}, {}
     calls = {}
     results = {}
     ambiguous = set()
     terminal_ids = set()
     visible_results = {}
+    history_statuses = {}
     incomplete = False
     for index in range(turn_start + 1, len(history)):
         message = history[index]
@@ -302,6 +315,8 @@ def _terminal_history_positions(history, user_message):
                         incomplete = True
                 if not call_id:
                     continue
+                if disputed_views is not None and tool_name not in (None, 'skill_view'):
+                    disputed_views.add(call_id)
                 if call_id in calls:
                     ambiguous.add(call_id)
                     if tool_name == 'terminal' or calls[call_id][0] == 'terminal':
@@ -323,9 +338,23 @@ def _terminal_history_positions(history, user_message):
                     if tool_name == 'terminal' or results[call_id][0] == 'terminal':
                         incomplete = True
                 results[call_id] = (tool_name, index)
+                status = message.get('status')
+                if disputed_views is not None and (tool_name not in (None, 'skill_view')
+                                                    or isinstance(status, str) and status in FAILED_TOOL_STATUSES):
+                    disputed_views.add(call_id)
+                if isinstance(status, str) and status in TOOL_STATUSES:
+                    history_statuses[call_id] = status
     positions = {}
+    history_events = {}
     for call_id, (tool_name, start) in calls.items():
         result = results.get(call_id)
+        if call_id not in ambiguous and isinstance(tool_name, str) and tool_name:
+            completed = bool(result and result[1] > start and result[0] in (None, tool_name))
+            history_events[call_id] = {
+                'id': call_id, 'tool': tool_name[:128], 'origin': 'history',
+                'completed': completed, 'countable': False,
+                'status': history_statuses.get(call_id, 'unknown') if completed else 'unknown',
+            }
         if call_id in ambiguous or tool_name != 'terminal' or result is None:
             if tool_name == 'terminal' or (result and result[0] == 'terminal'):
                 incomplete = True
@@ -335,7 +364,7 @@ def _terminal_history_positions(history, user_message):
             incomplete = True
             continue
         positions[call_id] = (start, end)
-    return positions, terminal_ids, incomplete, visible_results
+    return positions, terminal_ids, incomplete, visible_results, history_events
 
 
 def _view_receipt(requested, view, entry):
@@ -443,6 +472,7 @@ class Turn:
     prior_ids: set = field(default_factory=set)
     prior_call_hashes: set = field(default_factory=set)
     verified_views: dict = field(default_factory=dict)
+    disputed_view_paths: set = field(default_factory=set)
     tool_events: dict = field(default_factory=dict)
     model_steps: set = field(default_factory=set)
     finished: bool = False
@@ -450,6 +480,41 @@ class Turn:
     prior_turn_ids: set = field(default_factory=set)
     task_id: str = None
     lifecycle_loads: dict = field(default_factory=dict)
+    started_at_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)
+    api_usage: dict = field(default_factory=dict)
+    step_aliases: dict = field(default_factory=dict)
+
+    def dispute_view(self, event_id, incoming=None):
+        previous = self.verified_views.pop(event_id, None)
+        if previous:
+            self.disputed_view_paths.add(previous[0]['path'])
+        if incoming:
+            self.disputed_view_paths.add(incoming['path'])
+
+    def journal(self, finished_at_ms):
+        facts = {'client': 'hermes', 'started_at_ms': self.started_at_ms}
+        if finished_at_ms >= self.started_at_ms:
+            facts['finished_at_ms'] = finished_at_ms
+        if self.task_id and self.task_id != self.id:
+            facts['task_id'] = self.task_id
+        reads = [
+            {key: entry[key] for key in ('path', 'hash', 'snapshot_hash') if key in entry}
+            | {'id': call_id}
+            for call_id, (entry, source_id) in self.verified_views.items()
+            if source_id not in self.tool_events
+        ]
+        if reads:
+            facts['reads'] = reads
+        if self.disputed_view_paths:
+            facts['exclude_candidates'] = [{'path': path} for path in sorted(self.disputed_view_paths)]
+        if self.api_usage:
+            usage = {
+                key: sum(sample[key] for sample in self.api_usage.values())
+                for key in TOKEN_FIELDS if all(key in sample for sample in self.api_usage.values())
+            }
+            if usage:
+                facts['usage'] = usage
+        return facts
 
 
 class Learning:
@@ -477,7 +542,7 @@ class Learning:
         except (AttributeError, OSError, TypeError, ValueError):
             pass
 
-    def session_opened(self, *, platform=None, reason=None, **_):
+    def session_opened(self, *, platform=None, reason=None, session_id=None, **_):
         if (platform not in LOCAL_SURFACES or reason not in {'create', 'resume'}
                 or sys.platform != 'darwin' or sys.version_info < (3, 11)
                 or os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1'):
@@ -485,7 +550,12 @@ class Learning:
         try:
             profile = self.get_home().resolve(strict=True)
             script = SCRIPT.with_name('learning_agent_lifecycle.py')
-            if not _trusted_owner_plugin(profile) or not script.is_file() or not Path(sys.executable).is_absolute():
+            if not _trusted_owner_plugin(profile):
+                return
+            if (reason == 'resume' and _native_call_id(session_id)
+                    and (profile / 'skillcraft' / 'learning').is_dir()):
+                self.retry_session((profile, session_id))
+            if not script.is_file() or not Path(sys.executable).is_absolute():
                 return
             env = {key: os.environ[key] for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME')
                    if key in os.environ}
@@ -495,6 +565,32 @@ class Learning:
                              start_new_session=True)
         except (OSError, RuntimeError, ValueError):
             LOG.debug('Could not start the SkillCraft scheduler check', exc_info=True)
+
+    def retry_session(self, key, enrollment=None, *, project=None):
+        try:
+            if enrollment is None:
+                project = project or self.context.session_cwd()
+                if not project:
+                    return
+                enrollment = run_learning(key[0], 'inventory', str(Path(project).resolve()),
+                                          f'--hermes-session={key[1]}')
+            if enrollment and enrollment.get('auto_import') is True and enrollment.get('sync_pending') is True:
+                self.deliver(key, Path(enrollment['root']), enrollment.get('sync_pending_turn'), True)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            LOG.debug('Could not inspect pending Hermes experience in SkillCraft', exc_info=True)
+
+    def deliver(self, key, project, turn_id, auto_import):
+        if auto_import:
+            try:
+                run_learning(key[0], 'sync-hermes', str(project), key[1])
+            except (OSError, RuntimeError, ValueError, KeyError):
+                LOG.warning('Could not synchronize completed Hermes experience in SkillCraft', exc_info=True)
+                return
+        if turn_id:
+            try:
+                run_learning(key[0], 'periodic-turn', str(project), key[1], turn_id)
+            except (OSError, RuntimeError, ValueError, KeyError):
+                LOG.debug('Could not dispatch a due periodic SkillCraft review', exc_info=True)
 
     def key(self, session_id, turn_id):
         if (self.context.session_surface() not in LOCAL_SURFACES
@@ -512,26 +608,52 @@ class Learning:
             'target_turn': target, 'loaded': list(loaded), 'hermes_uid': uid,
             'defer_feedback': role == 'user', 'model_steps': model_steps,
         }
-        if role == 'assistant':
+        if role in {'assistant', 'abandoned'}:
             payload['tool_events'] = list(tool_events)
             if capture_facts is not None:
                 payload['capture_facts'] = capture_facts
         if scope_root is not None:
             payload['scope_root'] = str(scope_root)
-        return run_learning(key[0], 'observe', payload=payload)['inserted']
+        receipt = run_learning(key[0], 'observe', payload=payload)
+        return receipt.get('status') or ('inserted' if receipt['inserted'] else 'rejected')
 
     def abandon(self, key, turn):
         try:
+            # Keep completed call metadata when a turn is cancelled. Partial
+            # command output is never sent with the abandoned marker.
+            events = [{key: value for key, value in event.items()
+                       if key in {'id', 'tool', 'status', 'completed', 'countable', 'origin'}}
+                      for event in turn.tool_events.values()]
             self.record(key, turn.id, turn.project, 'abandoned', '',
-                        scope_root=turn.project if turn.managed_defaults else None)
+                        scope_root=turn.project if turn.managed_defaults else None, tool_events=events,
+                        capture_facts={'journal': turn.journal(time_ns() // 1_000_000)})
         except (OSError, RuntimeError, ValueError, KeyError):
             LOG.debug('Could not close the unfinished Hermes artifact window', exc_info=True)
             return False
         turn.abandoned = True
+        turn.tool_events.clear()
+        turn.verified_views.clear()
         return True
+
+    def confirm_live_view(self, key, turn, view):
+        path = _skill_view_path(view)
+        if path not in turn.inventory:
+            return None
+        # Verify the currently authorized tree while handling the tool result.
+        # A turn-start inventory can predate an edit, even when SKILL.md itself
+        # stays the same, and a final-turn inventory may see a later version.
+        try:
+            current = run_learning(key[0], 'inventory', str(turn.project))
+            if not current or Path(current['root']) != turn.project:
+                return None
+            return _confirmed_skill_view(view, {version['path']: version for version in current['versions']})
+        except (OSError, RuntimeError, ValueError, KeyError):
+            LOG.debug('Could not confirm the Hermes skill snapshot at read time', exc_info=True)
+            return None
 
     def start(self, *, session_id=None, turn_id=None, user_message=None,
               parent_session_id=None, conversation_history=None, task_id=None, **kwargs):
+        started_at_ms = time_ns() // 1_000_000
         key = self.key(session_id, turn_id)
         if not key or parent_session_id:
             return
@@ -551,13 +673,9 @@ class Learning:
                 return
             project = Path(cwd).resolve()
             try:
-                options = []
                 command = 'native-inventory' if trusted_plugin else 'inventory'
                 args = (str(project), 'hermes', '--include-home') if trusted_plugin else (str(project),)
-                if any(isinstance(message, dict) and message.get('role') == 'tool'
-                       for message in (conversation_history or [])[-MAX_SKILL_VIEW_HISTORY:]):
-                    args += (f'--hermes-session={key[1]}',)
-                enrollment = run_learning(key[0], command, *args)
+                enrollment = run_learning(key[0], command, *args, f'--hermes-session={key[1]}')
                 if not enrollment:
                     self.sessions.pop(key, None)
                     return
@@ -566,8 +684,11 @@ class Learning:
                 target = (prior.id if conversation_history is None and prior and prior.finished
                           and prior.project == project else None)
                 managed = enrollment.get('managed_defaults') is True
-                if not self.record(key, turn_id, project, 'user', user_message, target=target, uid=uid,
-                                   scope_root=project if managed else None):
+                receipt = self.record(key, turn_id, project, 'user', user_message, target=target, uid=uid,
+                                      scope_root=project if managed else None)
+                if receipt in {'inserted', 'duplicate'}:
+                    self.retry_session(key, enrollment)
+                if receipt != 'inserted':
                     return
             except (OSError, RuntimeError, ValueError, KeyError):
                 self.sessions.pop(key, None)
@@ -585,7 +706,7 @@ class Learning:
                                       model_missing=(managed and 'hermes' not in enrollment.get('models', [])),
                                       prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts),
                                       prior_turn_ids=prior_turn_ids,
-                                      task_id=_native_call_id(task_id))
+                                      task_id=_native_call_id(task_id), started_at_ms=started_at_ms)
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
                 self.sessions.popitem(last=False)
@@ -625,13 +746,13 @@ class Learning:
         tool = tool_name[:128] if isinstance(tool_name, str) and tool_name else 'tool'
         stable_id = _native_call_id(kwargs.get('tool_call_id', kwargs.get('call_id')))
         event_id = stable_id or f'unknown:{tool}'
-        allowed_statuses = {'ok', 'error', 'unknown', 'timeout', 'denied', 'unavailable'}
-        outcome = status if stable_id and isinstance(status, str) and status in allowed_statuses else 'unknown'
+        outcome = status if stable_id and isinstance(status, str) and status in TOOL_STATUSES else 'unknown'
         # This hook is delivered after the native call completes. A stable
         # native ID is positive completion evidence even if a future
         # terminal outcome is not recognized here.
-        event = {'id': event_id, 'tool': tool, 'status': outcome, 'completed': stable_id is not None}
-        if status == 'blocked':
+        event = {'id': event_id, 'tool': tool, 'status': outcome,
+                 'completed': stable_id is not None, 'origin': 'native'}
+        if status in ('blocked', 'cancelled'):
             event['countable'] = False
         if stable_id and tool in {'terminal', 'execute_code'} and status == 'blocked':
             # Hermes' pre-dispatch guard denied this call before the tool ran.
@@ -673,11 +794,17 @@ class Learning:
             if (stable_id in turn.prior_ids
                     or stable_id and sha256(stable_id.encode()).hexdigest() in turn.prior_call_hashes):
                 turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
-                                              'completed': event['completed'], 'countable': False}
+                                              'completed': event['completed'], 'countable': False,
+                                              'origin': 'native'}
                 return
             entry = source_id = None
             if view:
                 name = args.get('name')
+                previous = turn.verified_views.get(event_id)
+                previous_event = turn.tool_events.get(event_id, {})
+                if (previous and previous_event.get('skill_view_receipt')
+                        and previous_event['skill_view_receipt'] == _view_receipt(name, view, previous[0])):
+                    return
                 prior = turn.prior_views.get(name) if isinstance(name, str) else None
                 if prior and _unchanged_skill_view(view, prior[0]):
                     if stable_id:
@@ -687,15 +814,16 @@ class Learning:
                     resolved = view.get('name')
                     turn.prior_views = {alias: saved for alias, saved in turn.prior_views.items()
                                         if alias != name and saved[0] != resolved}
-                    entry = _confirmed_skill_view(view, turn.inventory)
+                    entry = (self.confirm_live_view(key, turn, view) if stable_id
+                             else _confirmed_skill_view(view, turn.inventory))
                     if stable_id and entry and isinstance(name, str) and isinstance(resolved, str):
                         event['skill_view_receipt'] = _view_receipt(name, view, entry)
             previous = turn.tool_events.get(event_id)
             if previous and previous != event:
                 turn.tool_events[event_id] = {'id': event_id, 'tool': 'tool', 'status': 'unknown',
                                               'completed': bool(previous.get('completed') or event['completed']),
-                                              'countable': False}
-                turn.verified_views.pop(event_id, None)
+                                              'countable': False, 'origin': 'native'}
+                turn.dispute_view(event_id, entry)
                 return
             turn.tool_events[event_id] = event
             if entry and stable_id:
@@ -704,17 +832,38 @@ class Learning:
                 turn.loaded[entry['path']] = entry
 
     def model_finished(self, *, session_id=None, turn_id=None, api_request_id=None,
-                       api_call_count=None, finish_reason=None, **kwargs):
+                       api_call_count=None, finish_reason=None, usage=None, **kwargs):
         key = self.key(session_id, turn_id)
         if not key or finish_reason in {'error', 'interrupted', 'cancelled', 'content_filter'}:
             return
-        step = api_call_count if type(api_call_count) is int and api_call_count > 0 else api_request_id
-        if not isinstance(step, (int, str)) or not step:
+        request = _native_call_id(api_request_id)
+        number = api_call_count if type(api_call_count) is int and api_call_count > 0 else None
+        keys = [key for key in (number, request) if key is not None]
+        if not keys:
             return
         with self.lock:
             turn = self.sessions.get(key)
             if turn and turn.id == turn_id and not (turn.finished or turn.abandoned):
+                sample = {
+                    field: usage[field] for field in TOKEN_FIELDS
+                    if isinstance(usage, dict) and type(usage.get(field)) is int and usage[field] >= 0
+                }
+                # A replay may supply just the number or just the request ID.
+                # A later receipt can link two previously independent entries.
+                matches = {turn.step_aliases[k] for k in keys if k in turn.step_aliases}
+                step = turn.step_aliases.get(keys[0], keys[0])
+                for old in matches:
+                    previous = turn.api_usage.pop(old)
+                    sample = {k: v for k, v in previous.items() if sample.get(k) == v}
+                    turn.model_steps.discard(old)
+                if matches - {step}:
+                    for alias, old in turn.step_aliases.items():
+                        if old in matches:
+                            turn.step_aliases[alias] = step
+                for alias in keys:
+                    turn.step_aliases[alias] = step
                 turn.model_steps.add(step)
+                turn.api_usage[step] = sample
                 runtime_model = _runtime_model_ref(kwargs.get('provider'), kwargs.get('model'))
                 if turn.managed_defaults and runtime_model:
                     if turn.runtime_model is None and not turn.runtime_model_conflict:
@@ -725,6 +874,7 @@ class Learning:
 
     def finish(self, *, session_id=None, turn_id=None, assistant_response=None,
                conversation_history=None, review_signals=None, **kwargs):
+        finished_at_ms = time_ns() // 1_000_000
         key = self.key(session_id, turn_id)
         if not key or not isinstance(assistant_response, str) or not assistant_response.strip():
             return
@@ -746,11 +896,9 @@ class Learning:
                     except (OSError, RuntimeError, ValueError, KeyError):
                         LOG.warning('Could not enroll the Hermes runtime model for managed Learning', exc_info=True)
                 uid = last.get('message_uid')
-                loaded = dict(turn.loaded)
-                loaded.update((entry['path'], entry) for entry, source_id in turn.verified_views.values()
-                              if source_id not in turn.tool_events)
-                positions, terminal_ids, incomplete, visible_results = _terminal_history_positions(
-                    conversation_history, turn.user_message,
+                disputed_views = set()
+                positions, terminal_ids, incomplete, visible_results, history_events = _terminal_history_positions(
+                    conversation_history, turn.user_message, disputed_views=disputed_views,
                 )
                 history_complete = (bool(terminal_ids) and not incomplete
                                     and terminal_ids == set(positions))
@@ -778,6 +926,21 @@ class Learning:
                 file_calls = _ordered_file_calls(conversation_history, turn)
                 tool_events = []
                 for existing in turn.tool_events.values():
+                    call_id = existing['id']
+                    history_event = history_events.pop(call_id, None)
+                    if history_event and history_event['tool'] == existing['tool']:
+                        existing['origin'] = 'both'
+                    if existing['tool'] == 'skill_view' and call_id in disputed_views:
+                        # Keep a disputed path for exclusions even if duplicate
+                        # history entries cannot establish a single outcome.
+                        if (history_event and history_event['tool'] == 'skill_view'
+                                and history_event['status'] in FAILED_TOOL_STATUSES):
+                            existing['status'] = history_event['status']
+                        else:
+                            existing.update(status='unknown', countable=False, native_conflict=True)
+                        existing.pop('skill_view_receipt', None)
+                        existing.pop('skill_view_stub', None)
+                        turn.dispute_view(call_id)
                     event = dict(existing)
                     for field in ('task_file', 'command_sample', 'result_sample', 'target'):
                         existing.pop(field, None)
@@ -802,12 +965,19 @@ class Learning:
                     else:
                         event.pop('native_command', None)
                     tool_events.append(event)
-                turn.finished = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
+                tool_events.extend(event for call_id, event in history_events.items()
+                                   if call_id not in turn.prior_ids
+                                   and sha256(call_id.encode()).hexdigest() not in turn.prior_call_hashes)
+                loaded = dict(turn.loaded)
+                loaded.update((entry['path'], entry) for entry, source_id in turn.verified_views.values()
+                              if source_id not in turn.tool_events)
+                receipt = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
                                             loaded=loaded.values(),
                                             uid=uid if isinstance(uid, str) and uid else None,
                                             model_steps=len(turn.model_steps),
                                             tool_events=tool_events,
                                             capture_facts={
+                                                'journal': turn.journal(finished_at_ms),
                                                 'available': [Path(path).parent.name for path in list(turn.inventory)[:128]],
                                                 'native_loaded': list(turn.lifecycle_loads),
                                                 'reused_after_patch': [name for name, reused in turn.lifecycle_loads.items()
@@ -819,18 +989,12 @@ class Learning:
                                                 if isinstance(review_signals, dict) else {},
                                             },
                                             scope_root=turn.project if turn.managed_defaults else None)
+                turn.finished = receipt in {'inserted', 'duplicate'}
+                turn.abandoned = receipt == 'abandoned'
             except (OSError, RuntimeError, ValueError, KeyError):
                 LOG.debug('Could not record the Hermes reply in SkillCraft', exc_info=True)
                 return
-        imported = not turn.auto_import
-        if turn.auto_import:
-            try:
-                run_learning(key[0], 'sync-hermes', str(turn.project), key[1])
-                imported = True
-            except (OSError, RuntimeError, ValueError, KeyError):
-                LOG.warning('Could not synchronize completed Hermes experience in SkillCraft', exc_info=True)
-        if imported:
-            try:
-                run_learning(key[0], 'periodic-turn', str(turn.project), key[1], turn.id)
-            except (OSError, RuntimeError, ValueError, KeyError):
-                LOG.debug('Could not dispatch a due periodic SkillCraft review', exc_info=True)
+        if receipt == 'inserted':
+            self.deliver(key, turn.project, turn.id, turn.auto_import)
+        elif receipt == 'duplicate' and turn.auto_import:
+            self.retry_session(key, project=turn.project)

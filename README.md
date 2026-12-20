@@ -264,6 +264,8 @@ Owners can [control capture, background work, comparisons and publication separa
 The [macOS test procedure](tests/macos_scheduler.md) covers sleep, login and removal.
 See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/configuration.md#continuous-learning)
 for cross-session grouping, retries, linked proposals and version-level outcomes.
+Use [turn coverage](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#turn-capture)
+to see which loads, actions and results were observed before the next review.
 
 To enroll with the automatic Learning preset, run `learning.py enable` with a
 harness and model. It creates a policy only when one is missing. If a policy

@@ -238,8 +238,45 @@ def write_observation(db, harness, session, turn, event, kind, topic, independen
     ).rowcount
 
 
-def save_completed_turn(db, harness, session, turn, answer, bindings, tool_events, config=None, *, capture_facts=None):
-    from scripts.learning_turn_facts import MAX_EVENTS, capture_summary, real_call
+def normalize_events(harness, tool_events):
+    """Deduplicate by native identity. A truncated or conflicting proof stays inadmissible."""
+    from scripts.learning_turn_facts import MAX_EVENTS
+
+    events = tool_events if isinstance(tool_events, list) else []
+    unique, conflicts = {}, set()
+    invalid = 0
+    for event in events:
+        if not isinstance(event, dict):
+            invalid += 1
+            continue
+        identity, tool = event.get('id'), event.get('tool')
+        if (not isinstance(identity, str) or not identity or len(identity) > 256
+                or not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool)):
+            invalid += 1
+            continue
+        if unique.setdefault(identity, event) != event or event.get('native_conflict') is True:
+            conflicts.add(identity)
+    valid = []
+    for identity, event in unique.items():
+        status = event.get('status')
+        if not isinstance(status, str) or status not in OUTCOMES:
+            status = 'unknown'
+        completed = (event.get('completed') is True if harness == 'hermes'
+                     else event.get('completed', status in TERMINAL_OUTCOMES) is True)
+        if harness == 'hermes' and identity.startswith('unknown:'):
+            completed = False
+        if identity in conflicts:
+            event = {**event, 'native_conflict': True, 'countable': False}
+        valid.append({**event, 'status': status, 'completed': completed})
+    # Proof validators have bounded evidence windows. Never infer a verified
+    # outcome from a prefix, even though the journal records the whole turn.
+    complete = (isinstance(tool_events, list) and len(events) == len(valid) <= MAX_EVENTS and not conflicts)
+    return valid, complete, invalid + len(conflicts)
+
+
+def save_completed_turn(db, harness, session, turn, answer, bindings, tool_events, config=None, *,
+                        capture_facts=None, normalized=None, joint=None):
+    from scripts.learning_turn_facts import capture_summary, real_call
 
     user = db.execute('SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role=?',
                       (harness, session, turn, 'user')).fetchone()
@@ -248,28 +285,8 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
     prompt = user['excerpt']
     db.execute('INSERT OR IGNORE INTO observed_turns VALUES (?,?,?,?,?)',
                (harness, session, turn, prompt, retained_text(answer)))
-    observed = []
     completed_calls = 0
-    events = tool_events[:MAX_EVENTS] if isinstance(tool_events, list) else []
-    valid_events = []
-    for event in events:
-        if not isinstance(event, dict):
-            continue
-        event_id, tool = event.get('id'), event.get('tool')
-        if (not isinstance(event_id, str) or not event_id or len(event_id) > 256
-                or not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool)):
-            continue
-        valid_events.append(event)
-    # A missing or ambiguous tool event can hide a later write. Keep ordinary
-    # observations, but do not use partial event lists to infer a recovery.
-    complete_event_set = (isinstance(tool_events, list)
-                          and len(tool_events) == len(valid_events) == len({event['id'] for event in valid_events}))
-    unique_events = {}
-    conflicts = set()
-    for event in valid_events:
-        identity = event['id']
-        if unique_events.setdefault(identity, event) != event:
-            conflicts.add(identity)
+    valid_events, complete_event_set, _ = normalized or normalize_events(harness, tool_events)
     observe_commands = (config is not None and complete_event_set
                         and any('native_command' in event for event in valid_events)
                         and db.execute(
@@ -279,15 +296,9 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
                         ).fetchone())
     for event in valid_events:
         event_id, tool, status = event['id'], event['tool'], event.get('status')
-        if not isinstance(status, str) or status not in OUTCOMES:
-            status = 'unknown'
-        completed = (event.get('completed') is True if harness == 'hermes'
-                     else event.get('completed', status in TERMINAL_OUTCOMES) is True)
-        if harness == 'hermes' and event_id.startswith('unknown:'):
-            completed = False
+        completed = event['completed']
         details = {'tool': tool, 'status': status, 'completed': completed}
-        if (event_id in conflicts or event.get('native_conflict') is True
-                or not real_call({**event, **details})):
+        if not real_call(event):
             details['countable'] = False
         if completed and observe_commands and status in {'ok', 'error', 'unknown'}:
             from scripts.learning_tool_recovery import command_observation
@@ -300,9 +311,8 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
         )
         if inserted and real_call(details):
             completed_calls += 1
-        observed.append({**event, 'completed': completed})
     if config is not None:
-        summary = capture_summary(observed, bindings, capture_facts, harness)
+        summary = capture_summary(valid_events, bindings, capture_facts, harness)
         for field in ('available', 'native_loaded'):
             if field in summary:
                 summary[field] = [name for name in summary[field] if name in config.get('skills', {})]
@@ -310,7 +320,8 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
             write_observation(db, harness, session, turn, 'native-turn-facts-v1', 'turn_facts',
                               topic_for(prompt), f'prompt:{prompt_key(prompt)}', details=summary)
         verify_artifact_turn(db, harness, session, turn, prompt, bindings,
-                             observed if completed_calls else [], config=config, allow_inspection=complete_event_set)
+                             valid_events if completed_calls else [], config=config, allow_inspection=complete_event_set,
+                             joint=joint if complete_event_set else None)
     return completed_calls
 
 
@@ -864,7 +875,7 @@ def _resolve_native_artifact(config, pending, tool_events):
 
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
                          config=None, case_id=None, event_ids_are_hashed=False, completion_proofs=None,
-                         allow_inspection=False):
+                         allow_inspection=False, joint=None):
     """Record deterministic artifact proof for a completed, tool-observed turn."""
     from scripts.learning_artifact_windows import (close_window, proof_epoch_is_current, read_epoch,
                                                     retire_uncertain_window, window_transaction)
@@ -879,7 +890,7 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
     if completion_proofs is None:
         from scripts.learning_task_receipts import finish
 
-        if finish(db, config, key, turn_key, bindings, tool_events, allow_inspection):
+        if finish(db, config, key, turn_key, bindings, tool_events, allow_inspection, joint=joint):
             return None
     baseline = db.execute('SELECT * FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
                           turn_key).fetchone()
@@ -893,7 +904,8 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
     epoch = None
     closed = False
     try:
-        if (baseline is None and pending is None) or not tool_events or len(bindings) > 1:
+        if ((baseline is None and pending is None) or not tool_events
+                or len(bindings) > 1 and (joint is None or not live or not allow_inspection)):
             return None
         if live:
             epoch = read_epoch(config)
@@ -956,6 +968,11 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
                 return None
         except (OSError, ValueError):
             return None
+    if len(bindings) > 1:
+        # A joint result never becomes an individual skill's training or publication proof.
+        joint.update(origin='artifact', status='success' if verified['passed'] else 'failure',
+                     artifacts=verified['artifacts'])
+        return None
     if saved_inspection is not None:
         # A recheck cannot move an old success past a later failure in the journal.
         original = dict(saved_inspection)

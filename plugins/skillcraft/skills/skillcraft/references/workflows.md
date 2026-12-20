@@ -119,9 +119,20 @@ flowchart TD
     P -->|No| F
     Q --> F
     F --> INTAKE{"Capture and matching source allowed?"}
-    INTAKE -->|No| WAIT
+    INTAKE -->|Excluded source, including disputed reads| SKIP_EXCLUDED["Discard the pending prompt and block OpenCode replay"]
+    INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
     INTAKE -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
+    INTAKE -->|Confirmed cancellation| CANCEL["Record abandonment without a completed task"]
+    G --> TRACK{"Local reuse tracking allowed?"}
+    H --> TRACK
+    TRACK -->|Yes| ATTEMPT["Store one native attempt with read receipts and actions"]
+    ATTEMPT --> VERDICT{"Independent check or explicitly linked feedback?"}
+    VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
+    VERDICT -->|No| UNKNOWN["Leave the task outcome unknown"]
+    RESULT --> ATTR{"Exactly one known source and version?"}
+    ATTR -->|Yes| EXACT["Count the measured application once"]
+    ATTR -->|No| JOINT["Keep only a task result"]
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
     HISTORY --> JOURNAL
@@ -130,8 +141,12 @@ flowchart TD
     PROFILE_TASKS -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
     PROFILE_BATCH --> REFLECT
     J -->|No| K["Keep evidence in the Hermes profile journal"]
-    J -->|Yes, with shared enrollment| L["Import feedback only when scope, source, skill version, and completed turn match"]
-    J -->|Yes, both scopes use automation| U["Import completed observations; some may remain unbound"]
+    J -->|Yes, with shared enrollment| PROFILE_ID{"Copy of a journal already bound to another location?"}
+    PROFILE_ID -->|Yes| SKIP_COPY["Skip this delivery and preserve any source deletions"]
+    PROFILE_ID -->|No| L["Import feedback only when scope, source, skill version, and completed turn match"]
+    PROFILE_ID -->|No, both scopes use automation| U["Import completed observations with binding when available"]
+    U --> MIRROR["Reconcile approved profile receipts by original attempt ID"]
+    MIRROR -->|Interrupted automatic sync| RETRY_PROFILE["Retry on resume of the same session"]
     U --> UQ{"Owner-approved deterministic case or proof?"}
     UQ -->|No| UD["Keep unbound observations for optional reflection"]
     UQ -->|Yes| OBS["Admit checked observation for creation"]

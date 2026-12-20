@@ -19,6 +19,7 @@ from plugins import skillcraft
 from plugins.skillcraft.src.hermes import hermes_learning
 from plugins.skillcraft.src.hermes.hermes_learning import Learning, Turn
 from scripts import learning
+from scripts.learning_automation import automatic_policy
 from scripts.utils import tree_hash, write_json
 
 
@@ -286,14 +287,17 @@ class HermesLearningTest(unittest.TestCase):
         final = {'role': 'assistant', 'content': 'Done.'}
         self.assertEqual(hermes_learning._terminal_history_positions(
             [{'role': 'user', 'content': prompt}, call, good, final], prompt),
-            ({'stable': (1, 2)}, {'stable'}, False, {'stable': 'terminal'}))
+            ({'stable': (1, 2)}, {'stable'}, False, {'stable': 'terminal'}, {
+                'stable': {'id': 'stable', 'tool': 'terminal', 'completed': True, 'status': 'unknown',
+                           'origin': 'history', 'countable': False},
+            }))
         for history in (
                 [{'role': 'user', 'content': prompt}, call, duplicate_call, good, final],
                 [{'role': 'user', 'content': prompt}, good, call, final],
                 [{'role': 'user', 'content': prompt}, call, wrong_name, final],
                 [{'role': 'user', 'content': 'different prompt'}, call, good, final]):
             with self.subTest(history=history[1:3]):
-                positions, _, _, _ = hermes_learning._terminal_history_positions(history, prompt)
+                positions, *_ = hermes_learning._terminal_history_positions(history, prompt)
                 self.assertEqual(positions, {})
 
     def test_unmatched_nonterminal_result_suppresses_terminal_recovery(self):
@@ -353,7 +357,10 @@ class HermesLearningTest(unittest.TestCase):
         self.start('history-only', prompt)
         with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture):
             self.emit('post_llm_call', 'history-only', assistant_response='Done.', conversation_history=history)
-        self.assertEqual(observed[0]['tool_events'], [])
+        self.assertEqual(observed[0]['tool_events'], [{
+            'id': 'history-only', 'tool': 'terminal', 'origin': 'history', 'status': 'unknown',
+            'completed': True, 'countable': False,
+        }])
 
         prior = [
             {'role': 'user', 'content': 'Earlier request.'},
@@ -516,7 +523,8 @@ class HermesLearningTest(unittest.TestCase):
                             f'missing {state / "defaults-v1.json"}; calls={calls}; owner={list(owner.rglob("*"))}')
             self.assertTrue((learning.learning_state(owner) / 'defaults-v1.json').is_file())
             inventory_call = next(args for verb, args, _ in calls if verb == 'native-inventory')
-            self.assertEqual(inventory_call, (str(self.project), 'hermes', '--include-home'))
+            self.assertEqual(inventory_call, (str(self.project), 'hermes', '--include-home',
+                                              '--hermes-session=same-session'))
             self.assertTrue(any(verb == 'observe' for verb, _, _ in calls))
             self.assertEqual(observations[0]['scope_root'], str(self.project))
             result = original(self.home, 'native-inventory', str(self.project), 'hermes')
@@ -1012,6 +1020,63 @@ class HermesLearningTest(unittest.TestCase):
                 self.assertEqual([r[0] for r in db.execute('SELECT kind FROM evidence')], ['success'])
                 self.assertIn('model-steps:15', [r[0] for r in db.execute('SELECT witness FROM checkpoints')])
 
+    def test_outcome_delivery_recovers_from_profile_journal_after_adapter_restart(self):
+        policy = automatic_policy('project', 'hermes', 'openai-codex:gpt-6-luna')
+        policy['automation'].update(auto_apply=False, ab_before_apply=False,
+                                    permissions={'capture': True, 'background': False})
+        write_json(self.project / learning.CONFIG, policy)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.command('enable', '--auto-import')
+        profile = learning.config_for(self.project, hermes_home=self.home)
+        target = learning.config_for(self.project)
+        original = hermes_learning.run_learning
+        deliveries = []
+        fail_delivery = True
+
+        def capture(home, verb, *args, **kwargs):
+            if verb == 'sync-hermes':
+                deliveries.append(args[1])
+                if fail_delivery:
+                    raise OSError('Synthetic delivery failure')
+            return original(home, verb, *args, **kwargs)
+
+        with patch.object(hermes_learning, 'run_learning', side_effect=capture):
+            self.start('outcome')
+            (self.source / 'notes.md').write_text('Version at read time.')
+            version = tree_hash(self.source)
+            self.emit('post_tool_call', 'outcome', tool_name='skill_view', tool_call_id='read-version',
+                      status='ok', args={'name': 'demo'},
+                      result=json.dumps({'name': 'demo', 'success': True, 'skill_dir': str(self.source),
+                                         'content': self.content}))
+            (self.source / 'notes.md').write_text('Version at completion time.')
+            for index in range(129):
+                self.emit('post_tool_call', 'outcome', tool_name='read', tool_call_id=f'read-{index}',
+                          status='error' if index == 128 else 'ok', result='private-result')
+            self.emit('post_api_request', 'outcome', api_call_count=1, api_request_id='native-request',
+                      usage={'input_tokens': 11, 'output_tokens': 3})
+            with self.assertLogs(hermes_learning.LOG, level='WARNING'):
+                self.finish('outcome')
+            fail_delivery = False
+            with patch.object(hermes_learning, '_trusted_owner_plugin', return_value=False):
+                restarted = Learning(self.context, lambda: self.home)
+            self.assertFalse(restarted.sessions)
+            restarted.start(session_id='other', turn_id='other-turn', user_message='Other.')
+            self.assertEqual(deliveries, ['same-session'])
+            restarted.start(session_id='same-session', turn_id='next-turn', user_message='Next.')
+            restarted.start(session_id='same-session', turn_id='another-turn', user_message='Again.')
+        self.assertEqual(deliveries, ['same-session', 'same-session'])
+        for config in (profile, target):
+            with learning.connection(config) as db:
+                reads = db.execute('SELECT version FROM outcome_reads').fetchall()
+                actions = db.execute("SELECT status FROM outcome_events WHERE kind='action'").fetchall()
+                attempt = db.execute('SELECT input_tokens,output_tokens,state FROM outcome_attempts').fetchall()
+                self.assertEqual([row[0] for row in reads], [version])
+                self.assertEqual(len(actions), 130)
+                self.assertEqual([row[0] for row in actions].count('error'), 1)
+                self.assertEqual([tuple(row) for row in attempt], [(11, 3, 'completed'), (None, None, 'abandoned')]
+                                 if config == profile else [(11, 3, 'completed')])
+
     def test_tool_outcomes_are_minimal_deduplicated_and_attached_to_completed_turn(self):
         self.command('enable')
         self.start('tools')
@@ -1036,9 +1101,9 @@ class HermesLearningTest(unittest.TestCase):
         with patch('plugins.skillcraft.src.hermes.hermes_learning.run_learning', side_effect=capture_payload):
             self.finish('tools')
         self.assertEqual(captured[-1]['tool_events'], [
-            {'id': 'call-1', 'tool': 'shell', 'status': 'ok', 'completed': True},
-            {'id': 'call-2', 'tool': 'read', 'status': 'error', 'completed': True},
-            {'id': 'unknown:shell', 'tool': 'shell', 'status': 'unknown', 'completed': False},
+            {'id': 'call-1', 'tool': 'shell', 'status': 'ok', 'completed': True, 'origin': 'native'},
+            {'id': 'call-2', 'tool': 'read', 'status': 'error', 'completed': True, 'origin': 'native'},
+            {'id': 'unknown:shell', 'tool': 'shell', 'status': 'unknown', 'completed': False, 'origin': 'native'},
         ])
-        self.assertTrue(all(set(event) == {'id', 'tool', 'status', 'completed'}
+        self.assertTrue(all(set(event) == {'id', 'tool', 'status', 'completed', 'origin'}
                             for event in captured[-1]['tool_events']))

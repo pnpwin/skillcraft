@@ -1,0 +1,675 @@
+"""Per-turn evidence is local, replay-safe and independent of Reflect scheduling."""
+from contextlib import closing, redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from scripts import learning
+from scripts.learning_automation import automatic_policy
+from scripts.utils import write_json
+
+
+class JournalTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, 'home', return_value=self.home))
+        self.enterContext(patch.dict(os.environ, {learning.INTERNAL: '0'}))
+        self.project = self.home / 'work'
+        self.project.mkdir()
+        self.wake = self.enterContext(patch.object(learning, 'wake'))
+        for name in ('one', 'two'):
+            skill = self.project / '.agents' / 'skills' / name
+            skill.mkdir(parents=True)
+            (skill / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: Check the sample.\n---\nRead it.\n')
+        self.policy = automatic_policy('project', 'codex', 'test-model')
+        self.policy['automation'].update(auto_apply=False, ab_before_apply=False,
+                                         permissions={'capture': True, 'background': False})
+        self.enable()
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+
+    def cli(self, *args, payload=None):
+        output = StringIO()
+        with redirect_stdout(output), patch('sys.stdin', StringIO(json.dumps(payload))), \
+                patch.dict(os.environ, {'SKILLCRAFT_CAPTURE_RECEIPT': '2'}):
+            self.assertEqual(learning.main(list(args)), 0)
+        return json.loads(output.getvalue())
+
+    def enable(self):
+        write_json(self.project / learning.CONFIG, self.policy)
+        self.cli('enable', str(self.project))
+        self.config = learning.config_for(self.project)
+        self.path = self.config['state'] / 'journal.sqlite'
+
+    def turn(self, turn, *, prompt='Check a sample.', loaded=(), target=None, events=None, facts=None,
+             session='s', profile=None, harness='codex', repeat=1):
+        for i in range(repeat):
+            self.assertEqual(learning.observe(self.project, harness, session, turn, 'user', prompt, [],
+                                              hermes_home=profile, target_turn=target, defer_feedback=True), i == 0)
+            self.assertEqual(learning.observe(self.project, harness, session, turn, 'assistant', 'A possible answer.',
+                                              loaded, hermes_home=profile, tool_events=events,
+                                              capture_facts={'journal': facts or {}}), i == 0)
+
+    def report(self):
+        return self.cli('status', str(self.project))['turn_capture']
+
+    def test_long_turn_last_failure_and_delivery_identity(self):
+        events = [{'id': f'call-{i}', 'tool': 'read', 'status': 'ok'} for i in range(128)]
+        events.append({'id': 'last', 'tool': 'read', 'status': 'error', 'result_sample': 'private-result'})
+        self.turn('long', events=events, loaded=self.loaded[:1], repeat=3)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='tool'").fetchone()[0], 129)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='action'").fetchone()[0], 129)
+            error, = db.execute("SELECT event_id FROM outcome_events WHERE status='error'")
+            self.assertEqual(error[0], sha256(b'last').hexdigest())
+        report = self.report()
+        self.assertEqual((report['completed_turns'], report['duplicate_deliveries'], report['unknown_outcomes']),
+                         (1, 2, 1))
+        self.assertEqual(report['tool_errors'], 1)
+        self.assertEqual(report['attributed_tasks'], 0)
+
+    def test_versions_follow_the_read_and_missing_evidence_stays_unknown(self):
+        first = self.loaded[0]
+        Path(first['path']).write_text(Path(first['path']).read_text() + 'New instruction.\n')
+        second = learning.source_inventory(self.config)
+        second = next(item for item in second if item['path'] == first['path'])
+        self.turn('before', loaded=[first], facts={'reads': [dict(first, id='read-old')]})
+        self.turn('after', loaded=[second], facts={'reads': [dict(second, id='read-new')]})
+        self.turn('missing', loaded=[{'path': first['path'], 'hash': second['hash']}])
+        with learning.connection(self.config) as db:
+            rows = db.execute('SELECT skill,version FROM outcome_reads ORDER BY rowid').fetchall()
+            self.assertEqual([tuple(row) for row in rows],
+                             [('one', first['snapshot_hash']), ('one', second['snapshot_hash']), ('one', None)])
+            self.assertEqual(db.execute("SELECT bindings FROM messages WHERE turn='before' AND role='assistant'").fetchone()[0], '{}')
+        self.assertEqual(self.report()['reasons']['missing_snapshot'], 1)
+
+    def test_attempts_and_late_correction_keep_prior_result_without_per_skill_credit(self):
+        self.turn('work', loaded=self.loaded)
+        self.turn('ok', prompt='I verified it works.', target='work')
+        self.turn('fix', prompt='Fix the sample.', target='work', loaded=self.loaded, repeat=3)
+        self.turn('confirmed', prompt='I verified it works.', target='fix')
+        with learning.connection(self.config) as db:
+            row = db.execute("SELECT * FROM outcome_results WHERE attempts=2").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual((row['first_result'], row['current_result'], row['first_pass']),
+                             ('success', 'success', 0))
+            self.assertEqual([r[0] for r in db.execute(
+                "SELECT status FROM outcome_events WHERE kind='verdict' ORDER BY seq")],
+                ['success', 'correction', 'success'])
+        report = self.report()
+        self.assertEqual((report['attempts'], report['tasks'], report['applications']), (4, 3, 2))
+        self.assertEqual((report['late_corrections'], report['ambiguous_tasks'], report['attributed_tasks']),
+                         (1, 1, 0))
+
+    def test_same_text_does_not_link_tasks_but_a_native_id_does(self):
+        for session in ('s', 'other'):
+            for index in range(4):
+                facts = {'task_id': 'same-native-id'} if index >= 2 else {}
+                self.turn(str(index), session=session, facts=facts)
+        self.assertEqual((self.report()['tasks'], self.report()['attempts']), (6, 8))
+
+    def test_disputed_reads_only_check_exclusions(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        write_json(self.home / PREFERENCES, {'exclude': ['one']})
+        for harness in ('codex', 'opencode', 'hermes'):
+            profile = self.profile('pending') if harness == 'hermes' else None
+            self.assertTrue(learning.observe(self.project, harness, 's', 'omit', 'user', 'Prompt.', [],
+                                             hermes_home=profile))
+            status = {}
+            self.assertFalse(learning.observe(self.project, harness, 's', 'omit', 'assistant', 'Answer.', [],
+                                              capture_facts={'journal': {'exclude_candidates': [self.loaded[0]]}},
+                                              hermes_home=profile, receipt=status))
+            self.assertEqual(status['reason'], 'excluded')
+            self.turn('allowed', harness=harness, profile=profile,
+                      facts={'exclude_candidates': [self.loaded[1]]})
+            config = learning.config_for(self.project, hermes_home=profile)
+            with learning.connection(config) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE turn='omit'").fetchone()[0], 0)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_reads').fetchone()[0], 0)
+
+    def test_paused_metrics_do_not_admit_observations_from_a_stale_copy(self):
+        first = self.profile('first')
+        self.turn('work', harness='hermes', profile=first, loaded=self.loaded[:1],
+                  events=[{'id': 'tool', 'tool': 'read', 'status': 'ok'}])
+        learning.import_hermes(self.project, first)
+        other = self.home / 'copied'
+        shutil.copytree(first, other)
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        self.cli('--hermes-home', str(other), 'enable', str(self.project), '--auto-import')
+        with learning.connection(self.config) as db:
+            total = db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]
+        self.assertGreater(total, 0)
+        result = learning.import_hermes(self.project, other)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM observations').fetchone()[0], total)
+        self.assertEqual(result['reason'], 'duplicate_profile')
+
+    def test_metrics_initially_off_still_bind_one_delivery_identity(self):
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        first = self.profile('first')
+        self.turn('work', harness='hermes', profile=first, loaded=self.loaded[:1],
+                  events=[{'id': 'tool', 'tool': 'read', 'status': 'ok'}])
+        learning.import_hermes(self.project, first, completed_session='s', automatic=True)
+        other = self.home / 'copied'
+        shutil.copytree(first, other)
+        self.cli('--hermes-home', str(other), 'enable', str(self.project), '--auto-import')
+        result = learning.import_hermes(self.project, other, completed_session='s', automatic=True)
+        self.assertEqual(result.get('reason'), 'duplicate_profile')
+        self.assertEqual(self.report()['status'], 'disabled')
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
+
+    def test_disabling_outcome_tracking_cannot_reuse_another_profiles_stubs(self):
+        first, second = self.profile('first'), self.profile('second')
+        for profile in (first, second):
+            self.turn('same', harness='hermes', profile=profile, loaded=self.loaded[:1])
+        learning.import_hermes(self.project, first, completed_session='s', automatic=True)
+        config_for = learning.config_for
+
+        def policy(*args, **kwargs):
+            config = config_for(*args, **kwargs)
+            if kwargs.get('hermes_home') == second:
+                return {**config, 'continuous_disabled': True}
+            return config
+
+        with patch.object(learning, 'config_for', side_effect=policy):
+            for _ in range(2):
+                learning.import_hermes(self.project, second, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(DISTINCT session) FROM messages').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 1)
+        learning.import_hermes(self.project, second, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 4)
+            self.assertEqual(db.execute('SELECT COUNT(DISTINCT user_seq) FROM outcome_attempts').fetchone()[0], 2)
+
+    def test_paused_mirror_retracts_deleted_feedback_and_attempts_without_copying_new_ones(self):
+        profile = self.profile('original')
+        self.turn('work', loaded=self.loaded[:1], harness='hermes', profile=profile)
+        self.turn('check', prompt='I verified it works.', target='work', harness='hermes', profile=profile)
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.report()['attributed_tasks'], 1)
+        self.turn('not-copied', loaded=self.loaded[:1], harness='hermes', profile=profile)
+        original = learning.config_for
+
+        def paused(*args, **kwargs):
+            config = original(*args, **kwargs)
+            return {**config, 'continuous_disabled': True}
+
+        for turn, count in (('check', 1), ('work', 0)):
+            with learning.connection(original(self.project, hermes_home=profile)) as db:
+                db.execute('DELETE FROM messages WHERE turn=?', (turn,))
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
+            report = self.report()
+            self.assertEqual((report['completed_turns'], report['attributed_tasks']), (count, 0))
+
+    def test_enabling_source_journal_does_not_duplicate_either_kind_of_session_stub(self):
+        # The destination has receipts, while neither profile has a journal ID yet.
+        with learning.connection(self.config):
+            pass
+        original = learning.config_for
+
+        def paused(*args, **kwargs):
+            config = original(*args, **kwargs)
+            return {**config, 'continuous_disabled': True} if kwargs.get('hermes_home') else config
+
+        with patch.object(learning, 'config_for', side_effect=paused), \
+                patch('scripts.learning_journal_schema.ensure'):
+            profiles = [self.profile(name) for name in ('first', 'second')]
+            for profile in profiles:
+                self.turn('old', loaded=self.loaded[:1], harness='hermes', profile=profile)
+                learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            before = list(db.execute('SELECT session,seq FROM messages ORDER BY seq'))
+            self.assertEqual(len(before), 4)
+            self.assertEqual(len({row[0] for row in before}), 2)
+        for profile in profiles:
+            self.turn('new', loaded=self.loaded[:1], harness='hermes', profile=profile)
+            for _ in range(2):
+                learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertEqual(list(db.execute("SELECT session,seq FROM messages WHERE turn='old' ORDER BY seq")),
+                             before)
+            self.assertEqual(db.execute('SELECT COUNT(DISTINCT session) FROM messages').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT COUNT(DISTINCT user_seq) FROM outcome_attempts').fetchone()[0], 2)
+
+    def test_source_removal_keeps_remaining_shared_messages_scoped(self):
+        first, second = self.profile('first'), self.profile('second')
+        self.turn('same', harness='hermes', profile=first, loaded=self.loaded[:1])
+        learning.import_hermes(self.project, first, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            prior = db.execute('SELECT user_seq,answer_seq FROM outcome_attempts').fetchone()
+        with learning.connection(learning.config_for(self.project, hermes_home=first)) as db:
+            db.execute('DELETE FROM messages')
+        learning.import_hermes(self.project, first, completed_session='s', automatic=True)
+        self.assertEqual(self.report()['attempts'], 0)
+        self.turn('same', harness='hermes', profile=second, loaded=self.loaded[:1])
+        learning.import_hermes(self.project, second, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            current = db.execute('SELECT user_seq,answer_seq FROM outcome_attempts').fetchone()
+            self.assertTrue(set(current).isdisjoint(prior))
+            db.execute('DELETE FROM messages WHERE seq IN (?,?)', tuple(prior))
+        learning.import_hermes(self.project, second, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 1)
+            db.execute('DELETE FROM messages')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_mirror_messages').fetchone()[0], 0)
+
+    def test_excluded_opencode_turn_cannot_return_without_read_metadata(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        write_json(self.home / PREFERENCES, {'exclude': ['one']})
+        self.turn('previous', harness='opencode')
+        for role in ('assistant', 'abandoned'):
+            key = dict(project=str(self.project), session='s', harness='opencode', turn='omit-' + role,
+                       role='user', text='Private prompt.', loaded=[])
+            self.assertEqual(self.cli('observe', payload=key)['status'], 'inserted')
+            rejected = {'inserted': False, 'status': 'rejected', 'reason': 'excluded'}
+            final = {**key, 'role': role, 'capture_facts': {'journal': {'reads': [dict(self.loaded[0], id='a')]}}}
+            self.assertEqual(self.cli('observe', payload=final), rejected)
+            for replay in ('user', role, 'assistant'):
+                self.assertEqual(self.cli('observe', payload={**key, 'role': replay}), rejected)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 1)
+            markers = [row[0] for row in db.execute('SELECT witness FROM opencode_exclusions')]
+            self.assertEqual(len(set(markers)), 2)
+            for marker in markers:
+                self.assertRegex(marker, '^[a-f0-9]{64}$')
+        self.assertEqual(self.cli('observe', payload=dict(project=str(self.project), opencode_cursor='s')),
+                         {'status': 'ok', 'cursor': 'previous', 'pending': None})
+        self.turn('omit-assistant', session='unrelated', harness='opencode')
+
+    def test_receipt_distinguishes_replay_denial_and_abandonment(self):
+        message = dict(project=str(self.project), session='s', harness='opencode', turn='a', role='user',
+                       text='An example.', loaded=[])
+        cursor = dict(project=str(self.project), opencode_cursor='s')
+        self.assertEqual(self.cli('observe', payload=message)['status'], 'inserted')
+        self.assertEqual(self.cli('observe', payload=message)['status'], 'duplicate')
+        self.assertEqual(self.cli('observe', payload=cursor)['pending'], 'a')
+        self.assertEqual(self.cli('observe', payload={**message, 'role': 'abandoned'})['status'], 'abandoned')
+        self.assertEqual(self.cli('observe', payload=cursor),
+                         {'status': 'ok', 'cursor': 'a', 'pending': None, 'cursor_abandoned': True})
+        self.assertEqual(self.report()['abandoned_turns'], 1)
+        self.assertEqual(self.report()['completed_turns'], 0)
+        self.policy['automation']['permissions']['capture'] = False
+        self.enable()
+        self.assertEqual(self.cli('observe', payload=message)['status'], 'rejected')
+        self.assertEqual(self.cli('observe', payload=cursor)['status'], 'rejected')
+        self.assertEqual(self.report()['status'], 'disabled')
+
+    def test_derived_rows_expire_with_source_and_do_not_contain_free_text(self):
+        marker = 'private-unique-value'
+        self.turn('a', session=marker, prompt=marker, loaded=self.loaded[:1],
+                  events=[{'id': marker, 'tool': 'read', 'status': 'ok', 'result_sample': marker}],
+                  facts={'task_id': marker, 'client': marker, 'usage': {'input_tokens': 0, 'output_tokens': -1}})
+        with learning.connection(self.config) as db:
+            row = db.execute('SELECT * FROM outcome_attempts').fetchone()
+            self.assertEqual((row['input_tokens'], row['output_tokens'], row['cache_read_tokens']), (0, None, None))
+            tables = ('outcome_tasks', 'outcome_attempts', 'outcome_events', 'outcome_reads')
+            for table in tables:
+                values = str([tuple(row) for row in db.execute('SELECT * FROM ' + table)])
+                for raw in (marker, str(self.home), 'A possible answer.'):
+                    self.assertNotIn(raw, values)
+            db.execute("DELETE FROM messages WHERE role='user'")
+            for table in tables:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0], 0, table)
+
+    def test_existing_database_is_rehearsed_once_and_rollback_preserves_legacy_rows(self):
+        from scripts import learning_journal_schema as schema
+        from scripts.learning_outcomes import status
+        from scripts.learning_observations import SCHEMA
+
+        # Use the old tables with the exact current enrollment.
+        # enable also initializes an empty current-version journal.
+        if self.path.is_file():
+            self.path.rename(self.path.with_suffix('.fresh'))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript(learning.SCHEMA + SCHEMA)
+            db.executemany("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('codex','old','1',?,?)",
+                           [('user', '{}'), ('assistant', json.dumps({'one': 'a' * 64}))])
+            db.commit()
+            original = db.execute('SELECT * FROM messages').fetchall()
+        with patch.object(schema, '_rehearse', side_effect=sqlite3.DatabaseError('backup unavailable')):
+            with self.assertRaisesRegex(sqlite3.DatabaseError, 'backup unavailable'):
+                with learning.connection(self.config):
+                    self.fail('Capture must not run after an unsuccessful migration')
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertFalse(schema.installed(db))
+            self.assertEqual(original, db.execute('SELECT * FROM messages').fetchall())
+        with patch.object(schema, '_rehearse', wraps=schema._rehearse) as backup:
+            for _ in range(2):
+                with learning.connection(self.config) as db:
+                    self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM messages')], original)
+                    self.assertEqual(status(db, self.config)['versions'][0]['version'], 'a' * 64)
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_reads').fetchone()[0], 0)
+                    self.assertEqual(tuple(db.execute('SELECT version,migrated_messages FROM outcome_schema').fetchone()),
+                                     (1, 2))
+            backup.assert_called_once()
+
+    def test_failure_after_message_insert_rolls_back_the_whole_completion(self):
+        from scripts import learning_journal
+
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'a', 'user', 'Check.', []))
+        with patch.object(learning_journal, '_actions', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                learning.observe(self.project, 'codex', 's', 'a', 'assistant', 'A reply.', self.loaded,
+                                 tool_events=[{'id': 'a', 'tool': 'read', 'status': 'ok'}])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 1)
+            for name in ('outcome_attempts', 'outcome_tasks', 'outcome_reads', 'outcome_events', 'observations'):
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM ' + name).fetchone()[0], 0, name)
+
+    def test_excluded_stale_read_is_removed_and_cannot_wake_or_advance_outcomes(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        write_json(self.home / PREFERENCES, {'exclude': ['one']})
+        old = self.loaded[0]
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'a', 'user', 'Check.', []))
+        Path(old['path']).write_text(Path(old['path']).read_text() + 'New instruction.\n')
+        self.assertFalse(learning.observe(self.project, 'codex', 's', 'a', 'assistant', 'An answer.', [],
+                                          capture_facts={'journal': {'reads': [dict(old, id='read')]}}))
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM messages').fetchone())
+            self.assertFalse(db.execute('SELECT 1 FROM outcome_attempts').fetchone())
+        self.wake.assert_not_called()
+
+    def test_desktop_recovery_is_once_and_text_only(self):
+        from scripts.learning_desktop import _insert_pair
+
+        with learning.connection(self.config) as db:
+            for first in (True, False, False):
+                self.assertEqual(_insert_pair(db, self.config, 's', 'r', 'Hello', 'Hi', allow_partial=True), first)
+            self.assertEqual(tuple(db.execute('SELECT client,origin,tool_calls FROM outcome_attempts').fetchone()),
+                             ('codex_desktop', 'desktop_text', None))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_reads').fetchone()[0], 0)
+        self.assertEqual(self.report()['reasons'], {'text_only': 1})
+
+    def test_delivery_skips_are_explicit_and_untrusted_tools_cannot_claim_success(self):
+        self.turn('mixed', loaded=self.loaded[:1],
+                  events=[{'id': 'call', 'tool': 'read', 'status': 'ok'},
+                          {'id': 'call', 'tool': 'read', 'status': 'error'},
+                          {'id': None, 'tool': 'read', 'status': 'error'},
+                          {'id': 'retry', 'tool': 'read', 'status': 'ok', 'retry_of': 'call'}])
+        report = self.report()
+        self.assertEqual((report['unknown_outcomes'], report['delivery_errors']), (1, 2))
+        self.assertEqual(report['reasons']['invalid_or_conflicting_event'], 2)
+        self.assertEqual(report['tool_calls'], 1)
+        self.assertEqual(report['tool_retries'], 1)
+
+    def test_competing_snapshots_cannot_bind_by_list_order(self):
+        first = self.loaded[0]
+        path = Path(first['path'])
+        path.write_text(path.read_text() + 'Revised.\n')
+        second = next(item for item in learning.source_inventory(self.config) if item['path'] == first['path'])
+        for idx, order in enumerate(([first, second], [second, first])):
+            self.assertEqual(learning.binding(self.config, order), {})
+            self.turn(str(idx), loaded=order, facts={'reads': [dict(item, id=str(j)) for j, item in enumerate(order)]})
+        self.assertEqual(self.report()['applications'], 4)
+        self.assertEqual(self.report()['ambiguous_tasks'], 2)
+        self.assertEqual(self.report()['attributed_tasks'], 0)
+
+    def test_recovered_desktop_can_add_direct_proof_once_and_never_resurrect_cancelled_turns(self):
+        from scripts.learning_desktop import _insert_pair
+
+        with learning.connection(self.config) as db:
+            self.assertTrue(_insert_pair(db, self.config, 's', 'r', 'Hello', 'Hi', allow_partial=True))
+        for answer in ('A different answer', 'Hi', 'Hi'):
+            self.assertFalse(learning.observe(self.project, 'codex', 's', 'r', 'assistant', answer, self.loaded,
+                                              tool_events=[{'tool': 'read', 'status': 'ok', 'id': 'r1'}]))
+            self.assertEqual(self.report()['applications'], 2 if answer == 'Hi' else 0)
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'c', 'user', 'Hello', []))
+        self.assertFalse(learning.observe(self.project, 'codex', 's', 'c', 'abandoned', '', []))
+        with learning.connection(self.config) as db:
+            self.assertFalse(_insert_pair(db, self.config, 's', 'c', 'Hello', 'Hi', allow_partial=True))
+        self.assertFalse(learning.observe(self.project, 'codex', 's', 'c', 'assistant', 'Hi', self.loaded))
+        self.assertEqual(self.report()['tool_calls'], 1)
+        self.assertEqual(self.report()['abandoned_turns'], 1)
+        self.assertEqual(self.report()['completed_turns'], 1)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM messages WHERE role='assistant' AND bindings!='{}'").fetchone())
+            self.assertFalse(db.execute('SELECT 1 FROM evidence').fetchone())
+
+    def test_skill_read_alone_never_confirms_an_instruction(self):
+        self.turn('only', loaded=self.loaded[:1])
+        self.assertEqual(self.report()['instructions'], {'inferred': 0, 'confirmed': None})
+        self.assertIsNone(self.report()['tool_calls'])
+        self.assertEqual(self.report()['versions'][0]['unknown'], 1)
+        self.assertEqual(self.report()['versions'][0]['measured'], 0)
+        self.assertEqual(self.report()['versions'][0]['version'], self.loaded[0]['snapshot_hash'])
+
+    def test_partial_turn_before_a_new_completion_stays_recoverable(self):
+        for turn in ('a', 'b', 'c'):
+            self.assertTrue(learning.observe(self.project, 'opencode', 's', turn, 'user', 'Example', []))
+        self.assertTrue(learning.observe(self.project, 'opencode', 's', 'c', 'assistant', 'Ok.', []))
+        cursor = dict(project=str(self.project), opencode_cursor='s')
+        receipt = self.cli('observe', payload=cursor)
+        self.assertEqual(receipt['cursor'], 'c')
+        self.assertEqual(receipt['pending_turns'], ['a', 'b'])
+        message = dict(project=str(self.project), session='s', harness='opencode', turn='missing', role='abandoned',
+                       text='', loaded=[])
+        self.assertEqual(self.cli('observe', payload=message)['status'], 'rejected')
+        self.assertEqual(self.cli('observe', payload={**message, 'turn': 'b'})['status'], 'abandoned')
+        self.assertEqual(self.cli('observe', payload=cursor)['pending'], 'a')
+        self.assertTrue(learning.observe(self.project, 'opencode', 's', 'a', 'assistant', 'Ok.', []))
+        self.assertEqual(self.cli('observe', payload=cursor), {'status': 'ok', 'cursor': 'c', 'pending': None})
+
+    def test_old_automatic_pointer_is_not_a_late_explicit_target(self):
+        self.turn('work', loaded=self.loaded[:1])
+        self.turn('middle')
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'reply', 'user', 'I verified it works.', [],
+                                         target_turn='work', capture_facts={'journal': {'adjacent_only': True}}))
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'reply', 'assistant', 'Thanks.', []))
+        self.assertEqual(self.report()['attributed_tasks'], 0)
+        self.turn('late', prompt='I verified it works.', target='work')
+        self.assertEqual(self.report()['attributed_tasks'], 1)
+
+    def test_conflicting_read_never_awards_credit_to_the_last_live_tree(self):
+        entry = self.loaded[0]
+        self.turn('work', loaded=[entry], facts={'reads': [
+            dict(entry, id='old', snapshot_hash='f' * 64), dict(entry, id='current')]})
+        self.turn('ok', prompt='I verified it works.', target='work')
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT bindings FROM messages WHERE turn='work' AND role='assistant'").fetchone()[0],
+                             '{}')
+            self.assertFalse(db.execute('SELECT 1 FROM evidence').fetchone())
+        self.assertEqual(self.report()['ambiguous_tasks'], 1)
+        self.assertEqual(self.report()['attributed_tasks'], 0)
+
+    def test_unknown_journal_version_is_preserved_and_opt_out_suppresses_writes(self):
+        self.turn('work', loaded=self.loaded[:1])
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        self.turn('other')
+        self.assertEqual(self.report(), {'status': 'disabled', 'reason': 'tracking_disabled'})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 1)
+            db.execute('UPDATE outcome_schema SET version=999')
+            db.commit()
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = True
+        write_json(self.project / learning.CONFIG, self.policy)
+        from scripts.learning_journal_schema import ensure
+
+        with closing(sqlite3.connect(self.path)) as db:
+            with self.assertRaisesRegex(sqlite3.DatabaseError, 'Unsupported'):
+                ensure(db, {**self.config, 'automation': self.policy['automation']})
+            self.assertEqual(db.execute('SELECT version FROM outcome_schema').fetchone()[0], 999)
+
+    def test_explicit_correction_prevents_positive_first_pass_in_both_reports(self):
+        from scripts.learning_outcomes import status
+
+        self.turn('work', loaded=self.loaded[:1])
+        self.turn('ok', prompt='I verified it works.', target='work')
+        self.turn('middle')
+        self.turn('fix', prompt='Fix the missed case.', loaded=self.loaded[:1], target='work')
+        self.turn('confirmed', prompt='I verified it works.', target='fix')
+        self.assertEqual(self.report()['versions'][0]['first_pass'], 0)
+        with learning.connection(self.config) as db:
+            stats = status(db, self.config)['versions'][0]
+            self.assertEqual((stats['measured_tasks'], stats['corrections'], stats['first_pass']), (1, 1, 0))
+
+    def test_manual_mirror_later_binds_feedback_and_does_not_merge_profile_lifetimes(self):
+        first, second = self.profile('first'), self.profile('second')
+        for profile in (first, second):
+            self.turn('same', loaded=self.loaded[:1], harness='hermes', profile=profile)
+            self.turn('check', prompt='I verified it works.', target='same', harness='hermes', profile=profile)
+            learning.import_hermes(self.project, profile)
+            for _ in range(2):
+                learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(DISTINCT review_seq) FROM outcome_events "
+                                        "WHERE kind='verdict'").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(DISTINCT user_seq) FROM outcome_attempts").fetchone()[0], 4)
+            db.execute("DELETE FROM messages WHERE session='s' AND role='user' AND turn='check'")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 1)
+            db.execute("DELETE FROM messages WHERE session='s' AND role='assistant' AND turn='same'")
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 2)
+        self.assertEqual(self.report()['attributed_tasks'], 1)
+
+    def test_old_hermes_copy_cannot_restore_an_expired_result_or_task(self):
+        profile = self.profile('original')
+        self.turn('work', loaded=self.loaded[:1], harness='hermes', profile=profile)
+        self.turn('check', prompt='I verified it works.', target='work', harness='hermes', profile=profile)
+        learning.import_hermes(self.project, profile)
+        copy = self.home / 'clone'
+        shutil.copytree(profile, copy)
+        for turn, count in (('check', 1), ('work', 0)):
+            with learning.connection(learning.config_for(self.project, hermes_home=profile)) as db:
+                db.execute("DELETE FROM messages WHERE turn=?", (turn,))
+            learning.import_hermes(self.project, profile)
+            self.assertEqual(self.report()['completed_turns'], count)
+            for automatic in (False, True):
+                result = learning.import_hermes(self.project, copy, completed_session='s', automatic=automatic)
+                self.assertEqual(self.report()['attributed_tasks'], 0)
+                self.assertEqual(self.report()['completed_turns'], count)
+                self.assertEqual(result['reason'], 'duplicate_profile')
+            config = learning.config_for(self.project, hermes_home=copy)
+            self.assertNotIn('sync_pending', learning._hermes_view_inventory(config, copy, 's'))
+
+    def test_replacement_by_another_bound_journal_expires_the_displaced_profile(self):
+        profiles = self.profile('first'), self.profile('second')
+        paths = []
+        for profile in profiles:
+            self.turn('work', harness='hermes', profile=profile, loaded=self.loaded[:1])
+            learning.import_hermes(self.project, profile)
+            paths.append(learning.config_for(self.project, hermes_home=profile)['state'] / 'journal.sqlite')
+        self.assertEqual(self.report()['completed_turns'], 2)
+        shutil.copyfile(paths[1], paths[0])
+        for _ in range(2):
+            result = learning.import_hermes(self.project, profiles[0])
+            self.assertEqual(result['reason'], 'duplicate_profile')
+            self.assertEqual(self.report()['completed_turns'], 1)
+        learning.import_hermes(self.project, profiles[1])
+        self.assertEqual(self.report()['completed_turns'], 1)
+
+    def test_replaced_or_missing_profile_journal_retracts_only_its_own_mirror(self):
+        first, second = self.profile('first'), self.profile('second')
+        for profile in (first, second):
+            self.turn('work', loaded=self.loaded[:1], harness='hermes', profile=profile)
+            learning.import_hermes(self.project, profile)
+        self.assertEqual(self.report()['completed_turns'], 2)
+        source = learning.config_for(self.project, hermes_home=first)
+        path = source['state'] / 'journal.sqlite'
+        path.rename(path.with_suffix('.previous'))
+        learning.import_hermes(self.project, first)
+        self.assertEqual(self.report()['completed_turns'], 1)
+        self.turn('new', loaded=self.loaded[:1], harness='hermes', profile=first)
+        learning.import_hermes(self.project, first)
+        self.assertEqual(self.report()['completed_turns'], 2)
+        path.rename(path.with_suffix('.new'))
+        with learning.connection(source):
+            pass
+        learning.import_hermes(self.project, first)
+        self.assertEqual(self.report()['completed_turns'], 1)
+
+    def test_manual_feedback_expires_on_source_removal_and_next_import(self):
+        profile = self.profile('first')
+        self.turn('work', loaded=self.loaded[:1], harness='hermes', profile=profile)
+        self.turn('check', prompt='I verified it works.', target='work', harness='hermes', profile=profile)
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.report()['attributed_tasks'], 1)
+        with learning.connection(learning.config_for(self.project, hermes_home=profile)) as db:
+            db.execute("DELETE FROM messages WHERE turn='check' AND role='assistant'")
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.report()['attributed_tasks'], 0)
+        self.assertEqual(self.report()['completed_turns'], 1)
+
+    def test_partial_attribution_never_gives_a_local_skill_the_whole_joint_result(self):
+        external = {'path': str(self.home / 'elsewhere' / 'SKILL.md'), 'hash': 'c' * 64, 'snapshot_hash': 'd' * 64}
+        self.turn('work', loaded=[self.loaded[0], external])
+        self.turn('confirmed', prompt='I verified it works.', target='work')
+        report = self.report()
+        self.assertEqual(report['applications'], 1)
+        self.assertEqual(report['attributed_tasks'], 0)
+        self.assertEqual(report['reasons']['unbound_read'], 1)
+        self.assertEqual(report['versions'][0]['unknown'], 1)
+        self.assertNotIn('elsewhere', json.dumps(report))
+
+    def test_a_result_without_a_read_cannot_credit_a_later_unverified_attempt(self):
+        self.turn('first', facts={'task_id': 'job'})
+        self.turn('checked', prompt='I verified it works.', target='first')
+        self.turn('later', loaded=self.loaded[:1], facts={'task_id': 'job'})
+        report = self.report()
+        self.assertEqual(report['applications'], 1)
+        self.assertEqual(report['attributed_tasks'], 0)
+        self.assertEqual(report['versions'][0]['unknown'], 1)
+        self.assertEqual(report['first_pass'], 0)
+
+    def profile(self, name):
+        profile = self.home / name
+        profile.mkdir()
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        return profile
+
+    def test_hermes_mirror_preserves_identity_and_ignores_copies_and_duplicate_delivery(self):
+        first = self.profile('first')
+        second = self.profile('second')
+        for profile in (first, second):
+            self.turn('work', harness='hermes', profile=profile, loaded=self.loaded[:1], events=[
+                {'id': 'a', 'tool': 'read', 'completed': True, 'status': 'error'}])
+            self.turn('check', harness='hermes', profile=profile, prompt='I verified it works.', target='work')
+            for _ in range(3):
+                learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        copy = self.home / 'clone'
+        shutil.copytree(first, copy)
+        learning.import_hermes(self.project, copy)
+        report = self.report()
+        self.assertEqual((report['tasks'], report['attributed_tasks'], report['tool_errors']), (4, 2, 2))
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(DISTINCT profile_id) FROM outcome_tasks').fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 2)
+
+    def test_hermes_pending_is_scoped_and_only_acknowledged_on_commit(self):
+        profile = self.profile('pending')
+        source = learning.config_for(self.project, hermes_home=profile)
+
+        def pending(session):
+            return learning._hermes_view_inventory(source, profile, session).get('sync_pending_turn')
+
+        for session in ('one', 'two'):
+            self.turn('work', harness='hermes', profile=profile, session=session, loaded=self.loaded)
+            self.assertEqual(pending(session), 'work')
+        with patch.object(learning, 'add_model_steps', side_effect=ValueError('sync interrupted')):
+            with learning.connection(source) as db:
+                db.execute("INSERT INTO model_steps VALUES ('hermes','one','work',1)")
+            with self.assertRaisesRegex(ValueError, 'sync interrupted'):
+                learning.import_hermes(self.project, profile, completed_session='one', automatic=True)
+        self.assertEqual(pending('one'), 'work')
+        learning.import_hermes(self.project, profile, completed_session='one', automatic=True)
+        self.assertIsNone(pending('one'))
+        self.assertEqual(pending('two'), 'work')
+        self.assertIsNone(pending('unknown'))

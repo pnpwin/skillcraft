@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL, bindings TEXT NOT NULL, diagnostic TEXT, case_key TEXT, excerpt TEXT,
     UNIQUE(harness, session, turn, role)
 );
+CREATE TABLE IF NOT EXISTS opencode_exclusions (witness TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS pending_feedback (
     harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
     target TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(harness, session, turn)
@@ -789,6 +790,10 @@ def connection(config):
             db.execute("""CREATE TABLE IF NOT EXISTS hermes_skill_views (
                 session TEXT NOT NULL, call_hash TEXT NOT NULL, receipt TEXT,
                 PRIMARY KEY (session, call_hash))""")
+        if config.get('automation') is not None:
+            from scripts.learning_journal_schema import ensure
+
+            ensure(db, config)
         with db:
             yield db
 
@@ -971,18 +976,23 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
 def binding(config, loaded):
     if not loaded:
         return {}
+    from scripts.learning_journal import _path
+
+    entries = {}
+    for entry in loaded:
+        if path := _path(entry):
+            entries.setdefault(path, []).append(entry)
     bindings = {}
     for name, opts in config['skills'].items():
         try:
             source = skill_source(config, opts)
             markdown = source / 'SKILL.md'
-            for entry in loaded:
-                if isinstance(entry, dict) and Path(entry.get('path') or '.').resolve() == markdown:
-                    if entry.get('hash') == digest(markdown):
-                        version = tree_hash(source)
-                        if entry.get('snapshot_hash') == version:
-                            bindings[name] = version
-                    break
+            if receipts := entries.get(markdown):
+                content = digest(markdown)
+                if all(entry.get('hash') == content for entry in receipts):
+                    version = tree_hash(source)
+                    if all(entry.get('snapshot_hash') == version for entry in receipts):
+                        bindings[name] = version
         except (OSError, ValueError):
             if config.get('selection') != 'all':
                 raise
@@ -1126,7 +1136,12 @@ def retain_task_content(automation):
 def observe(project, harness, session, turn, role, text, loaded, *, target_turn=None,
             diagnostic=None, hermes_home=None, hermes_uid=None,
             model_steps=0, defer_feedback=False, tool_events=None, capture_facts=None, artifact_snapshot=True,
-            scope_root=None, arm_on_completion=False):
+            scope_root=None, arm_on_completion=False, receipt=None):
+    from scripts import learning_journal as journal
+
+    if receipt is not None:
+        receipt.update(status='rejected', reason='capture_disabled')
+    explicit_target = None if journal.adjacent_only(capture_facts) else target_turn
     recover_on_completion = (role == 'assistant' and hermes_home is None and harness in {'codex', 'opencode'}
                              and (scope_root is None or str(Path(project).resolve()) == scope_root))
     try:
@@ -1160,19 +1175,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             return False
     from scripts.learning_observations import expire_task_prompts, finish_task_prompt, save_task_text
 
-    if role == 'abandoned':
-        from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
 
-        if (config['state'] / 'journal.sqlite').exists():
-            with connection(config) as db:
-                if config.get('automation') is not None:
-                    clear_artifact_inspection(db, harness, session, turn)
-                if not db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
-                                  (harness, session, turn)).fetchone():
-                    finish_task_prompt(db, harness, session, turn)
-        if not close_artifact_turn(config, harness, session, turn):
-            raise OSError('Could not close the cancelled artifact window')
-        return False
     from scripts.learning_observations import (observation_kind, retained_text, save_artifact_snapshot,
                                                save_completed_turn, save_feedback)
 
@@ -1186,17 +1189,24 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                                and config.get('auto_import') is True and hermes_home is not None)
     from scripts import learning_home
 
-    home = learning_home.home_configuration(config) if role == 'assistant' else None
-    if role == 'assistant' and _excluded_binding(config, home, loaded):
+    final = role in ('assistant', 'abandoned')
+    home = learning_home.home_configuration(config) if final else None
+    if final and (_excluded_binding(config, home, loaded)
+                  or journal.excluded(config, home, loaded, capture_facts)):
+        if receipt is not None:
+            receipt.update(reason='excluded')
         with connection(config) as db:
             # Native adapters capture the prompt at turn start. Discard its pending
             # material before it can become evaluation or reflection evidence.
             key = (harness, session, turn)
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             final_exists = db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                                       key).fetchone()
             if not final_exists:
                 from scripts.learning_scheduler import preserve_live_activity
 
+                journal.opencode_exclusion(db, config, key, receipt, remember=True)
                 finish_task_prompt(db, *key)
                 with preserve_live_activity(db):
                     had_prompt = db.execute(
@@ -1211,13 +1221,46 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                 if had_prompt or had_snapshot or had_inspection:
                     close_artifact_turn(config, *key)
         return False
+    if role == 'abandoned':
+        from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn, normalize_events
+
+        cancelled = False
+        if (config['state'] / 'journal.sqlite').exists():
+            with connection(config) as db:
+                if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
+                    return False
+                if auto:
+                    clear_artifact_inspection(db, harness, session, turn)
+                roles = {r[0] for r in db.execute('SELECT role FROM messages WHERE harness=? AND session=? AND turn=?',
+                                                  (harness, session, turn))}
+                if 'user' in roles and 'assistant' not in roles:
+                    cancelled = True
+                    db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?',
+                               (harness, session, turn))
+                    finish_task_prompt(db, harness, session, turn)
+                    journal.record(db, config, (harness, session, turn), state='abandoned', facts=capture_facts,
+                                   loaded=loaded, normalized=normalize_events(harness, tool_events)
+                                   if isinstance(tool_events, list) else None)
+        if not close_artifact_turn(config, harness, session, turn):
+            raise OSError('Could not close the cancelled artifact window')
+        if receipt is not None:
+            receipt.clear()
+            if cancelled:
+                receipt.update(status='abandoned')
+            else:
+                receipt.update(status='rejected', reason='no_pending_prompt')
+        return False
     labels = binding(config, loaded)
+    if labels and journal.reads(capture_facts):
+        labels = journal.consistent_bindings(config, labels, capture_facts)
     case_key = prompt_key(text) if role == 'user' else None
     excerpt = retained_text(text) if auto else (sanitize(text)[:500] if role == 'assistant' and labels else None)
     after_turn_pending = False
     periodic_pending = False
     paired = False
     with connection(config) as db:
+        if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
+            return False
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
         if harness == 'codex' and role == 'user' and target_turn:
             # A recovered answer may have superseded the hook's last assistant pointer.
@@ -1240,6 +1283,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         if role == 'assistant':
             if not db.in_transaction:
                 db.execute('BEGIN IMMEDIATE')
+            if journal.cancelled(db, (harness, session, turn)):
+                if receipt is not None:
+                    receipt.update(status='abandoned', reason='already_abandoned')
+                return False
             user = db.execute("SELECT excerpt FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'",
                               (harness, session, turn)).fetchone()
             if hermes_home is not None and user is None:
@@ -1257,6 +1304,11 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             )
         inserted = message.rowcount
         if inserted and role == 'user' and auto:
+            # Legacy feedback remains adjacent. A durable, same-session link
+            # can independently revise a journal result after a later turn.
+            if target_turn or (harness == 'codex' and explicit_target):
+                journal.pending_link(db, config, (harness, session, turn), message.lastrowid,
+                                     target_turn or explicit_target, classify(text))
             expire_task_prompts(db, harness, session)
             if retain_task_text:
                 from scripts.learning_dialogue import record_target
@@ -1282,6 +1334,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             from scripts.learning_observations import close_artifact_turn
 
             close_artifact_turn(config, harness, session, turn)
+            journal.duplicate(db, config, (harness, session, turn), text, loaded, labels, capture_facts, tool_events)
         if inserted and role == 'assistant':
             paired = user is not None
             if paired and hermes_home is not None and harness == 'hermes':
@@ -1291,9 +1344,15 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
                                  if activity_enabled or hermes_activity_enabled or experience_enabled else 0)
             tool_calls_added = 0
+            normalized = None
+            joint = {} if len(labels) > 1 and journal.enabled(config) else None
             if auto:
+                from scripts.learning_observations import normalize_events
+
+                normalized = normalize_events(harness, tool_events)
                 tool_calls_added = save_completed_turn(db, harness, session, turn, text, labels, tool_events,
-                                                      config=config, capture_facts=capture_facts) or 0
+                                                       config=config, capture_facts=capture_facts,
+                                                       normalized=normalized, joint=joint) or 0
             if activity_enabled:
                 activity_checkpoint(db, harness, session, turn, message_added=True,
                                     turn_added=paired, tool_calls_added=tool_calls_added)
@@ -1307,6 +1366,7 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                 'DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=? RETURNING target,text',
                 (harness, session, turn),
             ).fetchone()
+            home_feedback = False
             if feedback:
                 kind = observation_kind(feedback['text'], config)
                 home_feedback = bool(paired and auto and kind and config['scope'] == 'project'
@@ -1317,6 +1377,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                     if auto and kind:
                         save_feedback(db, harness, session, turn, feedback['target'], feedback['text'], kind,
                                       reflect=config['automation'].get('reflect') is True)
+            journal.record(db, config, (harness, session, turn), loaded=loaded, bindings=labels,
+                           facts=capture_facts, normalized=normalized if isinstance(tool_events, list) else None,
+                           feedback=not home_feedback, joint=joint)
             if paired:
                 # A standalone teaching turn may have no previous turn to target.
                 keep = (retain_task_text and not feedback and user['excerpt']
@@ -1400,6 +1463,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         from scripts.learning_scheduler import arm
 
         arm(project, hermes_home)
+    if receipt is not None:
+        receipt.clear()
+        receipt.update(status='inserted' if inserted else 'duplicate')
     return bool(inserted)
 
 
@@ -1622,7 +1688,14 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
     learns_unbound = target.get('automation') is not None and source.get('automation') is not None
     if learns_unbound:
         counts['observations'] = 0
-    if not journal.exists():
+    from scripts.learning_journal_hermes import mirror, reconcile_owner, shared_session
+
+    try:
+        journal.stat()
+    except FileNotFoundError:
+        if (target['state'] / 'journal.sqlite').is_file():
+            with connection(target) as db:
+                reconcile_owner(db, None, source)
         return counts
     if not journal.is_file():
         raise ValueError('The Hermes journal must be a regular file')
@@ -1632,6 +1705,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
     checkpoint = False
     with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True, timeout=10)) as hermes:
         hermes.row_factory = sqlite3.Row
+        hermes.execute('BEGIN')
         source_tables = {row[0] for row in hermes.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         rows = hermes.execute("""
             SELECT e.*, a.bindings FROM evidence e
@@ -1653,6 +1727,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                 # Commit that setup before reserving the import transaction.
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
+            if not reconcile_owner(db, hermes, source):
+                return {**counts, 'skipped': 1, 'reason': 'duplicate_profile'}
+            if activity_enabled:
                 import_profile_routes(db, hermes, completed_session)
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                                "AND name='observations'").fetchone())
@@ -1742,7 +1819,12 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     counts['duplicates'] += 1
             if counts['imported'] and not activity_enabled:
                 checkpoint |= queue(db, 'hermes-import:' + imported.hexdigest())
+
+            destination = None
             if automatic:
+                if not db.in_transaction:
+                    db.execute('BEGIN IMMEDIATE')
+                destination = shared_session(db, hermes, source, completed_session)
                 if activity_enabled:
                     pairs = hermes.execute("""
                         SELECT a.turn, h.tool_calls FROM messages a
@@ -1769,11 +1851,11 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         for pair in pairs:
                             user_inserted = db.execute(
                                 "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                                "VALUES ('hermes',?,?, 'user','{}')", (completed_session, pair['turn']),
+                                "VALUES ('hermes',?,?, 'user','{}')", (destination, pair['turn']),
                             ).rowcount
                             assistant_inserted = db.execute(
                                 "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
-                                "VALUES ('hermes',?,?, 'assistant','{}')", (completed_session, pair['turn']),
+                                "VALUES ('hermes',?,?, 'assistant','{}')", (destination, pair['turn']),
                             ).rowcount
                             inserted_messages += user_inserted + assistant_inserted
                             calls = pair['tool_calls']
@@ -1781,14 +1863,14 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                                     and 0 <= calls <= 2**31 - 1):
                                 fresh_turn = True
                                 activity_checkpoint(
-                                    db, 'hermes', completed_session, pair['turn'], message_added=2,
+                                    db, 'hermes', destination, pair['turn'], message_added=2,
                                     turn_added=True, tool_calls_added=calls,
                                 )
                     elif pairs:
                         inserted_messages = db.executemany(
                             "INSERT OR IGNORE INTO messages(harness,session,turn,role,bindings) "
                             "VALUES ('hermes',?,?,?,'{}')",
-                            ((completed_session, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
+                            ((destination, pair['turn'], role) for pair in pairs for role in ('user', 'assistant')),
                         ).rowcount
                 if inserted_messages and target.get('activity_v1') is None:
                     checkpoint |= queue_message_checkpoint(db)
@@ -1796,6 +1878,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     from scripts.learning_batch import due
 
                     checkpoint |= due(db, target['automation'], include_catchup=True)
+            mirror(db, hermes, source, target, completed_session, destination)
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s
@@ -1807,7 +1890,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                 """, (completed_session,))
                 for entry in completed_steps:
                     if type(entry['steps']) is int and 0 < entry['steps'] <= 2**31 - 1:
-                        checkpoint |= add_model_steps(db, 'hermes', completed_session, entry['turn'],
+                        checkpoint |= add_model_steps(db, 'hermes', destination, entry['turn'],
                                                       entry['steps'], schedule=target.get('activity_v1') is None)
     if checkpoint:
         wake(target)
@@ -2469,14 +2552,17 @@ def _hermes_view_inventory(config, home, session):
     if home is None or not session or len(session) > 256:
         return {}
     journal = config['state'] / 'journal.sqlite'
-    if journal.is_file():
+    if journal.is_file() and journal.resolve() == journal:
         try:
             with closing(sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True, timeout=1)) as db:
+                from scripts.learning_journal_hermes import pending
+
                 rows = db.execute(
                     'SELECT call_hash,receipt FROM hermes_skill_views WHERE session=? ORDER BY rowid DESC LIMIT 256',
                     (session,),
                 )
-                return {'skill_view_receipts': dict(rows)}
+                views = {'skill_view_receipts': dict(rows)}
+                return {**views, **pending(db, config, session)}
         except sqlite3.OperationalError:
             # A fresh, old, or briefly unavailable journal has no reusable proof.
             pass
@@ -2717,7 +2803,14 @@ def main(argv=None):
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)
-            receipt = os.environ.get('SKILLCRAFT_CAPTURE_RECEIPT') == '1'
+            protocol = os.environ.get('SKILLCRAFT_CAPTURE_RECEIPT')
+            receipt = protocol in ('1', '2')
+            if protocol == '2' and 'opencode_cursor' in payload:
+                from scripts.learning_journal import cursor
+
+                if home is None and set(payload) == {'project', 'opencode_cursor'}:
+                    print(json.dumps(cursor(payload['project'], payload['opencode_cursor'])))
+                return 0
             if 'desktop_reconcile' in payload:
                 from scripts.learning_desktop import reconcile
 
@@ -2733,9 +2826,11 @@ def main(argv=None):
                         print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
-            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot, arm_on_completion=True)
+            result = {} if protocol == '2' else None
+            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot,
+                               arm_on_completion=True, receipt=result)
             if home is not None or receipt:
-                print(json.dumps({'inserted': inserted}))
+                print(json.dumps({'inserted': inserted, **(result or {})}))
             return 0
         if args.command == 'native-inventory':
             if home is None:
@@ -2966,6 +3061,10 @@ def main(argv=None):
                         'status': 'ready' if rules['harnesses'] else 'waiting_for_native_model',
                         'cost': 'Reflect and review can use model quota. A/B adds separate model calls.',
                     }
+                if args.command == 'status':
+                    from scripts.learning_journal import status as turn_status
+
+                    summary['turn_capture'] = turn_status(db, config)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':
