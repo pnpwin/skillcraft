@@ -1,16 +1,20 @@
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import socket
 import stat
 import subprocess
 import shutil
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 
 import tests
 from scripts import hermes_runner, hermes_worker
+from scripts.runner_dispatch import DispatchDenied
 from scripts.harness import model_ref
 from scripts.compliance import assess, runner_hash, skill_hash
 from scripts.grade import grade_run
@@ -455,6 +459,53 @@ class HermesRunnerTest(unittest.TestCase):
             self.assertEqual(initial, hermes_runner.invoke_chat(
                 command, self.root, {}, 60, self.root, self.profile))
         invoke.assert_called_once()
+
+    def test_gateway_reconnect_awaits_a_second_dispatch_grant(self):
+        from unittest.mock import patch
+
+        rejected = (1, '\n'.join((
+            json.dumps({'type': 'system', 'subtype': 'init', 'session_id': ''}),
+            json.dumps({'type': 'result', 'session_id': '', 'exit_code': 1, 'tokens': {'total': 0},
+                        'error': 'Gateway connection failed; no local fallback'}),
+        )), '')
+        for reply in (b'+', b'-', b''):
+            with self.subTest(reply=reply), ThreadPoolExecutor() as executor:
+                parent, child = socket.socketpair()
+                with parent, child, patch.object(hermes_runner, 'invoke', side_effect=[rejected, (0, '', '')]) as invoke:
+                    parent.settimeout(5)
+                    timing = {}
+                    task = executor.submit(hermes_runner.invoke_chat, ['hermes', 'chat'], self.root, {}, 30,
+                                           self.root, self.profile, timing=timing, dispatch=child)
+                    with parent.makefile('rb') as wire:
+                        self.assertEqual(b'?\n', wire.readline(3))
+                        invoke.assert_not_called()
+                        self.assertNotIn('start_ms', timing)
+                        parent.sendall(b'+')
+                        self.assertEqual(b'?\n', wire.readline(3))
+                        invoke.assert_called_once()
+                        granted_at = time.monotonic_ns() // 1_000_000
+                        if reply:
+                            parent.sendall(reply)
+                        else:
+                            parent.shutdown(socket.SHUT_WR)
+                        if reply == b'+':
+                            self.assertEqual((0, '', ''), task.result(timeout=5))
+                            self.assertEqual(2, invoke.call_count)
+                            self.assertGreaterEqual(timing['start_ms'], granted_at)
+                        else:
+                            with self.assertRaises(DispatchDenied):
+                                task.result(timeout=5)
+                            invoke.assert_called_once()
+                            self.assertTrue(timing['no_dispatch'])
+
+        with (patch.object(hermes_runner, 'invoke', side_effect=[rejected, (0, '', '')]) as invoke,
+              patch.object(hermes_runner, 'wait_for_dispatch', side_effect=[40, 20]) as admit,
+              patch.object(hermes_runner.time, 'monotonic', side_effect=[100, 145])):
+            dispatch = object()
+            self.assertEqual((0, '', ''), hermes_runner.invoke_chat(['hermes', 'chat'], self.root, {}, 30,
+                                                                  self.root, self.profile, dispatch=dispatch))
+        self.assertEqual([(dispatch,), (dispatch,)], [call.args for call in admit.call_args_list])
+        self.assertEqual([30, 25], [call.args[-1] for call in invoke.call_args_list])
 
     def test_child_timeout_and_cancel(self):
         from unittest.mock import patch

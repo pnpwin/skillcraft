@@ -974,8 +974,10 @@ def finish_scheduled_script_publication(config, settings, candidate, report, *, 
 
 @model_inputs()
 def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_only=False,
-           manual_retry=False, session_inputs=None, scheduled=False):
-    attempt.mkdir(parents=True, exist_ok=False)
+           manual_retry=False, session_inputs=None, scheduled=False, resume=None):
+    from scripts import learning_dispatch
+
+    attempt.mkdir(parents=True, exist_ok=resume is not None)
     started = time.monotonic()
     report = {'skill': name, 'source': str(config['root'] / settings['source']),
               'source_canonical': str(source),
@@ -993,16 +995,19 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             runtime_dir = tempfile.TemporaryDirectory(prefix='skillcraft-codex-', dir=config['state'])
 
         original = attempt / 'original' / name
-        original.parent.mkdir()
         # Keep deployable resources unchanged unless an explicit replacement changes one.
         # tree_hash rejects symlinks both before and after this copy.
         source_modes = tree_modes(source)
-        shutil.copytree(source, original, symlinks=True)
+        if resume is None:
+            original.parent.mkdir()
+            shutil.copytree(source, original, symlinks=True)
         if tree_hash(original) != version or tree_hash(source) != version:
             raise ValueError('The opted-in skill changed while taking the snapshot')
         if tree_modes(original) != source_modes or tree_modes(source) != source_modes:
             raise ValueError('The opted-in skill permissions changed while taking the snapshot')
         report['source_modes'] = source_modes
+        if resume is not None:
+            _archive_unstarted_validation(attempt)
         (options, (train, holdout), evals, evals_hash, repeats, timeout, excluded,
          frozen_hashes) = configured_runs(
             config, name, settings, source, attempt, approved,
@@ -1013,6 +1018,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         if validation_fingerprint(config, settings, validation_approval) != validation_hash:
             raise ValueError('Validation inputs changed while taking the snapshot')
         report['validation_hash'] = validation_hash
+        if scheduled and learning_dispatch.current():
+            report['resume_before_validation'] = fingerprint([evals_hash, frozen_hashes])
         train_ids = {row['id'] for row in train}
         holdout_ids = {row['id'] for row in holdout}
         withheld = families(holdout)
@@ -1085,10 +1092,22 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         report['optimizer'] = {'harness': optimizer, 'evidence': [row['id'] for row in usable],
                                'input_hash': input_hash}
         saved = prior_proposal(db, name, version, input_hash, attempt, source)
+        if resume is not None:
+            if (resume.get('validation_hash') != validation_hash
+                    or resume.get('evidence') != report['evidence']
+                    or resume.get('resume_before_validation') != report['resume_before_validation']
+                    or any(resume['optimizer'].get(k) != v for k, v in report['optimizer'].items())):
+                raise ValueError('Interrupted revision no longer matches approved inputs')
+            saved = None
+            if resume['status'] == 'validating':
+                proposal = load_saved_proposal(attempt, resume)
+                if proposal is None:
+                    raise ValueError('Saved optimizer proposal is no longer valid')
+                saved = proposal, resume, attempt
         if reuse_only and saved is None:
             report.update(status='retry_suppressed', reason='Manual validation retry requires a matching verified proposal')
             return report
-        if saved is not None and (manual_retry or saved[1].get('validation_hash') != validation_hash):
+        if saved is not None and (resume is not None or manual_retry or saved[1].get('validation_hash') != validation_hash):
             proposed, prior_report, prior_path = saved
             report['optimizer'].update({
                 'proposal_hash': proposal_hash(proposed), 'reused_from': str(prior_path),
@@ -1096,7 +1115,11 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             if prior_report.get('optimizer', {}).get('usage') is not None:
                 report['optimizer']['usage'] = prior_report['optimizer']['usage']
             report['rationale'] = sanitize(proposed['rationale'])
-            write_recovery_record(proposal_record(attempt), proposal_archive(proposed, report))
+            if resume is None:
+                write_recovery_record(proposal_record(attempt), proposal_archive(proposed, report))
+            else:
+                report['optimizer'] = resume['optimizer']
+                report['resumed'] = True
             report['status'] = 'validating'
             write_recovery_record(attempt / 'report.json', report)
         elif saved is not None:
@@ -1113,10 +1136,16 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             text_only = bool(scheduled and (
                 (automation.get('auto_apply') and settings.get('auto_apply') is not False)
                 or any(Path(pattern).parts[:1] == ('scripts',) for pattern in settings.get('editable') or ())))
-            with runner_environment(optimizer, optimizer_settings):
-                result = run_model(prompt, attempt / 'optimizer', optimizer_model,
-                                   mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS,
-                                   text_only=text_only)
+            output = attempt / 'optimizer'
+            from scripts.learning_retries import retry_point
+
+            if resume and not retry_point(output, prompt, optimizer_model, optimizer) and output.exists():
+                result = _completed_optimizer(output, prompt, optimizer, optimizer_model)
+            else:
+                with runner_environment(optimizer, optimizer_settings):
+                    result = run_model(prompt, output, optimizer_model,
+                                       mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS,
+                                       text_only=text_only)
             usage = attempt / 'optimizer/usage.json'
             if usage.is_file():
                 report['optimizer']['usage'] = read_json(usage)
@@ -1162,6 +1191,9 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             if tree_hash(source) != version or tree_modes(source) != source_modes:
                 raise ValueError('The opted-in skill changed before evaluation')
             if scheduled_code:
+                # Durable publication recovery takes over before staging scripts.
+                if report.pop('resume_before_validation', None):
+                    write_recovery_record(attempt / 'report.json', report)
                 if not is_linked:
                     from scripts.learning_candidates import stage_candidate
                     from scripts.learning_reflection import collision_roots
@@ -1243,6 +1275,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             workspace = attempt / f'ab-{harness}'
             verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes)
             require_model_consent()
+            learning_dispatch.before_attempt(models['model'], {'harness': harness})
             with runner_environment(harness, models):
                 quality = run_quality(candidate, evals, workspace, models['model'], repeats=repeats, previous=original,
                                       judge_model=models.get('judge_model'), timeout=timeout, harness=harness)
@@ -1275,6 +1308,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 from scripts.learning_candidates import render_quality_review
                 validation['html'] = str(render_quality_review(workspace))
             improved |= bool(gains)
+        if report.pop('resume_before_validation', None):
+            write_recovery_record(attempt / 'report.json', report)
         if not improved or any(value['regressed'] for value in report['validations'].values()):
             report['status'] = 'rejected'
             return report
@@ -1734,6 +1769,76 @@ def drain(config, db):
         db.commit()
 
 
+def _resume_scheduled_revision(config, existing, job_id, name, source, version):
+    """Allow a new client or the first validation only for an unambiguous checkpoint."""
+    from scripts import learning_dispatch
+
+    if (not learning_dispatch.current() or existing['status'] != 'running'
+            or existing['version'] != version):
+        return None
+    attempt = config['state'] / 'revisions' / str(job_id) / name
+    path = attempt / 'report.json'
+    if (str(attempt) != existing['path'] or attempt.resolve() != attempt
+            or not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1):
+        return None
+    report = read_json(path)
+    if (not report.get('resume_before_validation') or not report.get('scheduled')
+            or report.get('policy_hash') != config['fingerprint'] or report.get('skill') != name
+            or report.get('status') not in ('optimizing', 'validating')
+            or not proposal_source_matches(attempt, report, source, version)):
+        return None
+    # Never reopen an issued evaluation, a publication or a manual revision.
+    if any((attempt / p).exists() for p in ('promotion.json', 'activation-intent.json')):
+        return None
+    for work in attempt.glob('ab-*'):
+        if work.is_symlink():
+            return None
+        # A client can leave diagnostics after losing the admission channel.
+        # Require a matching unissued input, and wait for any live client to
+        # exit before archiving the interrupted preparation.
+        folders = {f.parent for kind in ('request.pending.json', 'request.json', 'run.json') for f in work.rglob(kind)}
+        if any(not learning_dispatch.prepared(folder) for folder in folders):
+            return None
+    if report['status'] == 'validating' and load_saved_proposal(attempt, report) is None:
+        return None
+    return report
+
+
+def _completed_optimizer(folder, prompt, harness, model):
+    """Only reuse the parent's finalized receipt. A native run.json alone is ambiguous."""
+    from scripts.compliance import runner_hash
+    from scripts.runtime import model_ref
+
+    files = ('request.json', 'response.txt', 'run.json')
+    if (folder.resolve() != folder or any(
+            (folder / f).is_symlink() or not (folder / f).is_file()
+            or (folder / f).stat().st_nlink != 1 for f in files)):
+        raise ValueError('Interrupted optimizer has no verified result')
+    run = read_json(folder / 'run.json')
+    request = read_json(folder / 'request.json')
+    expected = run.get('evidence_hashes') or {}
+    if (run.get('status') != 'completed' or run.get('harness') != harness
+            or run.get('runner_hash') != runner_hash(harness)
+            or not request.get('run_id') or run.get('run_id') != request['run_id']
+            or request.get('prompt') != prompt or request.get('mode') != 'optimizer'
+            or request.get('model') != model_ref(model, harness)
+            or request.get('output') != str(folder) or request.get('harness') != harness
+            or any(expected.get(f) != digest(folder / f) for f in files[:2])):
+        raise ValueError('Interrupted optimizer has no matching finalized evidence')
+    return run
+
+
+def _archive_unstarted_validation(attempt):
+    """Rebuild the candidate and frozen inputs. Never trust a partially written candidate."""
+    archive = Path(tempfile.mkdtemp(prefix='.preparation-', dir=attempt))
+    for path in [attempt / name for name in ('candidate', 'candidate.diff', 'snapshots', 'evals.json')] + list(
+            attempt.glob('ab-*')):
+        if path.is_symlink():
+            raise ValueError('Interrupted validation contains a symbolic link')
+        if path.exists():
+            path.rename(archive / path.name)
+
+
 def scheduled_revision(config, db, name, settings, rows, batch_id):
     from scripts.learning import scheduled_source_allowed
     from scripts.learning_linked_publication import AUTO_APPLY, source_grant
@@ -1751,7 +1856,8 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
     db.execute("INSERT OR IGNORE INTO checkpoints(witness,status) VALUES (?,'done')", (witness,))
     job_id = db.execute('SELECT id FROM checkpoints WHERE witness=?', (witness,)).fetchone()['id']
     existing = db.execute('SELECT * FROM revisions WHERE checkpoint=? AND skill=?', (job_id, name)).fetchone()
-    if existing:
+    resume = _resume_scheduled_revision(config, existing, job_id, name, source, version) if existing else None
+    if existing and resume is None:
         attempt = Path(existing['path'])
         report_path = attempt / 'report.json'
         report = {}
@@ -1798,11 +1904,14 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
         return {'status': 'blocked', 'reason': 'Skill changed before the batch started'}
 
     attempt = config['state'] / 'revisions' / str(job_id) / name
-    revision = db.execute('INSERT INTO revisions(checkpoint,skill,version,status,path) VALUES (?,?,?,?,?)',
-                          (job_id, name, version, 'running', str(attempt))).lastrowid
+    if resume is not None:
+        revision = existing['id']
+    else:
+        revision = db.execute('INSERT INTO revisions(checkpoint,skill,version,status,path) VALUES (?,?,?,?,?)',
+                              (job_id, name, version, 'running', str(attempt))).lastrowid
     db.commit()
     report = revise(config, name, settings, source, version, rows, attempt, db, session_inputs=session_inputs,
-                    scheduled=True)
+                    scheduled=True, resume=resume)
     record_revision_outcome(db, revision, report['status'], report)
     summary = {'status': report['status'], 'revision': revision, 'report': str(attempt / 'report.json'),
                'validations': report.get('validations', {}), 'optimizer': report.get('optimizer', {})}
@@ -1958,6 +2067,7 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
 
 def work_profile(project, profile, lock_fd):
     from scripts.learning_batch import run_batch
+    from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
     from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
@@ -1975,7 +2085,7 @@ def work_profile(project, profile, lock_fd):
             if config is None:
                 recover_revoked_tasks(scope)
                 return
-            with connection(config) as db:
+            with connection(config) as db, automatic(config, db, background=True):
                 if preflight_deferred(db, config):
                     return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
@@ -1990,6 +2100,8 @@ def work_profile(project, profile, lock_fd):
                                       (PREFIX,)).fetchone()
                     if task:
                         report = run_batch(config, db, reload_config=reload_config, after_turn_id=task[0])
+    except Deferred as pause:
+        return pause.report()
     finally:
         if previous is None:
             os.environ.pop(INTERNAL, None)
@@ -2003,6 +2115,7 @@ def work_profile(project, profile, lock_fd):
 
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False,
          retry_lesson=None):
+    from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_experience_publish import recover_interrupted
     from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
@@ -2024,7 +2137,8 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
     allow_queue = lock_fd is None or service_queue_allowed(config)
     os.environ[INTERNAL] = '1'
     try:
-        with project_lock(config, lock_fd), connection(config) as db:
+        with (project_lock(config, lock_fd), connection(config) as db,
+              automatic(config, db, background=lock_fd is not None)):
             recover_interrupted(config)
             if (lock_fd is not None and reflect_topic is None and not periodic_review_now
                     and not retry_blocked and retry_lesson is None and preflight_deferred(db, config)):
@@ -2079,8 +2193,13 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 reload_config = lambda: config_for(config['root'], trusted_internal=True)
                 update = lambda name, settings, rows, batch_id: scheduled_candidate(
                     config, db, name, settings, rows, batch_id)
-                report = run_batch(config, db, reflect_topic=reflect_topic,
-                                   reload_config=reload_config, update=update)
+                from scripts.learning_scheduler import _dispatch_budget_at
+
+                if lock_fd is not None and _dispatch_budget_at(db, None):
+                    report = Deferred('deferred_budget').report()
+                else:
+                    report = run_batch(config, db, reflect_topic=reflect_topic,
+                                       reload_config=reload_config, update=update)
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
@@ -2134,6 +2253,8 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 pending = db.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone()
                 if not pending:
                     break
+    except Deferred as pause:
+        return pause.report()
     finally:
         if previous is None:
             os.environ.pop(INTERNAL, None)
@@ -2155,7 +2276,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             pending = pending or (service_queue_allowed(config) and budget_available(db) and db.execute(
                 "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
                 (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None)
-            if config.get('activity_v1') is True:
+            if config.get('activity_v1') is True and not report.get('preflight_deferred'):
                 from scripts.learning_scheduler import policy
                 drain_queue = (policy(config) or {}).get('drain_queue', False)
                 pending = pending or due(db, config['automation'], include_catchup=drain_queue)

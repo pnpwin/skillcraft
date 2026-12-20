@@ -234,6 +234,15 @@ flowchart TD
     PROVIDER -->|Yes| QUIET{"Still idle, past the retry deadline and clear of live turns at worker startup?"}
     QUIET -->|Yes| DUE
     QUIET -->|No| WAIT
+    QUIET -.->|Every automatic call and retry| BG_CHECK{"Current approval and no competing user turn?"}
+    BG_CHECK -->|Approval lost| BG_STOP["Stop before sending"]
+    BG_CHECK -->|Active or uncertain| BG_HOLD["Keep the item and release the database writer"]
+    BG_HOLD -->|Recheck without new input| BG_CHECK
+    BG_CHECK -->|Client ready| BG_BUDGET{"Attempt still available?"}
+    BG_BUDGET -->|No| BG_PENDING["Resume the same item when budget returns"]
+    BG_PENDING --> RECHECK
+    BG_BUDGET -->|Yes| BG_ADMIT["Grant submission and let it finish once"]
+    BG_ADMIT --> BG_TIMES
     RECHECK -->|Eligible retry| RETRY
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT

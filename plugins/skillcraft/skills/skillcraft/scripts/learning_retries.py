@@ -1,13 +1,18 @@
 """Bounded retries of technical failures during approved Learning model calls."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import time
 
 from scripts.learning_automation import options
+from scripts import learning_dispatch as dispatch
+from scripts.utils import digest, read_json, write_json
 
 _current = ContextVar('learning_retries', default=None)
+_retry_number = ContextVar('learning_retry_number', default=0)
 DELAYS = (2, 8)
 TRANSIENT = re.compile(r'\b(?:429|502|503|504|timed? out|timeout|temporarily unavailable|'
                        r'rate limit(?:ed)?|connection reset|econnreset|service unavailable)\b', re.I)
@@ -68,6 +73,9 @@ def retry_policy(config, db, batch_id, witness=None):
     try:
         yield
     finally:
+        from scripts.learning_dispatch import clear
+
+        clear()
         _current.reset(token)
 
 
@@ -82,9 +90,65 @@ def reserve_quote_retry(config):
     return not witness or reserve_attempt(db, f'{witness}:retry:request-quote', batch) == 'reserved'
 
 
+def _binding(context, prompt, model, harness):
+    _, batch, witness = context
+    fields = [batch, witness, prompt, model, harness]
+    return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def retry_point(output, prompt, model, harness):
+    """Continue only an explicitly scheduled retry of these exact inputs.
+
+    The previous response can still be at the stable path or already archived
+    if the worker exited while preparing the next native client.
+    """
+    worker = dispatch.current()
+    if not worker:
+        return None
+    dispatch.retire_prepared(output)
+    context = _current.get()
+    if output.resolve() != output or not output.is_relative_to(worker.config['state']):
+        return None
+    path = output
+    if not path.exists():
+        for n in reversed(range(1, len(DELAYS) + 1)):
+            previous = output.with_name(f'{output.name}.retry-{n}')
+            if previous.exists() or previous.is_symlink():
+                path = previous
+                break
+    receipt, run = path / 'retry-pending.json', path / 'run.json'
+    if (not context or path.is_symlink() or not receipt.is_file() or receipt.is_symlink()
+            or receipt.stat().st_nlink != 1 or not run.is_file() or run.is_symlink() or run.stat().st_nlink != 1):
+        if path != output or receipt.exists() or receipt.is_symlink():
+            raise ValueError('Interrupted Learning retry has incomplete or unapproved evidence')
+        return None
+    saved = read_json(receipt)
+    if not isinstance(saved, dict):
+        raise ValueError('Invalid interrupted retry receipt')
+    index = saved.get('index')
+    if (type(index) is not int or not 0 <= index < len(DELAYS)
+            or path not in (output, output.with_name(f'{output.name}.retry-{index + 1}'))
+            or saved.get('binding') != _binding(context, prompt, model, harness)
+            or saved.get('response') != digest(run)):
+        raise ValueError('Interrupted Learning retry no longer matches its input or previous result')
+    result = read_json(run)
+    if not isinstance(result, dict) or not transient(result):
+        raise ValueError('Interrupted Learning retry has no transient failure')
+    return index, result
+
+
+def retry_number():
+    return _retry_number.get()
+
+
 def run(once, prompt, output, model, **kwargs):
     context = _current.get()
-    if not context or kwargs.get('mode') not in {'optimizer', 'judge'}:
+    if kwargs.get('mode') not in {'optimizer', 'judge'}:
+        return once(prompt, output, model, **kwargs)
+    if not context:
+        # A change in retry policy must not turn a saved retry into a new call.
+        if dispatch.current():
+            retry_point(Path(output), prompt, model, kwargs.get('harness', 'opencode'))
         return once(prompt, output, model, **kwargs)
     from scripts.runtime import ModelLaunchDenied, require_model_consent
     from scripts.learning_after_turn import release_attempt, reserve_attempt
@@ -92,10 +156,20 @@ def run(once, prompt, output, model, **kwargs):
     db, batch, witness = context
     output = Path(output)
     retry_witness = None
-    for index in range(len(DELAYS) + 1):
+    harness = kwargs.get('harness', 'opencode')
+    saved = retry_point(output, prompt, model, harness)
+    for index in range(saved[0] if saved else 0, len(DELAYS) + 1):
         try:
             require_model_consent()
-            result = once(prompt, output, model, **kwargs)
+            if saved:
+                result = saved[1]
+                saved = None
+            else:
+                number = _retry_number.set(index)
+                try:
+                    result = once(prompt, output, model, **kwargs)
+                finally:
+                    _retry_number.reset(number)
         except ModelLaunchDenied as error:
             if retry_witness:
                 release_attempt(db, retry_witness, batch)
@@ -106,8 +180,16 @@ def run(once, prompt, output, model, **kwargs):
             return result
         if not transient(result) or index == len(DELAYS):
             return result
+        if dispatch.current() and (output / 'run.json').is_file():
+            write_json(output / 'retry-pending.json', {
+                'index': index, 'binding': _binding(context, prompt, model, harness),
+                'response': digest(output / 'run.json'),
+            })
         time.sleep(DELAYS[index])
         try:
+            from scripts.learning_dispatch import before_attempt
+
+            before_attempt(model, kwargs)
             require_model_consent()
         except ModelLaunchDenied as error:
             # The prior call ran. No new reservation has been made yet.
@@ -115,7 +197,11 @@ def run(once, prompt, output, model, **kwargs):
             raise
         if witness:
             retry_witness = _retry_witness(witness, output, index)
-            if reserve_attempt(db, retry_witness, batch) != 'reserved':
+            reservation = reserve_attempt(db, retry_witness, batch)
+            if reservation == 'limit' and dispatch.current():
+                raise dispatch.Deferred('deferred_budget')
+            if reservation != 'reserved':
                 return result
         # The final attempt stays at the stable path expected by validators.
-        output.rename(output.with_name(f'{output.name}.retry-{index + 1}'))
+        if output.exists():
+            output.rename(output.with_name(f'{output.name}.retry-{index + 1}'))

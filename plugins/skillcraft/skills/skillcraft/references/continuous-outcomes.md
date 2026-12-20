@@ -101,7 +101,11 @@ A compatible turn journal remains usable.
   rejected the connection. None of these counts proves provider execution.
   A failed preflight can produce
   a launch without a dispatch, even if a session has already been created.
-  `runner_retries` counts additional launches by the existing retry loop.
+  An automatic client can also wait between launch and dispatch while a
+  user turn is active. This wait is outside the native request interval.
+  See [interactive priority](learning.md#interactive-use-of-a-shared-provider)
+  for the live worker status. `runner_retries` counts additional launches by
+  the existing retry loop.
   An interrupted worker can lose samples before the job has flushed its
   results. Use the existing attempt ledger for budget decisions.
 - `groups` separates client, operation, provider resource and model. Local

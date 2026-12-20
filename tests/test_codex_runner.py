@@ -12,6 +12,24 @@ from scripts import codex_runner
 
 
 class CodexRunnerTests(unittest.TestCase):
+    def test_broken_dispatch_cli_fails_before_loading_the_request(self):
+        from scripts import hermes_runner
+
+        lists = [
+            ['--learning-dispach-fd=3'],
+            ['--learning-dispatch-fd=2'],
+            ['--learning-dispatch-fd=3', '--learning-dispatch-fd=3'],
+            ['--learning-dispatch-fd=2147483647'],
+        ]
+        with tempfile.TemporaryFile() as non_socket:
+            lists.append([f'--learning-dispatch-fd={non_socket.fileno()}'])
+            for main in (codex_runner.main, hermes_runner.main):
+                for flags in lists:
+                    with (self.subTest(main=main, flags=flags), patch('sys.stderr'),
+                          self.assertRaises(SystemExit) as failure):
+                        main(['unread-request.json', *flags])
+                    self.assertEqual(2, failure.exception.code)
+
     def test_runner_termination_during_version_check_records_preflight_and_still_exits(self):
         with (tempfile.TemporaryDirectory() as root,
               patch.object(codex_runner.shutil, "which", return_value="/test/codex"),

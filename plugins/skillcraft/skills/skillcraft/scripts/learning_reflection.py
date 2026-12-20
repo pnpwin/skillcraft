@@ -2169,7 +2169,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             validate_inputs(config, rows)
         except (OSError, KeyError, TypeError, ValueError):
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
-    saved_attempt = attempt.exists()
+    from scripts.learning_retries import retry_point
+
+    interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
+    saved_attempt = attempt.exists() and interrupted_retry is None
     if saved_attempt:
         run = read_json(attempt / 'run.json') if (attempt / 'run.json').is_file() else {}
         if run.get('status') == 'completed':
@@ -2181,7 +2184,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         with approved_runner(config, harness, optimizer_settings, skill_name=skill_name):
             if routed:
                 require_model_consent()
-            if early_witness:
+            if early_witness and not interrupted_retry:
                 from scripts.learning_after_turn import reserve_attempt
 
                 reservation = reserve_attempt(db, early_witness, batch_id, now=now)

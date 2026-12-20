@@ -247,6 +247,27 @@ def queued(db, config, *, now=None):
     return bool(row and (row[0] == 'running' or budget_available(db, now=now)))
 
 
+def _dispatch_budget_at(db, now):
+    """A running batch may be paused at the rolling limit, including on retry."""
+    from scripts.learning_after_turn import budget_resume_at
+
+    if not _table(db, 'learning_batches') or not _table(db, 'learning_batch_items'):
+        return None
+    running = {row[0] for row in db.execute("SELECT id FROM learning_batches WHERE status='running'")}
+    if not running:
+        return None
+    pending = db.execute(
+        "SELECT i.batch_id,i.result FROM learning_batch_items i JOIN learning_batches b ON i.batch_id=b.id "
+        "WHERE b.status='running' AND i.status='pending' AND i.result IS NOT NULL")
+    for batch_id, raw in pending:
+        result = json.loads(raw)
+        if result.get('status') == 'dispatch_pending' and result.get('reason') == 'deferred_budget':
+            running.discard(batch_id)
+    if not running:
+        return budget_resume_at(db, now=now)
+    return None
+
+
 def ready(db, config, *, now=None, include_queue=True):
     from scripts.learning_batch import due, _utc
     from scripts.learning_replay import automatic_lesson
@@ -255,11 +276,12 @@ def ready(db, config, *, now=None, include_queue=True):
     settings = policy(config)
     if not settings:
         return False
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_batches'").fetchone() and db.execute(
-            "SELECT 1 FROM learning_batches WHERE status='running' LIMIT 1").fetchone():
-        return True
-    if due(db, automation, now=now, include_catchup=settings['drain_queue']):
-        return True
+    if _dispatch_budget_at(db, now) is None:
+        if _table(db, 'learning_batches') and db.execute(
+                "SELECT 1 FROM learning_batches WHERE status='running' LIMIT 1").fetchone():
+            return True
+        if due(db, automation, now=now, include_catchup=settings['drain_queue']):
+            return True
     if include_queue and settings['drain_queue'] and queued(db, config, now=now):
         return True
     if not config.get('task_profile'):
@@ -896,7 +918,10 @@ def _inspect(db, config, record, now, *, check_linked=True):
         ).fetchone()[0]
     deadlines = []
     automation = config['automation']
-    if automation.get('create') or automation.get('improve'):
+    budget_resume = _dispatch_budget_at(db, current)
+    if budget_resume is not None:
+        deadlines.append(budget_resume.timestamp())
+    elif automation.get('create') or automation.get('improve'):
         schedule = (db.execute('SELECT next_due_at,last_started_at FROM learning_automation_schedule WHERE id=1').fetchone()
                     if _table(db, 'learning_automation_schedule') else None)
         if schedule and schedule[1]:
@@ -911,10 +936,9 @@ def _inspect(db, config, record, now, *, check_linked=True):
                      or policy(config)['retry_transient_errors'])
     pending = ready(db, config, now=current, include_queue=include_queue) or (
         check_linked and (Path(config['state']) / 'linked-pending.json').is_file())
-    budget_resume = None
     if pending:
         deadlines.append(now)
-    elif oldest and include_queue and policy(config)['drain_queue']:
+    elif budget_resume is None and oldest and include_queue and policy(config)['drain_queue']:
         from scripts.learning_after_turn import budget_resume_at
 
         budget_resume = budget_resume_at(db, now=current)
@@ -1033,6 +1057,14 @@ def _public(record):
               'last_worker_result', 'last_check_at', 'last_started_at', 'last_completed_at',
               'last_activity_at', 'next_due_at', 'retry_at')
     result = {field: record.get(field) for field in fields}
+    phase = record.get('dispatch_state')
+    if phase in ('foreground_active', 'foreground_unavailable', 'resumed', 'stopped'):
+        result['dispatch_state'] = phase
+        if phase in ('foreground_active', 'foreground_unavailable'):
+            result['dispatch_resume_when'] = ('foreground_clear' if phase == 'foreground_active'
+                                               else 'foreground_check_available')
+        elif type(record.get('dispatch_wait_ms')) is int and record['dispatch_wait_ms'] >= 0:
+            result['dispatch_wait_ms'] = record['dispatch_wait_ms']
     if result['reason'] == 'foreground_active':
         result['resume_when'] = 'foreground_clear'
     if result['reason'] == 'foreground_unavailable':
@@ -1134,6 +1166,17 @@ def status(config):
         reason = 'not_registered' if policy(config) else 'policy_unavailable_or_disabled'
         return {'mechanism': mechanism, 'registered': False, 'reason': reason}
     result = {**_public(record), 'mechanism': mechanism, 'registered': True}
+    if 'dispatch_resume_when' in result:
+        from scripts.learning_dispatch import current
+
+        try:
+            active = current() or _held(Path(config['state']) / 'worker.lock')
+        except (OSError, ValueError):
+            active = None
+        if active is False:
+            # A hard exit can prevent the worker from closing its wait receipt.
+            result['dispatch_state'] = 'stopped'
+            result.pop('dispatch_resume_when')
     if not policy(config) and result['reason'] not in {
             'publication_rolled_back', 'publication_recovery_blocked', 'publication_recovery_cleared'}:
         result['reason'] = 'policy_unavailable_or_disabled'

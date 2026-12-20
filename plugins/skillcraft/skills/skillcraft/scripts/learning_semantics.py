@@ -6,7 +6,8 @@ from scripts.learning_automation import options
 
 
 def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witness=None):
-    from scripts.learning_batch import _scope_hash
+    from scripts import learning_dispatch
+    from scripts.learning_batch import _scope_hash, _table_exists
     from scripts.learning_history_repeated import MAX_OBSERVATIONS, review_repeated
     from scripts.learning_profile import reflection_harnesses, reflection_optimizer
     from scripts.learning_retries import retry_policy
@@ -78,23 +79,31 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         db.commit()
         batch_id = db.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence "
                               "WHERE name='learning_batches'),0)+1").fetchone()[0]
+        witness = early_witness + ':procedure-comparison' if early_witness else None
+        if witness and learning_dispatch.current() and _table_exists(db, 'after_turn_attempts'):
+            # Planning precedes the batch insert. Another batch may have taken
+            # the next ID while this exact turn was waiting for retry budget.
+            previous = db.execute('SELECT batch_id FROM after_turn_attempts WHERE witness=?', (witness,)).fetchone()
+            if previous:
+                batch_id = previous[0]
         attempt = config['state'] / 'batches' / str(batch_id) / 'procedure-comparison'
-        if attempt.exists():
-            return set()
-        witness = None
-        if early_witness:
+
+        def reserve_initial():
+            if not witness:
+                return
             from scripts.learning_after_turn import reserve_attempt
-            witness = early_witness + ':procedure-comparison'
-            current()
+
             if reserve_attempt(db, witness, batch_id) != 'reserved':
-                return set()
+                raise ValueError('The procedure comparison has no available initial attempt')
+
         try:
             from scripts.learning_timing_background import job as timing_job
             with (model_consent(current), retry_policy(config, db, batch_id, witness),
                   timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
                              early_witness=early_witness, rows=selected, origin='observations',
                              reload_config=reload_config)):
-                lessons = review_repeated(approved, records, attempt, skill_name=name)
+                lessons = review_repeated(approved, records, attempt, skill_name=name,
+                                          reserve_initial=reserve_initial)
         except (ValueError, OSError):
             # A failed comparison has no authority over the ordinary planner.
             return set()

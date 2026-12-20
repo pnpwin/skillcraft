@@ -1,0 +1,842 @@
+"""Automatic dispatch, including the last boundary inside a prepared native client."""
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+import json
+import sys
+from threading import Event
+from unittest import TestCase
+from unittest.mock import patch
+
+from scripts import learning, learning_after_turn as after, learning_dispatch as dispatch
+from scripts import learning_priority as priority, learning_retries as retries
+from scripts import learning_scheduler as scheduler, learning_timing_store as timing, runtime
+from tests import test_learning_foreground as foreground
+
+
+# Exercise a real inherited fd. Only the local client's final turn submission
+# is simulated. The fixture never contacts a server.
+CLIENT = """
+import json, os, sys
+from pathlib import Path
+n, question, arg = sys.argv[1:]
+assert arg.startswith('--learning-dispatch-fd=')
+fd = int(arg.split('=')[1])
+assert fd >= 3
+for i in range(int(n)):
+    os.write(fd, bytes.fromhex(question))
+    if os.read(fd, 1) != b'+':
+        sys.exit(71)
+    assert Path('request.json').is_file()
+    Path('sent-' + str(i)).write_text('ok')
+os.close(fd)
+"""
+
+
+class DispatchTests(TestCase):
+    def setUp(self):
+        self.fixture = foreground.ForegroundTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.config = self.fixture.target
+        self.db = self.enterContext(learning.connection(self.config))
+        self.output = self.config['state'] / 'test-call'
+        self.output.mkdir()
+        (self.output / 'request.pending.json').write_text('{}')
+        self.enterContext(dispatch.automatic(self.config, self.db, background=True))
+
+    def stop(self, turn='active'):
+        with learning.connection(self.fixture.source) as db:
+            timing.discard(db, ('opencode', 'session', turn))
+
+    def run_child(self, *, harness='opencode', provider='shared', count=1, request=b'?\n'):
+        cmd = [sys.executable, '-I', '-B', '-c', CLIENT, str(count), request.hex()]
+        model = {'opencode': provider + '/demo', 'hermes': provider + ':demo', 'codex': 'demo'}[harness]
+        result = dispatch.run(cmd, {'operation': 'run', 'harness': harness, 'model': {}, 'run_id': 'example'},
+                              self.output, model, cwd=self.output, env=None, timeout=8)
+        return result[0].returncode, result[2]
+
+    def count(self):
+        return after.status(self.db)['attempts_24h']
+
+    def test_client_ready_during_another_prompt_resumes_with_one_attempt(self):
+        dispatch.before_attempt('shared/demo', {})
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+        self.fixture.start(self.fixture.source)
+
+        def resume(_):
+            self.assertFalse((self.output / 'sent-0').exists())
+            self.assertFalse((self.output / 'request.json').exists())
+            self.assertEqual(self.count(), 0)
+            self.assertFalse(self.db.in_transaction)
+            state = scheduler.status(self.config)
+            self.assertEqual('foreground_active', state['dispatch_state'])
+            self.assertEqual('foreground_clear', state['dispatch_resume_when'])
+            self.stop()
+
+        with patch.object(dispatch, 'sleep', side_effect=resume) as pause:
+            self.assertEqual((0, 1), self.run_child())
+        pause.assert_called_once()
+        self.assertEqual(1, self.count())
+        self.assertTrue((self.output / 'sent-0').exists())
+        self.assertEqual('resumed', scheduler.status(self.config)['dispatch_state'])
+
+    def test_independent_worker_and_replayed_receipts(self):
+        self.fixture.start(self.fixture.source, provider='other')
+        self.fixture.start(self.fixture.source, provider='shared', turn='history', live=False)
+        with patch.object(dispatch, 'sleep', side_effect=AssertionError('unexpected hold')):
+            self.assertEqual((0, 1), self.run_child())
+
+    def test_provider_discovered_by_codex_is_used_only_for_that_turn(self):
+        self.fixture.start(self.fixture.source, provider='other')
+        route = priority.resource('opencode', 'shared/demo')
+        with patch.object(dispatch, 'sleep', side_effect=AssertionError('unexpected hold')):
+            for harness in ('codex', 'chatgpt'):
+                dispatch.before_attempt('demo', {'harness': harness})
+            self.assertEqual((0, 1), self.run_child(harness='codex', request=b'?' + route.encode() + b'\n'))
+
+    def test_codex_preparation_cannot_override_an_unknown_final_route(self):
+        self.fixture.start(self.fixture.source, provider='shared')
+        with patch.object(dispatch, 'sleep', side_effect=lambda _: self.stop()) as hold:
+            dispatch.before_attempt('demo', {'harness': 'codex'})
+            hold.assert_not_called()
+            self.assertEqual((0, 1), self.run_child(harness='codex'))
+        hold.assert_called_once()
+
+    def test_private_gateway_reconnect_rechecks_priority_and_shares_initial_budget(self):
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'hermes', 1))
+        demands = [set(), set(), {None}, set(), set()]
+        with patch.object(priority, 'foreground', side_effect=demands) as check, patch.object(dispatch, 'sleep') as hold:
+            self.assertEqual((0, 2), self.run_child(harness='hermes', count=2))
+        self.assertEqual(5, check.call_count)
+        hold.assert_called_once()
+        self.assertTrue((self.output / 'sent-1').exists())
+        self.assertEqual(1, self.count())
+
+    def test_malformed_signal_cannot_claim_any_budget(self):
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+        with self.assertRaisesRegex(ValueError, 'Malformed'):
+            self.run_child(request=b'?private\n')
+        self.assertFalse((self.output / 'sent-0').exists())
+        self.assertEqual(0, self.count())
+
+    def test_consent_revoked_during_startup_fails_closed(self):
+        after.reserve_attempt(self.db, 'task', 1)
+        self.fixture.start(self.fixture.source)
+        revoked = []
+
+        def check():
+            if revoked:
+                raise runtime.ModelLaunchDenied('Withdrawn')
+
+        def revoke(_):
+            revoked.append(True)
+            self.stop()
+
+        with runtime.model_consent(check), patch.object(dispatch, 'sleep', side_effect=revoke):
+            with self.assertRaisesRegex(runtime.ModelLaunchDenied, 'Withdrawn'):
+                self.run_child()
+        self.assertFalse((self.output / 'sent-0').exists())
+        self.assertEqual(0, self.count())
+
+    def test_scheduled_consent_is_checked_after_reporting_resume(self):
+        worker = dispatch.current()
+        self.fixture.start(self.fixture.source)
+        revoked = Event()
+
+        def consent():
+            if revoked.is_set():
+                raise runtime.ModelLaunchDenied('Withdrawn while reporting')
+
+        def report(reason, elapsed=None):
+            if reason == 'resumed':
+                revoked.set()
+
+        with (runtime.model_consent(consent), patch.object(worker, 'report', side_effect=report),
+              patch.object(dispatch, 'sleep', side_effect=lambda _: self.stop()),
+              self.assertRaisesRegex(runtime.ModelLaunchDenied, 'Withdrawn while reporting')):
+            self.run_child()
+        self.assertFalse((self.output / 'sent-0').exists())
+        self.assertEqual(0, self.count())
+
+    def test_scheduled_dispatch_rechecks_a_new_prompt_during_resume(self):
+        worker = dispatch.current()
+        self.fixture.start(self.fixture.source)
+        holds = []
+
+        def hold(_):
+            self.assertFalse((self.output / 'sent-0').exists())
+            holds.append(True)
+            self.stop('active' if len(holds) == 1 else 'next')
+
+        def report(reason, elapsed=None):
+            if reason == 'resumed' and len(holds) == 1:
+                self.fixture.start(self.fixture.source, turn='next')
+
+        with patch.object(worker, 'report', side_effect=report), patch.object(dispatch, 'sleep', side_effect=hold):
+            self.assertEqual((0, 1), self.run_child())
+        self.assertEqual(2, len(holds))
+        self.assertEqual(0, self.count())
+
+    def test_attempt_rechecks_consent_after_last_foreground_read(self):
+        worker = dispatch.current()
+        revoked = Event()
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+
+        def demand(*args, **kwargs):
+            if self.count():
+                revoked.set()
+
+        def consent():
+            if revoked.is_set():
+                raise runtime.ModelLaunchDenied('Withdrawn during last read')
+
+        with (runtime.model_consent(consent), patch.object(worker, 'demand', side_effect=demand),
+              self.assertRaisesRegex(runtime.ModelLaunchDenied, 'Withdrawn during last read')):
+            self.run_child()
+        self.assertFalse((self.output / 'sent-0').exists())
+        self.assertEqual(0, self.count())
+
+    def test_journal_busy_is_recoverable_before_issuing_the_grant(self):
+        after.reserve_attempt(self.db, 'task', 1)
+        self.db.execute('PRAGMA busy_timeout=1')
+        with learning.connection(self.config) as other:
+            other.execute('BEGIN IMMEDIATE')
+            with self.assertRaisesRegex(dispatch.Deferred, 'journal_busy'):
+                self.run_child()
+        self.assertEqual(0, self.count())
+        self.assertFalse((self.output / 'request.json').exists())
+        self.assertTrue((self.output / 'request.pending.json').is_file())
+        self.assertEqual((0, 1), self.run_child())
+        self.assertEqual(1, self.count())
+
+    def test_failed_grant_restores_the_pending_input_and_budget(self):
+        from socket import socket
+
+        after.reserve_attempt(self.db, 'task', 1)
+        with (patch.object(socket, 'sendall', side_effect=BrokenPipeError),
+              self.assertRaisesRegex(dispatch.Deferred, 'service_unavailable')):
+            self.run_child()
+        self.assertFalse((self.output / 'request.json').exists())
+        self.assertTrue((self.output / 'request.pending.json').is_file())
+        self.assertEqual(0, self.count())
+        self.assertFalse((self.output / 'sent-0').exists())
+
+    def test_output_is_published_with_a_preparation_marker(self):
+        folder = self.output.with_name('before-fixtures')
+        dispatch.start_preparation(folder, 'd' * 32)
+        self.assertTrue(dispatch.prepared(folder))
+        with self.assertRaises(FileExistsError):
+            dispatch.start_preparation(folder, 'e' * 32)
+        (folder / 'run.json').write_text('{"status":"completed"}')
+        self.assertFalse(dispatch.prepared(folder))
+
+    def test_another_claim_can_exhaust_budget_while_the_client_starts(self):
+        with patch.object(after, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            after.reserve_attempt(self.db, 'task', 1)
+            with learning.connection(self.config) as other, dispatch.automatic(self.config, other, background=False):
+                self.assertEqual('reserved', after.reserve_attempt(other, 'second', 2))
+            with self.assertRaisesRegex(dispatch.Deferred, 'deferred_budget'):
+                self.run_child()
+        self.assertFalse((self.output / 'sent-0').exists())
+        self.assertEqual([('second', 2)], [tuple(row) for row in self.db.execute(
+            'SELECT witness,batch_id FROM after_turn_attempts')])
+
+    def test_budget_clock_is_sampled_after_acquiring_the_writer(self):
+        stamp = after._stamp
+        entered = Event()
+        self.db.set_trace_callback(lambda sql: entered.set() if sql == 'BEGIN IMMEDIATE' else None)
+
+        def clock(now):
+            if now is not None:
+                return stamp(now)
+            return '2026-01-01T00:00:05Z' if entered.is_set() else '2026-01-01T00:00:00Z'
+
+        with patch.object(after, '_stamp', side_effect=clock):
+            self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1, dispatch=True))
+        self.assertEqual('2026-01-01T00:00:05Z', self.db.execute(
+            'SELECT reserved_at FROM after_turn_attempts WHERE witness=?', ('task',)).fetchone()[0])
+
+    def test_writer_commits_after_initial_check_before_budget_lock(self):
+        self.admission_race(revoke=False)
+
+    def test_consent_can_be_revoked_while_waiting_for_budget_lock(self):
+        self.admission_race(revoke=True)
+
+    def admission_race(self, *, revoke):
+        held, taking_lock, revoked = Event(), Event(), Event()
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+
+        def capture():
+            with learning.connection(self.config) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                if not revoke:
+                    seq = writer.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                                         "VALUES('opencode','live','1','user','{}')").lastrowid
+                    timing.begin(writer, seq, {'live': True, 'provider': 'shared'})
+                held.set()
+                self.assertTrue(taking_lock.wait(5))
+                if revoke:
+                    revoked.set()
+
+        def consent():
+            if revoked.is_set():
+                raise runtime.ModelLaunchDenied('Revoked during SQLite wait')
+
+        def pause(_):
+            self.assertFalse((self.output / 'sent-0').exists())
+            self.assertEqual(0, self.count())
+            self.assertFalse(self.db.in_transaction)
+            with learning.connection(self.config) as writer:
+                timing.discard(writer, ('opencode', 'live', '1'))
+
+        self.db.set_trace_callback(lambda sql: taking_lock.set() if sql == 'BEGIN IMMEDIATE' else None)
+        with (ThreadPoolExecutor(max_workers=1) as pool, runtime.model_consent(consent),
+              patch.object(dispatch, 'sleep', side_effect=pause) as sleep):
+            incoming = pool.submit(capture)
+            self.assertTrue(held.wait(5))
+            if revoke:
+                with self.assertRaisesRegex(runtime.ModelLaunchDenied, 'Revoked during SQLite wait'):
+                    self.run_child()
+                self.assertFalse((self.output / 'sent-0').exists())
+                self.assertEqual(0, self.count())
+            else:
+                self.assertEqual((0, 1), self.run_child())
+                sleep.assert_called_once()
+                self.assertEqual(1, self.count())
+            incoming.result(timeout=5)
+
+    def test_turn_arriving_while_promoting_the_marker_yields_before_send(self):
+        self.marker_race(revoke=False)
+
+    def test_consent_withdrawn_while_promoting_the_marker_prevents_send(self):
+        self.marker_race(revoke=True)
+
+    def marker_race(self, *, revoke):
+        from pathlib import Path
+
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+        original = Path.replace
+        changed = Event()
+
+        def promote(source, target):
+            result = original(source, target)
+            if target == self.output / 'request.json' and not changed.is_set():
+                changed.set()
+                if not revoke:
+                    self.fixture.start(self.fixture.source)
+            return result
+
+        def check():
+            if revoke and changed.is_set():
+                raise runtime.ModelLaunchDenied('Withdrawn at handoff')
+
+        def hold(_):
+            self.assertFalse((self.output / 'sent-0').exists())
+            self.assertFalse((self.output / 'request.json').exists())
+            self.assertEqual(0, self.count())
+            self.stop()
+
+        with (patch.object(Path, 'replace', promote), runtime.model_consent(check),
+              patch.object(dispatch, 'sleep', side_effect=hold) as sleep):
+            if revoke:
+                with self.assertRaisesRegex(runtime.ModelLaunchDenied, 'Withdrawn at handoff'):
+                    self.run_child()
+                self.assertEqual(0, self.count())
+                self.assertTrue((self.output / 'request.pending.json').exists())
+                self.assertFalse((self.output / 'sent-0').exists())
+            else:
+                self.assertEqual((0, 1), self.run_child())
+                sleep.assert_called_once()
+                self.assertEqual(1, self.count())
+
+    def test_unreachable_runner_releases_only_this_reservation(self):
+        with dispatch.automatic(self.config, self.db, background=False):
+            after.reserve_attempt(self.db, 'other', 1)
+        after.reserve_attempt(self.db, 'task', 1)
+        def disconnected():
+            raise BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            dispatch.current().grant(disconnected)
+        self.assertEqual(['other'], [r[0] for r in self.db.execute('SELECT witness FROM after_turn_attempts')])
+
+    def test_a_parallel_replay_can_reserve_its_first_attempt_only_once(self):
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'lesson', 1))
+        sends = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(copy_context().run, dispatch.current().grant, lambda: sends.append(True))
+                     for _ in range(2)]
+            for call in calls:
+                call.result(timeout=12)
+        self.assertEqual([True, True], sends)
+        self.assertEqual(1, self.count())
+
+    def test_foreground_during_retry_delay_preserves_first_response(self):
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+        self.output.joinpath('request.pending.json').unlink()
+        self.output.rmdir()
+        actual, waits = [], []
+
+        def once(prompt, output, model, **kwargs):
+            output.mkdir()
+            dispatch.current().grant(lambda: actual.append(self.count()))
+            result = {'status': 'rate_limited' if len(actual) == 1 else 'completed'}
+            (output / 'run.json').write_text(json.dumps(result))
+            return result
+
+        def hold(_):
+            waits.append(self.count())
+            self.assertEqual('rate_limited', json.loads((self.output / 'run.json').read_text())['status'])
+            self.stop()
+
+        with (retries.retry_policy(self.config, self.db, 1, 'task'),
+              patch.object(runtime, '_run_once', side_effect=once),
+              patch.object(retries.time, 'sleep', side_effect=lambda _: self.fixture.start(self.fixture.source)),
+              patch.object(dispatch, 'sleep', side_effect=hold)):
+            result = runtime.run_model('test', self.output, 'shared/demo', mode='optimizer')
+        self.assertEqual('completed', result['status'])
+        self.assertEqual([1, 2], actual)
+        self.assertEqual([1], waits)
+        self.assertTrue((self.output.with_name('test-call.retry-1') / 'run.json').exists())
+
+    def prepare_client(self, folder):
+        folder.mkdir(exist_ok=True)
+        (folder / 'request.pending.json').write_text(json.dumps({
+            'operation': 'run', 'output': str(folder), 'run_id': 'a' * 32,
+        }))
+
+    def test_an_active_preparation_cannot_be_replaced_under_the_client(self):
+        self.prepare_client(self.output)
+        worker = dispatch.current()
+
+        def while_waiting(*args, **kwargs):
+            with self.assertRaisesRegex(dispatch.Deferred, 'service_unavailable'):
+                dispatch.retire_prepared(self.output)
+            self.assertTrue((self.output / 'request.pending.json').exists())
+
+        with patch.object(worker, 'wait', side_effect=while_waiting) as waiting:
+            self.assertEqual((0, 1), self.run_child())
+        waiting.assert_called_once()
+        self.assertTrue((self.output / 'request.json').exists())
+
+    def test_unissued_runner_does_not_create_an_issued_request(self):
+        from types import SimpleNamespace
+
+        for status, code in [('preflight_error', 'authorization_required'), ('preflight_error', 'dispatch_denied'),
+                             ('runner_error', 'dispatch_denied'), ('runner_lost', None)]:
+            with self.subTest(status=status, code=code):
+                folder = self.output / (status + '-' + str(code))
+
+                def unissued(command, request, output, *args, **kwargs):
+                    (output / 'run.json').write_text(json.dumps({
+                        'run_id': request['run_id'], 'status': status, 'error_code': code,
+                    }))
+                    return SimpleNamespace(returncode=1), '', 0
+
+                with patch.object(dispatch, 'run', side_effect=unissued):
+                    def client():
+                        return runtime.run_model('test', folder, 'shared/demo', mode='optimizer')
+
+                    if code == 'authorization_required':
+                        self.assertEqual(code, retries.preflight_wait(client()))
+                    else:
+                        with self.assertRaisesRegex(dispatch.Deferred, 'service_unavailable'):
+                            client()
+                self.assertTrue(dispatch.prepared(folder))
+                self.assertFalse((folder / 'request.json').exists())
+                self.assertEqual(0, self.count())
+
+    def test_dead_client_can_confirm_no_grant_after_file_promotion(self):
+        for harness in ('codex', 'opencode', 'hermes'):
+            with self.subTest(harness=harness):
+                self.closed_handoff(harness)
+
+    def test_uncertain_or_inconsistent_handoffs_remain_charged(self):
+        for issue in ('no_lock', 'changed_id', 'unknown_error', 'issued', 'timing', 'response',
+                      'gateway_reconnect', 'unrelated_client', 'linked_receipt', 'missing_timing'):
+            with self.subTest(issue=issue):
+                self.closed_handoff('hermes' if issue == 'gateway_reconnect' else 'codex', issue=issue)
+
+    def closed_handoff(self, harness, *, issue=None):
+        folder = self.output / (issue or harness)
+        run_id = f'{len(list(self.output.iterdir())):032x}'
+        folder.mkdir()
+        request = {'run_id': run_id, 'output': str(folder), 'operation': 'run', 'harness': harness}
+        (folder / 'request.json').write_text(json.dumps(request))
+        if issue != 'no_lock':
+            (folder / '.preparation.lock').touch()
+        outcome = {'run_id': 'a' * 32 if issue == 'changed_id' else run_id,
+                   'status': 'runner_error' if harness == 'hermes' else 'preflight_error',
+                   'error_code': 'other' if issue == 'unknown_error' else 'dispatch_denied',
+                   'harness': 'opencode' if issue == 'unrelated_client' else harness}
+        if issue == 'issued':
+            outcome['turn_id'] = 'started'
+        if issue == 'response':
+            (folder / 'response.txt').touch()
+        if issue == 'gateway_reconnect':
+            (folder / 'gateway-startup-failure.jsonl').touch()
+        receipt = folder / 'run.json'
+        if issue == 'linked_receipt':
+            receipt.symlink_to(folder / 'other')
+        receipt.write_text(json.dumps(outcome))
+        if issue != 'missing_timing':
+            (folder / 'timing.json').write_text(json.dumps({
+                'request': {'start_ms': 1} if issue == 'timing' else None, 'no_dispatch': True}))
+        before = self.count()
+        self.assertEqual('reserved', after.reserve_attempt(
+            self.db, folder.name, 1, dispatch=True, admission=(str(folder.relative_to(self.config['state'])), run_id)))
+        with (learning.connection(self.config) as resumed,
+              dispatch.automatic(self.config, resumed, background=True)):
+            self.assertEqual(before + int(bool(issue)), after.status(resumed)['attempts_24h'])
+            dispatch.retire_prepared(folder)
+            self.assertEqual(bool(issue), folder.exists())
+
+    def test_interruption_after_sql_commit_before_grant_does_not_spend_an_attempt(self):
+        self.check_admission_recovery('pending')
+
+    def test_recovery_keeps_confirmed_or_ambiguous_charges(self):
+        self.check_admission_recovery('admitted')
+
+    def test_recovery_keeps_a_charge_for_an_unrelated_input(self):
+        self.check_admission_recovery('mismatch')
+
+    def check_admission_recovery(self, phase):
+        # The previous worker has committed its claim. The child may observe
+        # a grant only after the parent has promoted the pending request.
+        self.prepare_client(self.output)
+        run_id = ('a' if phase != 'mismatch' else 'b') * 32
+        self.assertEqual('reserved', after.reserve_attempt(
+            self.db, 'task', 1, dispatch=True, admission=(self.output.name, run_id)))
+        if phase == 'admitted':
+            (self.output / 'request.pending.json').replace(self.output / 'request.json')
+        self.assertEqual(1, self.count())
+        with (learning.connection(self.config) as resumed,
+              dispatch.automatic(self.config, resumed, background=True)):
+            self.assertEqual(0, resumed.execute('SELECT COUNT(*) FROM after_turn_admissions').fetchone()[0])
+            self.assertEqual(0 if phase == 'pending' else 1, after.status(resumed)['attempts_24h'])
+            if phase == 'pending':
+                self.assertEqual('reserved', after.reserve_attempt(resumed, 'task', 1))
+                self.assertEqual((0, 1), self.run_child())
+            else:
+                self.assertEqual('already_reserved', after.reserve_attempt(resumed, 'task', 1))
+        self.assertEqual(1, self.count())
+
+    def test_interrupted_setup_is_replaceable_only_before_admission(self):
+        self.assertFalse(dispatch.prepared(self.output))
+        self.prepare_client(self.output)
+        admitted = self.output / 'request.json'
+        admitted.write_text('{}')
+        self.assertFalse(dispatch.prepared(self.output))
+        admitted.unlink()
+        self.assertTrue(dispatch.prepared(self.output))
+        alias = self.output.with_name('alias')
+        alias.symlink_to(self.output)
+        self.assertFalse(dispatch.prepared(alias))
+        # A dropped client did not send any request. This is safe even if
+        # retrying actual transient provider errors is disabled.
+        self.assertIsNone(retries.retry_point(self.output, 'test', 'shared/demo', 'opencode'))
+        self.assertFalse(self.output.exists())
+        self.assertEqual(0, self.count())
+
+    def test_interrupted_retry_with_archived_failure(self):
+        self.check_interrupted_retry(archived=True)
+
+    def test_interrupted_retry_during_backoff(self):
+        self.check_interrupted_retry(archived=False)
+
+    def check_interrupted_retry(self, *, archived):
+        self.output.joinpath('request.pending.json').unlink()
+        self.output.rmdir()
+        actual = []
+
+        def once(prompt, output, model, **kwargs):
+            output.mkdir()
+            dispatch.current().grant(lambda: actual.append(self.count()))
+            result = {'status': 'rate_limited'}
+            (output / 'run.json').write_text(json.dumps(result))
+            return result
+
+        def run():
+            return runtime.run_model('test', self.output, 'shared/demo', mode='optimizer')
+
+        with (retries.retry_policy(self.config, self.db, 1, 'task'),
+              patch.object(runtime, '_run_once', side_effect=once),
+              patch.object(retries.time, 'sleep', side_effect=InterruptedError)):
+            after.reserve_attempt(self.db, 'task', 1)
+            with self.assertRaises(InterruptedError):
+                run()
+        self.assertEqual([1], actual)
+        if archived:
+            self.output.rename(self.output.with_name('test-call.retry-1'))
+            self.prepare_client(self.output)
+        with (dispatch.automatic(self.config, self.db, background=True),
+              retries.retry_policy(self.config, self.db, 1, 'task'),
+              patch.object(runtime, '_run_once', side_effect=once),
+              patch.object(retries.time, 'sleep')):
+            with self.assertRaisesRegex(ValueError, 'no longer matches'):
+                retries.retry_point(self.output, 'changed', 'shared/demo', 'opencode')
+            self.assertEqual('rate_limited', run()['status'])
+        self.assertEqual([1, 2, 3], actual)
+        self.assertEqual(3, self.count())
+        self.assertTrue((self.output.with_name('test-call.retry-2') / 'run.json').is_file())
+        self.assertFalse((self.output / 'retry-pending.json').exists())
+
+    def test_incomplete_or_linked_retry_archive_never_starts_over(self):
+        for issue in ('no_receipt', 'no_run', 'linked_receipt', 'linked_run', 'linked_directory'):
+            with self.subTest(issue=issue):
+                folder = self.output / issue
+                archive = folder.with_name(issue + '.retry-1')
+                if issue == 'linked_directory':
+                    archive.symlink_to(folder)
+                else:
+                    archive.mkdir()
+                    for kind, name in [('receipt', 'retry-pending.json'), ('run', 'run.json')]:
+                        if issue == 'linked_' + kind:
+                            (archive / name).symlink_to(self.output / 'request.pending.json')
+                        elif issue != 'no_' + kind:
+                            (archive / name).write_text('{}')
+                with (retries.retry_policy(self.config, self.db, 1, 'task'),
+                      patch.object(runtime, '_run_once', return_value={'status': 'completed'}) as once,
+                      self.assertRaisesRegex(ValueError, 'retry')):
+                    runtime.run_model('test', folder, 'shared/demo', mode='optimizer')
+                once.assert_not_called()
+        self.assertEqual(0, self.count())
+
+    def test_disabling_retries_does_not_convert_an_archive_to_a_first_call(self):
+        folder = self.output / 'saved'
+        folder.with_name('saved.retry-1').mkdir()
+        with (patch.object(runtime, '_run_once', return_value={'status': 'completed'}) as once,
+              self.assertRaisesRegex(ValueError, 'retry')):
+            runtime.run_model('test', folder, 'shared/demo', mode='optimizer')
+        once.assert_not_called()
+
+    def test_explicit_run_and_catalog_lookup_are_outside_the_worker(self):
+        with patch.object(priority, 'foreground', side_effect=AssertionError('unexpected background check')):
+            dispatch.before_attempt('shared/demo', {'operation': 'catalog_probe'})
+            with dispatch.automatic(self.config, self.db, background=False):
+                self.assertIsNone(dispatch.current())
+                dispatch.before_attempt('shared/demo', {})
+                self.assertEqual('reserved', after.reserve_attempt(self.db, 'manual', 4))
+        self.assertEqual(1, self.count())
+
+    def test_ambiguous_sqlite_read_holds_then_rechecks_without_touching_attempts(self):
+        with patch.object(priority, 'foreground', side_effect=[{priority.UNAVAILABLE}, set()]), \
+                patch.object(dispatch, 'sleep') as wait:
+            dispatch.before_attempt('shared/demo', {})
+        wait.assert_called_once()
+        self.assertEqual(0, self.count())
+
+
+class DurableDispatchTests(TestCase):
+    def setUp(self):
+        from tests.test_learning_continuous import ContinuousTests
+
+        fixture = ContinuousTests()
+        self.addCleanup(fixture.doCleanups)
+        self.case = fixture.fixture(policy={'auto_apply': False, 'periodic_review': {'enabled': False}})
+        self.case.decision = 'skip'
+        self.case.batch()
+        fixture.send(self.case, 'complex', 10)
+        self.db = self.case.db
+        self.queue = self.db.execute('SELECT id FROM after_turn_queue').fetchone()[0]
+        self.enterContext(patch.object(priority, 'foreground', return_value=set()))
+
+    def batch(self, start=None, *, scheduled=False):
+        from scripts.learning_batch import run_batch
+
+        def send(prompt, output, model, **kwargs):
+            if start:
+                start(output)
+            dispatch.current().grant(lambda: None)
+            result = self.case.propose(prompt, output, model, **kwargs)
+            (output / 'run.json').write_text(json.dumps(result))
+            (output / 'request.json').write_text(json.dumps({'prompt': prompt, 'harness': kwargs['harness']}))
+            return result
+
+        with (dispatch.automatic(self.case.config, self.db, background=True),
+              patch.object(runtime, 'run_model', side_effect=send)):
+            return run_batch(self.case.config, self.db, update=self.fail,
+                             after_turn_id=None if scheduled else self.queue)
+
+    def test_disconnect_before_admission_resumes_same_item(self):
+        def dropped(folder):
+            dispatch.start_preparation(folder, 'a' * 32)
+            raise dispatch.Deferred('service_unavailable')
+
+        with self.assertRaises(dispatch.Deferred):
+            self.batch(dropped)
+        self.assertEqual(0, after.status(self.db)['attempts_24h'])
+        before = self.db.execute('SELECT id,batch_id FROM learning_batch_items').fetchone()
+        result = self.batch()
+        self.assertEqual('nothing_to_save', result['items'][0]['result']['status'])
+        self.assertEqual([tuple(before) + ('done',)], [tuple(row) for row in self.db.execute(
+            'SELECT id,batch_id,status FROM learning_batch_items')])
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+        self.assertEqual(['reflect'], self.case.calls)
+
+    def test_budget_race_does_not_spin_an_overdue_scheduler(self):
+        from datetime import datetime, timedelta, timezone
+
+        def competing_writer(folder):
+            dispatch.start_preparation(folder, 'b' * 32)
+            with learning.connection(self.case.config) as other, dispatch.automatic(
+                    self.case.config, other, background=False):
+                self.assertEqual('reserved', after.reserve_attempt(other, 'competing', 17))
+
+        with patch.object(after, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(dispatch.Deferred, 'deferred_budget'):
+                self.batch(competing_writer)
+            self.db.execute('UPDATE learning_automation_schedule SET last_started_at=NULL,next_due_at=NULL')
+            self.db.commit()
+            now = datetime.now(timezone.utc) + timedelta(hours=1)
+            self.assertFalse(scheduler.ready(self.db, self.case.config, now=now))
+            state = scheduler._inspect(self.db, self.case.config, {}, now.timestamp())
+            self.assertEqual(after.budget_resume_at(self.db, now=now).timestamp(), state['next_due_at'])
+            self.assertEqual([], self.case.calls)
+            after.release_attempt(self.db, 'competing', 17)
+            self.db.commit()
+            self.assertTrue(scheduler.ready(self.db, self.case.config))
+            self.assertEqual('done', self.batch(scheduled=True)['status'])
+            self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM learning_batch_items').fetchone()[0])
+            self.assertEqual(1, after.status(self.db)['attempts_24h'])
+            self.assertEqual(['reflect'], self.case.calls)
+
+    def test_scheduled_deadline_cannot_discard_a_finished_reflection(self):
+        def finish(prompt, output, model, **kwargs):
+            dispatch.current().grant(lambda: None)
+            saved = self.case.propose(prompt, output, model, **kwargs)
+            (output / 'run.json').write_text(json.dumps(saved))
+            (output / 'request.json').write_text(json.dumps({'prompt': prompt, 'harness': kwargs['harness']}))
+            raise KeyboardInterrupt
+
+        from scripts.learning_batch import run_batch
+
+        with (dispatch.automatic(self.case.config, self.db, background=True),
+              patch.object(runtime, 'run_model', side_effect=finish),
+              self.assertRaises(KeyboardInterrupt)):
+            run_batch(self.case.config, self.db, update=self.fail, after_turn_id=self.queue)
+        self.db.execute('UPDATE learning_automation_schedule SET last_started_at=NULL,next_due_at=NULL')
+        self.db.commit()
+        self.assertEqual('done', self.batch(scheduled=True)['status'])
+        self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+        self.assertEqual(['reflect'], self.case.calls)
+
+
+class InterruptedRevisionTests(TestCase):
+    def setUp(self):
+        from tests.test_learning_retry import LearningRetryTest
+
+        f = self.fixture = LearningRetryTest()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.configuration['skills']['demo']['auto_apply'] = False
+        f.configuration['automation'] = {
+            'improve': True, 'reflect': True, 'auto_apply': False, 'ab_before_apply': True,
+            'harnesses': {'codex': {'model': 'gpt-test'}}, 'periodic_review': {'enabled': False},
+        }
+        f.seed()
+        self.db = self.enterContext(learning.connection(f.config))
+        self.db.execute("DELETE FROM evidence WHERE kind='success'")
+        self.db.commit()
+        self.original = f.markdown.read_bytes()
+        self.enterContext(patch.object(priority, 'foreground', return_value=set()))
+
+    def batch(self, optimizer, quality):
+        from scripts import learning_batch, learning_worker
+
+        config = self.fixture.config
+        with (dispatch.automatic(config, self.db, background=True),
+              patch.object(learning_worker, 'run_model', side_effect=optimizer),
+              patch.object(learning_worker, 'run_quality', side_effect=quality)):
+            return learning_batch.run_batch(
+                config, self.db, update=lambda *args: learning_worker.scheduled_candidate(config, self.db, *args))
+
+    def test_resume_before_optimizer(self):
+        def disconnect(prompt, output, model, **kwargs):
+            dispatch.start_preparation(output, 'c' * 32)
+            raise dispatch.Deferred('service_unavailable')
+
+        with self.assertRaises(dispatch.Deferred):
+            self.batch(disconnect, self.fail)
+        self.assertEqual('done', self.batch(self.fixture.no_change, self.fail)['status'])
+        self.assertEqual(['no_change'], [r[0] for r in self.db.execute('SELECT status FROM revisions')])
+        self.assertEqual(self.original, self.fixture.markdown.read_bytes())
+
+    def test_parent_finalized_result_replaces_a_second_optimizer_call(self):
+        self.optimizer_recovery(corrupt=False)
+
+    def test_partial_child_result_cannot_authorize_validation(self):
+        self.optimizer_recovery(corrupt=True)
+
+    def optimizer_recovery(self, *, corrupt):
+        from scripts.compliance import runner_hash
+        from scripts.utils import digest, write_json
+
+        def finish(prompt, output, model, **kwargs):
+            self.fixture.no_change(prompt, output, model)
+            write_json(output / 'request.json', {
+                'prompt': prompt, 'mode': 'optimizer', 'harness': 'codex', 'run_id': 'a' * 32,
+                'model': runtime.model_ref(model, 'codex'), 'output': str(output),
+            })
+            run = {'harness': 'codex', 'run_id': 'a' * 32, 'status': 'completed'}
+            if not corrupt:
+                run['runner_hash'] = runner_hash('codex')
+                run['evidence_hashes'] = {p: digest(output / p) for p in ('request.json', 'response.txt')}
+            write_json(output / 'run.json', run)
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.batch(finish, self.fail)
+        self.batch(self.fail, self.fail)
+        self.assertEqual(['blocked' if corrupt else 'no_change'], [
+            r[0] for r in self.db.execute('SELECT status FROM revisions')])
+        self.assertEqual(self.original, self.fixture.markdown.read_bytes())
+
+    def test_prepared_proposal_survives_wait_before_first_validation(self):
+        self.resume_validation(change=False)
+
+    def test_saved_proposal_is_rechecked_before_validation(self):
+        self.resume_validation(change=True)
+
+    def test_denied_first_validation_can_restart_from_the_saved_proposal(self):
+        self.resume_validation(change=False, client='denied')
+
+    def test_an_issued_first_validation_is_not_replayed(self):
+        self.resume_validation(change=False, client='issued')
+
+    def test_an_unrelated_validation_diagnostic_blocks_replay(self):
+        self.resume_validation(change=False, client='mismatch')
+
+    def resume_validation(self, *, change, client=None):
+        from pathlib import Path
+        from scripts.learning_worker import proposal_record
+
+        def stop(*args, **kwargs):
+            if client:
+                work = args[2] / 'pilot' / 'case' / 'with_skill'
+                dispatch.start_preparation(work, 'c' * 32)
+                (work / 'run.json').write_text(json.dumps({
+                    'status': 'preflight_error', 'run_id': ('d' if client == 'mismatch' else 'c') * 32}))
+                if client == 'issued':
+                    (work / 'request.pending.json').replace(work / 'request.json')
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.batch(self.fixture.proposal, stop)
+        path, = self.db.execute('SELECT path FROM revisions').fetchone()
+        if change:
+            proposal_record(Path(path)).write_text('{}')
+        checked = []
+
+        def validate(*args, **kwargs):
+            self.assertFalse(args[2].exists())
+            checked.append(True)
+            raise ValueError('end at the independent check')
+
+        result = self.batch(self.fail, validate)
+        blocked = change or client in ('mismatch', 'issued')
+        self.assertEqual([] if blocked else [True], checked)
+        self.assertEqual('interrupted' if change else 'blocked', result['status'])
+        self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM revisions').fetchone()[0])
+        self.assertEqual(0, self.db.execute('SELECT SUM(consumed) FROM evidence').fetchone()[0])
+        self.assertEqual(self.original, self.fixture.markdown.read_bytes())

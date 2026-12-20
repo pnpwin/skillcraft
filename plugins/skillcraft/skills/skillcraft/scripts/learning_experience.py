@@ -343,7 +343,10 @@ def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now
     except (OSError, KeyError, TypeError, ValueError):
         return None, {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
     discovery_witness = witness + ':discovery'
-    saved_attempt = attempt.exists()
+    from scripts.learning_retries import retry_point
+
+    interrupted_retry = retry_point(attempt, prompt, model, harness)
+    saved_attempt = attempt.exists() and interrupted_retry is None
     if saved_attempt:
         saved = read_json(attempt / 'request.json') if (attempt / 'request.json').is_file() else {}
         run = read_json(attempt / 'run.json') if (attempt / 'run.json').is_file() else {}
@@ -351,7 +354,7 @@ def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now
             return None, {'status': 'blocked', 'reason': 'Saved discovery input does not match the cohort'}
     else:
         with approved_runner(config, harness, runner, skill_name=skill):
-            reservation = reserve_attempt(db, discovery_witness, batch_id, now=now)
+            reservation = 'reserved' if interrupted_retry else reserve_attempt(db, discovery_witness, batch_id, now=now)
             if reservation == 'limit':
                 return None, {'status': 'deferred_budget', 'reason': 'The Reflect model-attempt limit is full'}
             if reservation != 'reserved':

@@ -7,7 +7,6 @@ the OpenCode runner.
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import http.server
 import json
@@ -26,6 +25,8 @@ import uuid
 
 if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.runner_dispatch import DispatchDenied, runner_cli, wait_for_dispatch
 
 
 SERVER_TIMEOUT = 30
@@ -755,11 +756,13 @@ def _trigger_result(telemetry, skill_id):
     return False if telemetry.get("transport_health") else None
 
 
-def run_request(r):
+def run_request(r, *, dispatch=None):
     _validate_request(r)
     output = Path(r["output"])
     output.mkdir(parents=True, exist_ok=True)
     operation = r.get("operation", "run")
+    if dispatch is not None and operation != "run":
+        raise ValueError("Learning dispatch is only supported for run")
     controlled_catalog = operation == "run" and r.get("controlled") and r["mode"] in {"quality", "trigger"}
     required = _CONTROLLED_FEATURES if controlled_catalog else ()
     if operation == "run" and r.get("text_only") and not controlled_catalog:
@@ -901,6 +904,7 @@ def run_request(r):
                 turn_params["effort"] = model["effort"]
             if r.get("output_schema") is not None:
                 turn_params["outputSchema"] = r["output_schema"]
+            dispatch_wait = wait_for_dispatch(dispatch, provider_digest)
             request_started_ms = time.monotonic_ns() // 1_000_000
             turn = rpc.request("turn/start", turn_params)
             turn_obj = turn.get("turn", turn) if isinstance(turn, dict) else {}
@@ -908,7 +912,7 @@ def run_request(r):
             if not turn_id:
                 raise RuntimeError("Codex did not return a turn id")
             status = "running"
-            deadline = started + float(r.get("timeout_seconds", 180))
+            deadline = started + float(r.get("timeout_seconds", 180)) + dispatch_wait
             done = None
             seen_items = set()
             while time.monotonic() < deadline:
@@ -1018,7 +1022,9 @@ def run_request(r):
         if request_timing is None and request_started_ms is not None:
             request_timing = _request_timing(request_started_ms, thread_id, turn_id, rpc.notification_receipts,
                                              request_failure)
-        if isinstance(exc, AuthorizationRequired):
+        if isinstance(exc, DispatchDenied):
+            error_code = "dispatch_denied"
+        elif isinstance(exc, AuthorizationRequired):
             error_code = "authorization_required"
         elif isinstance(exc, VersionCheckInterrupted):
             error_code = "service_unavailable"
@@ -1029,7 +1035,8 @@ def run_request(r):
                   "controlled": False, "candidate": None, "background": [], "plugins": [], "configuration_fingerprint": None})
         if not (output / "messages.json").exists():
             _json(output / "messages.json", messages)
-            (output / "response.txt").write_text("", encoding="utf-8")
+            if dispatch is None or request_started_ms is not None:
+                (output / "response.txt").write_text("", encoding="utf-8")
         if r.get("attach_skill") and not (output / "codex_attachment.json").exists():
             _json(output / "codex_attachment.json", {"schema_version": 1, "confirmed": None,
                   "evidence_kind": "unverified", "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id,
@@ -1060,8 +1067,11 @@ def run_request(r):
     if request_timing is not None and provider_digest is not None:
         request_timing["provider_digest"] = provider_digest
     _json(output / "timing.json", {"total_duration_seconds": duration, "request": request_timing})
-    _json(output / "usage.json", _usage_report(rpc.notifications if rpc else [], thread_id, turn_id,
-                                               r.get("mode"), telemetry))
+    # A client that lost its parent before admission has no response or usage.
+    # Keep the diagnostic receipt distinct from an issued turn.
+    if dispatch is None or request_started_ms is not None:
+        _json(output / "usage.json", _usage_report(rpc.notifications if rpc else [], thread_id, turn_id,
+                                                   r.get("mode"), telemetry))
     _json(output / "telemetry.json", telemetry)
     model = r.get("model", {})
     result = {"schema_version": 1, "harness": "codex", "run_id": run_id,
@@ -1081,15 +1091,13 @@ def run_request(r):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Run a SkillCraft Codex App Server request")
-    parser.add_argument("request", type=Path)
-    args = parser.parse_args(argv)
-    request = json.loads(args.request.read_text(encoding="utf-8"))
     def handle_termination(signum, _frame):
         raise SystemExit(128 + signum)
-    signal.signal(signal.SIGTERM, handle_termination)
-    signal.signal(signal.SIGINT, handle_termination)
-    result = run_request(request)
+    with runner_cli("Run a SkillCraft Codex App Server request", argv) as (request_path, dispatch):
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        signal.signal(signal.SIGTERM, handle_termination)
+        signal.signal(signal.SIGINT, handle_termination)
+        result = run_request(request, dispatch=dispatch)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["status"] == "completed" else 1
 

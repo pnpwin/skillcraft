@@ -128,6 +128,10 @@ def run_quality(skill, evals, workspace, model, *, repeats=3, workers=1, previou
                     'status': result['status'] if result['status'] != 'completed' else grade['eval_feedback']['status'] if grade['status'] == 'completed' and not complete else grade['status'],
                     'error': result.get('error') or grade.get('error') or grade['eval_feedback'].get('reason')}
         except Exception as error:
+            from scripts.learning_dispatch import Deferred
+
+            if isinstance(error, Deferred):
+                raise
             write_json(target / 'orchestration-error.json', {'stage': stage, 'error': str(error)})
             if not (target / 'run.json').exists():
                 write_json(target / 'run.json', {'status': 'orchestration_error', 'error': str(error)})

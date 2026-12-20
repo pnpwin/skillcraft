@@ -15,13 +15,15 @@ STATUSES = {'PASS', 'FAIL', 'NOT_RUN', 'ERROR'}
 SHARED_RUNNER_FILES = [
     'scripts/runtime.py', 'scripts/utils.py', 'scripts/compliance.py',
     'scripts/inputs.py', 'scripts/cli_state.py', 'scripts/evidence.py',
-    'scripts/preparation.py', 'scripts/harness.py',
+    'scripts/preparation.py', 'scripts/harness.py', 'scripts/learning_dispatch.py',
+    'scripts/learning_priority.py',
 ]
 HARNESS_RUNNER_FILES = {
     'opencode': ['scripts/scheduler_opencode.py'] + [f'scripts/opencode-runner/{path}' for path in (
-        'src/main.ts', 'src/connection.ts', 'src/events.ts', 'package-lock.json', 'scheduler-integrity.json')],
-    'codex': ['scripts/codex_runner.py'],
-    'hermes': ['scripts/hermes_runner.py', 'scripts/hermes_worker.py'],
+        'src/main.ts', 'src/connection.ts', 'src/events.ts', 'src/dispatch.ts',
+        'package-lock.json', 'scheduler-integrity.json')],
+    'codex': ['scripts/codex_runner.py', 'scripts/runner_dispatch.py'],
+    'hermes': ['scripts/hermes_runner.py', 'scripts/hermes_worker.py', 'scripts/runner_dispatch.py'],
 }
 
 

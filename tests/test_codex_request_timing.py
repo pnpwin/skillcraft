@@ -1,19 +1,23 @@
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import queue
+import socket
 import sys
 import tempfile
 import textwrap
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from scripts import codex_runner
+from scripts.runner_dispatch import runner_cli
 from tests.test_learning_capture import CAPTURE, capture
 
 
@@ -222,6 +226,7 @@ class BackgroundTimingTests(unittest.TestCase):
             output = Path(directory) / 'result'
             binary.write_text(f'#!{sys.executable}\n' + textwrap.dedent('''\
                 import json
+                from pathlib import Path
                 import sys
 
                 if '--version' in sys.argv:
@@ -246,6 +251,8 @@ class BackgroundTimingTests(unittest.TestCase):
                     method = event['method']
                     send({'id': event['id'], 'result': responses[method]})
                     if method == 'turn/start':
+                        with Path(__file__).with_name('turns').open('a') as calls:
+                            calls.write('turn\\n')
                         notify('item/agentMessage/delta', delta='private-response')
                         notify('item/agentMessage/delta', delta='  ')
                         for _ in range(2):
@@ -277,3 +284,48 @@ class BackgroundTimingTests(unittest.TestCase):
             self.assertEqual({'input': 17, 'output': None, 'reasoning': None,
                               'cache': {'read': None, 'write': None}}, usage['tokens'])
             self.assertEqual(1, usage['records'])
+
+            turns = binary.with_name('turns')
+            self.assertEqual('turn\n', turns.read_text())
+            request = {'schema_version': 1, 'operation': 'run', 'mode': 'quality',
+                       'directory': directory, 'model': {'id': 'fixture-model'}, 'timeout_seconds': 2}
+            provider_digest = hashlib.sha256(b'skillcraft:provider:private-provider').hexdigest()
+            for case, response in enumerate((b'+', b'-', b'')):
+                with self.subTest(response=response), ThreadPoolExecutor() as executor:
+                    turns.unlink(missing_ok=True)
+                    result_dir = output.with_name(f'gated-{case}')
+                    parent, child = socket.socketpair()
+                    with parent:
+                        parent.settimeout(5)
+                        descriptor = child.detach()
+                        os.set_inheritable(descriptor, True)
+                        with runner_cli('fixture', ['request.json', f'--learning-dispatch-fd={descriptor}']) as (_, dispatch):
+                            self.assertFalse(os.get_inheritable(descriptor))
+                            with (mock.patch.dict(os.environ, {'SKILLCRAFT_CODEX': str(binary),
+                                                               'CODEX_API_KEY': 'fixture'}, clear=True),
+                                  mock.patch.object(codex_runner, '_OtelCollector', return_value=collector)):
+                                task = executor.submit(codex_runner.run_request,
+                                                       {**request, 'output': str(result_dir)}, dispatch=dispatch)
+                                with parent.makefile('rb') as wire:
+                                    self.assertEqual(f'?{provider_digest}\n'.encode(), wire.readline(67))
+                                if response == b'+':
+                                    time.sleep(2.1)
+                                self.assertFalse(turns.exists())
+                                granted_at = time.monotonic_ns() // 1_000_000
+                                if response:
+                                    parent.sendall(response)
+                                else:
+                                    parent.shutdown(socket.SHUT_WR)
+                                result = task.result(timeout=5)
+                        self.assertEqual(b'', parent.recv(1))
+                    report = json.loads((result_dir / 'timing.json').read_text())['request']
+                    if response == b'+':
+                        self.assertEqual('interrupted', result['status'])
+                        self.assertEqual('turn\n', turns.read_text())
+                        self.assertGreaterEqual(report['start_ms'], granted_at)
+                    else:
+                        self.assertEqual('preflight_error', result['status'])
+                        self.assertFalse(turns.exists())
+                        self.assertIsNone(report)
+                        self.assertFalse((result_dir / 'response.txt').exists())
+                        self.assertFalse((result_dir / 'usage.json').exists())
