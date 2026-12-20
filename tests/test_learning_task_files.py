@@ -39,6 +39,9 @@ class FileTaskTests(unittest.TestCase):
         self.root = self.home / 'project'
         self.root.mkdir()
         self.config = {'root': self.root}
+        # A fast write can get a filesystem ctime just behind time_ns().
+        # Use the fixture's own clock for these immediate synthetic tasks.
+        self.start = self.enterContext(patch.object(files, 'time_ns', return_value=self.root.stat().st_ctime_ns))
 
     def write(self, name, data):
         path = self.root / name
@@ -231,10 +234,17 @@ class FileTaskTests(unittest.TestCase):
     def test_existing_outcome_introduced_by_directory_rename_predates_turn(self):
         old = self.write('staged/result.json', ['toast', 'watermelon'])
         prompt = DISTINCT.replace('result.json', 'outputs/result.json')
+        self.start.return_value = old.stat().st_ctime_ns + 1
         captured = self.begin(prompt)
         old.parent.replace(self.root / 'outputs')
         with self.assertRaisesRegex(ValueError, 'predates'):
             files.verify(self.config, captured)
+
+    def test_output_at_the_start_timestamp_is_current(self):
+        captured = self.begin()
+        output = self.write('result.json', ['toast', 'watermelon'])
+        captured['started_ns'] = output.stat().st_ctime_ns
+        self.assertEqual(files.verify(self.config, captured)['output'], sha256(output.read_bytes()).hexdigest())
 
     def test_verify_rejects_output_changed_during_check(self):
         captured = self.begin()
