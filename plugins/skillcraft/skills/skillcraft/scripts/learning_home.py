@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import sqlite3
 
+from scripts.learning_automation import permits
+
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS home_skill_reads (
         harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
@@ -76,6 +79,12 @@ def _enabled(config):
         return False
     policy = config.get('automation') or {}
     return config.get('activity_v1') is True and policy.get('reflect') is True and policy.get('improve') is True
+
+
+def _require_background(config, role):
+    """Capturing an attributed lesson does not authorize another scope to work on it."""
+    if not permits(config, 'capture') or not permits(config, 'background'):
+        raise ValueError(f'Background Learning is disabled for the {role}')
 
 
 def _policy_identity(config):
@@ -195,6 +204,8 @@ def task_target(project, name, receipt):
     home = home_configuration(project)
     if home is None or project.get('task_profile'):
         raise ValueError('Enable Home Learning independently before routing a personal-skill lesson')
+    _require_background(project, 'originating project')
+    _require_background(home, 'destination')
     if name in project.get('excluded_skills', ()):
         raise ValueError('The selected skill is excluded from project Learning')
     source, version = receipt
@@ -284,6 +295,8 @@ def _check_task_route(home, project, route, *, check_version=True):
             or _policy_identity(current) != target['home_policy']
             or _policy_identity(home) != target['home_policy']):
         raise ValueError('Home Learning approval changed before the inferred lesson could be used')
+    _require_background(current, 'destination')
+    _require_background(project, 'originating project')
     if (str(project['root']) != target['project_root'] or _policy_identity(project) != target['project_policy']
             or target['name'] in project.get('excluded_skills', ())):
         raise ValueError('Project Learning approval changed before the inferred lesson could be used')
@@ -422,7 +435,7 @@ def wake_task_destination(project, *, witness=None):
     from scripts.learning import wake
 
     home = home_configuration(project)
-    if home is None:
+    if home is None or not permits(project, 'background') or not permits(home, 'background'):
         return
     try:
         with _origin_outbox(project) as origin:
@@ -570,6 +583,9 @@ def record_feedback(db, config, harness, session, turn, source_turn, text, kind)
         rule = _portable_rule(text, config['root'])
     if rule is None and reason is None:
         reason = 'The feedback does not contain a portable future instruction'
+    if rule and not permits(config, 'background'):
+        reason = 'Background Learning is disabled for the originating project'
+        rule = None
     db.execute('INSERT OR IGNORE INTO home_lesson_routes VALUES(?,?,?,?,?,?,?,?,?)',
                (_identity([str(config['root']), harness, session, turn, source_turn]), harness,
                 session, turn, source_turn, original['target'], rule,
@@ -577,7 +593,7 @@ def record_feedback(db, config, harness, session, turn, source_turn, text, kind)
     return True
 
 
-def import_profile_routes(db, profile_db, session):
+def import_profile_routes(db, profile_db, session, project, profile):
     """Copy the minimized outbox after the native Hermes import was authorized."""
     if not profile_db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_lesson_routes'").fetchone():
@@ -586,12 +602,33 @@ def import_profile_routes(db, profile_db, session):
     entries = profile_db.execute(
         """SELECT r.* FROM home_lesson_routes r
            JOIN hermes_activity_turns t ON t.session=r.session AND t.turn=r.turn
-           WHERE r.session=?""", (session,))
-    db.executemany('INSERT OR IGNORE INTO home_lesson_routes VALUES(?,?,?,?,?,?,?,?,?)',
-                   (tuple(row) for row in entries))
+           WHERE r.session=? AND r.harness='hermes'""", (session,))
+    for row in entries:
+        # A profile outbox cannot delegate its checks to another project or
+        # omit its own enrollment when copying a pending rule.
+        if row['status'] == 'pending':
+            try:
+                target = json.loads(row['target'])
+                if (not isinstance(target, dict) or target.get('profile') != str(profile)
+                        or target.get('project_root') != str(project)):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        db.execute('INSERT OR IGNORE INTO home_lesson_routes VALUES(?,?,?,?,?,?,?,?,?)', tuple(row))
 
 
-def _check_target(home, route, *, check_version):
+def _recheck_grant(approved, role, *, profile=None):
+    """Re-read consent after the slower source and version checks, without another inventory."""
+    from scripts.learning import config_for
+
+    current = config_for(approved['root'], trusted_internal=True, hermes_home=profile, _clock_only=True)
+    fields = ('root', 'scope', 'state', 'fingerprint', 'approval', 'automation_inputs', 'auto_import')
+    if not _enabled(current) or any(current.get(key) != approved.get(key) for key in fields):
+        raise ValueError(f'Learning approval changed for the {role}')
+    _require_background(current, role)
+
+
+def _check_target(home, route, *, check_version, harness, after_receipts=None):
     from scripts.learning import config_for, skill_source
     from scripts.utils import tree_hash
 
@@ -607,26 +644,49 @@ def _check_target(home, route, *, check_version):
     if (not _enabled(project) or project['scope'] != 'project' or project['root'] != path
             or _policy_identity(project) != target['project_policy']):
         raise ValueError('Project Learning approval changed before the home lesson could be used')
+    _require_background(project, 'originating project')
+    _require_background(current_home, 'destination')
     if 'owner_root' in target and (owner_path == path or 'project_link' not in target):
         raise ValueError('A cross-project lesson requires an approved link to its owning project')
+    if (harness == 'hermes') != ('profile' in target):
+        raise ValueError('The lesson does not match the originating Hermes profile')
     if 'profile' in target:
-        profile = config_for(path, hermes_home=Path(target['profile']), trusted_internal=True)
-        if not _enabled(profile) or not profile.get('auto_import'):
+        location = Path(target['profile'])
+        if not location.is_absolute() or location.resolve() != location:
+            raise ValueError('The originating Hermes profile moved')
+        profile = config_for(path, hermes_home=location, trusted_internal=True)
+        if (not _enabled(profile) or not profile.get('auto_import') or profile['root'] != path
+                or profile['fingerprint'] != project['fingerprint']):
             raise ValueError('The originating Hermes profile is no longer approved')
-    source = _source(current_home, target['name'])
-    if str(source) != target['path'] or (check_version and tree_hash(source) != target['version']):
-        raise ValueError('The originally loaded home skill moved or changed')
-    if 'project_link' in target:
-        settings = project['skills'].get(target['name'], {})
-        if ('linked_target' not in settings or settings.get('source') != target['project_link']
-                or skill_source(project, settings) != source):
-            raise ValueError('The original project link to the home skill changed')
+        _require_background(profile, 'originating Hermes profile')
     if route['rule'] != _portable_rule(route['rule'], path):
         raise ValueError('The project lesson is not portable')
+
+    def check_source():
+        source = _source(current_home, target['name'])
+        if str(source) != target['path'] or (check_version and tree_hash(source) != target['version']):
+            raise ValueError('The originally loaded home skill moved or changed')
+        if 'project_link' in target:
+            settings = project['skills'].get(target['name'], {})
+            if ('linked_target' not in settings or settings.get('source') != target['project_link']
+                    or skill_source(project, settings) != source):
+                raise ValueError('The original project link to the home skill changed')
+
+    def recheck():
+        _recheck_grant(current_home, 'destination')
+        _recheck_grant(project, 'originating project')
+        if 'profile' in target:
+            _recheck_grant(profile, 'originating Hermes profile', profile=location)
+
+    if after_receipts is None:
+        check_source()
+        recheck()
+    else:
+        after_receipts.append((check_source, recheck))
     return project
 
 
-def _forward(home, entry, route):
+def _forward(home, entry, route, project):
     from scripts.learning import connection
     from scripts.learning_after_turn import budget_available, enqueue_observations
     from scripts.learning_observations import write_observation
@@ -636,13 +696,35 @@ def _forward(home, entry, route):
     # synthesized for Reflect; the original prompt/answer never leaves its scope.
     details = {'prompt': 'Apply the confirmed reusable rule to the loaded skill.',
                'review_turn': entry['turn'], 'home_route': route}
+    journal = project['state'] / 'journal.sqlite'
+    if journal.resolve(strict=True) != journal or not journal.is_file():
+        raise ValueError('The origin journal no longer matches its enrolled scope')
     with connection(home) as db:
+        # Keep the source receipt and destination queue in one transaction.
+        # Neither an interrupted dispatcher nor a competing turn may downgrade
+        # an already committed delivery. Never create a missing source journal.
+        db.execute('ATTACH DATABASE ? AS project_outbox', (journal.as_uri() + '?mode=rw',))
+        db.execute('BEGIN IMMEDIATE')
+        _check_target(home, route, check_version=True, harness=entry['harness'])
+        current = db.execute(
+            """UPDATE project_outbox.home_lesson_routes SET status='forwarded',reason=NULL
+               WHERE witness=? AND status='pending' AND harness=? AND session=? AND turn=?
+                 AND source_turn=? AND target=? AND rule=?""",
+            tuple(entry[k] for k in ('witness', 'harness', 'session', 'turn', 'source_turn', 'target', 'rule')))
+        if not current.rowcount:
+            return False
         _schema(db)
         lesson = _identity([target['path'], ' '.join(route['rule'].casefold().split())])
         if not db.execute('INSERT OR IGNORE INTO received_home_lessons VALUES(?,?)',
                           (lesson, entry['witness'])).rowcount:
             original = db.execute('SELECT witness FROM received_home_lessons WHERE lesson=?', (lesson,)).fetchone()
-            return ('forwarded' if original['witness'] == entry['witness'] else 'duplicate'), budget_available(db)
+            if not original:
+                raise ValueError('The original delivery does not match this rule')
+            if original['witness'] == entry['witness']:
+                return budget_available(db)
+            db.execute("UPDATE project_outbox.home_lesson_routes SET status='duplicate' WHERE witness=?",
+                       (entry['witness'],))
+            return False
         inserted = write_observation(
             db, entry['harness'], entry['session'], entry['source_turn'], entry['witness'],
             'correction', target['name'], 'home:' + entry['witness'],
@@ -652,13 +734,16 @@ def _forward(home, entry, route):
             row = db.execute('SELECT * FROM observations WHERE id=last_insert_rowid()').fetchone()
             allowed = {entry['turn']} if entry['harness'] == 'hermes' else None
             enqueue_observations(db, [row], allowed_hermes_turns=allowed)
-        return 'forwarded', budget_available(db)
+        return budget_available(db)
 
 
 def dispatch(project):
     from scripts.learning import config_for, connection, wake
 
-    if project.get('scope') != 'project':
+    # Only the shared outbox has passed session import and can be verified
+    # later by the owner. A profile journal is never a dispatch authority.
+    if (project.get('scope') != 'project' or project.get('hermes') or project.get('task_profile')
+            or not permits(project, 'capture') or not permits(project, 'background')):
         return
     with connection(project) as origin:
         if not origin.execute(
@@ -667,30 +752,40 @@ def dispatch(project):
         entries = origin.execute(
             "SELECT * FROM home_lesson_routes WHERE status='pending' ORDER BY rowid LIMIT 20").fetchall()
     for entry in entries:
-        route = {'id': entry['witness'], 'target': json.loads(entry['target']), 'rule': entry['rule']}
         try:
+            route = {'id': entry['witness'], 'target': json.loads(entry['target']), 'rule': entry['rule']}
+            if not isinstance(route['target'], dict) or route['target'].get('project_root') != str(project['root']):
+                raise ValueError('The lesson does not match the originating project')
             owner_root = route['target'].get('owner_root')
             home = (config_for(Path(owner_root), trusted_internal=True) if owner_root else home_configuration(project))
             if home is None:
                 raise ValueError('Destination Learning is no longer approved')
-            _check_target(home, route, check_version=True)
-            status, should_wake = _forward(home, entry, route)
+            _check_target(home, route, check_version=True, harness=entry['harness'])
+            should_wake = _forward(home, entry, route, project)
         except sqlite3.OperationalError:
             # Leave it pending. The next completed turn or worker can retry.
             continue
         except (OSError, KeyError, TypeError, ValueError) as error:
-            status, reason = 'needs_review', str(error)
+            previous, status, reason = 'pending', 'needs_review', str(error)
         else:
-            reason = None
-            if should_wake and status == 'forwarded':
+            if not should_wake:
+                continue
+            try:
+                _check_target(home, route, check_version=True, harness=entry['harness'])
+            except (OSError, KeyError, TypeError, ValueError):
+                previous = status = 'forwarded'
+                reason = 'Delivered. Skipped worker wake because approval or the skill changed.'
+            else:
                 wake(home)
+                continue
         with connection(project) as origin:
-            origin.execute('UPDATE home_lesson_routes SET status=?,reason=? WHERE witness=? AND status=\'pending\'',
-                           (status, reason, entry['witness']))
+            origin.execute('UPDATE home_lesson_routes SET status=?,reason=? WHERE witness=? AND status=? AND target=?',
+                           (status, reason, entry['witness'], previous, entry['target']))
 
 
 def validate_routes(home, rows, *, check_version=True):
     """Revalidate both current permissions and the durable outbox before writes."""
+    after_receipts = []
     for row in rows:
         detail = json.loads(row['details'])
         if row['kind'] == TASK_KIND or row['independent'].startswith(TASK_PREFIX) or 'home_inference' in detail:
@@ -708,7 +803,8 @@ def validate_routes(home, rows, *, check_version=True):
         target = meta['target']
         if row['skill'] != target['name'] or row['version'] != target['version']:
             raise ValueError('The home lesson no longer matches the loaded skill')
-        origin = _check_target(home, meta, check_version=check_version)
+        origin = _check_target(home, meta, check_version=check_version, harness=row['harness'],
+                               after_receipts=after_receipts)
         journal = origin['state'] / 'journal.sqlite'
         if journal.resolve(strict=True) != journal:
             raise ValueError('The origin journal no longer matches its enrolled scope')
@@ -720,6 +816,30 @@ def validate_routes(home, rows, *, check_version=True):
                 meta['rule'], row['harness'], row['session'], row['turn'])
                 or exported[5] not in {'pending', 'forwarded'}):
             raise ValueError('The originating project did not authorize this exact home lesson')
+    # A receipt read may have waited for a writer in any of the origin journals.
+    for check_source, _ in after_receipts:
+        check_source()
+    for _, recheck in after_receipts:
+        recheck()
+
+
+def guard_routes(home, rows, *, check_version=True):
+    """Keep the original outbox and all participating scopes bound to each call."""
+    from scripts.runtime import ModelLaunchDenied, guard_model_input
+
+    validate_routes(home, rows, check_version=check_version)
+    routed = [row for row in rows if row['independent'].startswith(('home:', TASK_PREFIX))]
+    if not routed:
+        return False
+
+    def recheck(_prompt):
+        try:
+            validate_routes(home, routed, check_version=check_version)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+            raise ModelLaunchDenied('Home lesson approval changed before model launch') from error
+
+    guard_model_input(recheck)
+    return True
 
 
 def route_status(db):

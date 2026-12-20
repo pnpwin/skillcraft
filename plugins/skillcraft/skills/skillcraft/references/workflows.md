@@ -154,10 +154,14 @@ flowchart TD
     UQ -->|Yes| OBS["Admit checked observation for creation"]
     G --> JOURNAL["Shared journal"]
     G --> HOME_ROUTE{"Proven home skill and portable project correction?"}
-    U --> HOME_ROUTE
-    HOME_ROUTE -->|Both scopes approved| HOME_LESSON["Queue only the portable lesson in the home journal"]
-    HOME_ROUTE -->|Attribution or policy unresolved| HOME_PREVIEW["Keep the reason in project preview"]
-    HOME_LESSON --> JOURNAL
+    U -->|Automatic sync with profile approval| HOME_ROUTE
+    HOME_ROUTE -->|Yes| HOME_BG{"Project, owner and any Hermes profile allow capture and background work?"}
+    HOME_BG -->|Yes| HOME_LESSON["Queue one portable lesson in the owner journal"]
+    HOME_BG -->|No| HOME_PREVIEW["Keep authorized capture and the reason in the project"]
+    HOME_ROUTE -->|Attribution or rule unresolved| HOME_PREVIEW
+    HOME_LESSON --> HOME_LIVE{"Outbox, approvals and version still valid before the call or retry?"}
+    HOME_LIVE -->|No| HOME_STOP["Stop and release only the unstarted attempt"]
+    HOME_LIVE -->|Yes| JOURNAL
 
     I --> JOURNAL
     L --> JOURNAL
@@ -269,7 +273,7 @@ flowchart TD
     ALT -->|Training passes| HELD
     HELD -->|All checks pass| ARCHIVE["Recheck evidence, pins, archive protection and approval before reversible archival"]
     CHOOSE -->|Personal| OWNER_CHECK
-    COVERAGE -->|Personal skill| OWNER_CHECK{"Current approvals and version, portable rule and independent project approval?"}
+    COVERAGE -->|Personal skill| OWNER_CHECK{"Both scopes allow background work, current version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
     OWNER_CHECK -->|Yes| HANDOFF["Release the project lock and wait for Home if busy"]
     HANDOFF --> HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]

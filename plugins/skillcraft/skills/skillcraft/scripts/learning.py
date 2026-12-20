@@ -768,7 +768,8 @@ def approval_still_current(config, approval, *, name=None):
 def connection(config):
     state = config['state']
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with closing(sqlite3.connect(state / 'journal.sqlite', timeout=10)) as db:
+    # The Home handoff attaches the existing project journal in mode=rw.
+    with closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         if config.get('automation') is not None:
@@ -1735,7 +1736,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             if not reconcile_owner(db, hermes, source):
                 return {**counts, 'skipped': 1, 'reason': 'duplicate_profile'}
             if activity_enabled:
-                import_profile_routes(db, hermes, completed_session)
+                import_profile_routes(db, hermes, completed_session, project, profile)
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                                "AND name='observations'").fetchone())
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
@@ -1903,7 +1904,10 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
         from scripts.learning_home import dispatch
         from scripts.learning_profile import wake_profile
 
-        dispatch(target)
+        from scripts.learning_automation import permits
+
+        if activity_enabled and permits(source, 'background') and permits(target, 'background'):
+            dispatch(target)
         wake_profile(project, profile)
     return counts
 
