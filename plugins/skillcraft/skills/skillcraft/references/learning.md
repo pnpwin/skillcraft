@@ -1561,6 +1561,24 @@ already received permission to submit can finish, even if a new prompt
 arrives immediately afterwards. This local handoff cannot control provider
 scheduling or cancel work already submitted.
 
+When a project routes an inferred lesson to Home, the Home worker records
+the approved lesson in its own queue before checking for competing turns.
+An automatic transfer arms the approved Home schedule if necessary. A
+macOS login job serves the registry in its own home directory. A separate
+client home uses its standard timer even when that login job is active.
+If the approved scheduler is unavailable, Home retains the lesson and the
+next project completion can retry the handoff. An unavailable autonomous
+installation does not authorize starting a standard timer.
+After a competing turn, the timer can pick up the queue once Home is idle.
+With `drain_queue: false`, the receiving worker waits at dispatch instead.
+A service failure stops further submissions in that pass. If retries are
+enabled, the timer can resume that specific transfer after the retry deadline
+even with queue draining off. This does not enroll other pending imports.
+With draining off, a saved schedule can recover a completed response for
+a separate Home transfer. Any new review of that draft stays with its
+original queue entry. An interrupted, unconfirmed swap is rolled back.
+Explicit history imports keep their manual execution path.
+
 Use `status.scheduler.dispatch_state` to distinguish a waiting worker from
 a deferred worker start. `foreground_active` means a potentially competing
 turn is open. `foreground_unavailable` means a consistent check was not

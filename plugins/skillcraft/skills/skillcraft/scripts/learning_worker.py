@@ -2135,6 +2135,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
     previous = os.environ.get(INTERNAL)
     report = None
     allow_queue = lock_fd is None or service_queue_allowed(config)
+    routed, reserved = None, {}
     os.environ[INTERNAL] = '1'
     try:
         with (project_lock(config, lock_fd), connection(config) as db,
@@ -2193,23 +2194,27 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 reload_config = lambda: config_for(config['root'], trusted_internal=True)
                 update = lambda name, settings, rows, batch_id: scheduled_candidate(
                     config, db, name, settings, rows, batch_id)
-                from scripts.learning_scheduler import _dispatch_budget_at
+                from scripts.learning_scheduler import _dispatch_budget_at, home_transfers
 
+                if lock_fd is not None:
+                    routed, reserved = home_transfers(db, config)
                 if lock_fd is not None and _dispatch_budget_at(db, None):
                     report = Deferred('deferred_budget').report()
                 else:
                     report = run_batch(config, db, reflect_topic=reflect_topic,
-                                       reload_config=reload_config, update=update)
+                                       reload_config=reload_config, update=update, reserved_transfers=reserved)
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
                                                              budget_available, ensure_schema)
                     ensure_schema(db)
-                    queued = db.execute(
+                    queued = routed or db.execute(
                         "SELECT id,status,witness,row_ids FROM after_turn_queue WHERE status IN ('running','pending') "
+                        "AND id NOT IN (SELECT value FROM json_each(?)) "
                         "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) "
                         "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
-                        (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX),
+                        (json.dumps(list(reserved)), config.get('activity_v1') is True,
+                         REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX),
                     ).fetchone()
                     if queued and (queued['status'] == 'running' or budget_available(db)):
                         report = run_batch(config, db, after_turn_id=queued['id'],
@@ -2273,9 +2278,13 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                                                      budget_available, ensure_schema)
             from scripts.learning_batch import due
             ensure_schema(db)
-            pending = pending or (service_queue_allowed(config) and budget_available(db) and db.execute(
-                "SELECT 1 FROM after_turn_queue WHERE status='pending' AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
-                (config.get('activity_v1') is True, REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None)
+            if not pending and routed is None and service_queue_allowed(config) and budget_available(db):
+                pending = db.execute(
+                    "SELECT 1 FROM after_turn_queue WHERE status='pending' "
+                    "AND id NOT IN (SELECT value FROM json_each(?)) "
+                    "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
+                    (json.dumps(list(reserved)), config.get('activity_v1') is True,
+                     REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone() is not None
             if config.get('activity_v1') is True and not report.get('preflight_deferred'):
                 from scripts.learning_scheduler import policy
                 drain_queue = (policy(config) or {}).get('drain_queue', False)
@@ -2290,6 +2299,9 @@ def work_imported_history(config, db, queue_ids):
     """Run selected historical queue entries while the caller owns the worker lock."""
     from scripts.learning import config_for, sanitize
     from scripts.learning_batch import run_batch
+    from scripts.learning_dispatch import Deferred, current
+    from scripts.learning_retries import WAITING_STATUSES
+    from scripts.learning_scheduler import record_worker
 
     def reload_config():
         return config_for(config['root'], trusted_internal=True)
@@ -2298,8 +2310,17 @@ def work_imported_history(config, db, queue_ids):
         return scheduled_candidate(config, db, name, settings, rows, batch_id)
 
     results = []
+    routed = current() is not None
     for queue_id in queue_ids:
-        batch = run_batch(config, db, update=update, reload_config=reload_config, after_turn_id=queue_id)
+        try:
+            batch = run_batch(config, db, update=update, reload_config=reload_config, after_turn_id=queue_id)
+        except Deferred as pause:
+            if not routed:
+                raise
+            batch = pause.report()
+        if routed:
+            # Only the full batch has the availability and recovery evidence.
+            record_worker(config, batch, scheduled=False)
         items = []
         for item in batch['items']:
             outcome = item.get('result') or {}
@@ -2310,6 +2331,8 @@ def work_imported_history(config, db, queue_ids):
                           'reason': sanitize(reason)[:350] if isinstance(reason, str) else None})
         results.append({'queue_id': queue_id, 'batch_id': batch.get('batch_id'),
                         'status': batch['status'], 'items': items})
+        if routed and (batch.get('preflight_deferred') or batch['status'] in WAITING_STATUSES):
+            break
     return results
 
 

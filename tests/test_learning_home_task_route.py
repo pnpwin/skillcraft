@@ -29,6 +29,10 @@ class HomeTaskRouteTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {learning.INTERNAL: '0'}))
         self.real_wake = learning.wake
         self.wake = self.enterContext(patch.object(learning, 'wake'))
+        self.enterContext(patch('scripts.learning_scheduler.ensure_fallback', return_value=False))
+        self.enterContext(patch('scripts.learning_scheduler._launchagent_active', return_value=False))
+        self.enterContext(patch('scripts.learning_agent_lifecycle.scheduler_mode', return_value='standard'))
+        self.timer = self.enterContext(patch('scripts.learning_scheduler._start_idle_timer'))
         for directory, scope in ((self.home, 'home'), (self.project, 'project')):
             write_json(directory / learning.CONFIG, {
                 'schema_version': 1, 'selection': 'all', 'enabled': True, 'scope': scope,
@@ -329,6 +333,287 @@ class HomeTaskRouteTest(unittest.TestCase):
     def test_owner_worker_reviews_exact_bounded_change_in_disposable_home(self):
         self.check_publication(interrupt=False)
 
+    def run_routed_worker(self, witness, *, background=True):
+        args = ['work', str(self.home), '--home-lesson-origin', str(self.project)]
+        if witness:
+            args.extend(['--home-lesson-witness', witness])
+        with learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock:
+            if background:
+                args.extend(['--lock-fd', str(os.dup(lock.fileno()))])
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(learning.main(args), 0)
+        return json.loads(out.getvalue())
+
+    def test_routed_home_waits_at_both_sends_then_publishes_once(self):
+        self.check_publication(interrupt=False, routed=True)
+
+    def test_explicit_home_intake_does_not_enroll_imported_history_in_dispatch(self):
+        from scripts import learning_dispatch as dispatch
+
+        witness = self.stage()
+        observed = []
+
+        def review(config, db, ids):
+            observed.append((dispatch.current(), len(ids)))
+            return []
+
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_worker.work_imported_history', side_effect=review)):
+            self.run_routed_worker(witness, background=False)
+        self.assertEqual([(None, 1)], observed)
+
+    def test_routed_unavailable_service_preserves_intake_and_honors_retry_time(self):
+        from scripts import learning_dispatch as dispatch, learning_scheduler as scheduler
+
+        witness = self.stage()
+        self.stage('second', rule='Describe which findings remain uncertain after a timeout.')
+        # A first routed completion can arrive before native registration.
+        with scheduler.registry.edit(create=True) as scopes:
+            scopes.pop(scheduler.registry.key(scheduler.registry.scope(self.owner)), None)
+        self.timer.reset_mock()
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_batch.due', return_value=False),
+              patch('scripts.runtime.run_model', side_effect=dispatch.Deferred('service_unavailable')) as send):
+            report = self.run_routed_worker(None)
+            self.assertEqual(report['review'][0]['status'], 'service_unavailable')
+            self.assertIsNone(dispatch.current())
+            state = scheduler.status(self.owner)
+            self.assertEqual(state['last_worker_result'], 'service_unavailable')
+            self.assertIsNotNone(state['retry_at'])
+            self.timer.assert_called_once_with(self.owner)
+            self.run_routed_worker(witness)
+            send.assert_called_once()
+        with learning.connection(self.owner) as db:
+            self.assertEqual(2, db.execute('SELECT COUNT(*) FROM received_home_lessons').fetchone()[0])
+            self.assertEqual(2, db.execute("SELECT COUNT(*) FROM after_turn_queue WHERE status!='done'").fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()[0])
+
+    def configure_scheduler(self, **settings):
+        path = self.home / learning.CONFIG
+        policy = json.loads(path.read_text())
+        policy['automation']['scheduler'] = settings
+        policy['automation']['periodic_review'] = {'enabled': False}
+        write_json(path, policy)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        self.owner = learning.config_for(self.home)
+
+    def test_due_schedule_cannot_retry_a_suspended_home_task_when_retries_are_disabled(self):
+        from scripts import learning_dispatch as dispatch, learning_scheduler as scheduler
+
+        self.configure_scheduler(retry_transient_errors=False)
+        self.assertTrue(scheduler.register(self.owner))
+        witness = self.stage()
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.runtime.run_model', side_effect=dispatch.Deferred('service_unavailable')) as send):
+            with patch('scripts.learning_batch.due', return_value=False):
+                report = self.run_routed_worker(witness)
+                self.assertEqual(report['review'][0]['status'], 'service_unavailable')
+            self.assertFalse(scheduler.service_queue_allowed(self.owner))
+            from scripts import learning_worker
+            with (patch.object(learning_worker, 'wake') as wake,
+                  learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock):
+                learning_worker.work(self.owner, lock_fd=os.dup(lock.fileno()))
+            wake.assert_not_called()
+            send.assert_called_once()
+        with learning.connection(self.owner) as db:
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM learning_batches "
+                                           "WHERE after_turn_id IS NOT NULL AND status='running'").fetchone()[0])
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM learning_batches "
+                                           "WHERE schedule_kind='scheduled' AND status='done'").fetchone()[0])
+
+    def test_backoff_preserves_exact_routed_wake_with_queue_drain_disabled(self):
+        from scripts import learning_scheduler as scheduler, learning_worker
+
+        self.configure_scheduler(drain_queue=False)
+        self.assertTrue(scheduler.register(self.owner))
+        scheduler.record_worker(self.owner, {'status': 'service_unavailable'}, scheduled=False)
+        manual = self.stage('manual')
+        witness = self.stage('automatic', rule='Describe which findings remain uncertain after a timeout.')
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_batch.due', return_value=False),
+              patch('scripts.runtime.run_model') as send):
+            older, = learning_home.receive_task_lessons(self.owner, self.project, witness=manual)
+            learning_home.wake_task_destination(self.config)
+            self.assertEqual(self.wake.call_args.kwargs, {'home_lesson_origin': self.project})
+            report = self.run_routed_worker(None)
+            self.assertTrue(report['preflight_deferred'])
+            send.assert_not_called()
+            self.assertEqual([witness], [r['witness'] for r in report['intake']])
+            selected = report['intake'][0]['queue_id']
+            self.assertNotEqual(selected, older['queue_id'])
+            with learning.connection(self.owner) as db:
+                self.assertTrue(scheduler.ready(db, self.owner))
+            import time
+            with (patch.object(scheduler.time, 'time', return_value=time.time() + 1800),
+                  patch('scripts.learning_reflection.reflect', return_value={'status': 'nothing_to_save'}),
+                  patch.object(learning_worker, 'wake') as wake,
+                  learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock):
+                learning_worker.work(self.owner, lock_fd=os.dup(lock.fileno()))
+            wake.assert_not_called()
+            with learning.connection(self.owner) as db:
+                rows = dict(db.execute('SELECT id,status FROM after_turn_queue'))
+                self.assertEqual({older['queue_id']: 'pending', selected: 'done'}, rows)
+                self.assertFalse(scheduler.ready(db, self.owner))
+
+    def test_due_schedule_after_backoff_does_not_take_over_a_manual_home_import(self):
+        self.check_due_transfer(running=False)
+
+    def test_unavailable_home_timer_keeps_the_project_wake_retryable(self):
+        from scripts import learning_agent_lifecycle, learning_scheduler as scheduler
+
+        self.configure_scheduler(drain_queue=False)
+        self.assertTrue(scheduler.register(self.owner))
+        witness = self.stage()
+        self.timer.reset_mock()
+        self.wake.reset_mock()
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_batch.due', return_value=False),
+              patch('scripts.runtime.run_model') as send,
+              patch.object(learning_agent_lifecycle, 'report_failure') as report):
+            scheduler.record_worker(self.owner, {'status': 'service_unavailable'}, scheduled=False)
+            for mode in ('autonomous', None):
+                with self.subTest(mode=mode), patch.object(learning_agent_lifecycle, 'scheduler_mode', return_value=mode):
+                    result = self.run_routed_worker(None)
+                    self.assertTrue(result['preflight_deferred'])
+                    self.timer.assert_not_called()
+                    learning_home.wake_task_destination(self.config)
+                    self.wake.assert_called_once_with(self.owner, home_lesson_origin=self.project)
+                    self.wake.reset_mock()
+            report.assert_called_once_with(unavailable=True)
+            self.wake.reset_mock()
+            accepted = self.run_routed_worker(None)
+            self.timer.assert_called_once_with(self.owner)
+            self.assertEqual([witness], [r['witness'] for r in accepted['intake']])
+            learning_home.wake_task_destination(self.config)
+            self.wake.assert_not_called()
+            send.assert_not_called()
+        with learning.connection(self.owner) as db:
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM after_turn_queue WHERE status='pending'").fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()[0])
+
+    def test_saved_schedule_cannot_start_an_unissued_manual_home_transfer(self):
+        self.check_saved_transfer(completed=False)
+
+    def test_saved_schedule_consumes_a_completed_home_response_without_resubmitting(self):
+        self.check_saved_transfer(completed=True)
+
+    def check_saved_transfer(self, *, completed):
+        import time
+        from scripts import learning_batch, learning_scheduler as scheduler, learning_worker
+
+        self.configure_scheduler(drain_queue=False)
+        self.assertTrue(scheduler.register(self.owner))
+        manual = self.stage('manual')
+        witness = self.stage('automatic', rule='Describe which findings remain uncertain after a timeout.')
+
+        def finish(prompt, output, model, **kwargs):
+            source = next(r for r in self.owner_rows() if r['session'] == (manual if self.RULE in prompt else witness))
+            write_json(output / 'request.json', {'prompt': prompt, 'harness': kwargs['harness']})
+            write_json(output / 'response.txt', {'decision': 'skip', 'reason': 'No revision needed.',
+                       'applies_when': '', 'rule': '', 'matches': [], 'source_ids': [source['id']],
+                       'name': '', 'skill_md': '', 'old_text': '', 'new_text': ''})
+            write_json(output / 'run.json', {'status': 'completed'})
+            return {'status': 'completed'}
+
+        def interrupt(*args, **kwargs):
+            if completed:
+                finish(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.runtime.run_model', side_effect=finish) as model):
+            older, = learning_home.receive_task_lessons(self.owner, self.project, witness=manual)
+            with (learning.connection(self.owner) as db,
+                  patch('scripts.runtime.run_model', side_effect=interrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                # The older schedule predates the automatic transfer.
+                learning_batch.run_batch(self.owner, db, update=self.fail)
+            scheduler.record_worker(self.owner, {'status': 'service_unavailable'}, scheduled=False)
+            routed = self.run_routed_worker(witness)
+            selected = routed['intake'][0]['queue_id']
+            with (patch.object(scheduler.time, 'time', return_value=time.time() + 1800),
+                  patch.object(learning_worker, 'wake')):
+                for _ in range(2):
+                    with learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock:
+                        learning_worker.work(self.owner, lock_fd=os.dup(lock.fileno()))
+            model.assert_called_once()
+            self.assertNotIn(self.RULE, model.call_args.args[0])
+        with learning.connection(self.owner) as db:
+            self.assertEqual({older['queue_id']: 'done' if completed else 'pending', selected: 'done'},
+                             dict(db.execute('SELECT id,status FROM after_turn_queue')))
+            self.assertEqual(1 + int(completed), db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+            self.assertFalse(scheduler.ready(db, self.owner))
+
+    def test_interrupted_automatic_transfer_resumes_before_other_running_home_imports(self):
+        self.check_due_transfer(running=True)
+
+    def check_due_transfer(self, *, running):
+        import time
+        from scripts import learning_dispatch as dispatch, learning_scheduler as scheduler, learning_worker
+
+        self.configure_scheduler(drain_queue=False)
+        self.assertTrue(scheduler.register(self.owner))
+        manual = self.stage('manual')
+        automatic = self.stage('automatic', rule='Describe which findings remain uncertain after a timeout.')
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_batch.due', return_value=False),
+              patch('scripts.runtime.run_model', side_effect=dispatch.Deferred('service_unavailable'))):
+            older, = learning_home.receive_task_lessons(self.owner, self.project, witness=manual)
+            with self.assertRaises(dispatch.Deferred):
+                self.run_routed_worker(manual, background=False)
+            if not running:
+                scheduler.record_worker(self.owner, {'status': 'service_unavailable'}, scheduled=False)
+            report = self.run_routed_worker(automatic)
+            selected = report['intake'][0]['queue_id']
+        scheduler._note_activity(self.owner)
+        with (patch.object(scheduler.time, 'time', return_value=time.time() + 1800),
+              patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_reflection.reflect', return_value={'status': 'nothing_to_save'}) as model,
+              patch.object(learning_worker, 'wake') as wake):
+            # The normal interval is due too. Let the following tick finish
+            # either the normal pass or the exact transfer.
+            for _ in range(3):
+                with learning.connection(self.owner) as db:
+                    if not scheduler.ready(db, self.owner):
+                        break
+                with learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock:
+                    learning_worker.work(self.owner, lock_fd=os.dup(lock.fileno()))
+            with learning.connection(self.owner) as db:
+                self.assertEqual({older['queue_id']: 'running', selected: 'done'},
+                                 dict(db.execute('SELECT id,status FROM after_turn_queue')))
+                self.assertFalse(scheduler.ready(db, self.owner))
+                self.assertEqual(1, db.execute("SELECT COUNT(*) FROM learning_batches "
+                                               "WHERE schedule_kind='scheduled' AND status='done'").fetchone()[0])
+            model.assert_called_once()
+            self.assertEqual(model.call_args.args[2], learning_home.TASK_PREFIX + automatic)
+
+    def test_routed_worker_waits_in_place_if_timer_cannot_drain_its_queue(self):
+        from scripts import learning_dispatch as dispatch, learning_scheduler as scheduler, learning_timing_store as timing
+
+        self.configure_scheduler(drain_queue=False)
+        self.assertTrue(scheduler.register(self.owner))
+        witness = self.stage()
+        with learning.connection(self.owner) as db:
+            seq = db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                             "VALUES('codex','interactive','before','user','{}')").lastrowid
+            self.assertTrue(timing.begin(db, seq, {'live': True}))
+
+        def finish(_):
+            send.assert_not_called()
+            with learning.connection(self.owner) as db:
+                self.assertEqual(1, db.execute('SELECT COUNT(*) FROM received_home_lessons').fetchone()[0])
+                self.assertEqual(0, db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()[0])
+                timing.discard(db, ('codex', 'interactive', 'before'))
+
+        with (patch('scripts.learning_home.verify_task_review'),
+              patch('scripts.learning_batch.due', return_value=False),
+              patch('scripts.runtime._run_once', side_effect=dispatch.Deferred('service_unavailable')) as send,
+              patch.object(dispatch, 'sleep', side_effect=finish) as wait):
+            self.run_routed_worker(witness)
+            wait.assert_called_once()
+            send.assert_called_once()
+
     def test_first_home_schedule_hands_pending_inference_to_unlocked_worker(self):
         self.check_publication(interrupt=False, scheduled=True)
 
@@ -349,13 +634,56 @@ class HomeTaskRouteTest(unittest.TestCase):
     def test_project_revocation_during_catalog_check_rolls_back(self):
         self.check_publication(interrupt='probe')
 
-    def check_publication(self, *, interrupt, scheduled=False):
-        self.stage_delivery()
+    def test_scheduled_saved_home_draft_waits_for_the_manual_owner(self):
+        self.check_publication(interrupt=False, saved='draft')
+
+    def test_saved_home_verification_waits_for_the_manual_owner(self):
+        self.check_publication(interrupt=False, saved='verification')
+
+    def test_interrupted_home_swap_is_rolled_back_without_a_second_publication(self):
+        self.check_publication(interrupt=False, saved='swap')
+
+    def test_confirmed_home_swap_is_not_repeated_by_a_saved_schedule(self):
+        self.check_publication(interrupt=False, saved='confirmed')
+
+    def test_confirmed_home_candidate_survives_before_its_lesson_commit(self):
+        self.check_publication(interrupt=False, saved='receipt')
+
+    def check_publication(self, *, interrupt, scheduled=False, routed=False, saved=None):
+        if saved:
+            self.configure_scheduler(drain_queue=False)
+        witness = self.stage_delivery()
         before = tree_hash(self.source)
         calls = []
 
+        def submit(name):
+            if not routed:
+                calls.append(name)
+                return
+            from scripts import learning_dispatch as dispatch, learning_timing_store as timing
+
+            worker = dispatch.current()
+            self.assertIsNotNone(worker)
+            self.assertEqual(worker.config['state'], self.owner['state'])
+            with learning.connection(self.owner) as db:
+                seq = db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                                 "VALUES('codex','interactive',?,'user','{}')", (name,)).lastrowid
+                timing.begin(db, seq, {'live': True})
+
+            def finish(_):
+                self.assertFalse(worker.db.in_transaction)
+                self.assertNotIn(name, calls)
+                with learning.connection(self.owner) as db:
+                    self.assertEqual(int(name == 'review'),
+                                     db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()[0])
+                    timing.discard(db, ('codex', 'interactive', name))
+
+            with patch.object(dispatch, 'sleep', side_effect=finish) as wait:
+                worker.grant(lambda: calls.append(name))
+            wait.assert_called_once()
+
         def propose(prompt, output, model, **kwargs):
-            calls.append('reflect')
+            submit('reflect')
             self.assertTrue(kwargs['text_only'])
             self.assertIn('Check output.', prompt)
             self.assertNotIn('Private project', prompt)
@@ -364,10 +692,15 @@ class HomeTaskRouteTest(unittest.TestCase):
                         'applies_when': self.CONDITION, 'rule': self.RULE, 'matches': [self.name],
                         'source_ids': [source['id']], 'name': self.name, 'skill_md': '', 'old_text': '', 'new_text': ''}
             write_json(output / 'response.txt', response)
+            if saved:
+                write_json(output / 'request.json', {'prompt': prompt, 'harness': kwargs['harness']})
+                write_json(output / 'run.json', {'status': 'completed'})
+                if saved == 'draft':
+                    raise KeyboardInterrupt
             return {'status': 'completed'}
 
         def judge(prompt, output, model, **kwargs):
-            calls.append('review')
+            submit('review')
             self.assertTrue(kwargs['text_only'])
             self.assertNotIn('Private project', prompt)
             payload = json.loads(prompt.split('\n', 1)[1])
@@ -396,7 +729,10 @@ class HomeTaskRouteTest(unittest.TestCase):
             if record['status'] == 'applied_checked':
                 self.assertEqual(locked, [self.project, self.home])
                 calls.append('confirmed')
-            return save(state_dir, candidate_id, record, revision)
+            receipt = save(state_dir, candidate_id, record, revision)
+            if saved == 'receipt' and record['status'] == 'applied_checked':
+                raise KeyboardInterrupt
+            return receipt
 
         def catalog(path, *, harness):
             self.assertEqual(locked, [])
@@ -407,7 +743,7 @@ class HomeTaskRouteTest(unittest.TestCase):
 
         from contextlib import nullcontext
 
-        with (nullcontext() if scheduled else patch('scripts.learning_batch.due', return_value=False),
+        with (nullcontext() if scheduled or saved else patch('scripts.learning_batch.due', return_value=False),
               patch('scripts.runtime.run_model', side_effect=propose),
               patch('scripts.learning_worker.run_model', side_effect=judge),
               patch.object(learning, 'enrollment_lock', track_lock),
@@ -439,6 +775,75 @@ class HomeTaskRouteTest(unittest.TestCase):
                 self.assertEqual(before, tree_hash(self.source))
                 return
             self.wake.reset_mock()
+            if saved:
+                from scripts import learning_batch, learning_worker
+
+                manual, = learning_home.receive_task_lessons(self.owner, self.project, witness=witness)
+                evaluate = learning_reflection.evaluate
+
+                def stop_after_confirmation(*args, **kwargs):
+                    self.assertEqual('applied_checked', evaluate(*args, **kwargs)['status'])
+                    raise KeyboardInterrupt
+
+                if saved == 'verification':
+                    stop = patch.object(learning_reflection, 'evaluate', side_effect=KeyboardInterrupt)
+                elif saved == 'swap':
+                    stop = patch('scripts.learning_candidates.verify_catalog', side_effect=KeyboardInterrupt)
+                elif saved == 'confirmed':
+                    stop = patch.object(learning_reflection, 'evaluate', side_effect=stop_after_confirmation)
+                else:
+                    stop = nullcontext()
+                with stop, learning.connection(self.owner) as db, self.assertRaises(KeyboardInterrupt):
+                    learning_batch.run_batch(self.owner, db, update=self.fail)
+                if saved == 'receipt':
+                    with learning.connection(self.owner) as db:
+                        lesson = json.loads(db.execute('SELECT lesson FROM learning_lessons').fetchone()[0])
+                        self.assertNotIn('verification_status', lesson)
+                        self.assertIn(self.RULE, (self.source / 'SKILL.md').read_text())
+                if saved == 'verification':
+                    with learning.connection(self.owner) as db:
+                        lesson = db.execute('SELECT id FROM learning_lessons').fetchone()[0]
+                        db.execute("UPDATE learning_batch_items SET operation='reflect-verify',topic=?", (lesson,))
+                with (patch.object(learning_worker, 'wake'),
+                      learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock):
+                    learning_worker.work(self.owner, lock_fd=os.dup(lock.fileno()))
+                # Another due batch, even an empty one, cannot settle a draft
+                # simply because its lesson was already persisted.
+                with (patch.object(learning_batch, 'due', return_value=True),
+                      patch.object(learning_worker, 'wake'),
+                      learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock):
+                    learning_worker.work(self.owner, lock_fd=os.dup(lock.fileno()))
+                with learning.connection(self.owner) as db:
+                    self.assertGreaterEqual(db.execute(
+                        "SELECT COUNT(*) FROM learning_batches WHERE schedule_kind='scheduled'"
+                    ).fetchone()[0], 2)
+                    result = db.execute("SELECT result FROM learning_batch_items ORDER BY id LIMIT 1").fetchone()[0]
+                    confirmed = saved in {'confirmed', 'receipt'}
+                    expected = 'applied_checked' if confirmed else 'rolled_back' if saved == 'swap' else 'awaiting_review'
+                    self.assertEqual(expected, json.loads(result)['status'])
+                    self.assertEqual('done' if confirmed or saved == 'swap' else 'pending',
+                                     db.execute('SELECT status FROM after_turn_queue WHERE id=?',
+                                                (manual['queue_id'],)).fetchone()[0])
+                    if confirmed:
+                        lesson = json.loads(db.execute('SELECT lesson FROM learning_lessons').fetchone()[0])
+                        self.assertEqual('applied_checked', lesson['verification_status'])
+                        self.assertEqual(tree_hash(self.source), lesson['applied_version'])
+                        self.assertEqual(before, lesson['before_version'])
+                        self.assertEqual('unmeasured', lesson['benefit'])
+                if saved == 'swap':
+                    self.assertEqual(calls, ['reflect', 'review'])
+                    self.assertEqual(before, tree_hash(self.source))
+                    return
+                if confirmed:
+                    self.assertEqual(calls, ['reflect', 'review', 'catalog', 'confirmed'])
+                    self.assertIn(self.RULE, (self.source / 'SKILL.md').read_text())
+                    return
+                self.assertEqual(calls, ['reflect'])
+                self.assertEqual(tree_hash(self.source), before)
+                with learning.connection(self.owner) as db:
+                    self.assertTrue(db.execute('SELECT candidate_id FROM learning_lessons').fetchone()[0])
+                # The explicit call below may now review and publish that exact
+                # saved draft without paying for a second optimizer request.
             if scheduled:
                 import fcntl
                 from scripts.learning_worker import work
@@ -466,7 +871,8 @@ class HomeTaskRouteTest(unittest.TestCase):
                 self.assertEqual(calls, ['reflect', 'review', 'catalog', 'confirmed'])
                 self.assertIn(self.RULE, (self.source / 'SKILL.md').read_text())
                 return
-            report = learning_home.process_task_lessons(self.owner, self.project)
+            report = (self.run_routed_worker(witness) if routed else
+                      learning_home.process_task_lessons(self.owner, self.project))
             result, = report['review'][0]['items']
             self.assertEqual(result['status'], 'applied_checked', result)
             self.assertEqual(learning_home.process_task_lessons(self.owner, self.project)['review'], [])

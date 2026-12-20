@@ -1527,7 +1527,7 @@ def _linked_patch(config, rows, evidence, bound, identity):
 
 @model_inputs()
 def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
-            early_attempt_batch_id=None, now=None):
+            early_attempt_batch_id=None, now=None, resume_only=False):
     from scripts.learning import sanitize, staged_candidates
     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
     from scripts.learning_history import (_archived_owner_sources, _legacy_candidate_may_include_archived_prior,
@@ -1592,6 +1592,18 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout or history profile for reflection; check Learning enrollment'}
+    if resume_only and config.get('scope') == 'home' and len(rows) == 1 and rows[0]['kind'] == TASK_KIND:
+        # A confirmed swap changes the target hash. Recover the exact saved
+        # candidate through evaluate(), which checks the Home binding and
+        # candidate state before recording the result without a new write.
+        identity = sha256(json.dumps([_key(rows[0])]).encode()).hexdigest()
+        db.execute(SCHEMA)
+        previous = db.execute(
+            "SELECT candidate_id FROM learning_lessons WHERE id=? AND topic=? AND candidate_id IS NOT NULL "
+            "AND json_array_length(source_rows)=1 AND json_extract(source_rows, '$[0]')=?",
+            (identity, topic, rows[0]['id'])).fetchone()
+        if previous:
+            return {'status': 'already_reflected', 'lesson_id': identity, 'candidate_id': previous['candidate_id']}
     try:
         routed = guard_routes(config, rows)
     except (OSError, KeyError, TypeError, ValueError) as error:
@@ -2180,6 +2192,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             if saved.get('prompt') != prompt or saved.get('harness') != harness:
                 return {'status': 'reflection_preflight_error', 'lesson_id': identity,
                         'reason': 'Saved reflection request differs from the eligible inputs'}
+    elif resume_only:
+        return {'status': 'awaiting_review', 'lesson_id': identity,
+                'reason': 'The Home transfer queue owns this pending review'}
     else:
         with approved_runner(config, harness, optimizer_settings, skill_name=skill_name):
             if routed:
@@ -2791,7 +2806,7 @@ def _carry_script_protected_cases(db, intent, candidate, publication):
 
 
 @model_inputs()
-def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False):
+def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False, resume_only=False):
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
@@ -2810,6 +2825,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     rows = [item for item in rows if item['id'] in source_rows]
     result = {'candidate_id': candidate_id, 'lesson_id': lesson_id}
     config = {**config, 'review_batch_id': batch_id}
+    candidate = None
     try:
         candidate, snapshot = load_candidate(candidate_id=candidate_id, state_dir=config['state'])
         candidate_lesson = candidate.get('lesson') if isinstance(candidate.get('lesson'), dict) else {}
@@ -2870,7 +2886,21 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         skill = config.get('skills', {}).get(candidate['name'])
         from_home_route = bool(lesson.get('home_origins') or inferred_route)
         if from_home_route and candidate['status'] in {'applied_checked', 'applied_verified'}:
-            return {**result, 'status': candidate['status'], 'candidate': candidate}
+            result.update(status=candidate['status'], candidate=candidate)
+            # The confirmed candidate is durable before the lesson update.
+            # Repair only the missing receipt for this exact Home transfer.
+            if (resume_only and inferred_route and candidate['status'] == 'applied_checked'
+                    and source_rows == {item['id'] for item in rows} and not lesson.get('verification_status')):
+                result['ab'] = 'skipped'
+                _record_verification(config, db, lesson_id, lesson, candidate, batch_id, result)
+            return result
+        if resume_only:
+            # The worker already recovered any interrupted Home swap. Never
+            # republish a rollback or start a fresh check for another wake.
+            if candidate['status'] == 'rolled_back':
+                return {**result, 'status': 'rolled_back'}
+            return {**result, 'status': 'awaiting_review',
+                    'reason': 'The Home transfer queue owns this pending review'}
         if from_home_route and not rows:
             raise ValueError('The home lesson is missing its original evidence')
         pending_write = candidate['status'] == 'applying' and already_written
@@ -3091,6 +3121,11 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             settings = {**settings, **(skill or {}), 'automation_topic': row['topic']}
             result.update(create_candidate(config, db, candidate['name'], settings, rows, batch_id,
                                            staged_id=candidate_id))
+    _record_verification(config, db, lesson_id, lesson, candidate, batch_id, result)
+    return result
+
+
+def _record_verification(config, db, lesson_id, lesson, candidate, batch_id, result):
     lesson['verification_status'] = result['status']
     lesson['verification_batch'] = batch_id
     lesson.pop('verification_reason', None)
@@ -3106,7 +3141,6 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             lesson['benefit'] = 'unmeasured'
     db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
                (json.dumps(lesson, ensure_ascii=False), lesson_id))
-    return result
 
 
 def lesson_view(config, db):

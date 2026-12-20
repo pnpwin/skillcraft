@@ -331,7 +331,9 @@ inherits periodic Improve when `periodic_review` is omitted.
 - `scheduler.enabled` participates in automatic wake-up after enrollment.
   `idle_minutes` sets the quiet period. The default detached timer requires a
   new event after process loss. An explicitly installed [macOS login job](learning.md#resuming-after-login)
-  replaces recurring timers and checks registered journals once per minute.
+  replaces recurring timers for the same home directory and checks registered
+  journals once per minute. A client with a separate home and scheduler
+  registry keeps its own standard timer.
   Both paths recheck enrollment and use the same worker lock. The scheduled
   worker checks quiet time and the retry deadline again at startup. A new
   message restarts the quiet period. Native completions can still trigger
@@ -339,6 +341,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   Automatic workers check live interactive demand again before each model
   submission, including the next item, a nested check and a retry. A competing
   request waits without spending an attempt. A call in progress continues.
+  The same checks apply when a project sends a lesson to an enrolled Home
+  worker. Home saves the intake first. With `drain_queue: false`, the worker
+  waits for the competing turn. After a service outage, an allowed retry can
+  resume that specific transfer without draining the rest of the queue.
   Scheduler status shows `dispatch_state` while a running worker waits.
   See [provider matching and signal limits](learning.md#interactive-use-of-a-shared-provider).
   `drain_queue` continues full batches and eligible retry work.
@@ -351,6 +357,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   For a scheduled Reflect item waiting for login before a model call,
   this setting also keeps the original item pending until the next eligible
   check after 15 minutes. Disabling it preserves the normal batch interval.
+  A scheduled batch cannot take over an early task suspended by a service
+  outage while retries are disabled.
 - `semantic_grouping` compares at most 12 eligible task summaries from different
   sessions using one approved, text-only comparison when local topics differ.
   Each comparison uses a single matching skill version or unbound tasks,

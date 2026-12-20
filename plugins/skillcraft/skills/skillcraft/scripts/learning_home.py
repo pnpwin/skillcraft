@@ -51,6 +51,7 @@ _RECIPIENT = re.compile(
 _QUOTED = re.compile(r"'[^']+'")
 TASK_KIND = 'home_inference'
 TASK_PREFIX = 'home-inference:'
+AUTOMATIC_RECEIPTS = ('awaiting_timer', 'received_automatic')
 TASK_OUTBOX = """CREATE TABLE IF NOT EXISTS home_task_lessons (
     witness TEXT PRIMARY KEY, route TEXT NOT NULL
 )"""
@@ -343,7 +344,7 @@ def _check_task_origin(origin, route):
         raise ValueError('The originating Reflect result no longer supports this inferred rule')
 
 
-def receive_task_lessons(home, project_root, *, witness=None):
+def receive_task_lessons(home, project_root, *, witness=None, automatic=False):
     """Owner-only intake, with read-only access to the explicit origin outbox."""
     from scripts.learning import config_for, connection
     from scripts.learning_after_turn import enqueue_observations
@@ -365,6 +366,11 @@ def receive_task_lessons(home, project_root, *, witness=None):
         db.execute(TASK_INTAKE)
         for entry in entries:
             witness = entry['witness']
+            prior = db.execute('SELECT status FROM received_home_task_status WHERE witness=?', (witness,)).fetchone()
+            if automatic and prior and prior[0] != 'awaiting_timer':
+                # The ordinary wake names an origin, not individual lessons.
+                # Do not convert an existing manual receipt into a timer job.
+                continue
             outcome = {'witness': witness}
             outcomes.append(outcome)
             try:
@@ -405,13 +411,23 @@ def receive_task_lessons(home, project_root, *, witness=None):
                 outcome.update(status='needs_review', reason=str(error))
             finally:
                 if 'status' in outcome:
+                    # Preserve a specific wake across a crash or backoff. An
+                    # explicit read must not cancel an existing timer handoff.
+                    status = outcome['status']
+                    if 'queue_id' in outcome:
+                        if automatic:
+                            status = 'awaiting_timer'
+                        elif prior and prior[0] in AUTOMATIC_RECEIPTS:
+                            status = prior[0]
                     db.execute('INSERT OR REPLACE INTO received_home_task_status VALUES(?,?,?)',
-                               (witness, outcome['status'], outcome.get('reason')))
+                               (witness, status, outcome.get('reason')))
     return outcomes
 
 
 def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
     from scripts.learning import connection, wake
+    from scripts.learning_dispatch import automatic, current
+    from scripts.learning_scheduler import policy, preflight_deferred, service_queue_allowed, start
     from scripts.learning_worker import project_lock, work_imported_history
 
     with project_lock(home, lock_fd):
@@ -419,9 +435,28 @@ def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
 
         if recovered := recover_interrupted(home):
             return {'status': 'interrupted', 'rolled_back': recovered}
-        intake = receive_task_lessons(home, project_root, witness=witness)
+        routed = lock_fd is not None and policy(home) is not None
+        intake = receive_task_lessons(home, project_root, witness=witness, automatic=routed)
         queue_ids = [item['queue_id'] for item in intake if 'queue_id' in item]
-        with connection(home) as db:
+        # A normal Home wake cannot reconstruct the project's outbox selector.
+        # Make intake durable before yielding to a foreground turn or backoff.
+        with connection(home) as db, automatic(home, db, background=lock_fd is not None):
+            if queue_ids and current():
+                # A project completion can precede the first native Home event.
+                # Arm the approved timer before deferring the accepted transfer.
+                try:
+                    armed = start(home)
+                except (OSError, ValueError):
+                    armed = False
+                if not armed:
+                    return {'intake': intake, 'review': [], 'status': 'not_due',
+                            'reason': 'scheduler_unavailable', 'preflight_deferred': True}
+                db.executemany("UPDATE received_home_task_status SET status='received_automatic' "
+                               "WHERE witness=? AND status='awaiting_timer'",
+                               ((entry['witness'],) for entry in intake if 'queue_id' in entry))
+                db.commit()
+                if not service_queue_allowed(home) or preflight_deferred(db, home, routed=True):
+                    return {'intake': intake, 'review': [], 'status': 'not_due', 'preflight_deferred': True}
             review = work_imported_history(home, db, queue_ids)
     if any(item['status'] == 'scheduled_due' for item in review):
         # Acknowledging intake prevents a second project wake. Release the
@@ -447,7 +482,7 @@ def wake_task_destination(project, *, witness=None):
             with _origin_outbox(home) as owner:
                 if owner.execute("SELECT 1 FROM sqlite_master WHERE name='received_home_task_status'").fetchone():
                     pending.difference_update(row['witness'] for row in owner.execute(
-                        'SELECT witness FROM received_home_task_status'))
+                        "SELECT witness FROM received_home_task_status WHERE status!='awaiting_timer'"))
     except (OSError, sqlite3.Error):
         return
     if pending:

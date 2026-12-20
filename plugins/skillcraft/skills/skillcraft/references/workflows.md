@@ -298,7 +298,9 @@ flowchart TD
     COVERAGE -->|Personal skill| OWNER_CHECK{"Both scopes allow background work, current version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
     OWNER_CHECK -->|Yes| HANDOFF["Release the project lock and wait for Home if busy"]
-    HANDOFF --> HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
+    HANDOFF --> HOME_INTAKE["Home records the approved lesson in its own queue"]
+    HOME_INTAKE -->|Automatic wake| HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
+    HOME_TASK -.->|Every automatic submission| BG_CHECK
     HOME_TASK --> PREFLIGHT
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]

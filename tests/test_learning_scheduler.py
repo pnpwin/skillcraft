@@ -820,6 +820,31 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(scheduler.status(config)['retry_at'])
         self.wake.assert_not_called()
 
+    def test_suspended_early_batch_does_not_wake_workers_when_retries_are_disabled(self):
+        from scripts import learning_batch
+
+        config = self.config()
+        config['automation']['scheduler']['retry_transient_errors'] = False
+        self.journal(config)
+        scheduler.start(config)
+        scheduler.record_worker(config, {'status': 'service_unavailable'})
+        with learning.connection(config) as db:
+            learning_batch._ensure_schema(db)
+            stamp = scheduler._timestamp(self.now).isoformat()
+            db.execute("INSERT INTO learning_batches(status,created_at,updated_at,manual_topic,after_turn_id) "
+                       "VALUES('running',?,?,'sample',1)", (stamp, stamp))
+            db.execute("UPDATE after_turn_queue SET status='running',batch_id=1 WHERE id=1")
+        for _ in range(4):
+            self.now += scheduler.WATCH_INTERVAL_SECONDS + 1
+            self.check('not_due')
+        self.wake.assert_not_called()
+        with learning.connection(config) as db:
+            self.assertTrue(scheduler.ready(db, config, include_queue=True))
+            db.execute("INSERT INTO learning_batches(status,created_at,updated_at) VALUES('running',?,?)",
+                       (stamp, stamp))
+            self.assertTrue(scheduler.ready(db, config, include_queue=False))
+        self.check('started')
+
     def test_manual_work_clears_previous_authorization_after_reflect(self):
         config = self.config()
         self.journal(config)
