@@ -328,6 +328,33 @@ class LearningReflectionTests(unittest.TestCase):
         dataset.write_text(json.dumps({"evals": cases}), encoding="utf-8")
         return {"path": filename, "sha256": sha256(dataset.read_bytes()).hexdigest()}
 
+    def test_old_profileless_history_does_not_displace_current_evidence(self):
+        self.config["excluded_skills"] = ["other-skill"]
+        private = "Archived requests used the teal owner column."
+        for index in range(learning_reflection.MAX_TURNS):
+            row = self.historical_turn(index=index, excerpt=f"{private} Example {index}.")
+            details = {**json.loads(row["details"]), "history_bindings": ["visible"]}
+            self.db.execute("UPDATE observations SET details=? WHERE id=?", (json.dumps(details), row["id"]))
+        archived = self.db.execute("SELECT * FROM observations ORDER BY id").fetchall()
+        allowed = self.add_turn(index=len(archived))
+        planned = learning_reflection.plan(self.db, self.config, existing=[])
+        with self.subTest(path="scheduled"):
+            self.assertEqual([[allowed["id"]]], [[r["id"] for r in item["rows"]] for item in planned])
+
+        # An interrupted batch can already contain the old and new rows.
+        calls = []
+        with (patch("scripts.runtime.require_model_consent"),
+              patch("scripts.runtime.run_model", side_effect=self.fake_model(self.proposal(allowed), calls)),
+              patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
+            result = learning_reflection.reflect(self.config, self.db, allowed["topic"],
+                                                 [*archived, allowed], 17, "item-1")
+        self.assertEqual(result["status"], "awaiting_checks", result)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(allowed["excerpt"], calls[0][0])
+        self.assertNotIn(private, calls[0][0])
+        saved = self.db.execute("SELECT source_rows FROM learning_lessons").fetchone()[0]
+        self.assertEqual(json.loads(saved), [allowed["id"]])
+
     def test_approved_holdout_is_removed_before_model_and_does_not_use_slots(self):
         private = "Format the independent blue meeting notes."
         other = "Summarize the approved automation-only notes."

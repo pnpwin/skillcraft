@@ -1364,8 +1364,12 @@ def _history_bindings(db, session, turns):
 
 def _history_binding_map(db, session, turn, harness='codex', *, names_only=False, profile_local=False, profile=None):
     """Return all saved skill/version bindings for one native turn."""
-    if harness == 'hermes' and not profile_local:
-        # Shared Hermes stubs do not prove a profile's original version.
+    # Hermes resolves replies in the original profile journal. Other clients
+    # share a journal and need an explicit profile on both sides of the join.
+    if harness == 'hermes':
+        if not profile_local:
+            return None
+    elif not profile:
         return None
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
         return None
@@ -1846,6 +1850,8 @@ def require_current_archive_consent(project_root, state_dir, record):
                 raise ReviewConflict('The repeated lesson is missing its archived owner teaching')
             return
         for row, details in archived:
+            if repeated_seed_id and not details.get('history_profile'):
+                raise ReviewConflict('The repeated lesson lacks an original history profile')
             if (row['kind'] != 'correction' or row['harness'] not in SOURCES
                     or details.get('historical_context') is not False or details.get('review_turn') != row['turn']
                     or not historical_rule(row['excerpt'])):

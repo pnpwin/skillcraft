@@ -606,6 +606,9 @@ def plan(db, config, existing, *, initialize=True):
     if rows:
         try:
             eligible = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
+            # Excluded archive rows must not fill a topic before a newer,
+            # eligible correction can be considered.
+            eligible = _without_excluded(db, eligible, set(config.get('excluded_skills', ())))
         except (OSError, KeyError, TypeError, ValueError):
             # The queued item reports the approval failure before sending any evidence.
             pass
@@ -1465,7 +1468,7 @@ def _without_excluded(db, rows, excluded):
         details = json.loads(row['details'])
         if details.get('history_import') is True:
             bindings = details.get('history_bindings')
-            if (not isinstance(bindings, list) or not bindings
+            if (not details.get('history_profile') or not isinstance(bindings, list) or not bindings
                     or any(not isinstance(name, str) or name in excluded for name in bindings)):
                 continue
         turn = db.execute("SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
@@ -1583,9 +1586,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         holdout = _holdout_cases(config, db)
         from scripts.history_sources import require_archived_profiles
 
-        require_archived_profiles(config, rows)
         eligible = _without_holdout(db, rows, holdout, include_case_material=experience, config=config)
         rows = _without_excluded(db, eligible, excluded)
+        require_archived_profiles(config, rows)
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout or history profile for reflection; check Learning enrollment'}

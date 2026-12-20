@@ -168,6 +168,8 @@ def approved_source(config, name, profile):
 def resolve_source(config, name, identity):
     """Never use a path from imported evidence or silently switch profiles."""
     if name == 'codex':
+        if identity is None and config.get('excluded_skills'):
+            raise ValueError('A legacy history source cannot verify the current skill exclusions')
         if identity is None and name not in config['automation']['harnesses']:
             raise ValueError('Legacy Codex sources require current Codex enrollment')
         selected = approved_source(config, name, None)
@@ -263,9 +265,14 @@ def require_archived_profiles(config, rows):
     for row in rows:
         details = json.loads(row['details'] or '{}')
         profile = details.get('history_profile')
-        if details.get('history_import') and profile is not None:
-            sources.add((row['harness'], profile))
-            archived.append((row, details))
+        if not details.get('history_import'):
+            continue
+        # Older Codex imports can still supply context when no exclusion
+        # requires a binding to the original profile.
+        if profile is None and row['harness'] == 'codex' and not config.get('excluded_skills'):
+            continue
+        sources.add((row['harness'], profile))
+        archived.append((row, details))
     if sources:
         guard_sources(config, sources, opencode=archived_opencode_turns(archived))
 

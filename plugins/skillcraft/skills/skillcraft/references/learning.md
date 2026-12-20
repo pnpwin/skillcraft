@@ -590,6 +590,8 @@ reports `lessons` separately. Use `queue_id` to join a delivery or run result
 to its `queue` receipt. A completed queue entry only means the worker handled
 it. Inspect `outcome` and `candidate_id` for the actual decision. Missing
 matching evidence leaves the outcome `unknown`.
+Keep each result with the selected Learning scope. Queue IDs are local
+to a journal and the same candidate ID can occur in different projects.
 
 Overlapping saves serialize per project. Replaying a completed delivery
 preserves the original evidence and skips a second Reflect call. A retry can
@@ -1279,9 +1281,13 @@ scheduled model work.
 
 Set `scope` to `home` in the policy under your home directory to use the same
 actions there. Project boundaries and enrollment still apply. For Hermes,
-enroll the local profile and enable its shared-journal auto-import. Trust the
-project in Hermes, or configure the profile to discover `~/.agents/skills` for
-home. Use the existing harness and project permission settings.
+enroll the local profile and enable its shared-journal auto-import.
+Project discovery in Hermes 1.0.4 looks for a Git root trusted by that
+profile. With discovery enabled, Hermes can load skills from that root's
+`.agents/skills` and `.hermes/skills`. A plain directory or an untrusted
+repository will not expose those project skills. Home discovery of
+`~/.agents/skills` uses the profile's own settings. Importing history
+does not change project trust or add skill directories to other clients.
 
 Set `automation.reflect` to `true` in an authored policy to review completed
 turns in the enrolled project or home scope. The automatic preset enables it.

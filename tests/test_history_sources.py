@@ -44,6 +44,22 @@ class SourceIdentityTests(unittest.TestCase):
     def setUp(self):
         self.db = self.enterContext(closing(journal()))
 
+    def test_legacy_repeated_rule_cannot_reuse_a_current_profile_binding(self):
+        binding = {'visible': 'a' * 64}
+        data = dialogue('codex', None)
+        self.assertEqual(self.save(data)[0], 1)
+        self.db.execute("UPDATE observations SET skill='visible',version=?", (binding['visible'],))
+        self.db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                        "VALUES('codex','same-session','same-turn','assistant',?)", (json.dumps(binding),))
+        self.db.execute("INSERT INTO history_message_profiles VALUES(last_insert_rowid(), 'current')")
+        rows = self.db.execute('SELECT * FROM observations').fetchall()
+        for publishing in (False, True):
+            with self.subTest(publishing=publishing):
+                self.assertFalse(learning_history.repeated_bindings_match({}, self.db, rows, publishing=publishing))
+        self.assertFalse(learning_history.history_observations([data], db=self.db, excluded={'other'})[0])
+        data['history_profile'] = 'current'
+        self.assertTrue(learning_history.history_observations([data], db=self.db, excluded={'other'})[0])
+
     def test_native_ids_are_scoped_but_identical_lessons_use_one_budget_slot(self):
         for source in READERS:
             for profile in ('first', 'second'):
@@ -248,6 +264,37 @@ class HistoryContractTests(unittest.TestCase):
                 actual, report = self.cli('codex', '--preview')
                 self.assertEqual((actual, report['status']), (code, 'error'))
         self.assertEqual(self.journal.read_bytes() if self.journal.is_file() else None, before)
+
+    def test_legacy_queue_cannot_clear_current_exclusions_with_names_alone(self):
+        from scripts import learning_reflection
+
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            # The old Codex journal saved names with neither a profile nor
+            # a content digest. An update must not infer the original profile.
+            source = dialogue('codex', None, request=PRIVATE)
+            observations, _ = learning_history.history_observations([source], ['same-turn'])
+            observations[0]['details']['history_bindings'] = ['visible']
+            inserted, jobs = learning_history._store_observations(db, observations)
+            self.assertEqual((inserted, len(jobs)), (1, 1))
+            rows = db.execute('SELECT * FROM observations').fetchall()
+            witness = db.execute('SELECT witness FROM after_turn_queue WHERE id=?', jobs).fetchone()[0]
+            self.assertEqual(learning_reflection._without_excluded(db, rows, set()), rows)
+            history_sources.require_archived_profiles(config, rows)
+            config['excluded_skills'] = ['other']
+            with self.subTest(gate='batch'):
+                self.assertEqual(learning_reflection._without_excluded(db, rows, {'other'}), [])
+            with self.subTest(gate='preflight'), self.assertRaises(ValueError):
+                history_sources.require_archived_profiles(config, rows)
+            with self.subTest(gate='owner reread'), self.assertRaises(ValueError):
+                history_sources.resolve_source(config, 'codex', None)
+            with (patch('scripts.runtime.run_model') as model, patch('scripts.runtime.require_model_consent'),
+                  patch('scripts.learning_reflection._evidence', wraps=learning_reflection._evidence) as evidence):
+                result = learning_reflection.reflect(config, db, rows[0]['topic'], rows, 1, 'item',
+                                                     early_witness=witness)
+                model.assert_not_called()
+                evidence.assert_not_called()
+                self.assertIn(result['status'], {'no_evidence', 'reflection_preflight_error'})
 
     def test_wrong_profile_or_scope_never_reaches_a_reader(self):
         other = self.home / 'other'
