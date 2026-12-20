@@ -215,18 +215,19 @@ async function rememberStart({ session, messages }, state, event, readMessages) 
   }
 }
 
-function recordUser(project, sessionID, turn, scopeRoot, state) {
+function recordUser(project, sessionID, turn, scopeRoot, state, model = turn.user.model) {
   const userID = turn.user.id;
   if (state.userWrites.has(userID)) return state.userWrites.get(userID);
   const targetTurn = state.accepted.has(turn.targetTurn) ? turn.targetTurn : undefined;
   const admission = state.timingAdmissions.get(userID);
   const live = admission && !state.timingUsers.has(userID);
+  const provider = live && resolvedModelArgument(model) ? model.providerID : undefined;
   const before = live && admission.arrival?.scope.relative ? deliveryClock?.now() : undefined;
   const write = observeReceipt(withScopeRoot({
     project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
     text: messageText(turn.user), loaded: [], target_turn: targetTurn, defer_feedback: true,
     artifact_snapshot: pendingBeforeToolUse(turn),
-    ...(live ? { capture_facts: { journal: { timing: { live: true } } } } : {}),
+    ...(live ? { capture_facts: { journal: { timing: { live: true, provider } } } } : {}),
     diagnostic: targetTurn ? undefined : 'No immediately preceding captured assistant turn is available for feedback association.',
   }, scopeRoot)).then((receipt) => {
     if (before !== undefined && receipt?.status === 'inserted' && state.timingAdmissions.get(userID) === admission) {
@@ -548,7 +549,7 @@ export default Plugin.define({
         }
         if (!state.excluded.has(pending.user.id) && !state.pendingSeen.has(`${pending.user.id}/pending`)) {
           // A fast provider can write an artifact before the async start event is handled.
-          await recordUser(project, input.sessionID, pending, scopeRoot, state);
+          await recordUser(project, input.sessionID, pending, scopeRoot, state, input.model);
         }
       } catch {
         // Learning observation failures must leave the native request available.

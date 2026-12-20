@@ -296,6 +296,7 @@ async function assertLiveSubscription(t, relative, userStatus, discontinuity = f
   });
   const observedUser = observations.find(({ role }) => role === 'user');
   assert.equal(observedUser.capture_facts?.journal?.timing?.live, replay ? undefined : true);
+  assert.equal(observedUser.capture_facts?.journal?.timing?.provider, replay ? undefined : 'example');
   const gate = Promise.withResolvers();
   blockContext = gate.promise;
   await emit(event('session.inbox.delivered', 101, { inboxID: user.id }), 1010);

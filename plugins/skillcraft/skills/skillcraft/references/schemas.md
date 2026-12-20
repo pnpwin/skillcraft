@@ -21,6 +21,23 @@ Missing measurements are null. A registry error can set a top-level
 `registered`. A successful handoff has reason `started`. Only journal
 receipts establish the actual batch or publication result.
 
+During a foreground hold the scope reports `reason: foreground_active`
+and `resume_when: foreground_clear`. Its `next_due_at` is a time to
+recheck readiness. It is not a provider retry deadline. The local timing
+journal includes an optional provider digest and receipt time for each new
+live start. The route expires with its start. Older v1 journals retain their
+completed measurements during the additive migration.
+If a busy journal or a live WAL prevents a consistent check, the scope can
+report `foreground_unavailable` and `resume_when: foreground_check_available`.
+The internal Hermes `observe` protocol reports `request_open` on a user
+receipt. Only an open window needs a `request_route` event
+with the current project, harness, session, turn and provider. It records
+only the provider digest on an open start in the approved profile. Repeated
+events cannot refresh the lifetime or create a message or model step.
+An automatic worker held at preflight returns `not_due` with
+`preflight_deferred: true`. Reporting that receipt preserves retry counters
+and the previous completion, even if a newer scheduler pass changed the reason.
+
 `scheduler-agent status` returns `supported`, `installed`, `active` and
 `label`. On macOS, `mode` reports the selected `standard` or `autonomous`
 mode when the private record can be read. An inactive agent may have a

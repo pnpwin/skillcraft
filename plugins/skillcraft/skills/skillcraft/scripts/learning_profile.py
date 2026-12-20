@@ -10,6 +10,7 @@ import stat
 
 from scripts.learning import connection, learning_state, skill_source
 from scripts.learning_automation import automation_approval
+from scripts.learning_scheduler_registry import journal_stat
 
 
 def profile_context(project, profile):
@@ -28,7 +29,7 @@ def profile_context(project, profile):
         return None
     for name in ('journal.sqlite', 'journal.sqlite-journal', 'journal.sqlite-wal', 'journal.sqlite-shm'):
         try:
-            info = (state / name).lstat()
+            info = journal_stat(state / name)
         except FileNotFoundError:
             continue
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1

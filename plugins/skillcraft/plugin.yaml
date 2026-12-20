@@ -1,9 +1,10 @@
 name: skillcraft
-version: 0.1.8
+version: 0.1.9
 description: "SkillCraft authoring and automatic Learning for local Hermes chats. A/B is off by default; Reflect and reviews can use model quota."
 provides_hooks:
   - on_session_open
   - pre_llm_call
+  - pre_api_request
   - post_tool_call
   - post_api_request
   - post_llm_call

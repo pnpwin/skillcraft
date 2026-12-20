@@ -47,6 +47,16 @@ class ForegroundTimingTests(unittest.TestCase):
     def journal(self):
         return self.observe.call_args.args[2]['capture_facts']['journal']
 
+    def test_prompt_provider_must_belong_to_this_session(self):
+        self.rollout.write_text('')
+        self.append({'type': 'session_meta', 'payload': {
+            'id': 'session', 'originator': 'codex_cli_rs', 'model_provider': 'local'}})
+        path = str(self.rollout)
+        self.assertEqual({'live': True, 'provider': 'local'},
+                         capture.prompt_journal(path, 'session', live=True)['timing'])
+        self.assertNotIn('timing', capture.prompt_journal(path, 'other', live=True))
+        self.assertNotIn('timing', capture.prompt_journal(path, 'session', live=False))
+
     def test_direct_hooks_keep_foreground_window_without_fabricating_native_end(self):
         self.hook('UserPromptSubmit', prompt='private')
         self.assertEqual({'live': True}, self.journal()['timing'])

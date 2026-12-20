@@ -168,8 +168,9 @@ provider URL. Removing the turn attempt removes its sample. Removing a
 recorded job or one of its linked inputs removes the associated measurements.
 Periodic review tracks evidence per selected skill, including forced runs.
 An expired input prevents saving new measurements for that item.
-The report adds no model calls and does not change scheduling, comparison
-permissions, or publication decisions.
+Generating the report adds no model calls. The scheduler checks pending
+live prompts to [defer competing work](learning.md#interactive-use-of-a-shared-provider).
+Measurements never grant comparison or publication permissions.
 
 ## Instruction attribution
 

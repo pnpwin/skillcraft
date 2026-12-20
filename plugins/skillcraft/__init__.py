@@ -87,6 +87,11 @@ def register(ctx):
         # Older Hermes versions offer only first-turn session events.
         learning.lifecycle_at_turn_start = True
     ctx.register_hook('pre_llm_call', learning.start)
+    try:
+        ctx.register_hook('pre_api_request', learning.model_started)
+    except ValueError:
+        # Older versions keep the unresolved provider for this turn.
+        pass
     ctx.register_hook('post_tool_call', learning.tool)
     ctx.register_hook('post_api_request', learning.model_finished)
     ctx.register_hook('post_llm_call', learning.finish)

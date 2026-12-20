@@ -336,7 +336,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   worker checks quiet time and the retry deadline again at startup. A new
   message restarts the quiet period. Native completions can still trigger
   work, but cannot bypass a pending scheduled login or service retry.
-  A request already in progress continues.
+  Automatic starts also defer to an unfinished interactive turn on a
+  potentially shared provider. A request already in progress continues.
+  See [provider matching and signal limits](learning.md#interactive-use-of-a-shared-provider).
   `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
   delays of 2 and 8 seconds for transient runner or provider errors. This

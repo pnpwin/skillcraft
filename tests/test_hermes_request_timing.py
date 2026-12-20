@@ -18,6 +18,44 @@ class HermesTimingTest(unittest.TestCase):
     def receipts(self):
         return [v for k, _, v in self.f.calls if k == 'observe']
 
+    def test_turn_start_uses_only_a_native_provider_and_model_pair(self):
+        self.f.emit('start', user_message='Prompt.', provider='local', model='fixture')
+        user, = self.receipts()
+        self.assertEqual({'live': True, 'provider': 'local'}, user['capture_facts']['journal']['timing'])
+
+    def test_no_extra_subprocess_when_the_journal_did_not_open_a_timing_window(self):
+        self.f.emit('start', user_message='Prompt.', model='fixture', task_id='owner')
+        with patch.object(adapter, 'run_learning') as run:
+            self.f.emit('model_started', task_id='owner', provider='local', model='fixture')
+            run.assert_not_called()
+
+    def test_pre_api_route_uses_the_open_turn_and_never_forwards_request_content(self):
+        def captured(*args, **kwargs):
+            return {**self.f.run_learning(*args, **kwargs), 'request_open': True}
+
+        with patch.object(adapter, 'run_learning', side_effect=captured):
+            self.f.emit('start', user_message='Prompt.', model='fixture', task_id='owner')
+        data = dict(provider='local', model='fixture', request_messages=['private request'],
+                    base_url='private endpoint', system_prompt='private instructions')
+        with patch.object(adapter, 'run_learning', return_value={'updated': True}) as run:
+            self.f.emit('model_started', task_id='other', **data)
+            self.f.emit('model_started', parent_session_id='parent', task_id='owner', **data)
+            run.assert_not_called()
+            self.f.emit('model_started', task_id='owner', **data)
+            self.f.emit('model_started', task_id='owner', **data)
+            run.assert_called_once()
+            body = run.call_args.kwargs['payload']
+            self.assertEqual(set(body), {'event', 'harness', 'project', 'session', 'turn', 'provider'})
+            self.assertEqual((body['event'], body['provider']), ('request_route', 'local'))
+            self.assertNotIn('private', json.dumps({k: v for k, v in body.items() if k != 'project'}))
+            self.f.emit('model_started', task_id='owner', provider='other', model='another')
+            self.assertEqual(run.call_args.kwargs['payload']['provider'], 'other')
+            self.assertEqual(run.call_count, 2)
+        self.f.emit('end', interrupted=True)
+        with patch.object(adapter, 'run_learning') as run:
+            self.f.emit('model_started', task_id='owner', **data)
+            run.assert_not_called()
+
     def test_usage_includes_failed_requests_once_without_spending_an_extra_step(self):
         self.f.emit('start', user_message='Prompt.')
         for _ in range(3):

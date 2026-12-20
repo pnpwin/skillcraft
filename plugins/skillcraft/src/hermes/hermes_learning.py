@@ -480,6 +480,8 @@ class Turn:
     model_missing: bool = False
     runtime_model: str = None
     runtime_model_conflict: bool = False
+    provider_hint: str = None
+    request_open: bool = False
     loaded: dict = field(default_factory=dict)
     prior_views: dict = field(default_factory=dict)
     prior_ids: set = field(default_factory=set)
@@ -636,7 +638,8 @@ class Learning:
         if scope_root is not None:
             payload['scope_root'] = str(scope_root)
         receipt = run_learning(key[0], 'observe', payload=payload)
-        return receipt.get('status') or ('inserted' if receipt['inserted'] else 'rejected')
+        status = receipt.get('status') or ('inserted' if receipt['inserted'] else 'rejected')
+        return status, receipt.get('request_open') is True
 
     def abandon(self, key, turn, *, outcome='unknown'):
         try:
@@ -708,9 +711,12 @@ class Learning:
                 target = (prior.id if conversation_history is None and prior and prior.finished
                           and prior.project == project else None)
                 managed = enrollment.get('managed_defaults') is True
-                receipt = self.record(key, turn_id, project, 'user', user_message, target=target, uid=uid,
-                                      capture_facts={'journal': {'timing': {'live': True}}},
-                                      scope_root=project if managed else None)
+                timing = {'live': True}
+                if _runtime_model_ref(kwargs.get('provider'), kwargs.get('model')):
+                    timing['provider'] = kwargs['provider']
+                receipt, request_open = self.record(
+                    key, turn_id, project, 'user', user_message, target=target, uid=uid,
+                    capture_facts={'journal': {'timing': timing}}, scope_root=project if managed else None)
                 if receipt in {'inserted', 'duplicate'}:
                     self.retry_session(key, enrollment)
                 if receipt != 'inserted':
@@ -727,6 +733,8 @@ class Learning:
                 prior_turn_ids.add(prior.id)
             self.sessions[key] = Turn(turn_id, project, inventory, enrollment.get('auto_import', False),
                                       user_message=user_message,
+                                      provider_hint=timing.get('provider'),
+                                      request_open=request_open,
                                       managed_defaults=managed,
                                       model_missing=(managed and 'hermes' not in enrollment.get('models', [])),
                                       prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts),
@@ -856,6 +864,31 @@ class Learning:
                 turn.verified_views[event_id] = (entry, source_id)
             elif entry:
                 turn.loaded[entry['path']] = entry
+
+    def model_started(self, *, session_id=None, turn_id=None, task_id=None, provider=None, model=None,
+                      parent_session_id=None, **_):
+        # Hermes 1.0.4 first identifies the effective provider here. This hook
+        # can receive a complete request. Forward only a validated route.
+        key = self.key(session_id, turn_id)
+        if not key or parent_session_id:
+            return
+        with self.lock:
+            turn = self.sessions.get(key)
+            if (not turn or not turn.request_open or turn.id != turn_id or turn.finished or turn.abandoned
+                    or (turn.task_id and turn.task_id != _native_call_id(task_id))):
+                return
+            route = provider if _runtime_model_ref(provider, model) else None
+            if route == turn.provider_hint:
+                return
+            try:
+                result = run_learning(key[0], 'observe', payload={
+                    'event': 'request_route', 'project': str(turn.project), 'harness': 'hermes',
+                    'session': key[1], 'turn': turn.id, 'provider': route,
+                })
+                if result.get('updated'):
+                    turn.provider_hint = route
+            except (OSError, RuntimeError, ValueError):
+                LOG.debug('Could not update the current Hermes route', exc_info=True)
 
     def model_finished(self, *, session_id=None, turn_id=None, api_request_id=None,
                        api_call_count=None, finish_reason=None, usage=None, **kwargs):
@@ -996,7 +1029,7 @@ class Learning:
                 loaded = dict(turn.loaded)
                 loaded.update((entry['path'], entry) for entry, source_id in turn.verified_views.values()
                               if source_id not in turn.tool_events)
-                receipt = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
+                receipt, _ = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
                                             loaded=loaded.values(),
                                             uid=uid if isinstance(uid, str) and uid else None,
                                             model_steps=len(turn.model_steps),

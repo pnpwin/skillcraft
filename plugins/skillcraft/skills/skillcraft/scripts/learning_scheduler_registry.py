@@ -56,6 +56,14 @@ def private_file(path, flags):
     return os.fdopen(fd, 'rb' if not flags & os.O_WRONLY else 'ab')
 
 
+def journal_stat(path):
+    """Recheck a sidecar unlinked during lstat, then validate the replacement as usual."""
+    info = path.lstat()
+    if info.st_nlink == 0 and path.name != 'journal.sqlite':
+        return path.lstat()
+    return info
+
+
 def _valid_record(identity, record):
     if not isinstance(record, dict) or not {'root', 'state', 'profile', 'journal_kind', 'registered_at'} <= record.keys():
         return False
@@ -72,6 +80,11 @@ def _valid_record(identity, record):
         if field.endswith('_at') and (value is not None or field == 'registered_at'):
             if type(value) not in (float, int) or not 0 <= value <= MAX_TIMESTAMP:
                 return False
+    legacy = record.get('legacy_prompts', {})
+    if not isinstance(legacy, dict) or not all(
+            seq.isascii() and seq.isdecimal() and type(value) in (float, int) and 0 <= value <= MAX_TIMESTAMP
+            for seq, value in legacy.items()):
+        return False
     return all(type(record.get(field, 0)) is int and record.get(field, 0) >= 0
                for field in ('consecutive_failures', 'last_message_seq'))
 
