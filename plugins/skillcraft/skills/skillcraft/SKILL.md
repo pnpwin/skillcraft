@@ -18,6 +18,7 @@ already establishes. Ask only about gaps that affect the result.
 | Evaluate an artifact, check a candidate now, or review a report | Read [evaluation and iteration](references/evaluation-and-iteration.md) for the selected evaluation, then follow the [evaluation commands](references/run-evaluations.md). |
 | Improve an existing skill | Follow the authoring decision below. Start from the installed package and check the evidenced problem and protected behavior. |
 | Review completed turns for durable corrections or rules | Use Learning in the enrolled project or home, or review selected turns in this chat on request. Start with the skill used in the turn, then check the local catalog before drafting a new one. |
+| Import selected local history for Learning | Follow [historical dialogues](references/learning.md#historical-dialogues). Confirm the source profile and selected native IDs, then preview before saving. |
 | Enroll automatic Learning or curate local skills | Use the automatic enrollment preset for a new scope, inspect `status` and `curate`, then use explicit pin, unpin, archive, or restore actions as needed. |
 
 ## Create

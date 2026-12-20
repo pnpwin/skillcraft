@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillCraft local history intake v1",
+  "type": "object",
+  "required": ["contract", "source", "status", "reason"],
+  "properties": {
+    "contract": {"const": "skillcraft.import-history.v1"},
+    "source": {"enum": ["codex", "opencode", "hermes", null]},
+    "mode": {"enum": ["preview", "save", "run", "reflect_repeated"]},
+    "status": {
+      "enum": ["preview", "accepted", "unchanged", "ineligible", "deferred", "blocked", "error",
+               "done", "already_reflected", "not_enough_evidence"]
+    },
+    "reason": {
+      "enum": [null, "no_completed_turns", "no_eligible_turns", "reflect_pending", "reflect_failed",
+               "source_changed", "invalid_arguments", "selection_or_policy_rejected", "profile_rejected",
+               "session_rejected", "scope_mismatch", "ambiguous_turn", "turn_missing_or_incomplete", "import_failed"]
+    },
+    "sessions": {"$ref": "#/$defs/count"},
+    "completed_turns_considered": {"$ref": "#/$defs/count"},
+    "eligible_turns": {"$ref": "#/$defs/count"},
+    "explicit_rules": {"type": ["integer", "null"], "minimum": 0},
+    "contextual_turns": {"type": ["integer", "null"], "minimum": 0},
+    "imported": {"$ref": "#/$defs/count"},
+    "lessons": {"$ref": "#/$defs/count"},
+    "skipped": {
+      "type": "object",
+      "properties": {
+        "no_reusable_input": {"$ref": "#/$defs/count"},
+        "excluded_or_unproven": {"$ref": "#/$defs/count"},
+        "protected": {"$ref": "#/$defs/count"}
+      },
+      "additionalProperties": false
+    },
+    "deliveries": {"type": "array", "items": {"$ref": "#/$defs/delivery"}},
+    "queue": {"type": "array", "items": {"$ref": "#/$defs/receipt"}},
+    "results": {"type": "array", "items": {"$ref": "#/$defs/result"}}
+  },
+  "additionalProperties": false,
+  "if": {"properties": {"status": {"const": "error"}}},
+  "then": {"properties": {"reason": {"type": "string"}}},
+  "else": {
+    "properties": {"source": {"type": "string"}},
+    "required": ["mode", "sessions", "completed_turns_considered", "eligible_turns", "explicit_rules",
+                 "contextual_turns", "imported", "lessons", "skipped", "deliveries", "queue", "results"]
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "key": {"type": "integer", "minimum": 1},
+    "id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"},
+    "state": {"type": "string", "pattern": "^[a-z][a-z_]{0,63}$"},
+    "delivery": {
+      "type": "object",
+      "required": ["session", "turn", "anchor", "status"],
+      "properties": {
+        "session": {"$ref": "#/$defs/id"},
+        "turn": {"$ref": "#/$defs/id"},
+        "anchor": {"$ref": "#/$defs/id"},
+        "status": {"enum": ["inserted", "duplicate", "shared_lesson", "already_captured", "legacy", "source_changed"]},
+        "queue_id": {"$ref": "#/$defs/key"}
+      },
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "required": ["queue_id", "queue_status", "batch_id", "outcome", "candidate_id"],
+      "properties": {
+        "queue_id": {"$ref": "#/$defs/key"},
+        "queue_status": {"enum": ["pending", "running", "done"]},
+        "batch_id": {"type": ["integer", "null"], "minimum": 1},
+        "outcome": {"$ref": "#/$defs/state"},
+        "candidate_id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]}
+      },
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object",
+      "required": ["queue_id", "status"],
+      "properties": {
+        "queue_id": {"$ref": "#/$defs/key"},
+        "status": {"$ref": "#/$defs/state"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

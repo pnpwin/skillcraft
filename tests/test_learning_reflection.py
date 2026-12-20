@@ -1236,8 +1236,10 @@ class LearningReflectionTests(unittest.TestCase):
 
     def test_archived_rule_is_rechecked_before_automatic_publication_and_retry(self):
         from scripts.learning_basic import review
+        from scripts.history_sources import HistorySource
         from scripts.learning_history import _store_observations, history_observations
 
+        (self.home / '.codex').mkdir()
         (self.root / '.skillcraft').mkdir()  # The final receipt takes the actual enrollment lock.
         self.config.update(fingerprint='policy-1', automation_inputs={}, excluded_skills=[])
         self.config['automation'].update(ab_before_apply=False, auto_apply=True)
@@ -1270,7 +1272,7 @@ class LearningReflectionTests(unittest.TestCase):
         revoked = {'turn': 'new-turn', 'text': 'I withdraw the rule from my previous message.'}
         restored = {'turn': 'restored', 'text': text}
         with (patch('scripts.learning.config_for', return_value=self.config),
-              patch('scripts.learning_history._scope', return_value=self.config),
+              patch('scripts.learning_history._approved_scope', return_value=self.config),
               patch('scripts.learning_automation.automation_approval', return_value={}),
               patch('scripts.learning_profile.automation_approval', return_value={}),
               patch('scripts.learning_batch.approved_catalog_probe', return_value=catalog),
@@ -1282,7 +1284,8 @@ class LearningReflectionTests(unittest.TestCase):
             self.assertEqual('awaiting_review', failed['status'], failed)
             self.assertIn('later owner turn', failed['reason'])
             self.assertFalse(target.exists())
-            read.assert_called_once_with(self.config, ['session-1'], ['teaching'], include_owner_input=True)
+            checked = {**self.config, 'history_source': HistorySource('codex', self.home / '.codex')}
+            read.assert_called_once_with(checked, ['session-1'], ['teaching'], include_owner_input=True)
 
             read.return_value = [{**source, 'owner_inputs': [owner_input, {'turn': 'opaque', 'text': None}]}]
             unconfirmed = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 20)
@@ -1297,7 +1300,7 @@ class LearningReflectionTests(unittest.TestCase):
             self.assertFalse(target.exists())
 
             read.return_value = [{**source, 'owner_inputs': [owner_input, revoked, restored]}]
-            with patch('scripts.learning_history._scope', side_effect=[
+            with patch('scripts.learning_history._approved_scope', side_effect=[
                     self.config, {**self.config, 'fingerprint': 'revoked-policy'}]):
                 stale = learning_reflection.evaluate(self.config, self.db, result['lesson_id'], {}, [row], 22)
             self.assertEqual('awaiting_review', stale['status'], stale)

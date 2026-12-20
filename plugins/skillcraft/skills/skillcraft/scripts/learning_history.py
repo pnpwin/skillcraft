@@ -5,17 +5,19 @@ from hashlib import sha256
 from heapq import merge
 from html import unescape
 import json
-import os
 from pathlib import Path
 import shlex
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl
 
 from scripts import learning_history_patterns as patterns
+from scripts.history_report import queue_receipts
+from scripts.history_sources import (HistoryRejected, SOURCES, approved_source, archived_opencode_turns,
+                                     read_sessions, require_allowed_turns, resolve_source)
 from scripts.learning import CASE_TAG, SECRET, config_for, connection, prompt_key
-from scripts.learning_after_turn import enqueue_observations
+from scripts.learning_after_turn import enqueue_observations, witness_key
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import TOPIC_TAG, topic_for, write_observation
 from scripts.learning_reflection import (ReviewConflict, _holdout_cases,
@@ -1347,44 +1349,119 @@ def _matches_holdout(fields, ids, prompts):
 
 
 def _history_bindings(db, session, turns):
-    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
-        return None
     names = set()
-    for turn in set(turns):
-        row = db.execute("SELECT bindings FROM messages WHERE harness='codex' AND session=? AND turn=? "
-                         "AND role='assistant'", (session, turn)).fetchone()
-        binding = json.loads(row['bindings']) if row else None
+    for turn in turns:
+        if session.get('harness') == 'hermes':
+            binding = turn.get('profile_bindings')
+        else:
+            binding = _history_binding_map(db, session['session'], turn['id'], session.get('harness', 'codex'),
+                                           names_only=True, profile=session.get('history_profile'))
         if not isinstance(binding, dict) or not binding:
             return None
         names.update(binding)
     return sorted(names)
 
 
-def _history_binding_map(db, session, turn):
+def _history_binding_map(db, session, turn, harness='codex', *, names_only=False, profile_local=False, profile=None):
     """Return all saved skill/version bindings for one native turn."""
+    if harness == 'hermes' and not profile_local:
+        # Shared Hermes stubs do not prove a profile's original version.
+        return None
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
         return None
-    row = db.execute("SELECT bindings FROM messages WHERE harness='codex' AND session=? AND turn=? "
-                     "AND role='assistant'", (session, turn)).fetchone()
+    row = db.execute("SELECT seq,bindings FROM messages WHERE harness=? AND session=? AND turn=? "
+                     "AND role='assistant'", (harness, session, turn)).fetchone()
+    if row and profile is not None:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_message_profiles'").fetchone():
+            return None
+        if not db.execute("SELECT 1 FROM history_message_profiles WHERE seq=? AND profile=?",
+                          (row['seq'], profile)).fetchone():
+            return None
     try:
         bindings = json.loads(row['bindings']) if row else None
         if not isinstance(bindings, dict) or not bindings:
             return None
         for name, version in bindings.items():
             safe_id(name)
-            if not isinstance(version, str) or len(version) != 64 or not set(version).issubset('0123456789abcdef'):
+            if not names_only and (not isinstance(version, str) or len(version) != 64
+                                   or not set(version).issubset('0123456789abcdef')):
                 return None
     except (TypeError, ValueError):
         return None
     return bindings
 
 
-def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None):
+def repeated_bindings_match(config, db, rows, *, publishing=False):
+    """Check bound versions again before a paired lesson runs or publishes.
+
+    A shared Hermes message can be a stub. Resolve native UIDs in the
+    original profile and load its current receipts in one pass per source.
+    """
+    excluded = set(config.get('excluded_skills', ()))
+    hermes = {}
+    bindings = {}
+    try:
+        for row in rows:
+            if row['harness'] == 'hermes':
+                if not excluded and row['kind'] != 'correction' and not publishing:
+                    continue
+                details = json.loads(row['details'])
+                source = resolve_source(config, 'hermes', details.get('history_profile'))
+                hermes.setdefault(source, []).append((row, details))
+            else:
+                bindings[row['id']] = _history_binding_map(
+                    db, row['session'], row['turn'], row['harness'],
+                    profile=json.loads(row['details']).get('history_profile'))
+        for source, pairs in hermes.items():
+            current = _read_history({**config, 'history_source': source},
+                                    [row['session'] for row, _ in pairs], [row['turn'] for row, _ in pairs])
+            by_id = {(s['session'], t['id']): (s, t) for s in current for t in s['turns']}
+            for row, details in pairs:
+                session, turn = by_id[row['session'], row['turn']]
+                if _history_proof(session, turn, turn)['history_digest'] != details.get('history_digest'):
+                    return False
+                bindings[row['id']] = turn.get('profile_bindings')
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RuntimeError):
+        return False
+    for row in rows:
+        binding = bindings.get(row['id'])
+        if excluded and (not binding or excluded.intersection(binding)):
+            return False
+        if publishing or row['kind'] == 'correction':
+            if not row['skill'] or binding != {row['skill']: row['version']}:
+                return False
+    return True
+
+
+def _history_proof(session, anchor, feedback):
+    """Distinguish changes beyond the excerpt limit without retaining full messages."""
+    fields = [session['session'], anchor['id'], feedback['id'], anchor['user'], anchor['assistant'],
+              feedback['user'], feedback['assistant']]
+    if not session.get('history_profile'):
+        return {}
+    if session.get('harness') == 'hermes':
+        fields.extend((anchor.get('assistant_uid'), feedback.get('assistant_uid')))
+    return {'history_profile': session['history_profile'], 'history_digest': _history_digest(fields)}
+
+
+def _excluded_turn(db, root, session, turns):
+    if (not root or session.get('harness') != 'opencode' or db is None
+            or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='opencode_exclusions'").fetchone()):
+        return False
+    from scripts.learning_journal import _digest
+
+    return any(db.execute('SELECT 1 FROM opencode_exclusions WHERE witness=?',
+                          (_digest('excluded', str(root), 'opencode', session['session'], turn),)).fetchone()
+               for turn in set(turns))
+
+
+def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None, root=None, skipped=None):
     """Keep exact durable owner rules and selected context with native provenance."""
     selected = set(turn_ids)
     found = set()
     observations = []
     inspected = 0
+    skipped = skipped if skipped is not None else {}
     heldout_ids, heldout_prompts = _holdout_terms(holdout)
     kept_holdout = sorted(holdout_identities(holdout))
     for session in sessions:
@@ -1394,6 +1471,8 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
             raw = turn['user'].strip()
             excerpt = _excerpt(raw)
             if not selected or turn_id in selected:
+                if selected and turn_id in found:
+                    raise ValueError('A selected turn is ambiguous across the native sessions')
                 found.add(turn_id)
                 inspected += 1
                 teaching = historical_teaching_kind(excerpt) if excerpt and excerpt == raw else None
@@ -1414,19 +1493,30 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                     control_fields = source + (turn['assistant'],)
                     if teaching and previous is not None:
                         control_fields += (previous['user'], previous['assistant'])
-                    bindings = _history_bindings(db, session['session'], (anchor['id'], turn_id)) if excluded else None
-                    if ((excluded and (not bindings or set(excluded).intersection(bindings)))
-                            or (holdout and _matches_holdout(control_fields, heldout_ids, heldout_prompts))):
+                    bindings = _history_bindings(db, session, (anchor, turn)) if excluded else None
+                    blocked = None
+                    if (_excluded_turn(db, root, session, (anchor['id'], turn_id))
+                            or (excluded and (not bindings or set(excluded).intersection(bindings)))):
+                        blocked = 'excluded_or_unproven'
+                    elif holdout and _matches_holdout(control_fields, heldout_ids, heldout_prompts):
+                        blocked = 'protected'
+                    if blocked:
+                        skipped[blocked] = skipped.get(blocked, 0) + 1
                         previous = turn
                         continue
                     # Preserve the existing holdout identities before the history
                     # redactor and excerpt limit change the journal text.
-                    source_keys = [prompt_key(value) for value in source]
+                    # Standalone rules and paired reviews share a canonical
+                    # correction. Keep the answer hash, never its raw text.
+                    source_keys = ([prompt_key(raw), prompt_key(turn['assistant'])] if teaching == 'correction'
+                                   else [prompt_key(value) for value in source])
                     topic = topic_for(prompt, excerpt) or f'conversation-{key[:16]}'
                     observations.append({
+                        'harness': session.get('harness', 'codex'), 'live_turn': turn.get('live_turn'),
                         'session': session['session'], 'turn': anchor['id'], 'feedback_turn': turn_id,
                         'topic': topic, 'excerpt': excerpt,
-                        'details': {'prompt': prompt, 'answer': _excerpt(answer),
+                        'details': {**_history_proof(session, anchor, turn),
+                                    'prompt': prompt, 'answer': _excerpt(answer),
                                     'review_turn': turn_id, 'history_import': True,
                                     'history_prompt_keys': source_keys,
                                     'history_holdout': kept_holdout, 'history_bindings': bindings,
@@ -1438,36 +1528,48 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
     return observations, inspected
 
 
-def _scope(project):
+def _approved_scope(project, *, require_codex=False):
     root = Path(project).resolve(strict=True)
     config = config_for(root, trusted_internal=True)
     if (not config or config['root'] != root or 'sessions' not in config['sources']
             or not (config.get('automation') or {}).get('reflect')
             or config['automation_needs_approval']):
         raise ValueError('History import needs current session and Reflect approval for the exact Learning scope')
-    settings = config['automation']['harnesses'].get('codex')
-    if settings is None:
+    if require_codex and 'codex' not in config['automation']['harnesses']:
         raise ValueError('History import needs an enrolled Codex harness in this Learning scope')
-    if 'binary' in settings:
-        binary = settings['binary']
-        if not isinstance(binary, str) or not Path(binary).expanduser().is_absolute():
-            raise ValueError('Codex history requires an absolute configured executable path')
     if automation_approval(config) != config.get('automation_inputs'):
         raise ValueError('History import needs current session and Reflect approval for the exact Learning scope')
     return config
 
 
+def _scope(project, *, source=None, profile=None):
+    # The legacy implicit Codex command still requires Codex enrollment.
+    config = _approved_scope(project, require_codex=source is None)
+    if source == 'codex' and source not in config['automation']['harnesses'] and profile is None:
+        raise ValueError('Select the standard Codex profile explicitly for a different Learning runtime')
+    try:
+        selected = approved_source(config, source or 'codex', profile)
+    except (OSError, ValueError) as error:
+        raise HistoryRejected('profile_rejected', 'Check the local profile path and its enrollment') from error
+    return {**config, 'history_source': selected}
+
+
 def _check_session_scope(config, cwd):
     native = config_for(cwd, trusted_internal=True)
     if not native or any(native[key] != config[key] for key in ('root', 'scope', 'fingerprint')):
-        raise ValueError('Codex session belongs to a different or disabled Learning scope')
+        raise HistoryRejected('scope_mismatch', 'Session belongs to a different or disabled Learning scope')
 
 
 def _observations_for(config, db, sessions, turn_ids, preview):
+    skipped = {}
     observations, inspected = history_observations(
-        sessions, turn_ids, holdout=_holdout_cases(config, db), excluded=config.get('excluded_skills', ()), db=db,
+        sessions, turn_ids, holdout=_holdout_cases(config, db), excluded=config.get('excluded_skills', ()),
+        db=db, root=config['root'], skipped=skipped,
     )
-    report = {'sessions': len(sessions), 'completed_turns_considered': inspected,
+    other = inspected - len(observations) - sum(skipped.values())
+    if other:
+        skipped['no_reusable_input'] = other
+    report = {'sessions': len(sessions), 'completed_turns_considered': inspected, 'skipped': skipped,
               'explicit_rules': sum(not item['details']['historical_context'] for item in observations),
               'contextual_turns': sum(item['details']['historical_context'] for item in observations),
               'preview': preview}
@@ -1486,32 +1588,65 @@ def _same_history_source(existing, item, details, kind, witness):
     feedback_key = 'history_feedback_turn' if kind == 'historical_context' else 'review_turn'
     return (isinstance(saved, dict) and saved.get('history_import') is True
             and all(saved.get(key) == details.get(key)
-                    for key in ('prompt', 'answer', 'history_prompt_keys', feedback_key)))
+                    for key in ('prompt', 'answer', 'history_prompt_keys', feedback_key,
+                                'history_profile', 'history_digest')))
 
 
-def _store_observations(db, observations):
+def _prior_observation(db, harness, session, feedback, profile, witness, live_turn=None):
+    # Replays take the existing unique witness index, even for long sessions.
+    exact = db.execute('SELECT * FROM observations WHERE witness=? AND harness=? AND session=?',
+                       (witness, harness, session)).fetchone()
+    if exact:
+        return exact
+    # A live correction can reference a different anchor. Archived deliveries
+    # keep the native IDs, with a separate witness namespace for each profile.
+    return db.execute("""
+        SELECT * FROM observations WHERE harness=? AND session=?
+          AND kind IN ('correction','success','failure','historical_context')
+          AND (json_extract(details,'$.history_profile') IS NULL
+               OR json_extract(details,'$.history_profile') = ?)
+          AND (json_extract(details,'$.review_turn') = ?
+               OR json_extract(details,'$.history_feedback_turn') = ?
+               OR (json_extract(details,'$.history_profile') IS NULL
+                   AND json_extract(details,'$.review_turn') = ?))
+        ORDER BY id LIMIT 1
+    """, (harness, session, profile, feedback, feedback, live_turn)).fetchone()
+
+
+def _history_event(details, feedback):
+    profile = details.get('history_profile')
+    return [profile, feedback] if profile else feedback
+
+
+def _store_observations(db, observations, *, deliveries=None):
+    # Build lazily on the first write. Ordinary sessions and previews do not
+    # need to index old data for an optional archive lookup.
+    db.execute("CREATE INDEX IF NOT EXISTS observation_history_sources ON observations(harness,session) "
+               "WHERE kind IN ('correction','success','failure','historical_context')")
     inserted = 0
     queued_ids = set()
     for item in observations:
+        harness = item.get('harness', 'codex')
         session, turn, feedback = item['session'], item['turn'], item['feedback_turn']
         details = dict(item['details'])
         kind = 'historical_context' if details['historical_context'] else 'correction'
         if kind == 'historical_context':
             # Older workers must not mistake archived context for live owner feedback.
             details['history_feedback_turn'] = details.pop('review_turn')
-        witness = json.dumps(['codex', session, turn, feedback, kind])
-        # Live capture may have filed this feedback against another preceding turn.
-        existing = db.execute(
-            "SELECT id, witness, kind, excerpt, details FROM observations WHERE harness='codex' AND session=? "
-            "AND kind IN ('correction','success','failure','historical_context') AND (witness=? "
-            "OR json_extract(details,'$.review_turn')=? OR json_extract(details,'$.history_feedback_turn')=?) "
-            "ORDER BY id LIMIT 1", (session, witness, feedback, feedback),
-        ).fetchone()
+        event = _history_event(details, feedback)
+        witness = json.dumps([harness, session, turn, event, kind])
+        existing = _prior_observation(db, harness, session, feedback, details.get('history_profile'),
+                                      witness, item.get('live_turn'))
         if existing and not _same_history_source(existing, item, details, kind, witness):
+            if deliveries is not None:
+                saved = json.loads(existing['details'])
+                status = ('already_captured' if not saved.get('history_import') else
+                          'legacy' if not saved.get('history_digest') else 'source_changed')
+                deliveries.append({'status': status})
             continue
         if not existing:
             inserted += write_observation(
-                db, 'codex', session, turn, feedback, kind, item['topic'],
+                db, harness, session, turn, event, kind, item['topic'],
                 f'prompt:{details["history_prompt_keys"][0]}', excerpt=item['excerpt'], details=details,
             )
         else:
@@ -1533,29 +1668,38 @@ def _store_observations(db, observations):
                 db.execute('UPDATE observations SET details=? WHERE id=?',
                            (json.dumps(saved_details, ensure_ascii=False), existing['id']))
         row = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
-        for queued in enqueue_observations(db, [row]):
-            queued_ids.add(queued['id'])
-        if existing:
-            # Resume the same queued work after a previous import or interruption.
+        # Repeated review can add a verified skill to a previously unbound
+        # rule. Keep the original queue identity across that enrichment.
+        queued = None
+        if existing and row['skill']:
+            original = witness_key({**dict(row), 'skill': None, 'version': None})
             queued = db.execute(
-                "SELECT id FROM after_turn_queue WHERE row_ids=? AND status IN ('pending','running')",
-                (json.dumps([existing['id']]),),
-            ).fetchone()
-            if queued:
-                queued_ids.add(queued['id'])
+                "SELECT id,status,row_ids FROM after_turn_queue WHERE witness IN (?,?) "
+                "ORDER BY row_ids=? DESC,id LIMIT 1",
+                (original, witness_key(row), json.dumps([row['id']]))).fetchone()
+        if queued is None:
+            enqueue_observations(db, [row], allowed_hermes_turns={feedback} if harness == 'hermes' else None)
+            queued = db.execute("SELECT id,status,row_ids FROM after_turn_queue WHERE witness=?",
+                                (witness_key(row),)).fetchone()
+        # A lesson can share its content witness with another observation.
+        # Resume only work owned by this exact row.
+        owned = queued and queued['row_ids'] == json.dumps([row['id']])
+        if owned and queued['status'] in ('pending', 'running'):
+            queued_ids.add(queued['id'])
+        if deliveries is not None:
+            delivery = {'status': 'duplicate' if existing else 'inserted'}
+            if owned:
+                delivery['queue_id'] = queued['id']
+            elif queued and not existing:
+                delivery['status'] = 'shared_lesson'
+            deliveries.append(delivery)
     return inserted, sorted(queued_ids)
 
 
 def _read_history(config, session_ids, turn_ids, *, include_owner_input=False):
-    from scripts.codex_history import read_codex_history
-    from scripts.learning_worker import approved_runner
-
-    settings = config['automation']['harnesses'].get('codex', {})
-    with approved_runner(config, 'codex', settings):
-        history_settings = {**settings, 'binary': os.environ['SKILLCRAFT_CODEX']} if 'binary' in settings else settings
-        return read_codex_history(config['root'], list(dict.fromkeys(session_ids)), history_settings,
-                                  turn_ids=turn_ids, scope_check=lambda cwd: _check_session_scope(config, cwd),
-                                  include_owner_input=include_owner_input)
+    return read_sessions(config, config.get('history_source'), session_ids, turn_ids,
+                         scope_check=lambda cwd: _check_session_scope(config, cwd),
+                         include_owner_input=include_owner_input)
 
 
 def _archived_owner_sources(db, lesson):
@@ -1657,6 +1801,29 @@ def _require_repeated_publication_scope(db, config, saved, seed_id, archived, se
         raise ReviewConflict(reason)
 
 
+def _verify_owner_sources(config, archived):
+    """Re-open each exact local source. Neither the caller nor the model chooses the profile."""
+    groups = {}
+    for row, details in archived:
+        source = resolve_source(config, row['harness'], details.get('history_profile'))
+        groups.setdefault(source, []).append((row, details))
+    sessions = []
+    for source, rows in groups.items():
+        current = _read_history({**config, 'history_source': source}, [row['session'] for row, _ in rows],
+                                [row['turn'] for row, _ in rows], include_owner_input=True)
+        native = {s['session']: s for s in current}
+        for row, details in rows:
+            session = native[row['session']]
+            _check_owner_inputs(session['owner_inputs'], row['turn'], row['excerpt'])
+            if details.get('history_profile'):
+                matches = [turn for turn in session['turns'] if turn['id'] == row['turn']]
+                if (len(matches) != 1
+                        or _history_proof(session, matches[0], matches[0])['history_digest'] != details.get('history_digest')):
+                    raise ReviewConflict('The original archived teaching turn changed')
+        sessions.extend(current)
+    return sessions
+
+
 def require_current_archive_consent(project_root, state_dir, record):
     """Re-read every archived owner source locally at the final write boundary."""
     lesson_id = (record.get('lesson') or {}).get('lesson_id')
@@ -1679,27 +1846,26 @@ def require_current_archive_consent(project_root, state_dir, record):
                 raise ReviewConflict('The repeated lesson is missing its archived owner teaching')
             return
         for row, details in archived:
-            if (row['kind'] != 'correction' or row['harness'] != 'codex'
+            if (row['kind'] != 'correction' or row['harness'] not in SOURCES
                     or details.get('historical_context') is not False or details.get('review_turn') != row['turn']
                     or not historical_rule(row['excerpt'])):
                 raise ReviewConflict('The archived lesson lacks an explicit durable owner instruction')
 
-        config = _scope(project_root)
+        config = _approved_scope(project_root)
         operation = 'improve' if record['kind'] == 'revision' else 'create'
         checked_policy = (record.get('basic_checks') or {}).get('policy_hash')
         if (Path(state_dir) != config['state'] or not config['automation'].get('auto_apply')
                 or not config['automation'].get(operation)
                 or (checked_policy is not None and checked_policy != config['fingerprint'])):
             raise ReviewConflict('Automatic publication is no longer approved for this archived lesson')
-        sessions = _read_history(config, [row['session'] for row, _ in archived],
-                                 [row['turn'] for row, _ in archived], include_owner_input=True)
-        owner_inputs = {session['session']: session['owner_inputs'] for session in sessions}
-        for row, _ in archived:
-            _check_owner_inputs(owner_inputs[row['session']], row['turn'], row['excerpt'])
-        latest = _scope(project_root)
+        sessions = _verify_owner_sources(config, archived)
+        latest = _approved_scope(project_root)
+        for row, details in archived:
+            resolve_source(latest, row['harness'], details.get('history_profile'))
         if (latest['fingerprint'] != config['fingerprint']
                 or latest['automation_inputs'] != config['automation_inputs']):
             raise ReviewConflict('Learning approval changed while checking archived owner consent')
+        require_allowed_turns(latest, archived_opencode_turns(archived))
         if repeated_seed_id:
             with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
                 db.row_factory = sqlite3.Row
@@ -1723,13 +1889,19 @@ def _repeated_evidence(config, db, sessions, turn_ids):
                 continue
             if turn_id in selected:
                 raise ValueError('A selected turn is ambiguous across the native sessions')
-            selected[turn_id] = (session['session'], turn)
+            selected[turn_id] = (session, turn)
     if set(selected) != set(turn_ids):
         raise ValueError('A selected turn is missing or incomplete in the selected native sessions')
 
     evidence = []
-    for turn_id, (session_id, turn) in selected.items():
-        bindings = _history_binding_map(db, session_id, turn_id)
+    for turn_id, (session, turn) in selected.items():
+        session_id = session['session']
+        harness = session.get('harness', 'codex')
+        if _excluded_turn(db, config['root'], session, (turn_id,)):
+            continue
+        bindings = (turn.get('profile_bindings') if harness == 'hermes'
+                    else _history_binding_map(db, session_id, turn_id, harness,
+                                              profile=session.get('history_profile')))
         if excluded and (not bindings or excluded.intersection(bindings)):
             continue
         if _matches_holdout((turn['user'], turn['assistant']), heldout_ids, heldout_prompts):
@@ -1739,6 +1911,8 @@ def _repeated_evidence(config, db, sessions, turn_ids):
         if request and outcome:
             evidence.append({'id': len(evidence) + 1, 'session': session_id, 'turn': turn_id,
                              'request': request, 'outcome': outcome,
+                             'harness': harness, 'live_turn': turn.get('live_turn'),
+                             **_history_proof(session, turn, turn),
                              'request_raw': turn['user'], 'history_holdout': sorted(holdout_identities(holdout)),
                              'outcome_raw': turn['assistant'],
                              'history_bindings': bindings})
@@ -1763,6 +1937,11 @@ def _reflect_repeated_history(config, db, sessions, turn_ids):
 
     identity_evidence = [{key: item[key] for key in ('id', 'session', 'turn', 'request', 'outcome')}
                          for item in evidence]
+    # Only the local cache key carries profile and content proofs.
+    source = config.get('history_source')
+    if source:
+        for record, item in zip(identity_evidence, evidence):
+            record.update(profile=source.identity, digest=item['history_digest'])
     identity = _history_digest(['repeated-history-v1', str(config['root']), config['fingerprint'], identity_evidence])
     db.execute(_REPEATED_REVIEW_SCHEMA)
     previous = db.execute('SELECT result FROM learning_repeated_history WHERE id=?', (identity,)).fetchone()
@@ -1773,9 +1952,20 @@ def _reflect_repeated_history(config, db, sessions, turn_ids):
     else:
         model_evidence = [{key: item[key] for key in ('id', 'session', 'turn', 'request', 'outcome')}
                           for item in evidence]
-        with TemporaryDirectory(prefix='repeated-history-', dir=config['state']) as temporary:
+        from scripts.history_sources import guard_sources
+        from scripts.runtime import model_inputs
+
+        with TemporaryDirectory(prefix='repeated-history-', dir=config['state']) as temporary, model_inputs():
+            checked_turns = {}
+            if config.get('history_source'):
+                source = config['history_source']
+                if source.name == 'opencode':
+                    for item in evidence:
+                        checked_turns.setdefault(item['session'], set()).add(item['turn'])
+                guard_sources(config, {(source.name, source.identity)}, opencode=checked_turns)
             lessons = review_repeated(config, model_evidence, Path(temporary) / 'reflector')
         _require_unchanged_history_scope(config)
+        require_allowed_turns(config, checked_turns)
         lessons = save_repeated_lessons(db, identity, evidence, lessons, digest=_history_digest,
                                         excerpt_limit=_EXCERPT_LIMIT, source_kind=_REPEATED_SOURCE_KIND)
         report['status'] = 'done'
@@ -1794,31 +1984,49 @@ def _reflect_repeated_history(config, db, sessions, turn_ids):
     return report
 
 
-def _require_unchanged_history_scope(config):
-    current = _scope(config['root'])
+def _require_unchanged_history_scope(config, *, shared=False):
+    source = config.get('history_source')
+    if shared:
+        current = _approved_scope(config['root'])
+    else:
+        current = (_scope(config['root'], source=source.name, profile=source.profile) if source
+                   else _scope(config['root']))
     if current['fingerprint'] != config['fingerprint'] or current['automation_inputs'] != config['automation_inputs']:
         raise ValueError('Learning approval changed while reading historical sessions')
     return current
 
 
-def import_history(project, session_ids, *, turn_ids=(), preview=False, run=False, reflect_repeated=False):
+def import_history(project, session_ids, *, turn_ids=(), source=None, profile=None,
+                   preview=False, run=False, reflect_repeated=False):
     from scripts.learning_worker import project_lock, work_imported_history
 
     if reflect_repeated and (preview or run or not 2 <= len(set(turn_ids)) <= _MAX_REPEATED_TURNS
                              or len(turn_ids) != len(set(turn_ids))):
         raise ValueError(f'Repeated reflection requires 2–{_MAX_REPEATED_TURNS} distinct selected turns in its own mode')
-    config = _scope(project)
+    if preview and run:
+        raise ValueError('History preview cannot run Reflect')
+    config = (_scope(project, source=source, profile=profile) if source is not None or profile is not None
+              else _scope(project))
+    selected = config.get('history_source')
     if (run or reflect_repeated) and config.get('learning_permissions', {}).get('background') is False:
         raise ValueError('Background Learning is disabled by the owner')
-    sessions = _read_history(config, session_ids, turn_ids)
+    try:
+        sessions = _read_history(config, session_ids, turn_ids)
+    except HistoryRejected:
+        raise
+    except ValueError as error:
+        raise HistoryRejected('session_rejected', str(error)) from error
     if preview:
         path = config['state'] / 'journal.sqlite'
-        source = path.as_uri() + '?mode=ro' if path.is_file() else ':memory:'
-        with closing(sqlite3.connect(source, uri=True)) as db:
+        uri = path.as_uri() + '?mode=ro' if path.is_file() else ':memory:'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
             db.row_factory = sqlite3.Row
             _, report = _observations_for(config, db, sessions, turn_ids, True)
+            if selected:
+                _require_unchanged_history_scope(config)
             return report
-    with project_lock(config), connection(config) as db:
+    selection = selected.selected() if selected else nullcontext()
+    with selection, project_lock(config), connection(config) as db:
         current = _require_unchanged_history_scope(config)
         if reflect_repeated:
             report = _reflect_repeated_history(current, db, sessions, turn_ids)
@@ -1828,6 +2036,7 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
                     link['outcome'] = {'status': 'completed', 'batch_id': link['batch_id']}
             if queue_ids:
                 results = work_imported_history(current, db, queue_ids)
+                report['results'] = results
                 result_by_queue = {item['queue_id']: item for item in results}
                 for link in report['lesson_links']:
                     result = result_by_queue.get(link['queue_id'])
@@ -1838,13 +2047,23 @@ def import_history(project, session_ids, *, turn_ids=(), preview=False, run=Fals
                     if queued:
                         link['queue_status'] = queued['status']
                         link['batch_id'] = queued['batch_id']
+            report['receipts'] = queue_receipts(db, [link['queue_id'] for link in report.get('lesson_links', [])])
             return report
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+        if selected:
+            current = _require_unchanged_history_scope(config)
         observations, report = _observations_for(current, db, sessions, turn_ids, False)
         if not observations:
             return report
-        inserted, queue_ids = _store_observations(db, observations)
+        deliveries = []
+        inserted, queue_ids = _store_observations(db, observations, deliveries=deliveries)
+        for delivery, item in zip(deliveries, observations):
+            delivery.update(session=item['session'], turn=item['feedback_turn'], anchor=item['turn'])
         db.commit()
-        report.update(imported=inserted, queued=queue_ids)
-        if run:
-            report['results'] = work_imported_history(config, db, queue_ids)
+        report.update(imported=inserted, queued=queue_ids, deliveries=deliveries)
+        if run and queue_ids:
+            current = _require_unchanged_history_scope(config)
+            report['results'] = work_imported_history(current, db, queue_ids)
+        report['receipts'] = queue_receipts(db, [d['queue_id'] for d in deliveries if 'queue_id' in d])
     return report

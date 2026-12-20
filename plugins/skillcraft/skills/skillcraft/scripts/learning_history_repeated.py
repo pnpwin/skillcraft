@@ -259,6 +259,7 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
     import sqlite3
 
     from scripts.learning import prompt_key
+    from scripts.learning_history import _history_event, _prior_observation
     from scripts.learning_observations import topic_for, write_observation
     from scripts.learning_reflection import POLICY, SCHEMA, ReviewConflict, _key, _persist, historical_rule
     from scripts.learning_after_turn import ensure_schema
@@ -273,6 +274,8 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
         if source['id'] not in cited_ids:
             continue
         session, turn = source['session'], source['turn']
+        harness = source.get('harness', 'codex')
+        origin = {key: source[key] for key in ('history_profile', 'history_digest') if key in source}
         topic = topic_for(source['request']) or 'repeated-history'
         raw_request = source.get('request_raw', source['request'])
         binding_map = source.get('history_bindings')
@@ -281,16 +284,16 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
         bindings = sorted(binding_map) if isinstance(binding_map, dict) else None
         request_key = prompt_key(raw_request.strip())
         outcome_key = prompt_key(source.get('outcome_raw', source['outcome']))
-        review_details = {'history_import': True, 'historical_context': True,
+        review_details = {**origin, 'history_import': True, 'historical_context': True,
                           'history_feedback_turn': turn, 'prompt': source['request'],
                           'answer': source['outcome'], 'history_prompt_keys': [request_key, outcome_key],
                           'history_holdout': source.get('history_holdout', []), 'history_bindings': bindings}
-        content_key = digest({'history_import': True, 'historical_context': True,
+        content_key = digest({**origin, 'history_import': True, 'historical_context': True,
                               'history_feedback_turn': turn, 'prompt': source['request'],
                               'answer': source['outcome']})
-        write_observation(db, 'codex', session, turn, content_key, source_kind, topic,
+        write_observation(db, harness, session, turn, content_key, source_kind, topic,
                           f'prompt:{prompt_key(source["request"])}', excerpt=source['request'], details=review_details)
-        witness = json.dumps(['codex', session, turn, content_key, source_kind])
+        witness = json.dumps([harness, session, turn, content_key, source_kind])
         row = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
         db.execute('UPDATE observations SET details=? WHERE id=?',
                    (json.dumps(review_details, ensure_ascii=False), row['id']))
@@ -299,23 +302,21 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
             continue
 
         binding_name, binding_version = next(iter(binding_map.items()))
-        canonical_witness = json.dumps(['codex', session, turn, turn, 'correction'])
-        existing = db.execute(
-            "SELECT * FROM observations WHERE harness='codex' AND session=? "
-            "AND kind IN ('correction','success','failure','historical_context') AND (witness=? "
-            "OR json_extract(details,'$.review_turn')=? OR json_extract(details,'$.history_feedback_turn')=?) "
-            "ORDER BY id LIMIT 1", (session, canonical_witness, turn, turn),
-        ).fetchone()
+        event = _history_event(origin, turn)
+        canonical_witness = json.dumps([harness, session, turn, event, 'correction'])
+        existing = _prior_observation(db, harness, session, turn, origin.get('history_profile'),
+                                      canonical_witness, source.get('live_turn'))
         if existing:
             try:
                 old_details = json.loads(existing['details'])
             except (TypeError, ValueError):
                 old_details = {}
             if (existing['witness'] != canonical_witness or existing['kind'] != 'correction'
-                    or existing['harness'] != 'codex'
+                    or existing['harness'] != harness
                     or existing['session'] != session or existing['turn'] != turn
                     or existing['excerpt'] != source['request'] or not isinstance(old_details, dict)
                     or old_details.get('history_import') is not True
+                    or any(old_details.get(key) != value for key, value in origin.items())
                     or old_details.get('historical_context') is not False
                     or old_details.get('review_turn') != turn
                     or old_details.get('prompt') != source['request']
@@ -326,11 +327,12 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
         exact_proofs[source['id']] = {
             'source': source, 'topic': topic, 'binding_name': binding_name,
             'binding_version': binding_version, 'existing': existing,
-            'details': {'history_import': True, 'historical_context': False, 'review_turn': turn,
+            'harness': harness, 'event': event, 'witness': canonical_witness,
+            'details': {**origin, 'history_import': True, 'historical_context': False, 'review_turn': turn,
                         'history_prompt_keys': [request_key, outcome_key],
                         'history_holdout': source.get('history_holdout', []),
                         'history_bindings': bindings, 'prompt': source['request'],
-                        'answer': source['outcome']},
+                        'answer': ''},
         }
 
     saved = []
@@ -373,6 +375,9 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
                     expected_keys = [prompt_key(source.get('request_raw', source['request']).strip()),
                                      prompt_key(source.get('outcome_raw', source['outcome']))]
                     if (queued is None or queued['id'] not in queued_ids
+                            or queued['harness'] != source.get('harness', 'codex')
+                            or any(queued_details.get(key) != source.get(key)
+                                   for key in ('history_profile', 'history_digest'))
                             or (eligible and (queued['kind'] != 'correction' or proof is None
                                 or queued['skill'] != proof['binding_name']
                                 or queued['version'] != proof['binding_version']
@@ -406,12 +411,12 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
                                    (proof['binding_name'], proof['binding_version'],
                                     json.dumps(old_details, ensure_ascii=False), existing['id']))
                     else:
-                        write_observation(db, 'codex', source['session'], source['turn'], source['turn'],
+                        write_observation(db, proof['harness'], source['session'], source['turn'], proof['event'],
                                           'correction', proof['topic'],
                                           f'prompt:{prompt_key(source.get("request_raw", source["request"]).strip())}',
                                           bindings=source['history_bindings'], excerpt=source['request'],
                                           details=proof['details'])
-                    witness = json.dumps(['codex', source['session'], source['turn'], source['turn'], 'correction'])
+                    witness = proof['witness']
                     row = db.execute('SELECT * FROM observations WHERE witness=?', (witness,)).fetchone()
                     if (row is None or row['skill'] != proof['binding_name']
                             or row['version'] != proof['binding_version']):
