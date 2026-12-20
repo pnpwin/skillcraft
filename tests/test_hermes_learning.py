@@ -124,7 +124,7 @@ class HermesLearningTest(unittest.TestCase):
         self.assertTrue((path.parent / 'references/learning.md').is_file())
         self.assertEqual(set(self.hooks), {
             'on_session_open', 'pre_llm_call', 'post_tool_call', 'post_api_request', 'post_llm_call', 'on_session_end',
-            'on_skill_lifecycle',
+            'on_skill_lifecycle', 'pre_api_request',
         })
         manifest = yaml.safe_load(Path(skillcraft.__file__).with_name('plugin.yaml').read_text())
         self.assertCountEqual(manifest['provides_hooks'], self.hooks)

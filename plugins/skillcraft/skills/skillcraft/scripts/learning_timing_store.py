@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 from scripts import learning_timing as clock
 from scripts.learning_journal_schema import enabled, installed
@@ -24,6 +25,10 @@ _SOURCES = {'item': 'learning_batch_items', 'after': 'after_turn_queue',
 _SCHEMA = (
     "CREATE TABLE request_schema (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)",
     "CREATE TABLE request_starts (seq INTEGER PRIMARY KEY, boot TEXT, captured_ms INTEGER NOT NULL)",
+    "CREATE TABLE request_routes (seq INTEGER PRIMARY KEY, resource TEXT, observed_at INTEGER NOT NULL)",
+    """CREATE TRIGGER timing_route_removed AFTER DELETE ON request_starts BEGIN
+        DELETE FROM request_routes WHERE seq=OLD.seq;
+    END""",
     """CREATE TABLE request_queue (
        source TEXT NOT NULL, owner INTEGER NOT NULL, boot TEXT, queued_ms INTEGER NOT NULL,
        PRIMARY KEY(source, owner))""",
@@ -74,7 +79,7 @@ def _objects(db):
     return {row[0] for row in db.execute(_CATALOG, _OBJECTS)}
 
 
-def _layout(db):
+def _layout(db, *, writer=False):
     """Distinguish a fresh journal, an incomplete known version and an incompatible one."""
     names = _objects(db)
     if not names.intersection(_DEFINITIONS):
@@ -83,8 +88,13 @@ def _layout(db):
         if ('request_schema' not in names or not db.execute(
                 'SELECT 1 FROM request_schema WHERE id=1 AND version=?', (_VERSION,)).fetchone()):
             return 'unsupported'
-        if not names.issuperset(_DEFINITIONS):
+        # Older v1 journals still have usable completed receipts. Only the
+        # writer needs to rehearse the additive live-route migration.
+        missing = _DEFINITIONS.keys() - names
+        if missing and (writer or missing - {'request_routes', 'timing_route_removed'}):
             return 'incomplete'
+        if 'request_routes' in names:
+            db.execute("SELECT seq,resource,observed_at FROM request_routes LIMIT 0")
         # Compile the field projection without reading a sample or any chat data.
         db.execute("""SELECT s.seq,s.boot,s.captured_ms,q.source,q.owner,q.boot,q.queued_ms,
                        t.id,t.attempt,t.source,t.owner,t.sample,i.sample,i.source,i.owner
@@ -107,6 +117,7 @@ def _repair(db, _count):
         if name not in names:
             db.execute(statement)
     db.execute('DELETE FROM request_starts WHERE seq NOT IN (SELECT seq FROM messages)')
+    db.execute('DELETE FROM request_routes WHERE seq NOT IN (SELECT seq FROM request_starts)')
     db.execute("""DELETE FROM request_timings WHERE source='turn' AND NOT EXISTS (
                      SELECT 1 FROM outcome_attempts WHERE id=request_timings.attempt)""")
     if 'request_inputs' not in names:
@@ -131,11 +142,11 @@ def _ensure(db, *, create=True):
     installers = {'incomplete': _repair}
     if create:
         installers['absent'] = _install
-    layout = _layout(db)
+    layout = _layout(db, writer=True)
     if layout in installers:
         with db:
             db.execute('BEGIN IMMEDIATE')
-            if installer := installers.get(_layout(db)):
+            if installer := installers.get(_layout(db, writer=True)):
                 counts = _counts(db)
                 filename = db.execute('PRAGMA database_list').fetchone()[2]
                 if filename and any(counts):
@@ -143,8 +154,24 @@ def _ensure(db, *, create=True):
                 installer(db, counts[0])
                 if _counts(db) != counts:
                     raise sqlite3.DatabaseError('Learning journal changed during timing migration')
-        layout = _layout(db)
+        layout = _layout(db, writer=True)
     return layout == 'ok'
+
+
+def open_starts(db):
+    """Read the v1 active window from one snapshot, independent of completed metrics."""
+    db.execute('SAVEPOINT foreground_starts')
+    try:
+        names = _objects(db)
+        if not {'request_schema', 'request_starts'} <= names or not db.execute(
+                'SELECT 1 FROM request_schema WHERE id=1 AND version=?', (_VERSION,)).fetchone():
+            return []
+        if 'request_routes' not in names:
+            return db.execute('SELECT seq,boot,captured_ms,NULL,NULL FROM request_starts').fetchall()
+        return db.execute("""SELECT s.seq,s.boot,s.captured_ms,r.resource,r.observed_at
+                             FROM request_starts s LEFT JOIN request_routes r ON s.seq=r.seq""").fetchall()
+    finally:
+        db.execute('RELEASE foreground_starts')
 
 
 def _supported(db):
@@ -297,7 +324,13 @@ def _decode(data):
 
 def begin(db, seq, meta):
     if active(db) and isinstance(meta, dict) and meta.get('live') is True:
-        db.execute('INSERT OR IGNORE INTO request_starts VALUES(?,?,?)', (seq, clock.boot_id(), clock.now_ms()))
+        inserted = db.execute('INSERT OR IGNORE INTO request_starts VALUES(?,?,?)',
+                              (seq, clock.boot_id(), clock.now_ms())).rowcount
+        if inserted:
+            db.execute('INSERT OR REPLACE INTO request_routes VALUES(?,?,?)',
+                       (seq, _tag('provider', meta.get('provider')), int(time.time())))
+            return True
+    return False
 
 
 def discard(db, key):

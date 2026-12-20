@@ -893,6 +893,8 @@ def prompt_journal(path, session, *, live):
             pass
     if header is None or header.get('id') == session:
         journal.update(client=turn_client(header), timing={'live': True})
+        if header and isinstance(header.get('model_provider'), str):
+            journal['timing']['provider'] = header['model_provider']
     return journal
 
 

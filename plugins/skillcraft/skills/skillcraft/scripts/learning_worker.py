@@ -1977,7 +1977,7 @@ def work_profile(project, profile, lock_fd):
                 return
             with connection(config) as db:
                 if preflight_deferred(db, config):
-                    return {'status': 'not_due', 'items': []}
+                    return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
                 from scripts.learning_activity import PREFIX
@@ -2028,7 +2028,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             recover_interrupted(config)
             if (lock_fd is not None and reflect_topic is None and not periodic_review_now
                     and not retry_blocked and retry_lesson is None and preflight_deferred(db, config)):
-                return {'status': 'not_due', 'items': []}
+                return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
             if retry_lesson is not None:
                 from scripts.learning import config_for
                 from scripts.learning_batch import run_batch

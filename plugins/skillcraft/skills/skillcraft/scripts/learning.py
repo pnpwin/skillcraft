@@ -1316,10 +1316,11 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             from scripts.history_sources import record_binding_profile
 
             record_binding_profile(db, message.lastrowid, harness)
+        request_open = False
         if inserted and role == 'user' and auto:
             from scripts.learning_timing_store import begin
 
-            begin(db, message.lastrowid, journal._metadata(capture_facts).get('timing'))
+            request_open = begin(db, message.lastrowid, journal._metadata(capture_facts).get('timing'))
             # Legacy feedback remains adjacent. A durable, same-session link
             # can independently revise a journal result after a later turn.
             if target_turn or (harness == 'codex' and explicit_target):
@@ -1482,6 +1483,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     if receipt is not None:
         receipt.clear()
         receipt.update(status='inserted' if inserted else 'duplicate')
+        if harness == 'hermes' and role == 'user':
+            receipt['request_open'] = request_open
     return bool(inserted)
 
 
@@ -2838,6 +2841,11 @@ def main(argv=None):
             payload = json.load(sys.stdin)
             protocol = os.environ.get('SKILLCRAFT_CAPTURE_RECEIPT')
             receipt = protocol in ('1', '2')
+            if protocol == '2' and payload.get('event') == 'request_route':
+                from scripts.learning_priority import observe_route
+
+                print(json.dumps({'updated': observe_route(payload, home)}))
+                return 0
             if protocol == '2' and 'opencode_cursor' in payload:
                 from scripts.learning_journal import cursor
 

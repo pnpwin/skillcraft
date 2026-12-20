@@ -1428,7 +1428,9 @@ A dry run never starts a worker or records the start of an idle interval.
 Run a live pass to establish the first observation when activity has no
 timestamp. For a live SQLite WAL a dry run can return
 `live_wal_read_only_snapshot_unavailable` to avoid changing shared memory
-or reporting stale rows. In `status PATH` inspect `scheduler` for the
+or reporting stale rows. A nonempty rollback journal or a concurrent change
+to the database can yield `live_journal_read_only_snapshot_unavailable`.
+Retry the preview after local writes finish. In `status PATH` inspect `scheduler` for the
 last check, start and completion, oldest task age, next deadline, retry
 time, reason and last worker result. Resolve `authorization_required` in
 the enrolled provider profile. If Codex has no configured login when
@@ -1532,6 +1534,44 @@ To switch back at any time, run `python3 "$SKILLCRAFT/scripts/learning.py" sched
 Removal unloads the job and removes its plist. It preserves journals,
 registry entries and runtime snapshots that workers may still use.
 The command rearms timers for eligible journals. Later plugin launches respect that choice.
+
+#### Interactive use of a shared provider
+
+Before starting a due worker, SkillCraft checks live prompt receipts in
+registered journals for this local user. Each source needs current enrollment,
+capture, background scheduling and request tracking. The check reads timing
+fields only. It never imports another project's messages or runs a model.
+Delivery of an old turn cannot reopen a live prompt. A terminal receipt,
+cancellation or removal of the source prompt clears its signal.
+
+The timer, login job and automatic worker startup defer a competing launch.
+Look for `foreground_active` and `resume_when: foreground_clear` in scheduler
+status. The next check can run as soon as the foreground clears and the
+existing idle, retry, permission and budget rules allow it. The timer checks
+again in a minute. A hold spends no attempt. Capture continues, and a call
+already in progress can finish. A manual command is separate from this
+automatic wake-up check.
+
+When available, Codex supplies the provider from the matching session
+header and OpenCode from the turn's native model. If Hermes omits the
+provider at turn start, the optional `pre_api_request` hook can identify it
+before the first response. Only an existing open turn can be updated.
+A background Codex thread can resolve its provider only after launch.
+At wake-up an unknown provider may share any resource. Distinct known
+provider IDs can run independently. A worker can process multiple items, so
+the scheduler considers the providers of its enrolled skills, judges and
+optimizers before launch. Equal IDs are treated as shared across
+projects and models. Different aliases for a single endpoint may conceal
+contention. A tick also checks held worker locks before allowing another
+worker for the same provider.
+
+The signal uses the clock of the current boot. If the OS cannot identify
+the boot, a local receipt timestamp bounds the hold. For an older start
+without either clock, the private scheduler remembers when it first saw
+the unresolved sequence. A dry run leaves this clock untouched. A lost terminal can
+delay work for up to six hours. This expiry protects the queue after a crash.
+An exceptionally long turn can outlive the hint. Collection that is disabled
+or unavailable supplies no live receipt. The ordinary idle check still applies.
 
 #### Batch timing
 

@@ -228,7 +228,10 @@ flowchart TD
     SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
     TICK --> RECHECK{"Current approval, quiet interval since live activity and lock available?"}
     RECHECK -->|No| WAIT
-    RECHECK -->|Yes| QUIET{"Still idle after excluding historical deliveries and past the retry deadline at worker startup?"}
+    RECHECK -->|Yes| PROVIDER{"Provider free of competing live turns and workers?"}
+    PROVIDER -->|No| HOLD["Leave the queue intact and check again without spending an attempt"]
+    HOLD --> WAIT
+    PROVIDER -->|Yes| QUIET{"Still idle, past the retry deadline and clear of live turns at worker startup?"}
     QUIET -->|Yes| DUE
     QUIET -->|No| WAIT
     RECHECK -->|Eligible retry| RETRY

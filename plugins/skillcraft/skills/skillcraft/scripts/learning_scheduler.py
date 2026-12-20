@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from scripts import learning_scheduler_registry as registry
+from scripts import learning_priority as priority, learning_scheduler_registry as registry
 from scripts.learning_automation import options
 
 
@@ -24,7 +24,11 @@ AUTHORIZATION_ERROR = re.compile(
 )
 
 
-class WalSnapshotUnavailable(sqlite3.OperationalError):
+class JournalSnapshotUnavailable(sqlite3.OperationalError):
+    """Dry inspection cannot prove that the local file is a consistent snapshot."""
+
+
+class WalSnapshotUnavailable(JournalSnapshotUnavailable):
     """A read-only SQLite connection cannot snapshot live WAL without SHM writes."""
 
 
@@ -333,8 +337,10 @@ def serve(root, home, descriptor):
         if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        resume = False
         while _standard_timer_allowed():
-            if not _wait_for_idle(60 * policy(config)['idle_minutes']):
+            delay = WATCH_INTERVAL_SECONDS if resume else 60 * policy(config)['idle_minutes']
+            if not _wait_for_idle(delay):
                 return
             try:
                 current = _load(root, home)
@@ -355,6 +361,7 @@ def serve(root, home, descriptor):
                     update = _run_scope(record, config, journal, capacity=True, now=now)
                 except (OSError, sqlite3.OperationalError):
                     update = _retry(record, now, 'temporarily_unavailable')
+                resume = update.get('reason') in ('foreground_active', 'foreground_unavailable')
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
             except FileNotFoundError:
                 # The registry or timer can disappear while local Learning is disabled.
@@ -386,7 +393,7 @@ def _journal(state):
         raise ValueError('Learning scheduler journal directory is unsafe')
     for candidate in (path, *(state / f'journal.sqlite-{suffix}' for suffix in ('journal', 'wal', 'shm'))):
         try:
-            info = candidate.lstat()
+            info = registry.journal_stat(candidate)
         except FileNotFoundError:
             if candidate != path:
                 continue
@@ -522,10 +529,10 @@ def _canonical_path(value):
     return path
 
 
-def _current(record):
+def _current(record, *, clock_only=False):
     root = _canonical_path(record['root'])
     profile = _canonical_path(record['profile']) if record['profile'] else None
-    config = _load(root, profile)
+    config = _load(root, profile, clock_only=True) if clock_only else _load(root, profile)
     if not policy(config):
         return None
     identity = registry.scope(config)
@@ -705,42 +712,52 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
 
 
 @contextmanager
-def _snapshot(path):
-    """Run the usual readiness checks on a disposable in-memory SQLite snapshot."""
-    with path.open('rb') as stream:
-        header = stream.read(20)
-    # A default rollback-mode connection can take a read lock without
-    # creating sidecars. Immutable WAL readers never create or modify SHM.
-    wal = header[18:20] == b'\x02\x02'
-    uri = path.as_uri() + '?mode=ro' + ('&immutable=1' if wal else '')
+def _snapshot(path, *, read_only=False):
+    """Use immutable input even if SQLite switches to WAL during a preview."""
+    uri = path.as_uri() + '?mode=ro&immutable=1'
 
     def signature(candidate):
         try:
-            info = candidate.stat()
+            info = candidate.lstat()
         except FileNotFoundError:
             return None
-        return info.st_ino, info.st_size, info.st_mtime_ns
+        return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     def state():
-        return signature(path), signature(path.with_name(path.name + '-wal'))
+        return tuple(signature(path.with_name(path.name + suffix)) for suffix in ('', '-wal', '-journal'))
 
-    stop_at = time.monotonic() + 1
-
-    def progress(status, remaining, total):
-        if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and time.monotonic() >= stop_at:
-            raise sqlite3.OperationalError('Learning journal is busy')
-
-    before = state() if wal else None
-    if before and before[1] and before[1][1] > 32:
-        # An immutable SQLite reader can miss committed frames here. Opening
-        # an ordinary read-only WAL connection can modify the SHM read marks.
+    before = state()
+    if before[1] and before[1][1] > 32:
+        # Immutable readers can miss committed frames. Ordinary read-only
+        # connections can change SHM, even if the file started in rollback mode.
         raise WalSnapshotUnavailable
-    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as source, closing(sqlite3.connect(':memory:')) as db:
-        source.backup(db, pages=-1, progress=progress, sleep=0.05)
-        if wal and before != state():
-            raise WalSnapshotUnavailable
-        db.row_factory = sqlite3.Row
-        yield db
+    if before[2] and before[2][1]:
+        # A writer may have spilled uncommitted pages to the main database.
+        raise JournalSnapshotUnavailable
+
+    def check():
+        after = state()
+        if before != after:
+            if before[1] or after[1]:
+                raise WalSnapshotUnavailable
+            raise JournalSnapshotUnavailable
+
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as source:
+        source.execute('PRAGMA trusted_schema=OFF')
+        check()
+        if read_only:
+            try:
+                yield source
+            finally:
+                check()
+            return
+        with closing(sqlite3.connect(':memory:')) as db:
+            try:
+                source.backup(db)
+            finally:
+                check()
+            db.row_factory = sqlite3.Row
+            yield db
 
 
 def _timestamp(value):
@@ -786,6 +803,15 @@ def _login_retry_at(db, config):
                default=0)
 
 
+def _foreground_wait(config, now, active=None):
+    held = active() if active is not None else priority.foreground(current=config)
+    if priority.UNAVAILABLE in held:
+        return {'reason': 'foreground_unavailable', 'next_due_at': now + WATCH_INTERVAL_SECONDS}
+    if priority.conflicts(priority.resources(config), held):
+        return {'reason': 'foreground_active', 'next_due_at': now + WATCH_INTERVAL_SECONDS}
+    return {}
+
+
 def defer_worker(config):
     """Recheck quiet time in the scheduled child before any work or dispatch."""
     identity = registry.scope(config)
@@ -798,21 +824,22 @@ def defer_worker(config):
         seq, activity, idle_until = _idle_activity(db, config, record, now)
         retry_at = max(record.get('retry_at') or 0, _login_retry_at(db, config))
     deadline = max(idle_until, retry_at)
-    if now >= deadline:
+    wait = (_foreground_wait(config, now) if now >= deadline else
+            {'reason': 'retry_wait' if retry_at > now else 'idle_wait', 'next_due_at': deadline})
+    if not wait:
         return False
     _update(identity, {
-        'reason': 'retry_wait' if retry_at > now else 'idle_wait',
+        **wait,
         'last_check_at': now, 'last_message_seq': seq, 'last_activity_at': activity,
-        'next_due_at': deadline,
     }, snapshot=record)
     return True
 
 
-def _registered_scope(config):
+def _registered_scope(config, *, records=None):
     if not policy(config) or (identity := registry.scope(config)) is None:
         return None
     try:
-        record = registry.read().get(registry.key(identity), {})
+        record = (registry.read() if records is None else records).get(registry.key(identity), {})
     except (OSError, ValueError):
         return None
     if record.get('state') != identity['state']:
@@ -827,10 +854,25 @@ def service_queue_allowed(config):
 
 
 def preflight_deferred(db, config):
-    """Keep native wakes from resuming a scheduled preflight before its deadline."""
-    if not (policy(config) or {}).get('retry_transient_errors'):
+    """Recheck native wakes too. A deferral never increments the retry count."""
+    settings = policy(config)
+    if not settings:
         return False
-    record = _registered_scope(config) or {}
+    # A native completion can wake a worker before arm() registers the
+    # destination. The other enrolled scopes already supply live evidence.
+    try:
+        records = registry.read()
+        record = _registered_scope(config, records=records) or {}
+        now = time.time()
+        if wait := _foreground_wait(config, now, lambda: priority.foreground(records=records, current=config)):
+            if record:
+                _update(registry.scope(config), {**wait, 'last_check_at': now}, snapshot=record)
+            return True
+    except (OSError, ValueError):
+        # A malformed or unreadable registry gives no assurance of capacity.
+        return True
+    if not settings['retry_transient_errors']:
+        return False
     login_retry = _login_retry_at(db, config)
     # A missing login on an early task alone does not delay a native completion.
     if not login_retry and record.get('last_worker_result') != 'service_unavailable':
@@ -915,7 +957,7 @@ def _retry(record, now, reason):
     return {'consecutive_failures': count, 'retry_at': now + RETRY_DELAYS[count - 1], 'reason': reason}
 
 
-def _run_scope(record, config, path, *, capacity, now):
+def _run_scope(record, config, path, *, capacity, now, active=None):
     from scripts.learning import wake
 
     review = None
@@ -942,7 +984,9 @@ def _run_scope(record, config, path, *, capacity, now):
     report['publication_recovery'] = review
     if report['reason'] != 'ready':
         return report
-    if not capacity:
+    if wait := _foreground_wait(config, now, active):
+        report.update(wait)
+    elif not capacity:
         report['reason'] = 'tick_capacity'
     elif wake(config, scheduler=True) is None:
         report['reason'] = 'worker_busy'
@@ -951,7 +995,7 @@ def _run_scope(record, config, path, *, capacity, now):
     return report
 
 
-def _tick_scope(record, config, path, *, dry_run, capacity, now):
+def _tick_scope(record, config, path, *, dry_run, capacity, now, active=None):
     from scripts.learning import private_worker_file
 
     state = path.parent
@@ -963,7 +1007,9 @@ def _tick_scope(record, config, path, *, dry_run, capacity, now):
             return recovery
         with _snapshot(path) as db:
             report = _inspect(db, config, record, now)
-            if report['reason'] == 'ready':
+            if report['reason'] == 'ready' and (wait := _foreground_wait(config, now, active)):
+                report.update(wait)
+            elif report['reason'] == 'ready':
                 report['reason'] = ('worker_busy' if _held(state / 'worker.lock') else
                                     'would_start' if capacity else 'tick_capacity')
         return report
@@ -975,7 +1021,7 @@ def _tick_scope(record, config, path, *, dry_run, capacity, now):
         current = _current(record)
         if current is None:
             return _recover_revoked_publication(record, dry_run=False)
-        return _run_scope(record, current, path, capacity=capacity, now=now)
+        return _run_scope(record, current, path, capacity=capacity, now=now, active=active)
 
 
 def _mechanism():
@@ -987,6 +1033,10 @@ def _public(record):
               'last_worker_result', 'last_check_at', 'last_started_at', 'last_completed_at',
               'last_activity_at', 'next_due_at', 'retry_at')
     result = {field: record.get(field) for field in fields}
+    if result['reason'] == 'foreground_active':
+        result['resume_when'] = 'foreground_clear'
+    if result['reason'] == 'foreground_unavailable':
+        result['resume_when'] = 'foreground_check_available'
     for field in result:
         if field.endswith('_at') and result[field] is not None:
             result[field] = _timestamp(result[field]).isoformat()
@@ -996,15 +1046,25 @@ def _public(record):
 def _tick(records, *, dry_run):
     reports = []
     now = time.time()
-    available = True
+    # Inspect other journals only if there is due work. Reuse this hint for
+    # the tick. Each child independently rechecks it before starting.
+    snapshot = None
+
+    def active():
+        nonlocal snapshot
+        if snapshot is None:
+            snapshot = priority.foreground(records=records, dry_run=dry_run)
+        return snapshot
+
+    occupied = set()
     # A worker inherits its lock before Popen returns. Its parent can die
     # before recording the start, so timestamps alone cannot bound capacity.
     for record in records.values():
         try:
             state = Path(record['state'])
-            if (state / 'worker.lock').exists() and _current(record) and _held(_journal(state).parent / 'worker.lock'):
-                available = False
-                break
+            if ((state / 'worker.lock').exists() and (holder := _current(record))
+                    and _held(_journal(state).parent / 'worker.lock')):
+                occupied.update(priority.resources(holder))
         except (OSError, ValueError):
             continue
     for record in sorted(records.values(), key=lambda row: (row.get('last_started_at') or 0, registry.key(row))):
@@ -1015,17 +1075,21 @@ def _tick(records, *, dry_run):
                 update = {'reason': 'policy_unavailable_or_disabled'}
             else:
                 path = _journal(Path(record['state']))
-                update = _tick_scope(record, config, path, dry_run=dry_run, capacity=available, now=now)
+                routes = priority.resources(config) if config else {None}
+                update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active,
+                                     capacity=not priority.conflicts(routes, occupied))
         except FileNotFoundError:
             update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}
         except WalSnapshotUnavailable:
             update = {'reason': 'live_wal_read_only_snapshot_unavailable'}
+        except JournalSnapshotUnavailable:
+            update = {'reason': 'live_journal_read_only_snapshot_unavailable'}
         except (OSError, sqlite3.OperationalError):
             update = _retry(record, now, 'temporarily_unavailable')
         except (ValueError, sqlite3.DatabaseError):
             update = {'reason': 'scope_or_journal_invalid'}
         if update['reason'] in {'started', 'would_start'}:
-            available = False
+            occupied.update(routes)
         update['last_check_at'] = now
         if not dry_run:
             _update(identity, update, snapshot=record)
@@ -1034,7 +1098,7 @@ def _tick(records, *, dry_run):
 
 
 def tick(*, dry_run=False, _fallback=False):
-    """Check only registered scopes and start at most one scheduled worker."""
+    """Check registered scopes and admit at most one worker per competing provider."""
     report = {'mechanism': 'idle-timer' if _fallback else _mechanism(), 'dry_run': dry_run, 'scopes': []}
     try:
         if not (records := registry.read()):
@@ -1073,6 +1137,7 @@ def status(config):
     if not policy(config) and result['reason'] not in {
             'publication_rolled_back', 'publication_recovery_blocked', 'publication_recovery_cleared'}:
         result['reason'] = 'policy_unavailable_or_disabled'
+        result.pop('resume_when', None)
     return result
 
 
@@ -1100,6 +1165,11 @@ def record_worker(config, result=None, *, failed=False, scheduled=True, recovery
 
     identity = registry.scope(config) if config else None
     if identity is None or (not scheduled and not policy(config)):
+        return
+    # Preflight spent no attempt. The registry reason can already describe
+    # a different tick by the time the parent processes this receipt.
+    if (not failed and isinstance(result, dict) and result.get('status') == 'not_due'
+            and result.get('preflight_deferred') is True):
         return
     reports = list(_worker_reports(result))
     waiting = waiting_status({report.get('status') for report in reports})
