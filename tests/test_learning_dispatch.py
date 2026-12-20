@@ -427,12 +427,14 @@ class DispatchTests(TestCase):
                 folder = self.output / (status + '-' + str(code))
 
                 def unissued(command, request, output, *args, **kwargs):
+                    self.assertEqual(['test-runner', str(output / 'request.pending.json')], command)
                     (output / 'run.json').write_text(json.dumps({
                         'run_id': request['run_id'], 'status': status, 'error_code': code,
                     }))
                     return SimpleNamespace(returncode=1), '', 0
 
-                with patch.object(dispatch, 'run', side_effect=unissued):
+                with (patch.object(runtime, 'opencode_runner_command', return_value=['test-runner']) as launch,
+                      patch.object(dispatch, 'run', side_effect=unissued)):
                     def client():
                         return runtime.run_model('test', folder, 'shared/demo', mode='optimizer')
 
@@ -441,6 +443,7 @@ class DispatchTests(TestCase):
                     else:
                         with self.assertRaisesRegex(dispatch.Deferred, 'service_unavailable'):
                             client()
+                launch.assert_called_once_with(runtime.ROOT / 'scripts/opencode-runner', direct=True)
                 self.assertTrue(dispatch.prepared(folder))
                 self.assertFalse((folder / 'request.json').exists())
                 self.assertEqual(0, self.count())
