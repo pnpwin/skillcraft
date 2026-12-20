@@ -204,6 +204,7 @@ show how these options affect quality A/B, description optimization, and Learnin
 | Author a skill or prompt | Invoke `skillcraft` with the intended outcome and examples. |
 | Run A/B on demand | Install evaluation dependencies, sign in to the selected runner, and choose the model, cases, and repeat count. See [runner settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#runner-settings). |
 | Collect feedback | Create `.skillcraft/learning.json` using the example below and enroll the project. For Codex sessions, review and trust the installed [Learning hooks](plugins/skillcraft/skills/skillcraft/references/learning.md). |
+| Revisit an earlier correction | [Import selected local history](plugins/skillcraft/skills/skillcraft/references/learning.md#historical-dialogues) from Codex, OpenCode V2 or Hermes, with preview and a versioned JSON result. |
 | Automatically create or improve skills | Enroll the project or home with the existing [`automation` settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#scheduled-automation). |
 | Revise a skill at Learning checkpoints | Without an `automation` block, configure a model and separate training and holdout cases for that skill. See [per-skill settings](plugins/skillcraft/skills/skillcraft/references/configuration.md#per-skill-settings). |
 
@@ -501,8 +502,13 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │   └── skills/skillcraft/               # Standalone skill and resources
 │       ├── SKILL.md
 │       ├── assets/
-│       ├── references/
+│       ├── references/                  # Guides and history-import.schema.json
 │       └── scripts/                     # Shared Learning, A/B, and run adapters
+│           ├── history_sources.py        # Common local history intake
+│           ├── history_report.py         # Versioned CLI receipts
+│           ├── codex_history.py
+│           ├── opencode_history.py
+│           ├── hermes_session_history.py
 │           └── _vendor/                 # Bundled pure Python dependency
 └── tests/                                # Regression tests and fixtures
 ```

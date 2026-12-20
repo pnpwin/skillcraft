@@ -181,6 +181,7 @@ class RepeatedHistoryTests(unittest.TestCase):
             self.assertEqual(kinds, {'historical_repeated_source'})
 
     def test_saved_history_bindings_remain_exclusion_filter_compatible(self):
+        self.sessions[0]['history_profile'] = 'selected'
         config = {**self.config, 'excluded_skills': ['another-skill']}
         with patch('scripts.learning_history._history_binding_map', return_value={'sample-skill': 'a' * 64}):
             result, _ = self.run_import(model=self.lessons, scope=lambda _: config)
@@ -196,6 +197,7 @@ class RepeatedHistoryTests(unittest.TestCase):
             self.assertEqual(len(_without_excluded(db, rows, {'another-skill'})), len(rows))
 
     def test_multiple_native_bindings_preserve_context_under_unrelated_exclusions(self):
+        self.sessions[0]['history_profile'] = 'selected'
         from scripts.learning import SCHEMA
         from scripts.learning_reflection import _without_excluded
 
@@ -216,6 +218,7 @@ class RepeatedHistoryTests(unittest.TestCase):
             db.executemany("INSERT INTO messages(harness,session,turn,role,bindings) "
                            "VALUES('codex','native-1',?,'assistant',?)",
                            [(turn, json.dumps(binding_map)) for turn in ('one', 'two')])
+            db.execute("INSERT INTO history_message_profiles SELECT seq, 'selected' FROM messages")
 
         result, _ = self.run_import(model=exact_rule, scope=lambda _: config)
         self.assertEqual(result['eligible_turns'], 2)

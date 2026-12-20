@@ -606,6 +606,9 @@ def plan(db, config, existing, *, initialize=True):
     if rows:
         try:
             eligible = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
+            # Excluded archive rows must not fill a topic before a newer,
+            # eligible correction can be considered.
+            eligible = _without_excluded(db, eligible, set(config.get('excluded_skills', ())))
         except (OSError, KeyError, TypeError, ValueError):
             # The queued item reports the approval failure before sending any evidence.
             pass
@@ -1465,7 +1468,7 @@ def _without_excluded(db, rows, excluded):
         details = json.loads(row['details'])
         if details.get('history_import') is True:
             bindings = details.get('history_bindings')
-            if (not isinstance(bindings, list) or not bindings
+            if (not details.get('history_profile') or not isinstance(bindings, list) or not bindings
                     or any(not isinstance(name, str) or name in excluded for name in bindings)):
                 continue
         turn = db.execute("SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
@@ -1527,8 +1530,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             early_attempt_batch_id=None, now=None):
     from scripts.learning import sanitize, staged_candidates
     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
-    from scripts.learning_history import (_archived_owner_sources, _history_binding_map,
-                                          _legacy_candidate_may_include_archived_prior)
+    from scripts.learning_history import (_archived_owner_sources, _legacy_candidate_may_include_archived_prior,
+                                          repeated_bindings_match)
     from scripts.learning_home import TASK_KIND, guard_routes, stage_task_lesson
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import ModelLaunchDenied, require_model_consent, run_model
@@ -1581,11 +1584,14 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     excluded = set(config.get('excluded_skills', ()))
     try:
         holdout = _holdout_cases(config, db)
+        from scripts.history_sources import require_archived_profiles
+
         eligible = _without_holdout(db, rows, holdout, include_case_material=experience, config=config)
         rows = _without_excluded(db, eligible, excluded)
+        require_archived_profiles(config, rows)
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
-                'reason': 'Could not verify approved holdout for reflection; re-enable Learning'}
+                'reason': 'Could not verify approved holdout or history profile for reflection; check Learning enrollment'}
     try:
         routed = guard_routes(config, rows)
     except (OSError, KeyError, TypeError, ValueError) as error:
@@ -1604,12 +1610,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         reason = None
         if len(evidence) != count or len({(row['session'], row['turn']) for row in rows}) < 2:
             reason = 'Repeated lesson lost evidence under the current Learning policy'
-        for row in rows:
-            current_binding = _history_binding_map(db, row['session'], row['turn'])
-            if ((excluded and (not current_binding or excluded.intersection(current_binding)))
-                    or (row['kind'] == 'correction' and current_binding != {row['skill']: row['version']})):
-                reason = 'The repeated lesson lost its native skill binding'
-                break
+        if not repeated_bindings_match(config, db, rows):
+            reason = 'The repeated lesson lost its native skill binding'
         if reason:
             saved['queue_blocked_reason'] = reason
             db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
@@ -2791,7 +2793,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
     from scripts.learning_experience_publish import allowed as experience_publish_allowed
-    from scripts.learning_history import _history_binding_map, require_known_prior_lineage
+    from scripts.learning_history import repeated_bindings_match, require_known_prior_lineage
     from scripts.learning_home import TASK_KIND, guard_routes, validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
     from scripts.utils import tree_hash
@@ -2857,9 +2859,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 require_known_prior_lineage(db, row)
                 if lesson.get('repeated_lesson_id') and (
                         source_rows != {item['id'] for item in rows}
-                        or any(item['skill'] in config.get('excluded_skills', ())
-                               or _history_binding_map(db, item['session'], item['turn']) != {item['skill']: item['version']}
-                               for item in rows)):
+                        or not repeated_bindings_match(config, db, rows, publishing=True)):
                     raise ReviewConflict('The repeated lesson lost its allowed native skill binding before verification')
             except ReviewConflict as error:
                 result.update(status='awaiting_review', reason=str(error))
@@ -2872,6 +2872,9 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             raise ValueError('The home lesson is missing its original evidence')
         pending_write = candidate['status'] == 'applying' and already_written
         try:
+            from scripts.history_sources import require_archived_profiles
+
+            require_archived_profiles(config, rows)
             guard_routes(config, rows, check_version=not pending_write)
         except (OSError, ValueError):
             if from_home_route and pending_write:

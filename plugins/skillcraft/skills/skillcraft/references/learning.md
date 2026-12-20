@@ -431,7 +431,7 @@ follow that reply in the native transcript and belong to a completed turn.
 The command reports skipped and duplicate records, including chats without a
 verifiable version binding.
 
-## Historical Codex dialogues
+## Historical dialogues
 
 > [!WARNING]
 > Archived dialogue can contain passwords, API keys, and other sensitive data.
@@ -441,32 +441,62 @@ verifiable version binding.
 > `ab_before_apply: false`.
 > Use `--preview` for a local count without saving observations or calling the model.
 
-Use the owner-enrolled project's exact path and native session IDs. Pick local
-working sessions that contain decisions or corrections worth revisiting. For a
-dialogue without explicit durable teaching, select the completed turn that
-provides the relevant context. Repeat `--session` or `--turn` to select more.
-The enrolled policy must include a Codex harness. History uses its configured
-canonical local profile path, or `~/.codex` when the policy leaves it unset.
-For a CLI outside the standard installation locations, enroll its absolute
-`binary` path in the Codex harness settings.
+Run `learning.py import-history` from Codex (including local Codex in ChatGPT
+Desktop), OpenCode V2, Hermes or a non-interactive shell. Any caller can choose
+any of the three sources, including its own. The enrolled Learning policy
+selects the Reflect runtime independently. For example, Hermes can import an
+OpenCode dialogue and have Codex review it. No previous SkillCraft observation
+is required. Live collection, `import-hermes` and `recover-hermes` keep their
+separate roles for already captured feedback.
+
+Use the exact enrolled project or home with `sessions` and Reflect approved.
+The recorded working directory must resolve to that same scope. Pick original,
+local, owner-authored sessions. Select one source and one existing, absolute,
+owner-controlled profile per invocation. Resolve symlinks first and keep
+profiles outside project directories.
+
+| Source | Select with `--profile` | `--session` and `--turn` |
+| --- | --- | --- |
+| `codex` | Enrolled `codex_home`, otherwise `$HOME/.codex`. With a different runtime and no Codex settings, specify both `--source codex` and the standard profile. | Local thread ID and completed turn ID from `thread/read`. |
+| `opencode` | The native data directory `${XDG_DATA_HOME:-$HOME/.local/share}/opencode` containing `opencode.db`. | Original V2 session ID and user message ID. The turn needs a completed final answer and a successful idle event. |
+| `hermes` | The Hermes home containing `state.db`. Also enroll the same scope with `learning.py --hermes-home "$HERMES_HOME" enable "$PROJECT"`. | Local session ID and the user message UID. Select a top-level CLI, TUI, Desktop or one-shot session with a stable recorded directory. |
+
+Omitting `--source` keeps the original enrolled Codex workflow. For a CLI
+outside standard locations, enroll the absolute Codex `binary` path. OpenCode
+and Hermes use read-only native SQLite snapshots. Unsupported formats or
+unproven scope stop the import. Known automation markers are filtered. A
+programmatic OpenCode prompt without markers can look identical to owner input.
+Only select sessions whose origin you know.
+
+Repeat `--session` or `--turn` for several IDs. A selected turn must identify
+one completed exchange within the chosen sessions. Ambiguous, missing or
+unfinished selections stop the command before saving. Without `--turn`,
+incomplete exchanges are skipped. For a contextual correction, select the
+completed correction turn explicitly.
 
 ```sh
-"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
-  "$PWD" --session SESSION_ID --turn TURN_ID --preview
-"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
-  "$PWD" --session SESSION_ID --turn TURN_ID --run
-"$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" import-history \
-  "$PWD" --session SESSION_ID --turn FIRST_TURN --turn SECOND_TURN --reflect-repeated
+PY="$SKILLCRAFT_VENV/bin/python"
+LEARNING="$SKILLCRAFT/scripts/learning.py"
+"$PY" "$LEARNING" import-history "$PROJECT" --source opencode \
+  --profile "${XDG_DATA_HOME:-$HOME/.local/share}/opencode" \
+  --session "$SESSION_ID" --turn "$TURN_ID" --preview --json
+"$PY" "$LEARNING" import-history "$PROJECT" --source hermes \
+  --profile "$HERMES_HOME" --session "$SESSION_ID" --turn "$TURN_ID" --run --json
+"$PY" "$LEARNING" import-history "$PROJECT" --session "$THREAD_ID" \
+  --turn "$FIRST_TURN" --turn "$SECOND_TURN" --reflect-repeated
 ```
 
-Run `import-history` without `--preview` to save the selected observations. The
-CLI prints the warning to stderr before saving them and returns JSON on stdout.
-The preview reports counts after reading the local Codex history. The import
-stores bounded, redacted dialogue excerpts with their native turn IDs. It uses
-the exact project enrollment and keeps previously recorded feedback deduplicated.
-It checks complete source text for approved holdouts before retaining excerpts.
-When the policy excludes skills, each source turn needs recorded skill bindings
-that rule out those exclusions.
+Preview counts eligible local inputs without storing dialogue or invoking
+Reflect. Saving prints a privacy warning to stderr. The journal stores bounded,
+redacted excerpts and source identities. SkillCraft checks complete source
+text against protected holdouts before retaining excerpts. When skills are
+excluded, each source turn needs recorded bindings that rule them out.
+During automated collection, a bound Codex or OpenCode reply keeps a local
+digest of its source directory until the message is deleted. Hermes uses the
+original profile's reply receipt. A missing profile proof, including an older
+unscoped binding, cannot clear an exclusion or authorize a paired revision.
+Historical imports do not advance live activity or supply measured outcomes.
+
 Without turn selection, it imports only explicit durable owner teaching using
 the teaching turn alone. State the future-session scope explicitly, for example
 “Remember: For future sessions, always preserve the owner in action lists.”
@@ -486,7 +516,7 @@ script worked.
 queue and model budget. A due scheduled batch keeps priority. Qualified explicit
 teaching follows the current publication policy, including `ab_before_apply`
 and the checks for scripts. Import with no mode flag saves eligible observations
-for ordinary Learning. Historical inputs come from local Codex sessions.
+for ordinary Learning. All three native readers feed the same queue.
 
 Use `--reflect-repeated` to compare 2–12 explicitly selected completed turns in
 one review. It pairs each owner request with the final answer from that same
@@ -515,11 +545,61 @@ the same eligible inputs under the same policy reuses the saved lesson and
 resumes outstanding queue work without repeating a completed review.
 
 Immediately before an automatic write, SkillCraft rereads the archived source
-turn and later owner inputs from the approved local Codex profile. The latest
+turn and later owner inputs from the approved local source profile. The latest
 owner input must be the same durable instruction, either the original or an
 exact restatement. A later different or unreadable owner input leaves the
 candidate private for review. The same check applies when retrying an unwritten
-candidate. Later inputs stay local to the check.
+candidate. Later inputs stay local to the check. An inconsistent Hermes
+owner-message order prevents automatic publication. A late OpenCode exclusion
+blocks the next model launch or retry and the final write, including when
+the excluded turn supplied context for a correction.
+
+### Unattended history import
+
+After enrollment, use absolute paths and the same owner environment. Keep
+the selected native profile available to subsequent workers. Set `HOME`,
+`XDG_DATA_HOME` or `HERMES_HOME` as appropriate. For `--run`, make the approved
+runner available non-interactively. Keep credentials out of crontab and
+restrict access to logs containing native IDs. Substitute the actual local
+paths and IDs in this example. Scheduling belongs to the caller.
+
+```cron
+HOME=/srv/learning
+PATH=/usr/local/bin:/usr/bin:/bin
+XDG_DATA_HOME=/srv/learning/.local/share
+15 2 * * * /opt/skillcraft/venv/bin/python /opt/skillcraft/scripts/learning.py import-history /srv/learning/project --source opencode --profile /srv/learning/.local/share/opencode --session SESSION_ID --turn TURN_ID --json --run
+```
+
+Use `--json` for one [versioned JSON object](history-import.schema.json) on
+stdout. Check `contract` (`skillcraft.import-history.v1`), the exit code,
+`status` and `reason`. The output omits free text, excerpts and profile paths.
+Without this flag, the original CLI report can contain lesson text.
+
+| Exit | Meaning | Caller action |
+| --- | --- | --- |
+| 0 | Preview, accepted, unchanged, ineligible or completed review | Inspect counts and queue outcomes. No eligible turns and no candidate are valid outcomes. |
+| 1 | Import or local runtime failure | Check the local store and runner before retrying. |
+| 2 | Invalid arguments, selection, scope, profile or approval | Correct the input or enrollment. |
+| 3 | Source changed or Reflect blocked or failed | Inspect the stored work and current owner policy. |
+| 4 | Reflect deferred, including a due scheduled batch or budget limit | Retry the same selection when eligible. |
+
+`deliveries` pairs the native session and selected turn with its context
+`anchor`. `imported` counts newly saved ordinary observations. `skipped` counts
+protected, excluded or unproven, and non-reusable inputs. Repeated review
+reports `lessons` separately. Use `queue_id` to join a delivery or run result
+to its `queue` receipt. A completed queue entry only means the worker handled
+it. Inspect `outcome` and `candidate_id` for the actual decision. Missing
+matching evidence leaves the outcome `unknown`.
+Keep each result with the selected Learning scope. Queue IDs are local
+to a journal and the same candidate ID can occur in different projects.
+
+Overlapping saves serialize per project. Replaying a completed delivery
+preserves the original evidence and skips a second Reflect call. A retry can
+resume its own pending work. Equal lessons can share a queue entry across
+observations (`shared_lesson`). Live feedback (`already_captured`) and older
+receipts without a source proof (`legacy`) stay separate from a new delivery.
+An existing source whose content changed cannot silently replace the stored
+observation. Recheck the selection if the command reports `source_changed`.
 
 ## Collection and promotion
 
@@ -1201,9 +1281,13 @@ scheduled model work.
 
 Set `scope` to `home` in the policy under your home directory to use the same
 actions there. Project boundaries and enrollment still apply. For Hermes,
-enroll the local profile and enable its shared-journal auto-import. Trust the
-project in Hermes, or configure the profile to discover `~/.agents/skills` for
-home. Use the existing harness and project permission settings.
+enroll the local profile and enable its shared-journal auto-import.
+Project discovery in Hermes 1.0.4 looks for a Git root trusted by that
+profile. With discovery enabled, Hermes can load skills from that root's
+`.agents/skills` and `.hermes/skills`. A plain directory or an untrusted
+repository will not expose those project skills. Home discovery of
+`~/.agents/skills` uses the profile's own settings. Importing history
+does not change project trust or add skill directories to other clients.
 
 Set `automation.reflect` to `true` in an authored policy to review completed
 turns in the enrolled project or home scope. The automatic preset enables it.

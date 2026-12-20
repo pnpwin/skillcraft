@@ -42,6 +42,24 @@ an individual task or creation needing inspection can report
 `publication_recovery: publication_recovery_blocked` alongside the ordinary
 scheduling result. A pending shared publication still takes precedence.
 
+## Learning outcomes and historical imports
+
+`learning.py status PROJECT` reports [turn capture](continuous-outcomes.md#turn-capture)
+in `turn_capture` and [request timing](continuous-outcomes.md#request-timing)
+in `request_timing`. A task may have several attempts. A read without a
+verified snapshot cannot establish which version helped. Missing timing
+or token samples leave the corresponding measurement unknown.
+
+`learning.py import-history PROJECT --json` returns one object with
+`contract` set to `skillcraft.import-history.v1`. Validate it against the
+[JSON Schema](history-import.schema.json) and follow the
+[exit codes and retry rules](learning.md#unattended-history-import).
+An error can omit the delivery and queue lists. For a saved selection,
+join `deliveries` to `queue` by `queue_id` within the same Learning scope.
+A completed queue entry records processing. Read `outcome` for the decision
+and `candidate_id` for the associated candidate, when available. Importing
+old turns does not create foreground timing samples or prove a successful use.
+
 ## Agent Skills and harness compliance result
 
 New executor and request records carry `harness` (`codex` or `opencode`). Codex

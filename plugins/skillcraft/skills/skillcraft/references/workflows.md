@@ -136,8 +136,15 @@ flowchart TD
     ATTR -->|Yes| EXACT["Count the measured application once"]
     ATTR -->|No| JOINT["Keep only a task result"]
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
-    INTAKE -->|Selected historical Codex sessions| HISTORY["Read completed local turns and preserve their identities"]
-    HISTORY --> JOURNAL
+    INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
+    HISTORY -->|No| HISTORY_STOP["Reject before saving"]
+    HISTORY -->|Yes| HISTORY_NATIVE["Read local Codex, OpenCode V2 or Hermes turns with native IDs"]
+    HISTORY_NATIVE --> HISTORY_CHECK{"Selection complete and in scope?"}
+    HISTORY_CHECK -->|No| HISTORY_STOP
+    HISTORY_CHECK -->|Yes| HISTORY_FILTER["Filter holdouts, exclusions and ineligible turns"]
+    HISTORY_FILTER -->|Preview| HISTORY_COUNTS["Return counts without retention or Reflect"]
+    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile under the project lock"]
+    HISTORY_SAVE -->|Save| HISTORY_LATER["Leave eligible work queued without advancing live activity"]
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
     PROFILE_TASKS -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
@@ -172,11 +179,14 @@ flowchart TD
     WORKER -->|No| WAIT
     WORKER -->|Yes| AUTO{"Scheduled automation configured?"}
     WORK["Explicit work command"] --> WORKER
-    HISTORY_RUN["import-history --run"] --> HISTORY_QUEUE["Process selected historical entries through Reflect"]
-    HISTORY_QUEUE --> REFLECT
-    HISTORY_REPEAT["import-history --reflect-repeated"] --> HISTORY_PAIRS["Compare selected requests with their own final answers"]
+    HISTORY_SAVE -->|Run| HISTORY_QUEUE["Process only the selected queue with the enrolled runtime and budget"]
+    HISTORY_QUEUE -->|Ready| REFLECT
+    HISTORY_QUEUE -->|Scheduled work due or budget full| HISTORY_WAIT["Report deferral and resume on retry"]
+    HISTORY_FILTER -->|Reflect repeated| HISTORY_PAIRS["Compare selected requests with their own final answers"]
     HISTORY_PAIRS --> HISTORY_LESSONS["Save supported lessons with paired citations"]
     HISTORY_LESSONS --> HISTORY_QUEUE
+    HISTORY_QUEUE -.-> HISTORY_RESULT["With --json report queue and candidate outcomes separately"]
+    HISTORY_RESULT -.-> HISTORY_RECHECK["Automatic writes require a fresh profile and owner instruction check"]
     JOURNAL --> NATIVE_PROOF{"Approved native artifact check with an attributed write?"}
     NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
     REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]

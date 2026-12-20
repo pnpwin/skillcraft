@@ -136,6 +136,7 @@ class BasicPublicationTests(unittest.TestCase):
                                       binding_lost_after_staging=False, excluded_after_staging=False):
         from datetime import timedelta
 
+        from scripts.history_sources import HistorySource
         from scripts.learning_history import _history_binding_map, import_history
 
         self.revision = True
@@ -145,6 +146,7 @@ class BasicPublicationTests(unittest.TestCase):
         original = ('---\nname: meeting-actions\ndescription: Create action lists from meeting notes.\n---\n\n'
                     'List each action.\n')
         markdown.write_text(original, encoding='utf-8')
+        (self.home / '.codex').mkdir()
         config = self.enroll(self.project)
         instruction = 'For future sessions, always also preserve source dates and include owner labels.'
         owner_input = 'Remember: ' + instruction
@@ -159,11 +161,14 @@ class BasicPublicationTests(unittest.TestCase):
                        'VALUES(1,?,?,?)', (learning_batch._stamp(current + timedelta(days=7)),
                                            learning_batch._stamp(current), learning_batch._stamp(current)))
             for turn_id in turn_ids:
-                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
-                           "VALUES('codex','native-session',?,'assistant',?)",
-                           (turn_id, json.dumps({self.target_name: version})))
+                row = db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                                 "VALUES('codex','native-session',?,'assistant',?)",
+                                 (turn_id, json.dumps({self.target_name: version})))
+                db.execute('INSERT INTO history_message_profiles VALUES(?,?)',
+                           (row.lastrowid, HistorySource('codex', self.home / '.codex').identity))
 
-        def native_history(_config, _sessions, _turns, *, include_owner_input=False):
+        def native_history(_project, _sessions, _settings, *, turn_ids, scope_check, include_owner_input=False):
+            scope_check(self.project)
             nonlocal protected
             turns = [{'id': turn_id, 'user': owner_input, 'assistant': 'I preserved the source dates.'}
                      for turn_id in turn_ids]
@@ -194,10 +199,10 @@ class BasicPublicationTests(unittest.TestCase):
             stale = binding_lost_after_staging
             return result
 
-        def binding(db, session, turn):
+        def binding(db, session, turn, harness, **kwargs):
             if stale:
                 return None if binding_lost_after_staging else {'another-skill': 'b' * 64}
-            return _history_binding_map(db, session, turn)
+            return _history_binding_map(db, session, turn, harness, **kwargs)
 
         def holdout(_config, _db):
             return [{'id': 'new-protected-case', 'prompt': owner_input}] if protected else []
@@ -209,7 +214,7 @@ class BasicPublicationTests(unittest.TestCase):
                 config = {**config, 'excluded_skills': [self.target_name]}
             return evaluate(config, *args, **kwargs)
 
-        with (patch('scripts.learning_history._read_history', side_effect=native_history) as native,
+        with (patch('scripts.codex_history.read_codex_history', side_effect=native_history) as native,
               patch('scripts.learning_history._history_binding_map', side_effect=binding),
               patch('scripts.learning_history._holdout_cases', side_effect=holdout),
               patch('scripts.learning_history_repeated.review_repeated', side_effect=extract),
@@ -246,6 +251,99 @@ class BasicPublicationTests(unittest.TestCase):
         else:
             self.assertEqual('applied_checked', result['status'], result)
             self.assertEqual(original + '\n' + instruction + '\n', markdown.read_text(encoding='utf-8'))
+
+    def test_imported_owner_rule_reopens_exact_profile_and_context_stays_private(self):
+        from datetime import timedelta
+        from scripts.learning_history import import_history
+
+        readers = {'codex': 'scripts.codex_history.read_codex_history',
+                   'opencode': 'scripts.opencode_history.read_opencode_history',
+                   'hermes': 'scripts.hermes_session_history.read_hermes_history'}
+        instruction = 'For future sessions, always preserve the owner label for each meeting action.'
+        cases = [*product(readers, ('context', 'publish', 'withdraw', 'changed')), ('opencode', 'exclude')]
+        for name, mode in cases:
+            with self.subTest(source=name, mode=mode):
+                project = self.home / f'work-{name}-{mode}'
+                (project / '.git').mkdir(parents=True)
+                profile = self.home / {'codex': '.codex', 'opencode': '.local/share/opencode',
+                                       'hermes': '.hermes'}[name]
+                profile.mkdir(exist_ok=True, parents=True)
+                # A single approved executor processes all three native sources.
+                config = self.enroll(project, harness='codex')
+                if name == 'hermes':
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(learning.main(['--hermes-home', str(profile), 'enable', str(project)]), 0)
+                with learning.connection(config) as db:
+                    learning_batch._ensure_schema(db)
+                    now = learning_batch._utc()
+                    db.execute('INSERT INTO learning_automation_schedule(id,next_due_at,last_started_at,updated_at) '
+                               'VALUES(1,?,?,?)', (learning_batch._stamp(now + timedelta(days=1)),
+                                                   learning_batch._stamp(now), learning_batch._stamp(now)))
+                    self.assertFalse(db.execute('SELECT 1 FROM observations').fetchone())
+
+                def read(root, sessions, settings, *, turn_ids, scope_check, include_owner_input):
+                    self.assertEqual((root, sessions, turn_ids), (project, ['native'], ['teach']))
+                    if name != 'codex':
+                        self.assertEqual(settings['profile'], profile)
+                    scope_check(project)
+                    request = ('Please keep the owner beside the action in this list.'
+                               if mode == 'context' else 'Remember: ' + instruction)
+                    answer = 'Different answer.' if include_owner_input and mode == 'changed' else 'I kept the owner.'
+                    native = {'session': 'native', 'turns': [
+                        {'id': 'first', 'user': 'Please list the meeting actions.', 'assistant': 'An unassigned action.'},
+                        {'id': 'teach', 'user': request, 'assistant': answer},
+                    ]}
+                    if include_owner_input:
+                        native['owner_inputs'] = [{'turn': 'teach', 'text': request}]
+                        if mode == 'withdraw':
+                            native['owner_inputs'].append({'turn': 'later', 'text': 'I withdraw that instruction.'})
+                    return [native]
+
+                from contextlib import contextmanager
+                from scripts.learning_basic import publish
+
+                def publish_after_stop(config, db, *args, promotion_guard):
+                    @contextmanager
+                    def late_stop():
+                        from scripts.learning_journal import opencode_exclusion
+
+                        # The native stop commits immediately before the final
+                        # write lock. It cannot change the DB inside that lock.
+                        db.commit()
+                        opencode_exclusion(db, config, ('opencode', 'native', 'teach'), None, remember=True)
+                        db.commit()
+                        with promotion_guard():
+                            yield
+
+                    return publish(config, db, *args, promotion_guard=late_stop if mode == 'exclude' else promotion_guard)
+
+                with (patch.dict('os.environ', {'XDG_DATA_HOME': str(self.home / '.local/share')}),
+                      patch('scripts.learning_basic.publish', side_effect=publish_after_stop),
+                      patch(readers[name], side_effect=read) as native):
+                    report = import_history(project, ['native'], source=name, profile=profile, turn_ids=['teach'], run=True)
+                    item, = report['results'][0]['items']
+                    record, _ = load_candidate(state_dir=config['state'], candidate_id=item['candidate_id'])
+                    target = Path(record['target_path'])
+                    self.assertEqual(report['receipts'][0]['candidate_id'], record['id'])
+                    self.assertEqual(report['receipts'][0]['outcome'], item['status'])
+                    self.assertEqual(any(c.kwargs['include_owner_input'] for c in native.call_args_list), mode != 'context')
+                    if mode == 'publish':
+                        self.assertEqual(item['status'], 'applied_checked')
+                        self.assertIn(instruction, (target / 'SKILL.md').read_text())
+                    else:
+                        self.assertEqual(item['status'], 'awaiting_review', item)
+                        self.assertFalse(target.exists())
+                    before = self.run_model.call_count
+                    replay = import_history(project, ['native'], source=name, profile=profile, turn_ids=['teach'], run=True)
+                    if mode == 'exclude':
+                        self.assertEqual(replay['skipped'], {'excluded_or_unproven': 1})
+                        self.assertEqual(self.run_model.call_count, before)
+                        continue
+                    self.assertEqual(replay['receipts'], report['receipts'])
+                    self.assertEqual(replay['imported'], 0)
+                    self.assertEqual(self.run_model.call_count, before)
+        self.evaluate.assert_not_called()
+        self.test_execution.assert_not_called()
 
     def test_exact_repeated_owner_rule_updates_enrolled_skill_without_ab(self):
         self.run_repeated_archive_revision()

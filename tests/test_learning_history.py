@@ -111,14 +111,17 @@ class LearningHistoryTests(unittest.TestCase):
     def test_rejects_unproven_or_excluded_historical_skill_use(self):
         data = [session(('prior', 'Check this report.', 'Reviewed.'),
                         ('next', 'Update the report for the latest figures.', 'Updated.'))]
+        data[0]['history_profile'] = 'selected'
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
             db.executescript(JOURNAL_SCHEMA)
             insert = "INSERT INTO messages(harness,session,turn,role,bindings) VALUES('codex','session-1',?,'assistant',?)"
             db.execute(insert, ('prior', json.dumps({'allowed': 'old-hash'})))
+            db.execute("INSERT INTO history_message_profiles VALUES(last_insert_rowid(), 'selected')")
             excluded = {'opted-out'}
             self.assertEqual(history_observations(data, ['next'], excluded=excluded, db=db)[0], [])
             db.execute(insert, ('next', json.dumps({'opted-out': 'old-hash'})))
+            db.execute("INSERT INTO history_message_profiles VALUES(last_insert_rowid(), 'selected')")
             self.assertEqual(history_observations(data, ['next'], excluded=excluded, db=db)[0], [])
             db.execute("UPDATE messages SET bindings=? WHERE turn='next'", (json.dumps({'other': 'old-hash'}),))
             rows, _ = history_observations(data, ['next'], excluded=excluded, db=db)
@@ -1519,6 +1522,7 @@ class LearningHistoryTests(unittest.TestCase):
         source = [session((
             'rule', 'Remember this rule: For future sessions, always preserve owner labels in meeting action lists.',
             'Understood.'))]
+        source[0]['history_profile'] = 'selected'
         holdout = [{'id': 'case-1', 'prompt': 'Review a separate independent report.'}]
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
@@ -1527,6 +1531,7 @@ class LearningHistoryTests(unittest.TestCase):
             db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
                        "VALUES('codex','session-1','rule','assistant',?)",
                        (json.dumps({'meeting-actions': 'current-version'}),))
+            db.execute("INSERT INTO history_message_profiles VALUES(last_insert_rowid(), 'selected')")
 
             initial, _ = history_observations(source, holdout=holdout)
             self.assertIsNone(initial[0]['details']['history_bindings'])
@@ -1608,6 +1613,27 @@ class LearningHistoryTests(unittest.TestCase):
             ))
             db.commit()
         return state
+
+    def test_unscoped_paired_owner_rule_cannot_be_rebound_at_the_final_write(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = self._archive_consent_fixture(root)
+            record = {'id': 'current-candidate', 'kind': 'revision',
+                      'lesson': {'lesson_id': 'current-lesson'}}
+            with closing(sqlite3.connect(state / 'journal.sqlite')) as db, db:
+                details = {'history_import': True, 'historical_context': False, 'review_turn': 'turn-current',
+                           'history_bindings': ['meeting-actions']}
+                rule = 'Remember: For future sessions, always preserve owner labels in meeting action lists.'
+                db.execute('UPDATE observations SET details=?, excerpt=?', (json.dumps(details), rule))
+                db.execute('UPDATE learning_lessons SET lesson=?', (json.dumps({'repeated_lesson_id': 'seed'}),))
+            config = {'state': state, 'automation': {'auto_apply': True, 'improve': True}}
+            with (patch('scripts.learning_history._approved_scope', return_value=config),
+                  patch('scripts.learning_history._verify_owner_sources',
+                        side_effect=AssertionError('cannot substitute the active profile')),
+                  self.assertRaisesRegex(ReviewConflict, 'profile')):
+                require_current_archive_consent(root, state, record)
 
     def test_legacy_candidate_with_archived_prior_rule_requires_reflection_again(self):
         import tempfile

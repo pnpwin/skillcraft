@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL, bindings TEXT NOT NULL, diagnostic TEXT, case_key TEXT, excerpt TEXT,
     UNIQUE(harness, session, turn, role)
 );
+CREATE TABLE IF NOT EXISTS history_message_profiles (
+    seq INTEGER PRIMARY KEY, profile TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS history_profile_removed AFTER DELETE ON messages BEGIN
+    DELETE FROM history_message_profiles WHERE seq=OLD.seq;
+END;
 CREATE TABLE IF NOT EXISTS opencode_exclusions (witness TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS pending_feedback (
     harness TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL,
@@ -1306,6 +1312,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                  case_key, excerpt),
             )
         inserted = message.rowcount
+        if inserted and auto and labels and role == 'assistant' and hermes_home is None:
+            from scripts.history_sources import record_binding_profile
+
+            record_binding_profile(db, message.lastrowid, harness)
         if inserted and role == 'user' and auto:
             from scripts.learning_timing_store import begin
 
@@ -2646,7 +2656,17 @@ def _run_worker(args, home, function, *positional, worker_config=None, **options
 
 
 def main(argv=None):
-    cli = argparse.ArgumentParser(description=__doc__)
+    class CommandParser(argparse.ArgumentParser):
+        def error(self, message):
+            arguments = sys.argv[1:] if argv is None else argv
+            if 'import-history' in arguments and '--json' in arguments:
+                from scripts.history_report import error_report
+
+                print(json.dumps(error_report(None, 'invalid_arguments')))
+                self.exit(2)
+            super().error(message)
+
+    cli = CommandParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
@@ -2752,10 +2772,14 @@ def main(argv=None):
     desktop.add_argument('--session', required=True)
     desktop.add_argument('--turn', action='append', required=True)
     desktop.add_argument('--save', action='store_true', help='Save the selected eligible text pairs in the journal')
-    history = sub.add_parser('import-history', help='Extract lessons from selected completed local Codex sessions',
+    history = sub.add_parser('import-history', help='Extract lessons from completed local sessions',
                              description=HISTORY_IMPORT_WARNING)
     history.add_argument('project', type=Path)
-    history.add_argument('--session', action='append', required=True, help='Native Codex session ID; repeat as needed')
+    history.add_argument('--source', choices=('codex', 'opencode', 'hermes'),
+                         help='Native history source, independent of the Learning runtime (default: enrolled Codex)')
+    history.add_argument('--profile', type=Path, help='Absolute history profile directory (required for OpenCode and Hermes)')
+    history.add_argument('--json', action='store_true', help='Emit the versioned, excerpt-free history result and exit code')
+    history.add_argument('--session', action='append', required=True, help='Native session ID; repeat as needed')
     history.add_argument('--turn', action='append', default=[], help='Selected completed native turn ID; repeat as needed')
     history_mode = history.add_mutually_exclusive_group()
     history_mode.add_argument('--preview', action='store_true', help='Show the import counts without saving observations')
@@ -2874,10 +2898,16 @@ def main(argv=None):
 
             if not args.preview:
                 print(f'Warning: {HISTORY_IMPORT_WARNING}', file=sys.stderr, flush=True)
-            print(json.dumps(import_history(args.project, args.session, turn_ids=args.turn,
-                                            preview=args.preview, run=args.run,
-                                            reflect_repeated=args.reflect_repeated), ensure_ascii=False))
-            return 0
+            result = import_history(args.project, args.session, turn_ids=args.turn,
+                                    source=args.source, profile=args.profile, preview=args.preview,
+                                    run=args.run, reflect_repeated=args.reflect_repeated)
+            code = 0
+            if args.json:
+                from scripts.history_report import machine_report
+
+                result, code = machine_report(args, result)
+            print(json.dumps(result, ensure_ascii=False))
+            return code
         if args.command == 'sync-hermes':
             if home is None or not args.session:
                 raise ValueError('Hermes synchronization requires a profile and a session')
@@ -3139,6 +3169,16 @@ def main(argv=None):
                 print(json.dumps(summary, ensure_ascii=False))
         return 0
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
+        if args.command == 'import-history' and args.json:
+            from scripts.history_report import error_report
+            from scripts.history_sources import HistoryRejected
+
+            rejected = isinstance(error, ValueError)
+            reason = 'selection_or_policy_rejected' if rejected else 'import_failed'
+            if isinstance(error, HistoryRejected):
+                reason = error.reason
+            print(json.dumps(error_report(args.source or 'codex', reason)))
+            return 2 if rejected else 1
         if args.command != 'observe':
             print(str(error), file=sys.stderr)
         return 1
