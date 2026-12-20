@@ -23,6 +23,11 @@ _model_consent = ContextVar('model_consent', default=None)
 _input_guards = ContextVar('model_input_guards', default=None)
 
 
+class ModelLaunchDenied(PermissionError):
+    """Consent stopped the current attempt before the model process started."""
+    previous_attempts = 0
+
+
 @contextmanager
 def model_inputs():
     """Keep additional input approvals local to one decision, including nested reviews."""

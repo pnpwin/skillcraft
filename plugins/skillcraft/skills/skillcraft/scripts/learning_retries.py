@@ -86,22 +86,33 @@ def run(once, prompt, output, model, **kwargs):
     context = _current.get()
     if not context or kwargs.get('mode') not in {'optimizer', 'judge'}:
         return once(prompt, output, model, **kwargs)
-    from scripts.runtime import require_model_consent
+    from scripts.runtime import ModelLaunchDenied, require_model_consent
     from scripts.learning_after_turn import release_attempt, reserve_attempt
 
     db, batch, witness = context
     output = Path(output)
     retry_witness = None
     for index in range(len(DELAYS) + 1):
-        require_model_consent()
-        result = once(prompt, output, model, **kwargs)
+        try:
+            require_model_consent()
+            result = once(prompt, output, model, **kwargs)
+        except ModelLaunchDenied as error:
+            if retry_witness:
+                release_attempt(db, retry_witness, batch)
+            error.previous_attempts = index
+            raise
         if retry_witness and preflight_wait(result):
             release_attempt(db, retry_witness, batch)
             return result
         if not transient(result) or index == len(DELAYS):
             return result
         time.sleep(DELAYS[index])
-        require_model_consent()
+        try:
+            require_model_consent()
+        except ModelLaunchDenied as error:
+            # The prior call ran. No new reservation has been made yet.
+            error.previous_attempts = index + 1
+            raise
         if witness:
             retry_witness = _retry_witness(witness, output, index)
             if reserve_attempt(db, retry_witness, batch) != 'reserved':

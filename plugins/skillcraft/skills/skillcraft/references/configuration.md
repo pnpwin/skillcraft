@@ -81,9 +81,11 @@ See the [new script bundle instructions](learning.md#automatic-learning-after-ac
 
 An approved project can forward a portable correction for a proven home skill to
 an independently enrolled home scope. Both policies must enable session learning,
-Reflect, and improvement. This forwards the eligible lesson while the project
-journal and its collection boundary stay in place. Home controls the writable
-paths and automatic publication.
+Reflect, improvement, capture and background work. Automatic Hermes delivery
+also requires the originating profile's current approval and `--auto-import`.
+Turning off background work still permits local capture when authorized.
+The owner controls editable paths, comparison and publication separately.
+See [how cross-scope corrections are checked](learning.md#cross-scope-corrections).
 
 
 This project configuration enables capture for one skill.

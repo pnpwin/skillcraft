@@ -256,14 +256,32 @@ at exactly `HOME` opts in even when `HOME` has a repository marker. The closest
 project configuration takes precedence; a disabled closest project
 configuration blocks home fallback. Home collection keeps its own journal.
 
-An enrolled project can improve an enrolled home skill after an ordinary turn
-proves which exact home skill version was loaded. Both the project and home
-policies must allow sessions, Reflect, and improvement. A portable future rule
-from confirmed user feedback can enter the home queue. The original conversation
-and project artifacts stay in their scope. Home Learning prepares the candidate
-and applies the home editable list and publication policy. Review project
-`home_lessons` in `status` or `preview` for routed corrections and the reasons
-other corrections were held.
+### Cross-scope corrections
+
+An ordinary turn or an automatic Hermes import can deliver a portable correction
+for an exact skill version read in a project. The project and the owner (Home
+or a project owning a linked skill) must each approve session capture, Reflect,
+improvement and background work. Hermes also needs the same project's enrolled
+profile with automatic import enabled. A manual import does not dispatch lessons.
+The original conversation and artifacts stay local. The owner receives the
+rule and its attribution, controls the editable paths and decides whether
+comparison and publication are allowed.
+
+Review `home_lessons` in project `status` or `preview`. A `pending` rule awaits
+delivery. The profile keeps its local record while the shared project tracks
+delivery. The source receipt and the owner queue change in one SQLite
+transaction. A `forwarded` rule reached the owner. If approval changes immediately
+after delivery, the status stays `forwarded` and the reason records the skipped
+worker wake. A `duplicate` matched an existing lesson. Neither status implies
+a model call or publication. A `needs_review`
+reason identifies a nonportable correction, missing approval, disabled background
+work or changed source. Authorized local capture continues when background work
+is off. Enabling background work later does not automatically approve a held rule.
+
+The worker rechecks the original outbox, approvals and version before using
+queued evidence, including model retries. Revocation stops further calls.
+A denied launch releases its unused reservation. A previous attempt that
+actually ran still counts. The owner rechecks approval before publication.
 
 Ordinary task Reflect can also identify an enrolled personal skill as the
 owner of a transferable suggestion. The project keeps the task conversation

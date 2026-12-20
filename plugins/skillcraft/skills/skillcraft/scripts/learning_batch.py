@@ -1431,7 +1431,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     from threading import Event
     from scripts.learning_retries import WAITING_STATUSES, waiting_status
     from scripts.learning_scheduler import RETRY_DELAYS, policy as scheduler_policy
-    from scripts.runtime import model_consent
+    from scripts.runtime import ModelLaunchDenied, model_consent
 
     automation = config.get("automation", {})
     profile_tasks = config.get('task_profile') is not None
@@ -1646,7 +1646,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                             or (current.get("automation") or {}).get(flag) is not True):
                         revoked.set()
                 if revoked.is_set():
-                    raise PermissionError("Learning approval changed before model launch")
+                    raise ModelLaunchDenied("Learning approval changed before model launch")
 
             try:
                 require_approval()

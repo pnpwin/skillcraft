@@ -1529,9 +1529,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
     from scripts.learning_history import (_archived_owner_sources, _history_binding_map,
                                           _legacy_candidate_may_include_archived_prior)
-    from scripts.learning_home import TASK_KIND, stage_task_lesson, validate_routes
+    from scripts.learning_home import TASK_KIND, guard_routes, stage_task_lesson
     from scripts.learning_worker import approved_runner, optimizer_profile
-    from scripts.runtime import require_model_consent, run_model
+    from scripts.runtime import ModelLaunchDenied, require_model_consent, run_model
     from scripts.utils import parse_json_response, read_json, tree_hash
 
     # The queue is the only entry point for turning a saved repetition into a
@@ -1587,7 +1587,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout for reflection; re-enable Learning'}
     try:
-        validate_routes(config, rows)
+        routed = guard_routes(config, rows)
     except (OSError, KeyError, TypeError, ValueError) as error:
         return {'status': 'reflection_preflight_error', 'reason': sanitize(str(error))[:350]}
     home_inference = None
@@ -2177,6 +2177,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                         'reason': 'Saved reflection request differs from the eligible inputs'}
     else:
         with approved_runner(config, harness, optimizer_settings, skill_name=skill_name):
+            if routed:
+                require_model_consent()
             if early_witness:
                 from scripts.learning_after_turn import reserve_attempt
 
@@ -2191,7 +2193,15 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                            'output_schema': output_schema}
             if tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed:
                 run_options['text_only'] = True
-            run = run_model(prompt, attempt, optimizer_model, **run_options)
+            try:
+                run = run_model(prompt, attempt, optimizer_model, **run_options)
+            except ModelLaunchDenied as error:
+                if early_witness and not error.previous_attempts:
+                    from scripts.learning_after_turn import release_attempt
+
+                    release_attempt(db, early_witness, batch_id)
+                return {'status': 'blocked' if error.previous_attempts else 'reflection_preflight_error',
+                        'lesson_id': identity, 'reason': str(error)}
     if run.get('status') == 'preflight_error':
         from scripts.learning_retries import WAITING_STATUSES, preflight_wait, release_unstarted_attempt
 
@@ -2775,13 +2785,14 @@ def _carry_script_protected_cases(db, intent, candidate, publication):
         save_protected_cases(db, candidate['name'], candidate['candidate_hash'], saved['cases'])
 
 
+@model_inputs()
 def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False):
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
     from scripts.learning_experience_publish import allowed as experience_publish_allowed
     from scripts.learning_history import _history_binding_map, require_known_prior_lineage
-    from scripts.learning_home import TASK_KIND, validate_routes
+    from scripts.learning_home import TASK_KIND, guard_routes, validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
     from scripts.utils import tree_hash
 
@@ -2861,7 +2872,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             raise ValueError('The home lesson is missing its original evidence')
         pending_write = candidate['status'] == 'applying' and already_written
         try:
-            validate_routes(config, rows, check_version=not pending_write)
+            guard_routes(config, rows, check_version=not pending_write)
         except (OSError, ValueError):
             if from_home_route and pending_write:
                 enrolled_source = Path(candidate['source_path'])
