@@ -86,12 +86,16 @@ def enqueue(db, config, harness, session, turn, *, fresh, now=None, **context):
         return False
     identity = sha256(json.dumps([harness, session, turn]).encode()).hexdigest()
     stamp = _stamp(now)
-    return bool(db.execute(
+    from scripts import learning_timing_store as timing
+    cursor = db.execute(
         'INSERT OR IGNORE INTO after_turn_queue '
         '(witness,topic,row_ids,source_harness,source_session,source_turn,created_at,updated_at) '
         'VALUES(?,?,?,?,?,?,?,?)',
         (PREFIX + identity, correction['topic'] if correction else ','.join(reasons),
-         json.dumps([correction['id']] if correction else []), harness, session, turn, stamp, stamp)).rowcount)
+         json.dumps([correction['id']] if correction else []), harness, session, turn, stamp, stamp))
+    if cursor.rowcount:
+        timing.queued(db, 'after', cursor.lastrowid)
+    return bool(cursor.rowcount)
 
 
 def plan(config, db, queued, scope_hash, reload_config):

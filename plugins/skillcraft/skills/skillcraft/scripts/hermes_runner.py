@@ -489,28 +489,46 @@ def invoke_version(launcher, cwd, env, timeout):
         return invoke(command, cwd, env, min(30, remaining))
 
 
-def invoke_chat(command, cwd, env, timeout, output, home):
+def invoke_chat(command, cwd, env, timeout, output, home, *, timing=None):
     """Retry once only if Hermes failed to connect before creating a session."""
     deadline = time.monotonic() + timeout
-    code, stdout, stderr = invoke(command, cwd, env, timeout)
+    if timing is not None:
+        timing.update(clock='monotonic', start_ms=time.monotonic_ns() // 1_000_000)
+    try:
+        return _chat_or_reconnect(command, cwd, env, timeout, output, home, deadline, timing)
+    finally:
+        if timing is not None:
+            timing['end_ms'] = time.monotonic_ns() // 1_000_000
+
+
+def _gateway_rejected(code, stdout, home):
     if code == 0 or (home / 'requests.jsonl').exists():
-        return code, stdout, stderr
+        return False
     try:
         start, result = [json.loads(line) for line in stdout.splitlines() if line.strip()]
     except (ValueError, TypeError):
-        return code, stdout, stderr
-    if (not isinstance(start, dict) or not isinstance(result, dict)
-            or start.get('type') != 'system' or start.get('subtype') != 'init'
-            or result.get('type') != 'result' or result.get('exit_code') != code
-            or start.get('session_id') != '' or result.get('session_id') != ''
-            or result.get('error') != 'Gateway connection failed; no local fallback'
-            or not isinstance(result.get('tokens'), dict) or result['tokens'].get('total') != 0):
+        return False
+    return (isinstance(start, dict) and isinstance(result, dict)
+            and start.get('type') == 'system' and start.get('subtype') == 'init'
+            and result.get('type') == 'result' and result.get('exit_code') == code
+            and start.get('session_id') == '' and result.get('session_id') == ''
+            and result.get('error') == 'Gateway connection failed; no local fallback'
+            and isinstance(result.get('tokens'), dict) and result['tokens'].get('total') == 0)
+
+
+def _chat_or_reconnect(command, cwd, env, timeout, output, home, deadline, timing):
+    code, stdout, stderr = invoke(command, cwd, env, timeout)
+    if not _gateway_rejected(code, stdout, home):
         return code, stdout, stderr
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return code, stdout, stderr
-    (output / 'gateway-startup-failure.jsonl').write_text(stdout, encoding='utf-8')
-    return invoke(command, cwd, env, remaining)
+    if remaining > 0:
+        (output / 'gateway-startup-failure.jsonl').write_text(stdout, encoding='utf-8')
+        if timing is not None:
+            timing['start_ms'] = time.monotonic_ns() // 1_000_000
+        code, stdout, stderr = invoke(command, cwd, env, remaining)
+    if timing is not None and _gateway_rejected(code, stdout, home):
+        timing['no_dispatch'] = True
+    return code, stdout, stderr
 
 
 @contextmanager
@@ -680,13 +698,26 @@ def run(request):
             if request.get('skill_path') and request.get('mode') != 'trigger' and request.get('attach_skill', True):
                 command += ['--skills', request['skill_id']]
             events = output / 'events.jsonl'
+            timing = {}
             try:
-                code, stdout, _ = invoke_chat(command, directory, env, request['timeout_seconds'], output, home)
+                code, stdout, _ = invoke_chat(command, directory, env, request['timeout_seconds'], output, home,
+                                              timing=timing)
             except subprocess.TimeoutExpired as error:
                 complete, newline, _ = (error.stdout or '').rpartition('\n')
                 if newline:
                     events.write_text(complete + newline, encoding='utf-8')
                 raise
+            finally:
+                # The CLI spools output. Do not assign receipt times to buffered
+                # text, or count a gateway handshake as a provider attempt.
+                receipt = home / 'requests.jsonl'
+                observed = receipt.is_file() and receipt.stat().st_size > 0
+                # Absence of a receipt is inconclusive unless the last
+                # handshake explicitly failed before a session existed.
+                rejected = timing.pop('no_dispatch', False)
+                write_json(output / 'timing.json', {'total_duration_seconds': time.monotonic() - started,
+                                                    'no_dispatch': rejected and not observed,
+                                                    'request': timing if observed else None})
             events.write_text(stdout, encoding='utf-8')
             if code != 0:
                 # CLI failures can carry credential/provider details in stderr.
@@ -699,7 +730,6 @@ def run(request):
                         'tokens': {'input': usage.get('input'), 'output': usage.get('output'),
                                    'cache': {'read': usage.get('cache_read'), 'write': usage.get('cache_write')}}}
             write_json(output / 'usage.json', {'schema_version': 1, 'executor': executor, 'root_executor': executor})
-            write_json(output / 'timing.json', {'total_duration_seconds': time.monotonic() - started})
             if final.get('exit_code') != 0:
                 raise ValueError('Hermes did not complete the native turn')
             if request.get('output_schema') is not None:

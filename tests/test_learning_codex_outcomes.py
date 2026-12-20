@@ -99,6 +99,8 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
         self.assertEqual((outcome['role'], outcome['text']), ('assistant', 'OK'))
         self.assertEqual(outcome['capture_facts']['journal'], {
             'client': 'codex_cli', 'started_at_ms': 1767323044000, 'finished_at_ms': 1767323045000,
+            'timing': {'live': True, 'clock': 'wall', 'start_ms': 1767323044000,
+                       'end_ms': 1767323045321, 'outcome': 'completed'},
         })
 
     def test_abandoned_turn_retains_tool_facts_and_deduplicates(self):

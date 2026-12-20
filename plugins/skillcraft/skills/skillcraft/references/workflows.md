@@ -127,6 +127,8 @@ flowchart TD
     G --> TRACK{"Local reuse tracking allowed?"}
     H --> TRACK
     TRACK -->|Yes| ATTEMPT["Store one native attempt with read receipts and actions"]
+    ATTEMPT -.->|Direct live receipts| LIVE_TIMES["Record available turn boundaries and usage once"]
+    LIVE_TIMES -.-> REQUEST_STATS["Report local request timing and missing signals in status"]
     ATTEMPT --> VERDICT{"Independent check or explicitly linked feedback?"}
     VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
     VERDICT -->|No| UNKNOWN["Leave the task outcome unknown"]
@@ -233,6 +235,11 @@ flowchart TD
     EARLY -->|Yes| REFLECT
     DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
     SCAN --> PAIRS["Compare eligible cross-session procedures with grounded quotes"]
+    QUEUE -.->|Tracking enabled| ENQUEUED["Remember original queue time"]
+    SCAN -.->|Tracking enabled| ENQUEUED
+    REFLECT -.->|Measured runner launches| BG_TIMES["Associate each dispatch and retry with its job"]
+    ENQUEUED -.->|Same boot| BG_TIMES
+    BG_TIMES -.->|Permission still current| REQUEST_STATS
     PAIRS --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]

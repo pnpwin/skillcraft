@@ -89,7 +89,11 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
             if reserve_attempt(db, witness, batch_id) != 'reserved':
                 return set()
         try:
-            with model_consent(current), retry_policy(config, db, batch_id, witness):
+            from scripts.learning_timing_background import job as timing_job
+            with (model_consent(current), retry_policy(config, db, batch_id, witness),
+                  timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
+                             early_witness=early_witness, rows=selected, origin='observations',
+                             reload_config=reload_config)):
                 lessons = review_repeated(approved, records, attempt, skill_name=name)
         except (ValueError, OSError):
             # A failed comparison has no authority over the ordinary planner.

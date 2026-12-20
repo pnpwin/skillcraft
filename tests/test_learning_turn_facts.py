@@ -173,6 +173,9 @@ class TurnFactsTest(unittest.TestCase):
             self.assertEqual(journal.pop('client'), 'hermes')
             self.assertEqual(journal.pop('task_id'), 'task')
             self.assertGreaterEqual(journal.pop('finished_at_ms'), journal.pop('started_at_ms'))
+            timing = journal.pop('timing')
+            self.assertGreaterEqual(timing.pop('end_ms'), timing.pop('start_ms'))
+            self.assertEqual(timing, {'live': True, 'clock': 'monotonic', 'outcome': 'completed'})
             self.assertEqual(journal, {})
             self.assertEqual(assistant['capture_facts'], {
                 'available': ['demo'], 'native_loaded': ['demo'], 'reused_after_patch': ['demo'],

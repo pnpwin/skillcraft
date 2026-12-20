@@ -1464,6 +1464,10 @@ reports `interrupted`, leaving later items and scheduled batches eligible.
 Scheduled revisions edit `SKILL.md` and Markdown, text, or CSV files under
 `references/` that the skill's `editable` patterns also allow.
 
+Use [request timing](continuous-outcomes.md#request-timing) in the status
+report for local queue wait, response times, incomplete runs and token costs.
+Compare only groups with comparable routes and available event coverage.
+
 For promotion, confirmed feedback belongs to the previous completed turn.
 The [turn journal](continuous-outcomes.md#turn-capture) can also revise an
 earlier task when explicit feedback identifies its original completed turn

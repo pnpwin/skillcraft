@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 from threading import Lock
-from time import time_ns
+from time import monotonic_ns, time_ns
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'skills/skillcraft/scripts/learning.py'
 LOCAL_SURFACES = {'cli', 'tui', 'desktop'}
@@ -456,6 +456,19 @@ def _runtime_model_ref(provider, model):
     return f'{provider}:{model}'
 
 
+def _link_calls(aliases, keys):
+    """A later receipt can connect a request ID and a call number."""
+    matches = {aliases[key] for key in keys if key in aliases}
+    step = aliases.get(keys[0], keys[0])
+    if matches - {step}:
+        for alias, old in aliases.items():
+            if old in matches:
+                aliases[alias] = step
+    for alias in keys:
+        aliases[alias] = step
+    return step, matches
+
+
 @dataclass
 class Turn:
     id: str
@@ -481,8 +494,11 @@ class Turn:
     task_id: str = None
     lifecycle_loads: dict = field(default_factory=dict)
     started_at_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)
+    started_tick: int = field(default_factory=lambda: monotonic_ns() // 1_000_000)
+    routes: set = field(default_factory=set)
     api_usage: dict = field(default_factory=dict)
     step_aliases: dict = field(default_factory=dict)
+    usage_aliases: dict = field(default_factory=dict)
 
     def dispute_view(self, event_id, incoming=None):
         previous = self.verified_views.pop(event_id, None)
@@ -491,8 +507,13 @@ class Turn:
         if incoming:
             self.disputed_view_paths.add(incoming['path'])
 
-    def journal(self, finished_at_ms):
-        facts = {'client': 'hermes', 'started_at_ms': self.started_at_ms}
+    def journal(self, finished_at_ms, *, outcome='completed', end_tick=None):
+        timing = {'live': True, 'clock': 'monotonic', 'start_ms': self.started_tick, 'outcome': outcome}
+        if end_tick is not None and end_tick >= self.started_tick:
+            timing['end_ms'] = end_tick
+        if len(self.routes) == 1 and None not in self.routes:
+            timing['provider'], timing['model'] = next(iter(self.routes))
+        facts = {'client': 'hermes', 'started_at_ms': self.started_at_ms, 'timing': timing}
         if finished_at_ms >= self.started_at_ms:
             facts['finished_at_ms'] = finished_at_ms
         if self.task_id and self.task_id != self.id:
@@ -610,14 +631,14 @@ class Learning:
         }
         if role in {'assistant', 'abandoned'}:
             payload['tool_events'] = list(tool_events)
-            if capture_facts is not None:
-                payload['capture_facts'] = capture_facts
+        if capture_facts is not None:
+            payload['capture_facts'] = capture_facts
         if scope_root is not None:
             payload['scope_root'] = str(scope_root)
         receipt = run_learning(key[0], 'observe', payload=payload)
         return receipt.get('status') or ('inserted' if receipt['inserted'] else 'rejected')
 
-    def abandon(self, key, turn):
+    def abandon(self, key, turn, *, outcome='unknown'):
         try:
             # Keep completed call metadata when a turn is cancelled. Partial
             # command output is never sent with the abandoned marker.
@@ -626,7 +647,9 @@ class Learning:
                       for event in turn.tool_events.values()]
             self.record(key, turn.id, turn.project, 'abandoned', '',
                         scope_root=turn.project if turn.managed_defaults else None, tool_events=events,
-                        capture_facts={'journal': turn.journal(time_ns() // 1_000_000)})
+                        capture_facts={'journal': turn.journal(
+                            time_ns() // 1_000_000, outcome=outcome,
+                            end_tick=monotonic_ns() // 1_000_000 if outcome != 'unknown' else None)})
         except (OSError, RuntimeError, ValueError, KeyError):
             LOG.debug('Could not close the unfinished Hermes artifact window', exc_info=True)
             return False
@@ -653,6 +676,7 @@ class Learning:
 
     def start(self, *, session_id=None, turn_id=None, user_message=None,
               parent_session_id=None, conversation_history=None, task_id=None, **kwargs):
+        started_tick = monotonic_ns() // 1_000_000
         started_at_ms = time_ns() // 1_000_000
         key = self.key(session_id, turn_id)
         if not key or parent_session_id:
@@ -685,6 +709,7 @@ class Learning:
                           and prior.project == project else None)
                 managed = enrollment.get('managed_defaults') is True
                 receipt = self.record(key, turn_id, project, 'user', user_message, target=target, uid=uid,
+                                      capture_facts={'journal': {'timing': {'live': True}}},
                                       scope_root=project if managed else None)
                 if receipt in {'inserted', 'duplicate'}:
                     self.retry_session(key, enrollment)
@@ -706,7 +731,8 @@ class Learning:
                                       model_missing=(managed and 'hermes' not in enrollment.get('models', [])),
                                       prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts),
                                       prior_turn_ids=prior_turn_ids,
-                                      task_id=_native_call_id(task_id), started_at_ms=started_at_ms)
+                                      task_id=_native_call_id(task_id), started_at_ms=started_at_ms,
+                                      started_tick=started_tick)
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
                 self.sessions.popitem(last=False)
@@ -718,7 +744,7 @@ class Learning:
         with self.lock:
             turn = self.sessions.get(key)
             if turn and turn.id == turn_id and not (turn.finished or turn.abandoned):
-                self.abandon(key, turn)
+                self.abandon(key, turn, outcome='cancelled' if interrupted is True else 'error')
 
     def skill_lifecycle(self, *, session_id=None, task_id=None, action=None, skill_name=None,
                         reuse_after_patch=False, **kwargs):
@@ -834,8 +860,9 @@ class Learning:
     def model_finished(self, *, session_id=None, turn_id=None, api_request_id=None,
                        api_call_count=None, finish_reason=None, usage=None, **kwargs):
         key = self.key(session_id, turn_id)
-        if not key or finish_reason in {'error', 'interrupted', 'cancelled', 'content_filter'}:
+        if not key:
             return
+        failed = finish_reason in ('error', 'interrupted', 'cancelled', 'content_filter')
         request = _native_call_id(api_request_id)
         number = api_call_count if type(api_call_count) is int and api_call_count > 0 else None
         keys = [key for key in (number, request) if key is not None]
@@ -848,24 +875,21 @@ class Learning:
                     field: usage[field] for field in TOKEN_FIELDS
                     if isinstance(usage, dict) and type(usage.get(field)) is int and usage[field] >= 0
                 }
-                # A replay may supply just the number or just the request ID.
-                # A later receipt can link two previously independent entries.
-                matches = {turn.step_aliases[k] for k in keys if k in turn.step_aliases}
-                step = turn.step_aliases.get(keys[0], keys[0])
+                # A failed receipt can connect two otherwise independent
+                # aliases. It has no authority over the scheduler's step count.
+                if not failed:
+                    completed, previous_steps = _link_calls(turn.step_aliases, keys)
+                    turn.model_steps.difference_update(previous_steps)
+                    turn.model_steps.add(completed)
+                step, matches = _link_calls(turn.usage_aliases, keys)
                 for old in matches:
                     previous = turn.api_usage.pop(old)
                     sample = {k: v for k, v in previous.items() if sample.get(k) == v}
-                    turn.model_steps.discard(old)
-                if matches - {step}:
-                    for alias, old in turn.step_aliases.items():
-                        if old in matches:
-                            turn.step_aliases[alias] = step
-                for alias in keys:
-                    turn.step_aliases[alias] = step
-                turn.model_steps.add(step)
                 turn.api_usage[step] = sample
-                runtime_model = _runtime_model_ref(kwargs.get('provider'), kwargs.get('model'))
-                if turn.managed_defaults and runtime_model:
+                provider, model = kwargs.get('provider'), kwargs.get('model')
+                runtime_model = _runtime_model_ref(provider, model)
+                turn.routes.add((provider, model) if runtime_model else None)
+                if not failed and turn.managed_defaults and runtime_model:
                     if turn.runtime_model is None and not turn.runtime_model_conflict:
                         turn.runtime_model = runtime_model
                     elif turn.runtime_model != runtime_model:
@@ -874,6 +898,7 @@ class Learning:
 
     def finish(self, *, session_id=None, turn_id=None, assistant_response=None,
                conversation_history=None, review_signals=None, **kwargs):
+        end_tick = monotonic_ns() // 1_000_000
         finished_at_ms = time_ns() // 1_000_000
         key = self.key(session_id, turn_id)
         if not key or not isinstance(assistant_response, str) or not assistant_response.strip():
@@ -977,7 +1002,7 @@ class Learning:
                                             model_steps=len(turn.model_steps),
                                             tool_events=tool_events,
                                             capture_facts={
-                                                'journal': turn.journal(finished_at_ms),
+                                                'journal': turn.journal(finished_at_ms, end_tick=end_tick),
                                                 'available': [Path(path).parent.name for path in list(turn.inventory)[:128]],
                                                 'native_loaded': list(turn.lifecycle_loads),
                                                 'reused_after_patch': [name for name, reused in turn.lifecycle_loads.items()

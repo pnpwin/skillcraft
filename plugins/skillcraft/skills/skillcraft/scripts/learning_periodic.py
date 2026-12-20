@@ -14,6 +14,7 @@ from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
 from scripts.learning_outcomes import continuous_controls, publication_outcomes
+from scripts.learning_timing_background import periodic_plan
 from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
@@ -1047,21 +1048,22 @@ def run_review(config, db, review_id, *, reload_config=None):
         pair = permits(config, 'comparison')
         static = plan.get('evidence_review') or plan.get('outcome_only') or not pair
         try:
-            if static:
-                if plan.get('description'):
-                    raise ValueError('A/B is disabled for this saved selection comparison')
-                retry = _review_evidence(config, db, plan, entry, reload_config)
-            elif plan.get('description'):
-                if not policy.get('include_existing', True) and not any(
-                        group['target'] == plan['target']
-                        and group['events'][-1]['after_hash'] == entry['active_hash']
-                        for group in list_pending_publications(config['state'])):
-                    raise ValueError('Periodic review of existing skills is disabled')
-                from scripts.learning_description import review as review_description
-                retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
-            else:
-                retry = _review_item(config, db, plan, entry, item_directory, policy,
-                                     lambda: _write_report(directory, report), reload_config)
+            with periodic_plan(db, plan):
+                if static:
+                    if plan.get('description'):
+                        raise ValueError('A/B is disabled for this saved selection comparison')
+                    retry = _review_evidence(config, db, plan, entry, reload_config)
+                elif plan.get('description'):
+                    if not policy.get('include_existing', True) and not any(
+                            group['target'] == plan['target']
+                            and group['events'][-1]['after_hash'] == entry['active_hash']
+                            for group in list_pending_publications(config['state'])):
+                        raise ValueError('Periodic review of existing skills is disabled')
+                    from scripts.learning_description import review as review_description
+                    retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
+                else:
+                    retry = _review_item(config, db, plan, entry, item_directory, policy,
+                                         lambda: _write_report(directory, report), reload_config)
         except ERRORS as error:
             entry.update(status='blocked', reason=sanitize(str(error))[:350])
             retry = True

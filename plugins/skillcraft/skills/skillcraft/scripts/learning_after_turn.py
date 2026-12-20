@@ -97,7 +97,9 @@ def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None):
                  trigger_turn, stamp, stamp),
             ).rowcount
             if inserted:
+                from scripts import learning_timing_store as timing
                 queued.append(db.execute('SELECT * FROM after_turn_queue WHERE witness=?', (witness,)).fetchone())
+                timing.queued(db, 'after', queued[-1]['id'])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             continue
     return queued

@@ -103,6 +103,10 @@ def _install(db, messages):
     for statement in _SCHEMA:
         db.execute(statement)
     db.execute('INSERT INTO outcome_schema VALUES(1,?,lower(hex(randomblob(16))),?)', (VERSION, messages))
+    # A legacy database rehearses both additive layouts on one backup.
+    from scripts.learning_timing_store import _install as install_timings
+
+    install_timings(db, messages)
 
 
 def _counts(db):
@@ -110,14 +114,14 @@ def _counts(db):
                  for name in ('messages', 'observations', 'evidence', 'task_checks'))
 
 
-def _rehearse(path, counts):
+def _rehearse(path, counts, *, installer=_install, count_rows=_counts):
     # An unnamed SQLite backup is private to this process. It may spill to
     # disk but cannot outlive the migration or retain deleted source data.
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as reader, \
             closing(sqlite3.connect('')) as backup:
         reader.backup(backup)
-        _install(backup, counts[0])
-        if _counts(backup) != counts or backup.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+        installer(backup, counts[0])
+        if count_rows(backup) != counts or backup.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise sqlite3.DatabaseError('Learning outcome journal backup verification failed')
 
 

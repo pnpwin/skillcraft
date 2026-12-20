@@ -187,9 +187,12 @@ def mirror(db, hermes, source, target, session, destination):
         SELECT a.id FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
         WHERE t.profile_id=? AND t.scope_id=? AND a.origin='hermes_mirror'
           AND (? IS NULL OR t.session_id=?)""", (profile, scope, session, _id(session)))}
+    from scripts.learning_timing_store import mirror as mirror_timing
+
     if not enabled(source) or not enabled(target):
         # Pausing measurements stops new copies, never the expiry of old
         # receipts. Compare only the keys already held by this destination.
+        mirror_timing(db, hermes, previous, expire_only=True)
         for attempt in previous:
             if not hermes.execute("SELECT 1 FROM outcome_attempts WHERE id=? AND origin='live' "
                                   "AND state='completed'", (attempt,)).fetchone():
@@ -245,6 +248,7 @@ def mirror(db, hermes, source, target, session, destination):
         db.executemany('INSERT OR IGNORE INTO outcome_reads VALUES(?,?,?,?,?,?)', reads)
         copied.add(attempt)
         messages[row['user_seq']] = user, attempt, row['session']
+    mirror_timing(db, hermes, copied)
     # Keep feedback order across attempts even when all turns arrive together.
     if copied:
         for event in hermes.execute("""

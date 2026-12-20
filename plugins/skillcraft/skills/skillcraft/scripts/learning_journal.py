@@ -234,7 +234,10 @@ def _verdicts(db, attempt, key, bindings):
 def record(db, config, key, *, loaded=(), bindings=None, facts=None, normalized=None,
            state='completed', origin='live', feedback=True, joint=None):
     """The native turn identifies one attempt even after repeated delivery."""
+    from scripts import learning_timing_store as timing
+
     if not enabled(config) or not installed(db):
+        timing.discard(db, key)
         return
     prefix, attempt = _keys(db, config, key)
     rows = dict(db.execute('SELECT role,seq FROM messages WHERE harness=? AND session=? AND turn=?', key))
@@ -278,6 +281,7 @@ def record(db, config, key, *, loaded=(), bindings=None, facts=None, normalized=
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                (attempt, task, number, user, answer, _id(key[2]), client, origin, state, reason,
                 start, end, *(_integer(usage.get(k)) for k in USAGE), calls, skipped))
+    timing.finish(db, attempt, client, user, state, meta, direct=origin == 'live')
     db.executemany('INSERT OR IGNORE INTO outcome_reads VALUES(?,?,?,?,?,?)',
                    ((attempt, *entry) for entry in versions))
     _event(db, attempt, _digest('terminal', attempt), 'terminal', origin, state)

@@ -65,6 +65,8 @@ def _create(db, policy, *, now=None, forced=False, harness=None, session=None, t
         "VALUES (?, 'pending', ?, ?, ?, ?, ?, ?)",
         (policy['mode'], int(forced), harness, session, turn, stamp, stamp),
     )
+    from scripts import learning_timing_store as timing
+    timing.queued(db, 'periodic', cursor.lastrowid)
     return db.execute('SELECT * FROM periodic_review_batches WHERE id=?', (cursor.lastrowid,)).fetchone()
 
 

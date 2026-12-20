@@ -20,6 +20,10 @@ RECONCILE_TIMEOUT_SECONDS = 1.25
 DIAGNOSTIC_BYTES = 128 * 1024
 TRANSCRIPT_BYTES = 8 * 1024 * 1024
 ABORTED = {'turn_aborted', 'turn_failed', 'turn_interrupted'}
+TURN_OUTCOMES = {'task_complete': 'completed', 'turn_aborted': 'cancelled',
+                 'turn_interrupted': 'cancelled', 'turn_failed': 'error'}
+TEXT_DELTAS = {'agent_message_delta', 'agent_message_content_delta'}
+MAX_TIMING_FRAGMENTS = 4096
 COMMAND_TOOLS = {'command', 'exec', 'exec_command', 'bash', 'shell'}
 RECOVERY_STATUSES = {
     'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
@@ -310,6 +314,15 @@ def command_skill_path(item, cwd, candidates):
     return next(iter(paths)) if len(paths) == 1 else None
 
 
+def rollout_header(stream):
+    try:
+        first = json.loads(stream.readline(65536))
+        header = first.get('payload') if first.get('type') == 'session_meta' else None
+        return header if isinstance(header, dict) else None
+    except (AttributeError, ValueError):
+        return None
+
+
 def rollout_tail(path):
     if not isinstance(path, str):
         return None, []
@@ -318,18 +331,14 @@ def rollout_tail(path):
         if not transcript.is_file():
             return None, []
         with transcript.open('rb') as stream:
-            try:
-                first = json.loads(stream.readline(65536))
-                header = first.get('payload') if first.get('type') == 'session_meta' else None
-            except (AttributeError, ValueError):
-                header = None
+            header = rollout_header(stream)
             size = stream.seek(0, os.SEEK_END)
             if size > TRANSCRIPT_BYTES:
                 stream.seek(-TRANSCRIPT_BYTES, os.SEEK_END)
                 stream.readline()
             else:
                 stream.seek(0)
-            return header if isinstance(header, dict) else None, stream.read(TRANSCRIPT_BYTES).splitlines()
+            return header, stream.read(TRANSCRIPT_BYTES).splitlines()
     except OSError:
         return None, []
 
@@ -785,6 +794,7 @@ def aborted_turn(path, session, turn):
             row = json.loads(line)
             payload = row.get('payload', {})
             if (row.get('type') != 'event_msg' or payload.get('turn_id') != turn
+                    or payload.get('root_turn_id', turn) != turn
                     or payload.get('type') not in ABORTED):
                 continue
             if payload.get('thread_id') == session:
@@ -853,50 +863,143 @@ def turn_usage(events, session, turn, model_steps):
     return {key: sum(row[key] for row in samples) for key in fields.values() if all(key in row for row in samples)}
 
 
-def turn_journal(path, session, turn, *, abandoned=False, model_steps=0):
-    header, lines = rollout_tail(path)
-    journal = {'client': 'codex'}
-    if not header or header.get('id') != session:
-        return journal
+def turn_client(header):
+    if not header:
+        return 'codex'
     source, originator = header.get('source'), header.get('originator')
-    if originator in ('Codex Desktop', 'codex_desktop', 'codex_app') or source == 'desktop':
-        journal['client'] = 'codex_desktop'
-    elif originator in ('codex_cli_rs', 'codex_cli') or source == 'cli':
-        journal['client'] = 'codex_cli'
-    starts, finishes, task_ids = set(), set(), set()
+    if originator == 'skillcraft_ingress':
+        return 'codex'
+    desktop = originator in ('Codex Desktop', 'codex_desktop', 'codex_app') or source == 'desktop'
+    cli = originator in ('codex_cli_rs', 'codex_cli') or source == 'cli'
+    if desktop and not cli:
+        return 'codex_desktop'
+    if cli and not desktop:
+        return 'codex_cli'
+    return 'codex'
+
+
+def prompt_journal(path, session, *, live):
+    journal = {'adjacent_only': True}
+    if not live:
+        return journal
+    header = None
+    if isinstance(path, str):
+        try:
+            transcript = Path(path)
+            if transcript.is_file():
+                with transcript.open('rb') as stream:
+                    header = rollout_header(stream)
+        except OSError:
+            pass
+    if header is None or header.get('id') == session:
+        journal.update(client=turn_client(header), timing={'live': True})
+    return journal
+
+
+def rollout_time_ms(row):
+    timestamp = row.get('timestamp')
+    if isinstance(timestamp, str):
+        stamp = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+        if stamp.tzinfo is not None:
+            elapsed = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            millis = (elapsed.days * 86400 + elapsed.seconds) * 1000 + elapsed.microseconds // 1000
+            if millis > 0:
+                return millis
+    return None
+
+
+def native_boundary_ms(row, seconds):
+    coarse = seconds * 1000 if type(seconds) is int and 0 < seconds < 2**53 else None
+    try:
+        stamp = rollout_time_ms(row)
+    except (ValueError, OverflowError):
+        stamp = None
+    # The envelope timestamp can refine the second recorded by the native
+    # event. A timestamp outside that second cannot refine its boundary.
+    if stamp is not None and (coarse is None or stamp // 1000 * 1000 == coarse):
+        return coarse or stamp, stamp
+    return coarse, coarse
+
+
+def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False):
+    header, lines = rollout_tail(path)
+    matches = header is not None and header.get('id') == session
+    journal = {'client': turn_client(header if matches else None)}
+    timing = {'live': True} if live and (header is None or matches) else {}
+    if timing:
+        journal['timing'] = timing
+    if not matches:
+        return journal
+    starts, native_starts, finishes, native_finishes = set(), set(), set(), set()
+    task_ids, outcomes = set(), set()
+    fragments, seen_fragments = [], set()
+    identities = {'model': set(), 'provider': set()}
+    provider = header.get('model_provider')
+    if provider is not None:
+        identities['provider'].add(provider if isinstance(provider, str) else None)
+    bound_turn = live
     usage, counters = [], []
     terminal = ABORTED if abandoned else {'task_complete'}
-    counter_events = ('task_started', 'token_count', 'task_complete', *ABORTED)
+    counter_events = ('task_started', 'token_count', *TURN_OUTCOMES)
     for line in lines:
         try:
             row = json.loads(line)
             payload = row.get('payload')
-            if not isinstance(payload, dict) or row.get('type') != 'event_msg':
+            if not isinstance(payload, dict):
                 continue
-            if model_steps and payload.get('type') in counter_events:
+            row_type = row.get('type')
+            if row_type == 'session_meta':
+                # Resumed rollouts can have another record for the same session.
+                provider = payload.get('model_provider')
+                if payload.get('id') == session and provider is not None:
+                    identities['provider'].add(provider if isinstance(provider, str) else None)
+                continue
+            if model_steps and row_type == 'event_msg' and payload.get('type') in counter_events:
                 counters.append(payload)
             if (payload.get('turn_id') != turn or payload.get('thread_id', session) != session
                     or payload.get('root_turn_id', turn) != turn):
                 continue
+            if row_type == 'turn_context':
+                bound_turn = True
+                for source, target in (('model', 'model'), ('model_provider', 'provider')):
+                    value = payload.get(source)
+                    if value is not None:
+                        identities[target].add(value if isinstance(value, str) else None)
+                continue
+            if row_type != 'event_msg':
+                continue
             kind = payload.get('type')
             if kind == 'task_started':
+                bound_turn = True
                 seconds = payload.get('started_at')
-                if type(seconds) is int and seconds > 0:
-                    starts.add(seconds * 1000)
-            elif kind in terminal:
-                seconds = payload.get('completed_at')
-                if type(seconds) is int and seconds > 0:
-                    finishes.add(seconds * 1000)
-                elif isinstance(timestamp := row.get('timestamp'), str):
-                    stamp = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                    if stamp.tzinfo is not None:
-                        finishes.add(int(stamp.timestamp() * 1000))
-                if isinstance(native_usage := payload.get('usage'), dict):
+                coarse, precise = native_boundary_ms(row, seconds)
+                if type(seconds) is int and 0 < seconds < 2**53:
+                    starts.add(coarse)
+                if precise is not None:
+                    native_starts.add(precise)
+            elif kind in TURN_OUTCOMES:
+                bound_turn = True
+                outcomes.add(TURN_OUTCOMES[kind])
+                coarse, precise = native_boundary_ms(row, payload.get('completed_at'))
+                if coarse is not None:
+                    finishes.add(coarse)
+                if precise is not None:
+                    native_finishes.add(precise)
+                if kind in terminal and isinstance(native_usage := payload.get('usage'), dict):
                     total = {field: native_usage[field] for field in ('input_tokens', 'output_tokens',
                              'cache_read_tokens', 'cache_write_tokens')
-                             if type(native_usage.get(field)) is int and native_usage[field] >= 0}
+                             if type(native_usage.get(field)) is int and 0 <= native_usage[field] < 2**63}
                     if total and total not in usage:
                         usage.append(total)
+                if kind not in terminal:
+                    continue
+            elif kind in TEXT_DELTAS:
+                text = payload.get('delta')
+                if (not outcomes and isinstance(text, str) and text.strip() and line not in seen_fragments
+                        and (stamp := rollout_time_ms(row)) is not None):
+                    seen_fragments.add(line)
+                    fragments.append(stamp)
+                continue
             else:
                 continue
             task_id = payload.get('task_id')
@@ -906,15 +1009,38 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0):
             continue
     if len(starts) == 1:
         journal['started_at_ms'] = starts.pop()
-    if len(finishes) == 1:
-        finished = finishes.pop()
-        if finished >= journal.get('started_at_ms', 1):
+    if len(native_starts) == 1:
+        timing['start_ms'] = native_starts.pop()
+    terminal_conflict = len(outcomes) > 1
+    if len(outcomes) == 1:
+        timing['outcome'] = next(iter(outcomes))
+        if len(finishes) == 1 and (finished := finishes.pop()) >= journal.get('started_at_ms', 1):
             journal['finished_at_ms'] = finished
+        if len(native_finishes) == 1 and (finished := native_finishes.pop()) >= timing.get('start_ms', 1):
+            timing['end_ms'] = finished
+    if (fragments and 'start_ms' in timing and fragments[0] >= timing['start_ms']
+            and all(a <= b for a, b in zip(fragments, fragments[1:]))
+            and fragments[-1] <= timing.get('end_ms', fragments[-1])):
+        timing['first_text_ms'] = fragments[0]
+        if 'end_ms' in timing or (live and not terminal_conflict):
+            timing['last_text_ms'] = fragments[-1]
+        if len(fragments) <= MAX_TIMING_FRAGMENTS:
+            timing['fragments_ms'] = fragments
+    if any(field in timing for field in ('start_ms', 'first_text_ms', 'end_ms')):
+        timing['clock'] = 'wall'
+    for field, values in identities.items():
+        if field == 'provider' and not bound_turn:
+            continue
+        if (len(values) == 1 and isinstance(value := next(iter(values)), str)
+                and re.fullmatch(r'[A-Za-z0-9._-]{1,160}', value)):
+            timing[field] = value
+    if timing:
+        journal['timing'] = timing
     if len(task_ids) == 1:
         journal['task_id'] = task_ids.pop()
-    if len(usage) == 1:
+    if not terminal_conflict and len(usage) == 1:
         journal['usage'] = usage.pop()
-    elif not usage and (measured := turn_usage(counters, session, turn, model_steps)):
+    elif not terminal_conflict and not usage and (measured := turn_usage(counters, session, turn, model_steps)):
         journal['usage'] = measured
     return journal
 
@@ -949,8 +1075,8 @@ def turn_tools(path, session, turn, state_path):
     return list(events.values()), reads
 
 
-def observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic):
-    journal = turn_journal(path, session, turn, abandoned=True, model_steps=request_count(state, turn))
+def observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic, *, live=False):
+    journal = turn_journal(path, session, turn, abandoned=True, model_steps=request_count(state, turn), live=live)
     automation = state.get('automation') if automatic else enabled(project, automation=True)
     tools, reads = turn_tools(path, session, turn, state_path) if automation else ([], [])
     seen = set()
@@ -1077,9 +1203,10 @@ def capture(event):
 
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
     path = event.get('transcript_path')
+    live = state_path is not None and not (event.get('agent_id') or event.get('agent_type'))
     if (event_name == 'Stop' and state.get('pending_turn') == turn
             and aborted_turn(path, session, turn)):
-        observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic)
+        observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic, live=live)
         return 0
     if automatic:
         model = native_model(path, session, turn)
@@ -1127,7 +1254,7 @@ def capture(event):
             'text': event.get('prompt', '') if isinstance(event.get('prompt'), str) else '',
             'loaded': loaded,
             'target_turn': target_turn if isinstance(target_turn, str) else None,
-            'capture_facts': {'journal': {'adjacent_only': True}},
+            'capture_facts': {'journal': prompt_journal(path, session, live=live)},
             'diagnostic': missing_read if not target_turn else None,
             'defer_feedback': True,
         })
@@ -1151,7 +1278,7 @@ def capture(event):
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
-        journal = turn_journal(path, session, turn, model_steps=model_steps)
+        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live)
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),
