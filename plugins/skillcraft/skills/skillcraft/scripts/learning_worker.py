@@ -2059,7 +2059,10 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 def consent():
                     _require_current(config, reload_config=reload_config)
 
-                with model_consent(consent), retry_policy(config, db, review_id):
+                from scripts.learning_timing_background import job as timing_job
+                with (model_consent(consent), retry_policy(config, db, review_id),
+                      timing_job(db, config, 'periodic', 'periodic', review_id,
+                                 rows=[periodic_batch], origin='periodic', reload_config=reload_config)):
                     periodic_report = run_review(config, db, review_id, reload_config=reload_config)
                 mark_handled(db, review_id, config, periodic_report)
                 db.commit()

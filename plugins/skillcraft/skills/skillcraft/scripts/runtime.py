@@ -140,10 +140,11 @@ def profile_settings(profile, skill_id=None, *, harness='opencode'):
 
 def run_model(prompt, output, model, **kwargs):
     from scripts.learning_retries import run
+    from scripts.learning_timing_background import measured
 
     for guard in _input_guards.get() or ():
         guard(prompt)
-    return run(_run_once, prompt, output, model, **kwargs)
+    return run(measured(_run_once), prompt, output, model, **kwargs)
 
 
 def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=None,
@@ -300,9 +301,12 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         if is_snapshot(runner):
             runner_env = {key: value for key, value in os.environ.items()
                           if key not in {'NODE_OPTIONS', 'NODE_PATH'}}
+    from scripts.learning_timing_background import launched
+
     require_model_consent()
     proc = subprocess.Popen(command, cwd=ROOT, env=runner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
+    launched(request)
     try:
         stdout, stderr = proc.communicate(timeout=timeout + 90)
     except (subprocess.TimeoutExpired, KeyboardInterrupt):

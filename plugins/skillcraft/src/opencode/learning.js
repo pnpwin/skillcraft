@@ -94,6 +94,8 @@ export const learningEventTypes = [
   'session.inbox.enqueued', 'session.inbox.delivered',
   'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted',
   'session.status', 'session.idle',
+  'session.text.started', 'session.text.delta', 'session.text.ended',
+  'session.retry.scheduled', 'session.step.failed',
 ];
 
 export function learningEventPhase(event) {
@@ -143,23 +145,259 @@ export function turnUsage(segment) {
   const steps = new Map();
   for (const message of segment) {
     if (message.type !== 'assistant') continue;
-    const { id, tokens } = message;
-    if (typeof id !== 'string' || !id || !message.time?.completed || !tokens) return;
-    if (steps.has(id) && !isDeepStrictEqual(steps.get(id), tokens)) return;
-    steps.set(id, tokens);
+    const { id, tokens, cost } = message;
+    if (typeof id !== 'string' || !id || !message.time?.completed) return;
+    const step = steps.get(id);
+    steps.set(id, {
+      tokens: step && !isDeepStrictEqual(step.tokens, tokens) ? null : tokens,
+      cost: step && step.cost !== cost ? null : cost,
+    });
   }
   if (!steps.size) return;
   const usage = {};
   for (const [field, select] of [
-    ['input_tokens', (v) => v.input], ['output_tokens', (v) => v.output],
-    ['cache_read_tokens', (v) => v.cache?.read], ['cache_write_tokens', (v) => v.cache?.write],
+    ['input_tokens', (v) => v.tokens?.input], ['output_tokens', (v) => v.tokens?.output],
+    ['cache_read_tokens', (v) => v.tokens?.cache?.read], ['cache_write_tokens', (v) => v.tokens?.cache?.write],
   ]) {
     const values = [...steps.values()].map(select);
     if (!values.every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
     const sum = values.reduce((a, b) => a + b, 0);
     if (Number.isSafeInteger(sum)) usage[field] = sum;
   }
+  const costs = [...steps.values()].map(({ cost }) => cost);
+  if (costs.every((cost) => Number.isFinite(cost) && cost >= 0)) {
+    const total = costs.reduce((sum, cost) => sum + cost, 0);
+    if (Number.isFinite(total)) usage.cost_usd = total;
+  }
   if (Object.keys(usage).length) return usage;
+}
+
+const timingEvidenceLimit = 8192;
+const streamEventTypes = new Set([
+  'session.text.started', 'session.text.delta', 'session.text.ended',
+  'session.retry.scheduled', 'session.step.failed',
+]);
+const executionOutcomes = {
+  'session.execution.succeeded': 'completed',
+  'session.execution.failed': 'error',
+  'session.execution.interrupted': 'cancelled',
+};
+
+function wallTime(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+export const deliveryClock = ['darwin', 'linux'].includes(process.platform) ? {
+  // Node's hrtime uses the host monotonic clock. Bun's hrtime has a
+  // process-local origin, so the User receipt must provide an anchor.
+  relative: Boolean(process.versions.bun),
+  wall: () => Date.now(),
+  now() {
+    try {
+      return Number(process.hrtime.bigint() / 1000000n);
+    } catch {
+      return undefined;
+    }
+  },
+} : undefined;
+
+function monotonicTime(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function textFingerprint(text) {
+  return typeof text === 'string' ? createHash('sha256').update(text, 'utf16le').digest('hex') : undefined;
+}
+
+export function collectStreamTiming(state, event, arrival) {
+  if (!streamEventTypes.has(event.type)) return false;
+  if (!state?.timingAdmissions.size || state.streamTiming.size >= timingEvidenceLimit) return true;
+  const { assistantMessageID, ordinal, delta, text, attempt, error } = event.data;
+  if (typeof assistantMessageID !== 'string' || typeof event.id !== 'string' || !wallTime(event.created)) return true;
+  // TTFT uses the native clock. The subscriber stamps delivery independently.
+  const sample = {
+    type: event.type, messageID: assistantMessageID, ordinal, time: event.created,
+    length: typeof delta === 'string' ? delta.length : typeof text === 'string' ? text.length : undefined,
+    nonempty: typeof delta === 'string' && delta.trim().length > 0,
+    attempt, throttled: error?.status === 429,
+  };
+  const previous = state.streamTiming.get(event.id);
+  if (previous?.conflict) return true;
+  const fingerprint = arrival || previous?.arrival ? textFingerprint(delta ?? text) : undefined;
+  if (previous) {
+    const { arrival: firstArrival, fingerprint: firstFingerprint, deliveryConflict: _conflict, ...original } = previous;
+    if (!isDeepStrictEqual(original, sample)) {
+      state.streamTiming.set(event.id, { conflict: true, messageID: assistantMessageID, originalID: previous.messageID });
+    } else if (firstArrival && firstFingerprint !== fingerprint) {
+      previous.deliveryConflict = true;
+    }
+    return true;
+  }
+  state.streamTiming.set(event.id, { ...sample, arrival, fingerprint });
+  return true;
+}
+
+export function admitTurnTiming(state, userID, event, arrival) {
+  if (!userID || event.data.inboxID !== userID || typeof event.id !== 'string' || !wallTime(event.created)) return;
+  if (event.type !== 'session.inbox.delivered'
+      && !(event.type === 'session.inbox.enqueued' && event.data.item?.type === 'user')) return;
+  const existing = state.timingAdmissions.get(userID);
+  if (existing) {
+    if ((existing.id === event.id && (existing.time !== event.created || existing.type !== event.type))
+        || (existing.type === event.type && existing.id !== event.id)) {
+      existing.arrival = undefined;
+    }
+    return;
+  }
+  if (state.timingAdmissions.size >= timingEvidenceLimit
+      || state.cursor === userID || state.retry?.has(userID)
+      || state.accepted?.has(userID) || state.abandoned?.has(userID) || state.excluded?.has(userID)) return;
+  for (const other of state.timingAdmissions.values()) {
+    if (other.id === event.id) {
+      other.arrival = undefined;
+      arrival = undefined;
+    }
+  }
+  state.timingAdmissions.set(userID, { id: event.id, time: event.created, type: event.type, arrival });
+}
+
+export function nativeTerminalTiming(state, turns, event, arrival) {
+  const outcome = executionOutcomes[event.type];
+  if (!outcome || !wallTime(event.created) || typeof event.id !== 'string') return;
+  if (state.timingTerminals.has(event.id)) return;
+  state.timingTerminals.add(event.id);
+  if (state.timingTerminals.size > timingEvidenceLimit) state.timingTerminals.delete(state.timingTerminals.values().next().value);
+  if (turns.some(({ user }) => !wallTime(user.time?.created))) return;
+  const eligible = turns.filter(({ user }) => user.time.created <= event.created);
+  const turn = eligible.at(-1);
+  if (!turn) return;
+  if (outcome === 'completed') {
+    if (!turn.final || !wallTime(turn.final.time?.completed)
+        || turn.final.time.completed > event.created
+        || eligible.slice(0, -1).some((item) => item.final && !state.completed.has(item.user.id + '/' + item.final.id))) return;
+  } else if (turn.final || eligible.filter((item) => !item.final).length !== 1) {
+    return;
+  }
+  const admission = state.timingAdmissions.get(turn.user.id);
+  return {
+    userID: turn.user.id, end_ms: event.created, outcome,
+    live: admission !== undefined && admission.time <= event.created,
+    arrival,
+    throttled: event.data.error?.status === 429,
+  };
+}
+
+function completeTextEvents(assistants, samples, start, end, delivery) {
+  if (samples.some((sample) => sample.conflict) || !start || !end) return;
+  const fragments = [];
+  let deliveryConfirmed = Boolean(delivery);
+  for (const [messageID, assistant] of assistants) {
+    const messageEvents = samples.filter((sample) => sample.messageID === messageID && sample.type.startsWith('session.text.'));
+    const parts = assistant.content?.filter((part) => part.type === 'text') ?? [];
+    const ordinals = [...new Set(messageEvents.map(({ ordinal }) => ordinal))].sort((a, b) => a - b);
+    if (ordinals.length !== parts.length) return;
+    // A native text part is complete only if the delivered deltas reconstruct
+    // its length between start and end, and the final projection agrees.
+    for (const [index, ordinal] of ordinals.entries()) {
+      if (!Number.isSafeInteger(ordinal) || ordinal < 0) return;
+      const events = messageEvents.filter((sample) => sample.ordinal === ordinal);
+      if (events[0]?.type !== 'session.text.started' || events.at(-1)?.type !== 'session.text.ended') return;
+      if (events.some((sample, index) => sample.time < start || sample.time > end
+          || (index > 0 && sample.time < events[index - 1].time))) return;
+      if (typeof parts[index].text !== 'string' || parts[index].text.length !== events.at(-1).length) return;
+      const deltas = events.slice(1, -1);
+      if (deltas.some((sample) => sample.type !== 'session.text.delta' || sample.length === undefined)
+          || deltas.reduce((sum, sample) => sum + sample.length, 0) !== events.at(-1).length) return;
+      if (deliveryConfirmed) {
+        const text = parts[index].text;
+        let offset = 0;
+        deliveryConfirmed = events.every(({ arrival, deliveryConflict }, index) => !deliveryConflict
+          && arrival?.scope === delivery.scope && arrival.ms >= delivery.start_ms && arrival.ms <= delivery.end_ms
+          && (index === 0 || arrival.ms >= events[index - 1].arrival.ms))
+          && events.at(-1).fingerprint === textFingerprint(text)
+          && deltas.every((sample) => {
+            const start = offset;
+            offset += sample.length;
+            return sample.fingerprint === textFingerprint(text.slice(start, offset));
+          });
+      }
+      for (const sample of deltas) if (sample.nonempty) fragments.push(sample);
+    }
+  }
+  const times = fragments.map(({ time }) => time);
+  if (times.length && times.every((time, index) => index === 0 || time >= times[index - 1])) {
+    const arrivals = deliveryConfirmed ? fragments.map(({ arrival }) => arrival.ms) : [];
+    if (arrivals.length && arrivals.every((ms, index) => index === 0 || ms >= arrivals[index - 1])) {
+      delivery.fragments_ms = arrivals;
+    }
+    return { first_text_ms: times[0], last_text_ms: times.at(-1), fragments_ms: times };
+  }
+}
+
+function deliveryWindow(state, userID, terminal) {
+  const admission = state.timingAdmissions.get(userID);
+  const start = admission?.arrival;
+  const end = terminal.arrival;
+  if (!start?.scope.valid || !monotonicTime(start.ms) || !monotonicTime(end?.ms)
+      || start.scope !== end.scope || end.ms < start.ms) return;
+  const anchor = admission.anchor;
+  if (start.scope.relative) {
+    if (!monotonicTime(anchor?.anchor_before_ms) || !monotonicTime(anchor?.anchor_after_ms)
+        || anchor.anchor_before_ms < start.ms || anchor.anchor_before_ms > anchor.anchor_after_ms) return;
+    // A sleep or a local clock step can break the assumption of a constant
+    // offset. Wall readings can only veto evidence, never align two clocks.
+    if (!start.offset || !end.offset || start.offset.low > end.offset.high || end.offset.low > start.offset.high) return;
+  }
+  return { scope: start.scope, start_ms: start.ms, end_ms: end.ms, ...anchor };
+}
+
+export function turnTiming(turn, timeline, state, terminal) {
+  const assistantMessages = timeline.filter(({ type }) => type === 'assistant');
+  const assistants = new Map(assistantMessages.map((message) => [message.id, message]));
+  const start = turn.user.time?.created;
+  const matched = terminal?.userID === turn.user.id && (turn.final ? terminal.outcome === 'completed' : turn.abandoned);
+  const live = matched && terminal.live;
+  const outcome = matched ? terminal.outcome : turn.final ? 'completed' : turn.failed ? 'error' : undefined;
+  const metrics = {
+    ...(live ? { live: true } : {}),
+    ...(matched ? { end_ms: terminal.end_ms } : {}),
+    ...(wallTime(start) ? { start_ms: start } : {}),
+    ...(outcome ? { outcome } : {}),
+  };
+  const samples = [...state.streamTiming.values()].filter((sample) => assistants.has(sample.messageID)
+    || assistants.has(sample.originalID));
+  const delivery = live ? deliveryWindow(state, turn.user.id, terminal) : undefined;
+  if (live && state.streamTiming.size < timingEvidenceLimit
+      && assistantMessages.every(({ id, content }) => isDeepStrictEqual(assistants.get(id).content, content))) {
+    Object.assign(metrics, completeTextEvents(assistants, samples, start, terminal.end_ms, delivery));
+  }
+  if (delivery) {
+    const { scope: _scope, ...window } = delivery;
+    metrics.delivery = window;
+  }
+  const failures = live && wallTime(start) ? samples.filter((sample) =>
+    (sample.type === 'session.retry.scheduled' || sample.type === 'session.step.failed')
+    && sample.time >= start && sample.time <= terminal.end_ms) : [];
+  let retries = 0;
+  for (const [id, message] of assistants) {
+    const attempts = [
+      message.retry?.attempt, ...failures.filter((sample) => sample.messageID === id && sample.type === 'session.retry.scheduled')
+        .map((sample) => sample.attempt),
+    ].filter((attempt) => Number.isSafeInteger(attempt) && attempt > 0);
+    retries += new Set(attempts).size;
+    if (message.error?.status === 429 || message.retry?.error?.status === 429) metrics.throttled = true;
+  }
+  if (retries && Number.isSafeInteger(retries) && !samples.some((sample) => sample.conflict)) metrics.retries = retries;
+  if ((matched && terminal.throttled) || failures.some((sample) => sample.throttled)) metrics.throttled = true;
+  const models = assistantMessages.map((message) => message.model);
+  const model = models[0];
+  const safeID = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(id);
+  if (safeID(model?.providerID) && safeID(model?.id)
+      && models.every((item) => item?.providerID === model.providerID && item?.id === model.id)) {
+    metrics.provider = model.providerID;
+    metrics.model = model.id;
+  }
+  if (Object.keys(metrics).length) return { clock: 'wall', ...metrics };
 }
 
 function mergeToolFields(previous = {}, current = {}) {
@@ -815,6 +1053,7 @@ export async function consumeWithReconnect(subscribe, consume, signal, {
   baseDelayMs = 100,
   maxDelayMs = 5000,
   onConnected,
+  clock,
 } = {}) {
   let delayMs = baseDelayMs;
   while (!signal.aborted) {
@@ -823,17 +1062,37 @@ export async function consumeWithReconnect(subscribe, consume, signal, {
     signal.addEventListener('abort', abortConnection, { once: true });
     let iterator;
     let streamEnded = false;
+    let pending = Promise.resolve();
+    let queued = 0;
+    const subscribedAt = Date.now();
+    let liveAfter;
+    let scope = { valid: true, relative: clock?.relative };
     try {
       const events = subscribe(connectionAbort.signal);
       iterator = events[Symbol.asyncIterator]();
       // Attach next() before reconciliation: SDK streams are lazy iterables.
       // Convert rejection to data immediately so it cannot become unhandled
       // while onConnected is still reading the durable projection.
-      let nextResult = iterator.next().then(
-        (result) => ({ result }),
+      const read = () => iterator.next().then(
+        (result) => {
+          const before = clock?.relative ? clock.wall?.() : undefined;
+          const ms = clock?.now();
+          const after = clock?.relative ? clock.wall?.() : undefined;
+          // Recovery and events created before this live interval are not
+          // delivery evidence. Native time is used only as a freshness check.
+          const created = result.value?.created;
+          const arrival = monotonicTime(ms) && wallTime(created) && created > liveAfter
+            ? { ms, scope } : undefined;
+          if (arrival && wallTime(before) && wallTime(after) && after >= before) {
+            arrival.offset = { low: before - ms - 1, high: after - ms + 1 };
+          }
+          return { result, arrival, current: wallTime(created) && created > subscribedAt };
+        },
         (error) => ({ error }),
       );
+      let nextResult = read();
       if (onConnected) await onConnected();
+      liveAfter = Date.now();
       while (!signal.aborted) {
         const outcome = await nextResult;
         if (outcome.error) throw outcome.error;
@@ -843,21 +1102,32 @@ export async function consumeWithReconnect(subscribe, consume, signal, {
           break;
         }
         if (signal.aborted) return;
-        try {
-          await consume(event);
-        } catch {
-          // A single event must not take down the subscription.
+        queued++;
+        pending = pending.then(async () => {
+          try {
+            if (!signal.aborted) await consume(event, outcome.arrival, outcome.current);
+          } catch {
+            // A single event must not take down the subscription.
+          } finally {
+            queued--;
+          }
+        });
+        // Keep processing ordered while observing arrival independently of
+        // projection and journal I/O. Backpressure invalidates active windows.
+        if (!clock) {
+          await pending;
+        } else if (queued >= 128) {
+          scope.valid = false;
+          await pending;
+          scope = { valid: true, relative: clock?.relative };
+          liveAfter = Date.now();
         }
-        if (!signal.aborted) {
-          nextResult = iterator.next().then(
-            (result) => ({ result }),
-            (error) => ({ error }),
-          );
-        }
+        if (!signal.aborted) nextResult = read();
       }
     } catch {
       // Reconnect after a dropped or failed event stream.
     } finally {
+      await pending;
       signal.removeEventListener('abort', abortConnection);
       if (iterator && !streamEnded) {
         connectionAbort.abort();

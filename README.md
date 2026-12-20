@@ -266,6 +266,9 @@ See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/config
 for cross-session grouping, retries, linked proposals and version-level outcomes.
 Use [turn coverage](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#turn-capture)
 to see which loads, actions and results were observed before the next review.
+[Request timing](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#request-timing)
+separates live turns from background attempts and shows which delays and
+token counts each client reported.
 
 To enroll with the automatic Learning preset, run `learning.py enable` with a
 harness and model. It creates a policy only when one is missing. If a policy

@@ -506,10 +506,14 @@ def enqueue_repeated_lessons(db, lessons):
         witness = f'repeated-history:{lesson_id}'
         row_ids = json.dumps(ids)
         first = rows[0]
-        db.execute("INSERT OR IGNORE INTO after_turn_queue"
-                   "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "
-                   "VALUES(?,?,?,?,?,?,'pending',?,?)",
-                   (witness, topic, row_ids, first['harness'], first['session'], first['turn'], stamp, stamp))
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO after_turn_queue"
+            "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,'pending',?,?)",
+            (witness, topic, row_ids, first['harness'], first['session'], first['turn'], stamp, stamp))
+        if inserted.rowcount:
+            from scripts import learning_timing_store as timing
+            timing.queued(db, 'after', inserted.lastrowid)
         queued = db.execute('SELECT * FROM after_turn_queue WHERE witness=?', (witness,)).fetchone()
         if (queued['topic'] != topic or queued['row_ids'] != row_ids
                 or queued['source_harness'] != first['harness']

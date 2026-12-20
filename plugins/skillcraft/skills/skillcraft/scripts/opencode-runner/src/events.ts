@@ -1,12 +1,104 @@
 import type { SessionLogItem, TokenUsageInfo, SessionMessageInfo } from '@opencode/client';
 export type { SessionLogItem, SessionMessageInfo } from '@opencode/client';
 
-type Usage = { tokens: TokenUsageInfo; total_tokens: number; cost: number | null; records: number };
+type Counter = number | null;
+type Usage = {
+  tokens: { input: Counter; output: Counter; reasoning: Counter; cache: { read: Counter; write: Counter } };
+  total_tokens: Counter;
+  cost: Counter;
+  records: number;
+};
+type RequestOutcome = 'completed' | 'cancelled' | 'error' | 'timeout';
+
+function monotonicMilliseconds(): number {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
+
+export class RequestTiming {
+  private startMs: number | null = null;
+  private endMs: number | null = null;
+  private outcome: RequestOutcome | null = null;
+  private attempts = new Map<string, Set<number>>();
+  private throttled: true | null = null;
+
+  start() {
+    this.startMs ??= monotonicMilliseconds();
+  }
+
+  finish(outcome: RequestOutcome) {
+    if (this.startMs === null || this.endMs !== null) return;
+    this.endMs = monotonicMilliseconds();
+    this.outcome = outcome;
+  }
+
+  observe(event: SessionLogItem, sessionID: string) {
+    if (event.type === 'log.synced' || !('sessionID' in event.data) || event.data.sessionID !== sessionID) return;
+    if (event.type === 'session.retry.scheduled') {
+      const { assistantMessageID, attempt } = event.data;
+      if (Number.isSafeInteger(attempt) && attempt > 0) {
+        const scheduled = this.attempts.get(assistantMessageID) ?? new Set<number>();
+        scheduled.add(attempt);
+        this.attempts.set(assistantMessageID, scheduled);
+      }
+    }
+    if (event.type === 'session.execution.failed' || event.type === 'session.step.failed' || event.type === 'session.retry.scheduled') {
+      if (event.data.error?.status === 429) this.throttled = true;
+    }
+  }
+
+  report() {
+    if (this.startMs === null) return null;
+    const retries = [...this.attempts.values()].reduce((sum, attempts) => sum + attempts.size, 0);
+    // The existing durable log and projections do not deliver live text deltas.
+    return {
+      clock: 'monotonic', timer: 'node_hrtime', start_ms: this.startMs, end_ms: this.endMs,
+      first_text_ms: null, last_text_ms: null, fragments_ms: null, outcome: this.outcome,
+      retries: retries > 0 && Number.isSafeInteger(retries) ? retries : null, throttled: this.throttled,
+    };
+  }
+}
 export function isBusy(time: { busy?: number; idle?: number }): boolean {
   return time.busy !== undefined && (time.idle === undefined || time.busy > time.idle);
 }
-function emptyUsage(): Usage {
+export function emptyUsage(): Usage {
   return { tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, total_tokens: 0, cost: 0, records: 0 };
+}
+
+function addKnown(a: Counter, b: Counter): Counter {
+  return a === null || b === null ? null : a + b;
+}
+
+export function addUsage(sum: Usage, entry: Usage): Usage {
+  sum.tokens.input = addKnown(sum.tokens.input, entry.tokens.input);
+  sum.tokens.output = addKnown(sum.tokens.output, entry.tokens.output);
+  sum.tokens.reasoning = addKnown(sum.tokens.reasoning, entry.tokens.reasoning);
+  sum.tokens.cache.read = addKnown(sum.tokens.cache.read, entry.tokens.cache.read);
+  sum.tokens.cache.write = addKnown(sum.tokens.cache.write, entry.tokens.cache.write);
+  sum.total_tokens = addKnown(sum.total_tokens, entry.total_tokens);
+  sum.cost = addKnown(sum.cost, entry.cost);
+  sum.records += entry.records;
+  return sum;
+}
+
+function usageRecord(tokens: TokenUsageInfo, cost?: number): Usage {
+  return {
+    tokens,
+    total_tokens: tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write,
+    cost: typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null,
+    records: 1,
+  };
+}
+
+function discardDisputedTokens(total: Usage, first: TokenUsageInfo, next: TokenUsageInfo) {
+  const { tokens } = total;
+  if (first.input !== next.input) tokens.input = null;
+  if (first.output !== next.output) tokens.output = null;
+  if (first.reasoning !== next.reasoning) tokens.reasoning = null;
+  if (first.cache.read !== next.cache.read) tokens.cache.read = null;
+  if (first.cache.write !== next.cache.write) tokens.cache.write = null;
+  if ([tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].includes(null)) {
+    total.total_tokens = null;
+  }
 }
 
 /** Reduce only durable records. Session totals are deliberately never added. */
@@ -19,8 +111,23 @@ export class Events {
   policyBlocked = false;
   executor: Usage | null = null;
   maintenance: Usage | null = null;
-  stepIDs = new Set<string>();
+  private readonly steps = new Map<string, { tokens: TokenUsageInfo; cost?: number }>();
   projectionFallback = false;
+
+  private recordStep(id: string, tokens?: TokenUsageInfo, cost?: number): boolean {
+    const previous = this.steps.get(id);
+    if (previous) {
+      const aggregate = this.executor!;
+      if (cost !== undefined && previous.cost !== cost) aggregate.cost = null;
+      if (tokens) discardDisputedTokens(aggregate, previous.tokens, tokens);
+      return false;
+    }
+    if (!tokens) return false;
+    this.steps.set(id, { tokens: { ...tokens, cache: { ...tokens.cache } }, cost });
+    addUsage(this.executor ??= emptyUsage(), usageRecord(tokens, cost));
+    return true;
+  }
+
   accept(event: SessionLogItem): boolean {
     if (event.type === 'log.synced') {
       this.after = Math.max(this.after, event.seq ?? 0);
@@ -49,22 +156,13 @@ export class Events {
       this.outcome = 'execution_error';
       this.error = event.data.error;
     }
-    if (event.type === 'session.step.ended' || event.type === 'session.usage.recorded') {
-      if (event.type === 'session.step.ended') {
-        if (this.stepIDs.has(event.data.assistantMessageID)) return true;
-        this.stepIDs.add(event.data.assistantMessageID);
-      }
-      const field = event.type === 'session.step.ended' ? 'executor' : 'maintenance';
-      const u = this[field] ??= emptyUsage();
-      const { tokens: t, cost } = event.data;
-      u.tokens.input += t.input;
-      u.tokens.output += t.output;
-      u.tokens.reasoning += t.reasoning;
-      u.tokens.cache.read += t.cache.read;
-      u.tokens.cache.write += t.cache.write;
-      u.total_tokens += t.input + t.output + t.reasoning + t.cache.read + t.cache.write;
-      if (u.cost !== null) u.cost += cost;
-      u.records++;
+    if (event.type === 'session.step.ended') {
+      const { assistantMessageID, tokens, cost } = event.data;
+      this.recordStep(assistantMessageID, tokens, cost);
+    }
+    if (event.type === 'session.usage.recorded') {
+      const { tokens, cost } = event.data;
+      addUsage(this.maintenance ??= emptyUsage(), usageRecord(tokens, cost));
     }
     return true;
   }
@@ -87,17 +185,7 @@ export class Events {
         this.calls.set(key, call);
         if (state.status === 'error' && /permission|denied|rejected/i.test(JSON.stringify(state))) this.policyBlocked = true;
       }
-      if (m.time.completed && m.tokens && !this.stepIDs.has(m.id)) {
-        this.stepIDs.add(m.id);
-        this.projectionFallback = true;
-        const u = this.executor ??= emptyUsage();
-        const t = m.tokens;
-        u.tokens.input += t.input; u.tokens.output += t.output; u.tokens.reasoning += t.reasoning;
-        u.tokens.cache.read += t.cache.read; u.tokens.cache.write += t.cache.write;
-        u.total_tokens += t.input + t.output + t.reasoning + t.cache.read + t.cache.write;
-        u.cost = u.cost === null || m.cost === undefined ? null : u.cost + m.cost;
-        u.records++;
-      }
+      if (m.time.completed && this.recordStep(m.id, m.tokens, m.cost)) this.projectionFallback = true;
     }
   }
   triggered(id: string | undefined, complete: boolean): boolean | null {

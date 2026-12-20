@@ -794,7 +794,9 @@ def connection(config):
             from scripts.learning_journal_schema import ensure
 
             ensure(db, config)
-        with db:
+        from scripts.learning_timing_store import recording
+
+        with db, recording(db, config):
             yield db
 
 
@@ -1304,6 +1306,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             )
         inserted = message.rowcount
         if inserted and role == 'user' and auto:
+            from scripts.learning_timing_store import begin
+
+            begin(db, message.lastrowid, journal._metadata(capture_facts).get('timing'))
             # Legacy feedback remains adjacent. A durable, same-session link
             # can independently revise a journal result after a later turn.
             if target_turn or (harness == 'codex' and explicit_target):
@@ -3064,7 +3069,10 @@ def main(argv=None):
                 if args.command == 'status':
                     from scripts.learning_journal import status as turn_status
 
+                    from scripts.learning_timing_store import status as timing_status
+
                     summary['turn_capture'] = turn_status(db, config)
+                    summary['request_timing'] = timing_status(db)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':

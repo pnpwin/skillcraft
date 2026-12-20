@@ -361,6 +361,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   in the owner preferences pauses new outcome records. Turning off background
   work leaves permitted local capture active. No comparison permission is
   implied by a recorded result.
+- The same capture and reuse controls govern [request timing](continuous-outcomes.md#request-timing).
+  Read `request_timing` in the status report to compare interactive and
+  background observations. Background samples also require current background
+  permission. The report introduces no latency thresholds or additional calls.
 - See [version outcomes and Curator](continuous-outcomes.md) for reuse, risk,
   rollback, archive, and maintenance controls. The numeric thresholds in
   the first three objects are positive integers. Set the archive age to `null`

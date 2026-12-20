@@ -33,6 +33,9 @@ _TEXT_FEATURES = ("apps", "plugins")
 _CONTROLLED_FEATURES = ("apps", "omit_skill_descriptions", "plugins")
 MAX_COMMAND_OUTPUT_CHARS = 16_000
 _OUTPUT_TRUNCATION = "\n[... command output truncated ...]\n"
+_TIMING_METHODS = {"item/agentMessage/delta", "turn/completed", "error"}
+_TURN_OUTCOMES = {"completed": "completed", "interrupted": "cancelled", "failed": "error"}
+_MAX_TIMING_FRAGMENTS = 4096
 _TERMINAL_CONTROLS = re.compile(
     r"\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)|"
     r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
@@ -106,6 +109,123 @@ def _retryable_turn(turn, thread_id, notifications):
     return _transient_transport(terminal)
 
 
+def _rate_limited(error):
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    if info == "usageLimitExceeded":
+        return True
+    if not isinstance(info, dict) or len(info) != 1:
+        return False
+    kind, details = next(iter(info.items()))
+    code = details.get("httpStatusCode") if isinstance(details, dict) else None
+    return (kind in {"httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected",
+                     "responseTooManyFailedAttempts"} and type(code) is int and code == 429)
+
+
+def _thread_provider_digest(reply, thread_id):
+    if not isinstance(reply, dict) or not isinstance(thread_id, str) or not thread_id:
+        return None
+    thread = reply.get("thread", reply)
+    if not isinstance(thread, dict) or thread.get("id") != thread_id:
+        return None
+    providers = set()
+    for source in (reply, thread):
+        provider = source.get("modelProvider")
+        if provider is None:
+            continue
+        if not isinstance(provider, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", provider):
+            return None
+        providers.add(provider)
+    if len(providers) == 1:
+        provider = next(iter(providers))
+        return hashlib.sha256(f"skillcraft:provider:{provider}".encode()).hexdigest()
+    return None
+
+
+def _request_timing(start_ms, thread_id, turn_id, receipts, fallback=None):
+    if start_ms is None:
+        return None
+    report = {"clock": "monotonic", "start_ms": start_ms}
+    fallback_end, fallback_outcome = fallback or (None, None)
+    terminals, fragments = {}, []
+    throttled = False
+    for received_ms, event in receipts:
+        if received_ms < start_ms or (fallback_end is not None and received_ms > fallback_end):
+            continue
+        params = event.get("params")
+        if not turn_id or not isinstance(params, dict) or params.get("threadId") != thread_id:
+            continue
+        method = event.get("method")
+        if method == "turn/completed":
+            turn = params.get("turn")
+            if not isinstance(turn, dict) or turn.get("id") != turn_id or params.get("turnId", turn_id) != turn_id:
+                continue
+            native_status = turn.get("status")
+            if isinstance(native_status, str):
+                terminals.setdefault(native_status, received_ms)
+                throttled |= _rate_limited(turn.get("error"))
+        elif params.get("turnId") == turn_id and not terminals:
+            if method == "item/agentMessage/delta":
+                delta = params.get("delta")
+                if isinstance(delta, str) and delta.strip():
+                    fragments.append(received_ms)
+            elif method == "error":
+                throttled |= _rate_limited(params.get("error"))
+    if len(terminals) == 1:
+        native_status, end_ms = next(iter(terminals.items()))
+        if outcome := _TURN_OUTCOMES.get(native_status):
+            report.update(outcome=outcome, end_ms=end_ms)
+    elif not terminals and fallback_outcome:
+        report["outcome"] = fallback_outcome
+        if fallback_end is not None:
+            report["end_ms"] = fallback_end
+    if fragments:
+        report["first_text_ms"] = fragments[0]
+        if "end_ms" in report:
+            report["last_text_ms"] = fragments[-1]
+        if len(fragments) <= _MAX_TIMING_FRAGMENTS:
+            report["fragments_ms"] = fragments
+    if throttled:
+        report["throttled"] = True
+    return report
+
+
+def _turn_token_breakdown(notifications, thread_id, turn_id):
+    if not thread_id or not turn_id:
+        return None
+    fields = ("inputTokens", "outputTokens", "reasoningOutputTokens", "cachedInputTokens",
+              "cacheWriteInputTokens", "totalTokens")
+    usage, observed, conflicts = {}, {}, set()
+    for event in notifications:
+        if event.get("method") != "thread/tokenUsage/updated":
+            continue
+        params = event.get("params")
+        if not isinstance(params, dict) or params.get("threadId") != thread_id or params.get("turnId") != turn_id:
+            continue
+        native = params.get("tokenUsage")
+        total = native.get("total") if isinstance(native, dict) else None
+        if not isinstance(total, dict):
+            continue
+        usage = {field: value for field in fields if type(value := total.get(field)) is int and 0 <= value < 2**63}
+        for field, value in usage.items():
+            if value < observed.get(field, 0):
+                conflicts.add(field)
+        observed.update(usage)
+    return {field: value for field, value in usage.items() if field not in conflicts} or None
+
+
+def _usage_report(notifications, thread_id, turn_id, role, telemetry):
+    report = {"schema_version": 1, "executor": None, "root_executor": None, "role": role,
+              "telemetry_status": telemetry["status"], "skill_invocations": telemetry["skill_invocations"]}
+    if breakdown := _turn_token_breakdown(notifications, thread_id, turn_id):
+        report["executor"] = {
+            "tokens": {"input": breakdown.get("inputTokens"), "output": breakdown.get("outputTokens"),
+                       "reasoning": breakdown.get("reasoningOutputTokens"),
+                       "cache": {"read": breakdown.get("cachedInputTokens"), "write": breakdown.get("cacheWriteInputTokens")}},
+            "total_tokens": breakdown.get("totalTokens"), "records": 1, "cost": None}
+        report["root_executor"] = report["executor"]
+    return report
+
+
 def _safe_start_error(message: str) -> str:
     """Bound thread-start diagnostics without exposing paths or account data."""
     value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", message)
@@ -127,6 +247,7 @@ class _Rpc:
         self.lock = threading.Lock()
         self.stderr_chunks: list[str] = []
         self.notifications: list[dict] = []
+        self.notification_receipts: list[tuple[int, dict]] = []
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         self.stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
@@ -142,6 +263,7 @@ class _Rpc:
     def _read(self):
         limit = self.response_limit
         for line in iter(lambda: self.process.stdout.readline(limit + 1 if limit else -1), ""):
+            received_ms = time.monotonic_ns() // 1_000_000
             if limit and len(line.encode("utf-8")) > limit:
                 with self.lock:
                     for target in self.pending.values():
@@ -157,6 +279,8 @@ class _Rpc:
                 if target:
                     target.put(obj)
             elif isinstance(obj.get("method"), str):
+                if obj["method"] in _TIMING_METHODS:
+                    self.notification_receipts.append((received_ms, obj))
                 self.notifications.append(obj)
                 with self.lock:
                     for target in self.pending.values():
@@ -656,6 +780,9 @@ def run_request(r):
     version = None
     termination = None
     items = []
+    request_started_ms = None
+    request_timing = None
+    provider_digest = None
     try:
         isolated_root, isolated_home = _isolated_home(catalog_only=operation == "probe")
         codex_command = os.environ.get("SKILLCRAFT_CODEX", "codex")
@@ -751,6 +878,7 @@ def run_request(r):
             thread_id = thread_obj.get("id")
             if not thread_id:
                 raise RuntimeError("Codex did not return a thread id")
+            provider_digest = _thread_provider_digest(thread, thread_id)
             if required:
                 _verify_controlled_features(rpc, thread_id=thread_id, required=required)
                 _verify_empty_mcp(rpc, thread_id=thread_id)
@@ -773,6 +901,7 @@ def run_request(r):
                 turn_params["effort"] = model["effort"]
             if r.get("output_schema") is not None:
                 turn_params["outputSchema"] = r["output_schema"]
+            request_started_ms = time.monotonic_ns() // 1_000_000
             turn = rpc.request("turn/start", turn_params)
             turn_obj = turn.get("turn", turn) if isinstance(turn, dict) else {}
             turn_id = turn_obj.get("id")
@@ -801,6 +930,8 @@ def run_request(r):
                 time.sleep(0.1)
             if not done:
                 status = "timeout"
+                request_timing = _request_timing(request_started_ms, thread_id, turn_id, rpc.notification_receipts,
+                                                 (time.monotonic_ns() // 1_000_000, "timeout"))
                 try:
                     rpc.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
                 except Exception:
@@ -871,25 +1002,22 @@ def run_request(r):
                   "evidence_kind": "unverified", "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id,
                   "user_message_id": None, "skill": None, "source_item": None})
         status = status if status else "transport_error"
-        token_event = next((e for e in reversed(rpc.notifications) if e.get("method") == "thread/tokenUsage/updated"
-                            and (e.get("params") or {}).get("turnId") == turn_id), None) if rpc else None
-        usage = {"schema_version": 1, "executor": None, "root_executor": None, "role": r["mode"],
-                 "telemetry_status": telemetry["status"], "skill_invocations": telemetry["skill_invocations"]}
-        if token_event:
-            breakdown = (token_event.get("params", {}).get("tokenUsage") or {}).get("total") or {}
-            usage["executor"] = {
-                "tokens": {"input": breakdown.get("inputTokens"), "output": breakdown.get("outputTokens"),
-                           "reasoning": breakdown.get("reasoningOutputTokens"),
-                           "cache": {"read": breakdown.get("cachedInputTokens"), "write": breakdown.get("cacheWriteInputTokens", 0)}},
-                "total_tokens": breakdown.get("totalTokens"), "records": 1, "cost": None}
-            usage["root_executor"] = usage["executor"]
-        _json(output / "usage.json", usage)
-        _json(output / "telemetry.json", telemetry)
-        _json(output / "timing.json", {"total_duration_seconds": time.monotonic() - started})
         if status == "failed" and _retryable_turn(done, thread_id, rpc.notifications):
             error_code = "transient_transport"
-    except Exception as exc:
-        error = str(exc)
+    except (Exception, KeyboardInterrupt, SystemExit) as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            if request_started_ms is None:
+                raise
+            termination = exc
+            request_failure = (time.monotonic_ns() // 1_000_000, "cancelled")
+            error = "Codex runner interrupted during the turn"
+        else:
+            request_failure = ((time.monotonic_ns() // 1_000_000, "timeout") if isinstance(exc, TimeoutError)
+                               else (None, "error"))
+            error = str(exc)
+        if request_timing is None and request_started_ms is not None:
+            request_timing = _request_timing(request_started_ms, thread_id, turn_id, rpc.notification_receipts,
+                                             request_failure)
         if isinstance(exc, AuthorizationRequired):
             error_code = "authorization_required"
         elif isinstance(exc, VersionCheckInterrupted):
@@ -906,12 +1034,9 @@ def run_request(r):
             _json(output / "codex_attachment.json", {"schema_version": 1, "confirmed": None,
                   "evidence_kind": "unverified", "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id,
                   "user_message_id": None, "skill": None, "source_item": None})
-        _json(output / "usage.json", {"schema_version": 1, "executor": None, "root_executor": None,
-              "role": r.get("mode"), "telemetry_status": telemetry["status"], "skill_invocations": []})
-        _json(output / "telemetry.json", telemetry)
-        _json(output / "timing.json", {"total_duration_seconds": time.monotonic() - started})
         (output / "events.jsonl").touch(exist_ok=True)
     finally:
+        duration = time.monotonic() - started
         if collector:
             collector.shutdown()
             collector.server_close()
@@ -930,6 +1055,14 @@ def run_request(r):
                     pass
         if isolated_root:
             shutil.rmtree(isolated_root, ignore_errors=True)
+    if request_timing is None and request_started_ms is not None:
+        request_timing = _request_timing(request_started_ms, thread_id, turn_id, rpc.notification_receipts)
+    if request_timing is not None and provider_digest is not None:
+        request_timing["provider_digest"] = provider_digest
+    _json(output / "timing.json", {"total_duration_seconds": duration, "request": request_timing})
+    _json(output / "usage.json", _usage_report(rpc.notifications if rpc else [], thread_id, turn_id,
+                                               r.get("mode"), telemetry))
+    _json(output / "telemetry.json", telemetry)
     model = r.get("model", {})
     result = {"schema_version": 1, "harness": "codex", "run_id": run_id,
               "status": status, "thread_id": thread_id, "turn_id": turn_id,

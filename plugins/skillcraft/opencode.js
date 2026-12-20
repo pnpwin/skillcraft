@@ -9,10 +9,11 @@ import { fallback as serviceRegistration, Service } from '@opencode/client/servi
 import { Plugin, Skill } from '@opencode/plugin';
 import { parse } from 'yaml';
 import {
-  completedModelSteps, completedToolEvents, confirmedNewUserTurn, confirmedSkillRead, consumeWithReconnect, homeLearningModel, homeSkillcraftPackage, initialCursor, learningEventPhase,
+  admitTurnTiming, collectStreamTiming, completedModelSteps, completedToolEvents, confirmedNewUserTurn,
+  confirmedSkillRead, consumeWithReconnect, deliveryClock, homeLearningModel, homeSkillcraftPackage, initialCursor, learningEventPhase, nativeTerminalTiming,
   inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
   pendingBeforeToolUse, possibleSkillRead, projectionAnchor, projectionCatalog, reconciledSkillReads, reconcileProjection, selectTurn,
-  skillReadFingerprint, skillReadTarget, spawnBounded, startSchedulerLifecycle, turnsAfter, turnUsage, verifiedSkills,
+  skillReadFingerprint, skillReadTarget, spawnBounded, startSchedulerLifecycle, turnsAfter, turnTiming, turnUsage, verifiedSkills,
 } from './src/opencode/learning.js';
 
 const skillID = Skill.ID.make('skillcraft');
@@ -128,6 +129,10 @@ function sessionState(messages, receipt, options) {
     userWrites: new Map(),
     baselines: new Map(),
     readCalls: new Map(),
+    timingAdmissions: new Map(),
+    timingUsers: new Set(),
+    timingTerminals: new Set(),
+    streamTiming: new Map(),
     pendingBaseline: null,
   };
 }
@@ -214,21 +219,31 @@ function recordUser(project, sessionID, turn, scopeRoot, state) {
   const userID = turn.user.id;
   if (state.userWrites.has(userID)) return state.userWrites.get(userID);
   const targetTurn = state.accepted.has(turn.targetTurn) ? turn.targetTurn : undefined;
+  const admission = state.timingAdmissions.get(userID);
+  const live = admission && !state.timingUsers.has(userID);
+  const before = live && admission.arrival?.scope.relative ? deliveryClock?.now() : undefined;
   const write = observeReceipt(withScopeRoot({
     project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'user',
     text: messageText(turn.user), loaded: [], target_turn: targetTurn, defer_feedback: true,
     artifact_snapshot: pendingBeforeToolUse(turn),
+    ...(live ? { capture_facts: { journal: { timing: { live: true } } } } : {}),
     diagnostic: targetTurn ? undefined : 'No immediately preceding captured assistant turn is available for feedback association.',
   }, scopeRoot)).then((receipt) => {
+    if (before !== undefined && receipt?.status === 'inserted' && state.timingAdmissions.get(userID) === admission) {
+      const after = deliveryClock?.now();
+      if (after !== undefined) admission.anchor = { anchor_before_ms: before, anchor_after_ms: after };
+    }
     if (excludedReceipt(receipt)) excludeTurn(state, userID);
+    if (acceptedReceipt(receipt, 'user') && state.timingAdmissions.has(userID)) state.timingUsers.add(userID);
     return receipt;
   }).finally(() => state.userWrites.delete(userID));
   state.userWrites.set(userID, write);
   return write;
 }
 
-function journalFacts(turn, { reads, excludeCandidates }, timeline) {
+function journalFacts(turn, { reads, excludeCandidates }, timeline, state, terminalTiming) {
   const usage = turnUsage(timeline);
+  const timing = turnTiming(turn, timeline, state, terminalTiming);
   const started = turn.user.time?.created;
   const finished = turn.final?.time?.completed;
   return {
@@ -237,13 +252,22 @@ function journalFacts(turn, { reads, excludeCandidates }, timeline) {
     ...(Number.isSafeInteger(finished) && finished > 0 ? { finished_at_ms: finished } : {}),
     ...(reads.length ? { reads } : {}),
     ...(usage ? { usage } : {}),
+    ...(timing ? { timing } : {}),
     ...(excludeCandidates.size ? { exclude_candidates: [...excludeCandidates].map((path) => ({ path })) } : {}),
   };
 }
 
-function forgetTurn(state, userID) {
+function forgetTurn(state, userID, timeline = []) {
   state.baselines.delete(userID);
   state.abandonReasons.delete(userID);
+  state.timingAdmissions.delete(userID);
+  state.timingUsers.delete(userID);
+  const messageIDs = new Set(timeline.map(({ id }) => id));
+  for (const [id, sample] of state.streamTiming) {
+    if (!state.timingAdmissions.size || messageIDs.has(sample.messageID) || messageIDs.has(sample.originalID)) {
+      state.streamTiming.delete(id);
+    }
+  }
   for (const [id, pending] of state.readCalls) {
     if (pending.userID === userID) state.readCalls.delete(id);
   }
@@ -266,7 +290,7 @@ function captureProjection(ctx, projection, state, options) {
 }
 
 async function captureTurns(ctx, { session, messages }, state,
-                                 { terminal = false, scopeRoot } = {}) {
+                                 { terminal = false, terminalTiming, scopeRoot } = {}) {
   const sessionID = session.id;
   const project = session.location.directory;
   await reconcileProjection(messages, state, async (turn) => {
@@ -292,14 +316,14 @@ async function captureTurns(ctx, { session, messages }, state,
         project, harness: 'opencode', session: sessionID, turn: userID, role: 'abandoned',
         text: '', loaded: [], diagnostic: state.abandonReasons.get(userID) ?? 'OpenCode execution failed.',
         tool_events: completedToolEvents(turn.segment, project),
-        capture_facts: { journal: journalFacts({ ...turn, final: null }, evidence, nativeTimeline) },
+        capture_facts: { journal: journalFacts({ ...turn, final: null }, evidence, nativeTimeline, state, terminalTiming) },
       }, scopeRoot));
       if (excludedReceipt(receipt)) {
         excludeTurn(state, userID);
         return true;
       }
       const closed = acceptedReceipt(receipt, 'abandoned');
-      if (closed) forgetTurn(state, userID);
+      if (closed) forgetTurn(state, userID, nativeTimeline);
       return closed;
     }
     const now = await inventory(project);
@@ -328,7 +352,7 @@ async function captureTurns(ctx, { session, messages }, state,
       tool_events: toolEvents,
       capture_facts: {
         available: (bound ?? []).slice(0, 128).map((entry) => basename(dirname(entry.path))),
-        journal: journalFacts(turn, evidence, nativeTimeline),
+        journal: journalFacts(turn, evidence, nativeTimeline, state, terminalTiming),
       },
       model_steps: completedModelSteps(nativeTimeline),
     }, scopeRoot));
@@ -338,7 +362,7 @@ async function captureTurns(ctx, { session, messages }, state,
     }
     const assistantRecorded = acceptedReceipt(receipt, 'assistant');
     if (assistantRecorded) {
-      forgetTurn(state, turn.user.id);
+      forgetTurn(state, turn.user.id, nativeTimeline);
       state.accepted.add(turn.user.id);
       state.historyTail = undefined;
     }
@@ -587,6 +611,11 @@ export default Plugin.define({
       }
     });
     const reconcileAll = async () => {
+      for (const state of sessions.values()) {
+        state.timingAdmissions.clear();
+        state.timingUsers.clear();
+        state.streamTiming.clear();
+      }
       const listed = await listSessions(ctx);
       for (const session of listed) {
         if (!session.id || session.parentID || session.metadata?.skillcraft === true) continue;
@@ -600,15 +629,24 @@ export default Plugin.define({
     };
     void consumeWithReconnect(
       (signal) => ctx.event.subscribe({ types: learningEventTypes, signal }),
-      async (event) => {
+      async (event, arrival, currentEvent) => {
+        const sessionID = event.data.sessionID;
+        const known = sessions.get(sessionID);
+        if (collectStreamTiming(currentEvent ? known : undefined, event, arrival)) return;
+        if (currentEvent && known && event.type === 'session.inbox.enqueued') {
+          // A model hook can record the projected User while this async
+          // subscriber is still inspecting the session.
+          admitTurnTiming(known, event.data.inboxID, event, arrival);
+        }
         const phase = learningEventPhase(event);
         if (!phase) return;
-        const sessionID = event.data.sessionID;
         const projection = await inspectSession(sessionID);
         if (!projection) return;
         const state = await ensureSession(projection, {
           includePending: phase === 'start', admittedID: phase === 'start' ? event.data.inboxID : undefined,
         });
+        const terminalTiming = phase === 'start' ? undefined
+          : nativeTerminalTiming(state, turnsAfter(projection.messages, state.cursor), event, arrival);
         if (phase === 'abandon') {
           // A persisted final answer or an older, already reconciled turn
           // cannot be abandoned by a late terminal event.
@@ -625,6 +663,7 @@ export default Plugin.define({
             }
             await captureProjection(ctx, projection, state, {
               terminal: true,
+              terminalTiming,
               scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
             });
             confirmedTurns.delete(sessionID);
@@ -637,6 +676,11 @@ export default Plugin.define({
           return;
         }
         if (phase === 'start') {
+          // A user enqueue can precede projection of that message. Keep its exact
+          // inbox ID before model resolution can observe the first User receipt.
+          const admittedID = event.type === 'session.inbox.enqueued' ? event.data.inboxID
+            : confirmedNewUserTurn(projection.messages, state.cursor, event.data.inboxID);
+          if (currentEvent) admitTurnTiming(state, admittedID, event, arrival);
           state.startInFlight = rememberStart(projection, state, event, () => readMessages(sessionID));
           try {
             await state.startInFlight;
@@ -663,12 +707,13 @@ export default Plugin.define({
           }
           await captureProjection(ctx, projection, state, {
             terminal: true,
+            terminalTiming,
             scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
           });
         }
       },
       abort.signal,
-      { onConnected: reconcileAll },
+      { onConnected: reconcileAll, clock: deliveryClock },
     );
     void checkSchedulerOnStartup().catch(() => {});
     return () => {

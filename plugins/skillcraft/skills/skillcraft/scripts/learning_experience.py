@@ -105,8 +105,11 @@ def enqueue(db, config, *, after_id, source_ids=()):
             "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "
             "VALUES(?,?,?,?,?,?,'pending',?,?)",
             (witness, topic, json.dumps(row_ids), first['harness'], first['session'], first['turn'], stamp, stamp),
-        ).rowcount
-        queued |= bool(inserted)
+        )
+        if inserted.rowcount:
+            from scripts import learning_timing_store as timing
+            timing.queued(db, 'after', inserted.lastrowid)
+            queued = True
     return queued
 
 

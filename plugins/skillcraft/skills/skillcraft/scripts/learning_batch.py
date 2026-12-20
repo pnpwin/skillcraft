@@ -1565,8 +1565,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 (stamp, stamp, reflect_topic, after_turn_id, schedule_kind),
             )
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            from scripts import learning_timing_store as timing
             for ordinal, item in enumerate(planned):
-                db.execute(
+                created = db.execute(
                     "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,"
                     "scope_hash,requires_continuous,status,result,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (batch_id, ordinal, item["operation"], item["name"], item["topic"],
@@ -1576,6 +1577,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                      _json({"status": item["skip_reason"], "related_skill": item.get("related_skill")})
                      if item.get("skip_reason") else None, stamp),
                 )
+                if not item.get("skip_reason"):
+                    timing.queued(db, 'item', created.lastrowid)
             if after_turn_id is not None:
                 db.execute("UPDATE after_turn_queue SET status='running',batch_id=?,updated_at=? WHERE id=?",
                            (batch_id, stamp, after_turn_id))
@@ -1698,8 +1701,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
                                            (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
                 reservation = active_queue or retry_reservation
-                with model_consent(require_approval), retry_policy(
-                        config, db, batch_id, reservation['witness'] if reservation else None):
+                from scripts.learning_timing_background import job as timing_job
+                queued_from = ('after', batch['after_turn_id']) if batch['after_turn_id'] else None
+                with (model_consent(require_approval),
+                      retry_policy(config, db, batch_id, reservation['witness'] if reservation else None),
+                      timing_job(db, config, operation, 'item', item_row['id'], queued_from=queued_from,
+                                 rows=rows, origin=item_row['source_table'], reload_config=reload_config)):
                     if operation == 'reflect':
                         from scripts.learning_reflection import evaluate, reflect
 

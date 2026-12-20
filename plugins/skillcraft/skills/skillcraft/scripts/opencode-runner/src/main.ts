@@ -3,7 +3,7 @@ import { appendFile, mkdir, readFile, writeFile, realpath, readdir } from 'node:
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Events, isBusy } from './events.ts';
+import { addUsage, emptyUsage, Events, isBusy, RequestTiming } from './events.ts';
 import { connect, OpenCodeServiceUnavailable } from './connection.ts';
 
 type Request = {
@@ -186,6 +186,7 @@ async function run(r: Request) {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   const events = new Events();
+  const requestTiming = new RequestTiming();
   try {
     const connection = await connect();
     client = connection.client;
@@ -208,6 +209,7 @@ async function run(r: Request) {
       sessionID = session.id;
       await json(out('session.json'), { session_id: sessionID });
       await client.session.update({ sessionID, archived: true });
+      requestTiming.start();
       const admitted = await client.session.prompt({ sessionID, text: r.prompt, ...(r.attach_skill ? { skills: [{ id: r.skill_id! }] } : {}) });
       promptID = admitted.id;
       await json(out('session.json'), { session_id: sessionID, prompt_id: promptID });
@@ -215,12 +217,18 @@ async function run(r: Request) {
       const deadline = started + r.timeout_seconds * 1000;
       let failures = 0;
       while (true) {
-        if (stopped || Date.now() >= deadline) { status = stopped ? 'cancelled' : 'timeout'; break; }
+        if (stopped || Date.now() >= deadline) {
+          const outcome = stopped ? 'cancelled' : 'timeout';
+          status = outcome;
+          requestTiming.finish(outcome);
+          break;
+        }
         try {
           // Bounded durable reads reconnect using the exclusive cursor; never rely on live-only subscriptions.
           for await (const event of client.experimental.session.log({ sessionID, after: events.after, follow: false }, { signal: AbortSignal.timeout(Math.max(1, Math.min(15000, deadline - Date.now()))) })) {
             const previousSeq = events.after;
             const accepted = events.accept(event);
+            if (accepted) requestTiming.observe(event, sessionID);
             if (accepted || (event.type === 'log.synced' && events.after > previousSeq)) await appendFile(out('events.jsonl'), JSON.stringify(event) + '\n');
           }
           failures = 0;
@@ -233,12 +241,14 @@ async function run(r: Request) {
         const ownedIDs = [sessionID, ...children.map(c => c.id)];
         const pending = (await Promise.all(ownedIDs.map(id => client!.permission.list({ sessionID: id })))).flat();
         if (pending.length) {
+          requestTiming.finish('error');
           for (const p of pending) await client.permission.reply({ sessionID: p.sessionID, requestID: p.id, decision: 'reject', message: 'Non-interactive eval: permission blocked' });
           status = 'permission_blocked'; break;
         }
         const forms = (await Promise.all(ownedIDs.map(id => client!.session.form.list({ sessionID: id })))).flat();
         const waiting = forms;
         if (waiting.length) {
+          requestTiming.finish('error');
           for (const f of waiting) await client.session.form.cancel({ sessionID: f.sessionID, formID: f.id });
           status = 'question_blocked'; break;
         }
@@ -252,6 +262,7 @@ async function run(r: Request) {
             if (!all.some(m => m.type === 'user' && m.id === promptID)) throw Error('Prompt not found in completed session');
             status = events.policyBlocked ? 'permission_blocked' : events.outcome;
             error = events.error;
+            requestTiming.finish(status === 'completed' ? 'completed' : status === 'interrupted' ? 'cancelled' : 'error');
             break;
           }
         }
@@ -270,6 +281,7 @@ async function run(r: Request) {
       await json(out('instructions.json'), instructions);
     }
   } catch (e) {
+    requestTiming.finish(stopped ? 'cancelled' : 'error');
     error = e instanceof Error ? e.message : String(e);
     if (e instanceof OpenCodeServiceUnavailable) errorCode = 'service_unavailable';
     if (status === 'running' || status === 'completed') status = 'transport_error';
@@ -292,14 +304,7 @@ async function run(r: Request) {
     } catch (e) { status = 'transport_error'; error = `Child evidence collection failed: ${String(e)}`; }
   }
   const family = [events.executor, ...Object.values(childUsage)];
-  const executor = family.every(u => u !== null) ? family.reduce((sum, u) => {
-    if (!sum || !u) return sum;
-    sum.tokens.input += u.tokens.input; sum.tokens.output += u.tokens.output; sum.tokens.reasoning += u.tokens.reasoning;
-    sum.tokens.cache.read += u.tokens.cache.read; sum.tokens.cache.write += u.tokens.cache.write;
-    sum.total_tokens += u.total_tokens; sum.records += u.records;
-    sum.cost = sum.cost === null || u.cost === null ? null : sum.cost + u.cost;
-    return sum;
-  }, { tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, total_tokens: 0, records: 0, cost: 0 } as Events['executor']) : null;
+  const executor = family.every(u => u !== null) ? family.reduce(addUsage, emptyUsage()) : null;
   const lastAssistant = all.filter(m => m.type === 'assistant').at(-1);
   const texts = lastAssistant?.content.filter(p => p.type === 'text').map(p => p.text) ?? [];
   await json(out('messages.json'), all);
@@ -308,7 +313,7 @@ async function run(r: Request) {
   await json(out('usage.json'), { schema_version: 1, executor, root_executor: events.executor, child_executors: childUsage,
     maintenance: events.maintenance, role: r.mode,
     projection_fallback: events.projectionFallback, maintenance_complete: !events.projectionFallback });
-  await json(out('timing.json'), { total_duration_seconds: (Date.now() - started) / 1000 });
+  await json(out('timing.json'), { total_duration_seconds: (Date.now() - started) / 1000, request: requestTiming.report() });
   const result = { schema_version: 1, run_id: r.run_id, status, session_id: sessionID ?? null, prompt_id: promptID ?? null,
     triggered: events.triggered(r.skill_id, status === 'completed'), attached: r.attach_skill === true && status === 'completed',
     error, error_code: errorCode, cancellation, last_seq: events.after, model: r.model, agent: r.agent, mode: r.mode, environment };

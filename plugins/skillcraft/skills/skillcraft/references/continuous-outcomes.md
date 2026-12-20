@@ -70,6 +70,107 @@ a pause in reuse tracking keeps delivery IDs and exclusion checks active.
 A permitted Hermes import can still retract expired receipts. It adds no
 new outcome records until tracking resumes.
 
+## Request timing
+
+Run `learning.py status PROJECT` and inspect `request_timing`. The report
+covers this journal. It requires the same opt-in as turn capture. A missing
+report on an empty scope, `disabled`, or a count of zero does not establish
+zero cost. Existing journals have no measurements for prior requests.
+A journal with a known timing version can restore missing tables and
+cleanup triggers after rehearsing the change on a temporary backup.
+It expires measurements whose sources are gone. If the link table is lost,
+background measurements lose their evidence and expire too.
+`unsupported_schema` pauses measurements on unknown or incompatible layouts.
+A compatible turn journal remains usable.
+
+- `foreground` counts direct, paired observations of a live request and
+  its terminal event, including available errors and cancellations. A
+  recovered transcript alone, replay or history import cannot start the
+  clock. A Hermes mirror preserves the original sample and timestamps.
+  `pending_foreground` counts unmatched admissions on the current system
+  boot and stays null when that boot cannot be identified. A lost terminal
+  can leave one pending. This count cannot tell
+  whether the user is still waiting.
+- `background` counts runner launches in eligible automation jobs, including
+  procedure comparison and periodic review. `sent` counts local dispatch
+  attempts at the client API, including calls rejected by the client or
+  server. `admitted` requires a returned turn or prompt identifier.
+  `admission_unknown` counts dispatches without that confirmation.
+  `dispatch_unknown` counts launches for which even the dispatch is uncertain.
+  For example, a missing Hermes receipt alone cannot establish that the gateway
+  rejected the connection. None of these counts proves provider execution.
+  A failed preflight can produce
+  a launch without a dispatch, even if a session has already been created.
+  `runner_retries` counts additional launches by the existing retry loop.
+  An interrupted worker can lose samples before the job has flushed its
+  results. Use the existing attempt ledger for budget decisions.
+- `groups` separates client, operation, provider resource and model. Local
+  aliases such as `resource_1` identify matching provider labels within
+  one report. A label does not prove common hardware, credentials or quota.
+  Ambiguous or unavailable routes remain null. Aliases may change when
+  evidence expires. Do not join aliases across journals or status calls.
+
+| Client | Live turn | Background runner |
+| --- | --- | --- |
+| Codex CLI and local Codex in ChatGPT Desktop | Matching transcript event times on the wall clock. A Stop hook can precede the terminal record. A final message cannot establish the first text delta. Unidentified originators appear as `codex`. | Monotonic App Server dispatch, nonempty answer deltas and matching terminal notifications. |
+| OpenCode V2 | Native wall times and, when available, monotonic subscriber times. Text times require a complete sequence of start, delta and end events with matching lengths. Stream delivery also checks the projected text. | Monotonic dispatch and observed completion. Polling stored parts cannot time the text stream. |
+| Hermes | Monotonic turn hooks. A first API chunk may contain no text. Supersession alone cannot establish an end time. | Local chat invocation through return or interruption with a request receipt. A connection failure before the session does not count as a dispatch. Buffered output has no reliable fragment times. |
+
+`metrics` reports milliseconds unless the field names another unit. Each
+distribution includes the number of known and missing observations, the
+median and the nearest-rank 95th percentile. Check the sample count before
+interpreting the tail. `first_text_latency_ms` measures start to first
+nonempty text. `duration_ms` uses the terminal boundary. For completed
+answers, `output_tokens_per_second` divides reported output tokens by the
+positive span from first through last text. It can include non-text tokens.
+A single timestamp cannot establish this rate. `queue_wait_ms` starts at
+the original early queue entry or the scheduled item and ends at each
+dispatch. `dispatch_wait_ms` starts at runner launch. Missing queue times
+and queue times from a different boot remain unknown. `usage`, `retries`
+and `throttled` count only reported values. A sum with missing observations
+is partial. Unknown fields never contribute an invented zero.
+
+Three views compare foreground and background intervals in the same journal
+and system boot. Confirmed preflight failures count as launches and cannot
+form a request pair. Unconfirmed dispatches contribute unknown pairs.
+Touching endpoints contribute no overlap. A wall clock alone
+cannot establish cross-process order.
+
+- `native_overlap` uses directly comparable monotonic request boundaries.
+  Live Hermes hooks expose them. Codex transcript events and OpenCode
+  projections on the wall clock do not.
+- `capture_overlap` uses the local interval between the two foreground
+  journal writes. It can include hook and projection delays.
+- `delivery_overlap` uses the OpenCode V2 subscriber's monotonic clock and
+  background runner events. The subscriber timestamps each event before
+  ordered processing. It discards timing across recovery, a change of
+  connection or a full event buffer. The process-relative Bun clock uses
+  the interval bracketing the original user insert to bound its offset from
+  Python. The bounds include millisecond rounding. A repeated insert cannot
+  supply a new anchor. The comparison assumes the clocks advance together
+  over this turn. A detected local clock jump discards the alignment.
+  If an offset could change the overlap decision, the pair
+  counts as unknown. Even when overlap is certain its exact duration can
+  be unknown.
+
+For example, the OpenCode subscriber can receive text, the background Codex
+runner can receive a nonempty delta, then OpenCode can receive more text.
+`streams_when_overlapping` counts an interleaving only when that order or
+its reverse holds across the whole clock uncertainty interval. Disjoint
+complete streams count as separate. Coincident or missing events can leave
+the order unknown. Polling, buffered output and a final answer alone cannot
+confirm a switch. None of these observations establishes simultaneous
+provider execution or a change in latency caused by Learning.
+
+The timing tables hold numeric samples, categories, boot and route digests,
+and local links to existing evidence. They retain no message text or raw
+provider URL. Removing the turn attempt removes its sample. Removing a
+recorded job or one of its linked inputs removes the associated measurements.
+Periodic review tracks evidence per selected skill, including forced runs.
+An expired input prevents saving new measurements for that item.
+The report adds no model calls and does not change scheduling, comparison
+permissions, or publication decisions.
+
 ## Instruction attribution
 
 When the exact loaded version is available, Reflect can return an instruction
