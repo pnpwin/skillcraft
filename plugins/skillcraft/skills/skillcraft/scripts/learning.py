@@ -775,24 +775,55 @@ def approval_still_current(config, approval, *, name=None):
     return True
 
 
+def require_worker_enrollment(config, *, route_grants=None):
+    """Only automatic workers need this gate. Capture and recovery have their own rules."""
+    from scripts.learning_scheduler import launch_approved
+    from scripts.learning_scheduler_registry import InspectionStopped
+
+    if not launch_approved(config, scheduled=False):
+        raise InspectionStopped
+    if route_grants is not None:
+        # A destination can still be enabled after its source was withdrawn.
+        try:
+            route_grants()
+        except (OSError, ValueError) as error:
+            raise InspectionStopped from error
+
+
 @contextmanager
-def connection(config):
+def connection(config, *, worker=False, route_grants=None):
+    guarded = worker or route_grants is not None
+
+    def check():
+        if guarded:
+            require_worker_enrollment(config, route_grants=route_grants)
+
+    check()
     state = config['state']
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     # The Home handoff attaches the existing project journal in mode=rw.
     with closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True)) as db:
+        # Opening SQLite can wait behind a change in owner or profile policy.
+        check()
         db.row_factory = sqlite3.Row
-        db.executescript(SCHEMA)
+        # executescript would commit a transaction opened by a previous
+        # call. Start inside one script so a worker can undo all setup if
+        # approval changed while SQLite waited for another writer.
+        schema = SCHEMA
         if config.get('automation') is not None:
             from scripts.learning_observations import SCHEMA as OBSERVATIONS
-            db.executescript(OBSERVATIONS)
-            if config['automation'].get('periodic_review') is not None and not config.get('hermes'):
-                from scripts.learning_periodic_schedule import ensure_schema
-                ensure_schema(db)
-                # The schedule seed issues INSERT OR IGNORE even on existing
-                # journals. Finish setup before callers scan or begin a write.
-                db.commit()
+            schema += OBSERVATIONS
+        periodic = (config.get('automation') or {}).get('periodic_review') is not None and not config.get('hermes')
+        # A periodic seed always writes. Reserve its writer up front rather
+        # than upgrading a read transaction in competition with capture.
+        begin = 'BEGIN IMMEDIATE;\n' if periodic else 'BEGIN;\n'
+        db.executescript((begin if guarded else '') + schema)
+        if periodic:
+            from scripts.learning_periodic_schedule import ensure_schema
+            check()
+            ensure_schema(db)
         if config.get('hermes'):
+            check()
             db.execute("""CREATE TABLE IF NOT EXISTS hermes_replies (
                 session TEXT NOT NULL, turn TEXT NOT NULL, uid TEXT NOT NULL,
                 PRIMARY KEY (session, turn), UNIQUE (session, uid))""")
@@ -802,13 +833,20 @@ def connection(config):
             db.execute("""CREATE TABLE IF NOT EXISTS hermes_skill_views (
                 session TEXT NOT NULL, call_hash TEXT NOT NULL, receipt TEXT,
                 PRIMARY KEY (session, call_hash))""")
+        # The schedule seed can also open a transaction on manual paths.
+        # Closing the connection on denial rolls back uncommitted changes.
+        check()
+        db.commit()
         if config.get('automation') is not None:
             from scripts.learning_journal_schema import ensure
 
-            ensure(db, config)
+            check()
+            ensure(db, config, check=check)
         from scripts.learning_timing_store import recording
 
-        with db, recording(db, config):
+        check()
+        with db, recording(db, config, check=check):
+            check()
             yield db
 
 
@@ -3068,6 +3106,10 @@ def main(argv=None):
             if report is _SCHEDULED_DEFERRED:
                 return 0
             if config['scope'] == 'project':
+                if args.lock_fd is not None:
+                    from scripts.learning_scheduler import launch_approved
+                    if not launch_approved(config, scheduled=False):
+                        return 0
                 if args.retry_lesson is None:
                     wake_task_destination(config)
                 elif report:

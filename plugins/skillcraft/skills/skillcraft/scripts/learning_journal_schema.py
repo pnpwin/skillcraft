@@ -1,6 +1,6 @@
 """Additive, recoverable migration for the local outcome journal."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 
@@ -125,7 +125,19 @@ def _rehearse(path, counts, *, installer=_install, count_rows=_counts):
             raise sqlite3.DatabaseError('Learning outcome journal backup verification failed')
 
 
-def ensure(db, config):
+@contextmanager
+def migration(db, check):
+    """Recheck a worker after any wait for the writer and before commit."""
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if check is not None:
+            check()
+        yield
+        if check is not None:
+            check()
+
+
+def ensure(db, config, *, check=None):
     """Run once with writers serialized, before the first capture transaction."""
     from scripts.learning_automation import permits
 
@@ -135,8 +147,7 @@ def ensure(db, config):
             or not permits(config, 'capture')):
         return
     if not installed(db):
-        with db:
-            db.execute('BEGIN IMMEDIATE')
+        with migration(db, check):
             if not installed(db):
                 counts = _counts(db)
                 filename = db.execute('PRAGMA database_list').fetchone()[2]

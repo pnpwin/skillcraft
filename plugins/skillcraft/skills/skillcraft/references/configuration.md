@@ -347,6 +347,14 @@ inherits periodic Improve when `periodic_review` is omitted.
   the idle clock. A native wake also checks approval before proceeding, even
   when its timer registration is pending. Each check of open prompts uses
   the current permissions for every journal, including the worker's own.
+  An automatic worker also checks enrollment under its worker lock and
+  again after opening SQLite, before ordinary journal setup or queue reads.
+  This includes workers with the timer disabled. The worker rechecks approval
+  before committing schema changes or a checkpoint update. If it loses approval during the
+  write, the checkpoint stays pending. Opening a destination to forward a
+  correction requires both current grants. A change to the destination during
+  opening leaves the correction pending and lets approved local work continue.
+  Recovery of an interrupted publication can still restore the previous version.
   A connected Hermes profile needs both the shared and profile approvals.
   Withdrawing either excludes the profile's prompts from competing workers'
   decisions. An approved peer can still delay a worker on the same provider.
