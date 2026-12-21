@@ -403,14 +403,19 @@ def discovery_hermes_home(root, raw, scope, selection, active_profile):
 
 
 def learning_policy_source(path, *, allow_defaults, hermes_home=None):
+    # A policy at the requested root always wins. Clock checks normally
+    # start at that root, so avoid constructing ancestors for every read.
+    snapshot = read_learning_config(path)
+    if snapshot is not None:
+        return path, snapshot, False
     home = Path.home().resolve()
     authored = None
-    for root in (path, *path.parents):
+    for root in path.parents:
         snapshot = read_learning_config(root)
         if snapshot is not None:
             authored = (root, snapshot, False)
             break
-    if allow_defaults and path.is_dir() and (authored is None or (authored[0] == home and path != home)):
+    if allow_defaults and path.is_dir() and (authored is None or authored[0] == home):
         from scripts.learning_defaults import default_snapshot, native_root
 
         root = native_root(path)

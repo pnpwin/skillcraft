@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 
 from scripts.harness import HARNESSES, model_ref
 from scripts.utils import safe_id
@@ -57,12 +58,14 @@ def _owner_file(path, *, owner_root=None):
     relative = path.relative_to(base)
     for parent in reversed(relative.parents):
         current = base / parent
-        if current.is_symlink():
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
             raise ValueError('Default Learning state cannot use a symbolic link')
-        if current.exists():
-            info = current.stat()
-            if not current.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise ValueError('Default Learning settings must be controlled by the local user')
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('Default Learning settings must be controlled by the local user')
     snapshot = read_regular(path)
     if snapshot is not None:
         info = path.stat(follow_symlinks=False)
@@ -72,8 +75,11 @@ def _owner_file(path, *, owner_root=None):
 
 
 def preferences():
-    snapshot = _owner_file(Path.home().resolve() / PREFERENCES)
-    value = json.loads(snapshot[0]) if snapshot else {}
+    home = Path.home().resolve()
+    snapshot = _owner_file(home / PREFERENCES, owner_root=home)
+    if snapshot is None:
+        return {}
+    value = json.loads(snapshot[0])
     if not isinstance(value, dict) or set(value) - {
             'enabled', 'exclude', 'ab_before_apply', 'linked_skill_roots', 'continuous_learning', 'periodic_review',
             'permissions', 'skills'}:

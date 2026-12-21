@@ -22,6 +22,51 @@ class TimingStoreTests(unittest.TestCase):
     def status(self):
         return self.f.cli('status', str(self.f.project))['request_timing']
 
+    def test_route_columns_share_one_projection_and_remain_optional_for_readers(self):
+        from scripts import learning_timing_store as store
+
+        with learning.connection(self.config) as db:
+            calls = []
+            db.set_trace_callback(calls.append)
+            self.assertEqual(store._layout(db), 'ok')
+            db.set_trace_callback(None)
+            self.assertEqual(sum('LIMIT 0' in sql for sql in calls), 1)
+            db.execute('DROP TRIGGER timing_route_removed')
+            db.execute('DROP TABLE request_routes')
+            self.assertEqual(store._layout(db), 'ok')
+            self.assertEqual(store._layout(db, writer=True), 'incomplete')
+            db.execute('CREATE TABLE request_routes (seq INTEGER PRIMARY KEY, resource TEXT)')
+            self.assertEqual(store._layout(db), 'unsupported')
+
+    def test_missing_expiry_triggers_use_one_probe_and_detect_each_source(self):
+        from scripts import learning_timing_store as store
+
+        with learning.connection(self.config) as db:
+            for kind in store._SOURCES:
+                db.execute(f'DROP TRIGGER IF EXISTS timing_expire_{kind}')
+            calls = []
+            db.set_trace_callback(calls.append)
+            self.assertEqual(store._layout(db), 'ok')
+            db.set_trace_callback(None)
+            self.assertEqual(sum('FROM request_queue' in sql for sql in calls), 1)
+            for kind in store._SOURCES:
+                for table, fields in (
+                    ('request_queue', '(source,owner,queued_ms) VALUES(?,1,1)'),
+                    ('request_timings', "(source,sample) VALUES(?,'{}')"),
+                    ('request_inputs', '(source,sample,owner) VALUES(?,1,1)'),
+                ):
+                    with self.subTest(kind=kind, table=table):
+                        db.execute(f'INSERT INTO {table} {fields}', (kind,))
+                        self.assertEqual(store._layout(db), 'incomplete')
+                        db.execute(f'DELETE FROM {table} WHERE source=?', (kind,))
+                        self.assertEqual(store._layout(db), 'ok')
+            db.execute("CREATE TABLE IF NOT EXISTS learning_batch_items (id INTEGER PRIMARY KEY)")
+            store._expire_with(db, 'item')
+            db.execute("INSERT INTO request_queue VALUES('item',1,NULL,1)")
+            self.assertEqual(store._layout(db), 'ok')
+            db.execute("INSERT INTO request_queue VALUES('after',1,NULL,1)")
+            self.assertEqual(store._layout(db), 'incomplete')
+
     def send(self, role, *, live=True, turns=1, key='a', profile=None, **extra):
         meta = {'client': 'hermes' if profile else 'codex_cli', 'timing': dict(live=live, **extra)}
         if role == 'assistant':
