@@ -411,6 +411,45 @@ class LearningTest(unittest.TestCase):
         self.enable()
         self.assertIsInstance(learning.require_model_approval(self.config), dict)
 
+    def check_checkpoint_after_wait(self, *, revoke):
+        from scripts import learning_dispatch, learning_priority, runtime
+
+        self.configuration['skills']['demo']['auto_apply'] = False
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.enable()
+        with learning.connection(self.config) as db:
+            learning.queue(db, 'legacy-wake')
+            learning.record(db, 'legacy', 'demo', tree_hash(self.source), 'feedback', 'codex', 's', '1',
+                            'case:fail', 'fail', 'correction', 'Keep the supplied date.', True)
+        self.assertIsNone(self.config['automation'])
+        busy = {None}
+
+        def finish(_):
+            send.assert_not_called()
+            if revoke:
+                (self.config['state'] / 'enabled').unlink()
+            busy.clear()
+
+        with (learning.private_worker_file(self.config['state'] / 'worker.lock') as lock,
+              patch.object(learning_priority, 'foreground', return_value=busy),
+              patch.object(learning_dispatch, 'sleep', side_effect=finish) as wait,
+              patch.object(runtime, '_run_once', return_value={'status': 'failed'}) as send):
+            learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
+        wait.assert_called_once()
+        if revoke:
+            send.assert_not_called()
+            with learning.connection(self.config) as db:
+                self.assertEqual('blocked', db.execute('SELECT status FROM revisions').fetchone()[0])
+        else:
+            send.assert_called_once()
+
+    def test_automatic_checkpoint_rechecks_enrollment_after_foreground_wait(self):
+        self.check_checkpoint_after_wait(revoke=True)
+
+    def test_automatic_checkpoint_resumes_once_after_foreground_wait(self):
+        self.check_checkpoint_after_wait(revoke=False)
+
     def test_changed_fixture_blocks_model_until_owner_reenables(self):
         fixture = self.project / 'fixture.txt'
         fixture.write_text('Owner approved fixture')

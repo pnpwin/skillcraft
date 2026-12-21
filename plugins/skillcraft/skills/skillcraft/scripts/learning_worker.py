@@ -882,6 +882,24 @@ def _commit_activation_cases(db, name, version, attempt, promotion):
     save_protected_cases(db, name, version, intent['protected_cases'])
 
 
+def _guard_checkpoint(config, name, settings, source, is_linked):
+    """Keep the original checkpoint grant live across waits and native sends."""
+    from scripts.learning import config_for
+    from scripts.runtime import ModelLaunchDenied, guard_model_input
+
+    def check(_):
+        current = config_for(config['root'], trusted_internal=True)
+        if (not current or current['root'] != config['root'] or current['state'] != config['state']
+                or current['fingerprint'] != config['fingerprint'] or current.get('automation_needs_approval')
+                or current.get('approval') != config.get('approval')
+                or current.get('learning_permissions', {}).get('background') is False
+                or current['skills'].get(name) != settings
+                or source_identity(current, settings) != (source, is_linked)):
+            raise ModelLaunchDenied('Owner approval changed before background checkpoint dispatch')
+
+    guard_model_input(check)
+
+
 def _require_scheduled_catalog_approval(config, source, name):
     from scripts.learning import config_for
 
@@ -991,6 +1009,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         report.update(source_canonical=str(source), linked_source=is_linked)
         from scripts.learning_promotion import promote, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
+        if not scheduled and learning_dispatch.current() is not None:
+            _guard_checkpoint(config, name, settings, source, is_linked)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):
             runtime_dir = tempfile.TemporaryDirectory(prefix='skillcraft-codex-', dir=config['state'])
 
