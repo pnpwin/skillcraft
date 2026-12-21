@@ -1597,6 +1597,15 @@ possible. `resumed` means the hold ended. `stopped` means the wait ended
 without clearance. The last wait duration is in milliseconds. Consult the
 batch result to see whether a call actually ran.
 
+If a registered path, approval marker or journal becomes temporarily
+unreadable, automatic calls wait even when the provider is known. A failed
+read cannot establish which route is busy. The next check verifies approval
+before reading the open turns again.
+Restoring access alone does not clear a competing turn. For a persistent
+hold, check the registered scopes and restore read access to their journals.
+Removed, unsafe, incompatible and withdrawn peers do not supply timing data
+or keep other workers waiting.
+
 The attempt budget is checked again at admission. If the last slot went
 to another task, the item stays pending until budget returns. An eligible
 worker can restart an unsubmitted client and continue a pending retry

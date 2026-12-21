@@ -356,8 +356,8 @@ def _approved_automation(root, home, *, clock_only):
         from scripts.learning import config_for
         config = config_for(root, trusted_internal=True, _clock_only=clock_only)
     else:
-        from scripts.learning_profile import profile_context, profile_policy
-        context = profile_context(root, home)
+        from scripts.learning_profile import profile_context, profile_location, profile_policy
+        context = (profile_location if clock_only else profile_context)(root, home)
         config = context and profile_policy(context, clock_only=clock_only)
     if (config and config['root'] == root and config.get('automation')
             and not config.get('automation_needs_approval')
@@ -610,7 +610,7 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None):
 
 def _canonical_path(value):
     path = Path(value)
-    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+    if not path.is_absolute() or path.resolve(strict=True) != path or not stat.S_ISDIR(path.lstat().st_mode):
         raise ValueError('Registered Learning path changed')
     return path
 

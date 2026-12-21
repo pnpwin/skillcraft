@@ -139,6 +139,37 @@ def live(db, *, record=None, dry_run=True):
     return active
 
 
+def _read_unavailable(error):
+    """Distinguish a failed observation from a deleted or incompatible journal."""
+    if isinstance(error, OSError):
+        return registry.temporary_read_error(error)
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is None:
+        return isinstance(error, sqlite3.OperationalError)
+    # Extended result codes (e.g. IOERR_READ) retain the primary low byte.
+    return (code & 0xff) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN,
+        sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM, sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_INTERRUPT,
+        sqlite3.SQLITE_ABORT, sqlite3.SQLITE_FULL, sqlite3.SQLITE_SCHEMA, sqlite3.SQLITE_AUTH,
+    )
+
+
+def _possible_journal(record):
+    """Rule out stale registrations using metadata only, never a SQLite read."""
+    from scripts import learning_scheduler as scheduler
+    from scripts.learning import learning_state
+
+    profile = Path(record['profile']) if record['profile'] else None
+    state = learning_state(Path(record['root']), profile)
+    if str(state) != record['state']:
+        return False
+    try:
+        scheduler._journal(state)
+    except (OSError, ValueError) as error:
+        return _read_unavailable(error)
+    return True
+
+
 def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None):
     """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
@@ -148,17 +179,18 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
     # own enrollment before reading any historical measurements.
     identity = registry.scope(current) if current and signals is None else None
     for record in (registry.read() if records is None else records).values():
+        approved = False
         try:
             if identity and all(record.get(k) == v for k, v in identity.items()):
                 config = current
-            elif record is local_worker:
+            else:
                 # Only this worker's own journal may lack a timer. Re-read the
                 # approval even for live-only checks and never enroll it here.
-                config = scheduler._current(record, clock_only=True, local_worker=True)
-            else:
-                config = scheduler._current(record, clock_only=True)
+                with registry.checking_enrollment():
+                    config = scheduler._current(record, clock_only=True, local_worker=record is local_worker)
             if config is None or not enabled(config):
                 continue
+            approved = True
             path = scheduler._journal(Path(record['state']))
             # A dry run must not change WAL read marks or create sidecars.
             if dry_run:
@@ -177,13 +209,10 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                         signals.observe(db)
         except scheduler.JournalSnapshotUnavailable:
             active.add(UNAVAILABLE)
-        except sqlite3.OperationalError as error:
-            if (record is local_worker or
-                    (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
-                active.add(UNAVAILABLE)
-        except (OSError, ValueError, sqlite3.DatabaseError):
-            # A stale peer must not stop other scopes. A failed read of the
-            # active worker's own journal cannot establish that it is idle.
-            if record is local_worker:
+        except (registry.EnrollmentUnavailable, OSError, ValueError, sqlite3.DatabaseError) as error:
+            # A temporary error can occur during path validation, before
+            # approval is known. Defer without opening an unapproved journal.
+            uncertain = isinstance(error, registry.EnrollmentUnavailable) or _read_unavailable(error)
+            if record is local_worker or (uncertain and (approved or _possible_journal(record))):
                 active.add(UNAVAILABLE)
     return active

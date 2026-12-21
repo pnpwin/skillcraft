@@ -1,5 +1,7 @@
 """Private, atomically replaced scheduler registrations for this user."""
 from contextlib import contextmanager
+from contextvars import ContextVar
+import errno
 import fcntl
 import json
 import os
@@ -9,6 +11,34 @@ import tempfile
 
 # Largest whole Unix timestamp representable as a UTC datetime.
 MAX_TIMESTAMP = 253402300799
+
+# Enrollment lookups normally return no grant on any failure. A foreground
+# check must also distinguish a temporary read failure from a withdrawn grant.
+_checking = ContextVar('checking_learning_enrollment', default=False)
+
+
+class EnrollmentUnavailable(Exception):
+    """A timing check could not establish the current enrollment."""
+
+
+@contextmanager
+def checking_enrollment():
+    token = _checking.set(True)
+    try:
+        yield
+    finally:
+        _checking.reset(token)
+
+
+def temporary_read_error(error):
+    """A missing entry, a path of the wrong type or a symlink is stale."""
+    return (not isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+            and error.errno not in (errno.ELOOP, errno.ENAMETOOLONG, errno.ENXIO))
+
+
+def enrollment_error(error):
+    if _checking.get() and temporary_read_error(error):
+        raise EnrollmentUnavailable from error
 
 
 def directory():

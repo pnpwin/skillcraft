@@ -385,29 +385,97 @@ class ForegroundTests(TestCase):
             with patch.object(scheduler.registry, 'read', side_effect=ValueError('bad registry')):
                 self.assertTrue(scheduler.preflight_deferred(db, self.target))
 
-    def test_busy_during_schema_check_is_not_the_absence_of_competing_work(self):
+    def test_unavailable_peer_holds_preview_timer_and_worker_until_readable_and_clear(self):
+        self.start(self.source)
+        journal = scheduler._journal
+
+        def unavailable(state):
+            if state == self.source['state']:
+                raise PermissionError('temporary read failure')
+            return journal(state)
+
+        with patch.object(scheduler, '_journal', side_effect=unavailable):
+            self.tick('foreground_unavailable', dry=True)
+            row = self.tick('foreground_unavailable')
+            self.assertEqual('foreground_check_available', row['resume_when'])
+            self.assertTrue(row['next_due_at'])
+            self.assertIsNone(row['retry_at'])
+            with learning.connection(self.target) as db:
+                self.assertTrue(scheduler.preflight_deferred(db, self.target))
+            self.assertTrue(scheduler.defer_worker(self.target))
+            self.assertEqual('foreground_unavailable', scheduler.status(self.target)['reason'])
+        self.tick('foreground_active')
+        self.f.wake.assert_not_called()
+        with learning.connection(self.source) as db:
+            timing.discard(db, ('opencode', 'session', 'active'))
+        self.tick('started')
+        self.f.wake.assert_called_once_with(self.target, scheduler=True)
+
+    def test_registered_peer_temporarily_unreachable_during_path_validation(self):
+        from pathlib import Path
+        import errno
+
+        self.start(self.source)
+        resolve = Path.resolve
+
+        def fail(path, *args, **kwargs):
+            if path == self.source['root'] and kwargs.get('strict'):
+                raise OSError(code, 'path lookup', str(path))
+            return resolve(path, *args, **kwargs)
+
+        for code in (errno.EIO, errno.EACCES, errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            with self.subTest(code=code), patch.object(Path, 'resolve', fail):
+                reason = 'foreground_unavailable' if code in (errno.EIO, errno.EACCES) else 'would_start'
+                self.tick(reason, dry=True)
+        self.tick('foreground_active')
+        self.f.wake.assert_not_called()
+
+    def test_stale_peer_cannot_hold_an_unrelated_worker(self):
+        self.start(self.source)
+        journal = self.source['state'] / 'journal.sqlite'
+        original = journal.with_suffix('.offline')
+        journal.rename(original)
+        self.tick('would_start', dry=True)
+        self.assertFalse(journal.exists())
+        journal.symlink_to(original)
+        self.tick('would_start', dry=True)
+        journal.unlink()
+        journal.write_bytes(b'not a SQLite journal')
+        self.tick('would_start', dry=True)
+        original.replace(journal)
+        self.tick('foreground_active', dry=True)
+        self.source['learning_permissions'] = {'capture': False}
+        self.tick('would_start', dry=True)
+
+    def test_transient_error_during_schema_check_is_not_the_absence_of_competing_work(self):
         import sqlite3
 
         self.start(self.source)
         connect = sqlite3.connect
         route = (self.source['state'] / 'journal.sqlite').as_uri() + '?mode=ro'
 
-        class Busy(sqlite3.Connection):
+        class Unavailable(sqlite3.Connection):
             def execute(self, query, *args, **kwargs):
                 if 'FROM request_schema' in query:
-                    error = sqlite3.OperationalError('database is locked')
-                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    if code == sqlite3.SQLITE_IOERR_READ:
+                        # SQLite can abort the transaction and discard its savepoints.
+                        self.rollback()
+                    error = sqlite3.OperationalError('read failed')
+                    error.sqlite_errorcode = code
                     raise error
                 return super().execute(query, *args, **kwargs)
 
         def concurrent(path, *args, **kwargs):
             if str(path).startswith(route):
-                kwargs['factory'] = Busy
+                kwargs['factory'] = Unavailable
             return connect(path, *args, **kwargs)
 
-        with patch.object(sqlite3, 'connect', concurrent):
-            self.tick('foreground_unavailable')
-            self.f.wake.assert_not_called()
+        for code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR_READ,
+                     sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_AUTH):
+            self.f.wake.reset_mock()
+            with self.subTest(code=code), patch.object(sqlite3, 'connect', concurrent):
+                self.tick('foreground_unavailable')
+                self.f.wake.assert_not_called()
         self.tick('foreground_active')
 
     def test_dry_run_does_not_change_live_wal_or_touch_user_content(self):

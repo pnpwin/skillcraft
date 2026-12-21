@@ -161,6 +161,57 @@ class DispatchTests(TestCase):
             db.commit()
             self.assertIsNone(worker.demand(route))
 
+    def test_registered_journal_read_failure_cannot_grant_or_charge_early(self):
+        journal = scheduler._journal
+        route = priority.resource('opencode', 'shared/demo')
+
+        def read(state):
+            if not waits and state == self.config['state']:
+                raise PermissionError('read failed')
+            return journal(state)
+
+        self.fixture.start(self.config)
+        self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+        waits = []
+
+        def resume(_):
+            self.assertFalse((self.output / 'sent-0').exists())
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(0, self.count())
+            waits.append(scheduler.status(self.config)['dispatch_state'])
+            if len(waits) == 1:
+                self.assertEqual('foreground_unavailable', waits[-1])
+            else:
+                self.assertEqual(2, len(waits))
+                timing.discard(self.db, ('opencode', 'session', 'active'))
+                self.db.commit()
+
+        with patch.object(scheduler, '_journal', side_effect=read), patch.object(dispatch, 'sleep', side_effect=resume):
+            self.assertEqual('foreground_unavailable', dispatch.current().demand(route))
+            self.assertEqual((0, 1), self.run_child())
+        self.assertEqual(['foreground_unavailable', 'foreground_active'], waits)
+        self.assertEqual(1, self.count())
+        self.assertEqual('resumed', scheduler.status(self.config)['dispatch_state'])
+
+    def test_timerless_worker_defers_on_io_error_only_for_an_approved_peer(self):
+        self.config['automation']['scheduler']['enabled'] = False
+        self.fixture.start(self.fixture.source)
+        journal = scheduler._journal
+
+        def unavailable(state):
+            if state == self.fixture.source['state']:
+                raise OSError('temporary read failure')
+            return journal(state)
+
+        with (dispatch.automatic(self.config, self.db, background=True),
+              patch.object(learning, 'config_for', return_value=self.config),
+              patch.object(scheduler, '_journal', side_effect=unavailable) as read):
+            self.assertEqual('foreground_unavailable', dispatch.current().demand(None))
+            read.reset_mock()
+            self.fixture.source['learning_permissions'] = {'background': False}
+            self.assertIsNone(dispatch.current().demand(None))
+            read.assert_called_once_with(self.config['state'])
+
     def test_legacy_auto_wake_still_checks_registered_peers(self):
         self.config['continuous_v1'] = False
         self.fixture.start(self.fixture.source)
