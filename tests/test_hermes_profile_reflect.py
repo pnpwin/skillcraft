@@ -110,6 +110,10 @@ class HermesProfileReflectTest(unittest.TestCase):
         profile.mkdir(mode=0o700)
         self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
         record, = [r for r in scheduler.registry.read().values() if r['profile']]
+        cached = scheduler._current(record, clock_only=True)
+        self.assertIsNotNone(cached)
+        with learning.connection(cached):
+            pass
         local = Path(record['state']) / 'enabled'
         shared = learning.learning_state(self.project) / 'enabled'
         records = {scheduler.registry.key(record): record}
@@ -125,10 +129,48 @@ class HermesProfileReflectTest(unittest.TestCase):
         for withdrawn, blocked in ((local, shared), (shared, local)):
             with self.subTest(local=withdrawn == local), patch.object(learning, 'read_regular', side_effect=unavailable):
                 self.assertEqual(set(), priority.foreground(records=records))
+                with patch.object(priority, 'live', side_effect=AssertionError('read after withdrawal')):
+                    self.assertEqual(set(), priority.foreground(records=records, current=cached))
             with (self.subTest(journal=True, local=withdrawn == local),
                   patch.object(learning, 'read_regular', side_effect=unavailable),
                   patch.object(learning_profile, 'journal_stat', side_effect=PermissionError())):
                 self.assertEqual(set(), priority.foreground(records=records))
+
+    def test_cached_prompt_hint_stops_at_withdrawal_and_resumes_after_enable(self):
+        from scripts import learning_priority as priority, learning_scheduler as scheduler
+        from scripts import learning_timing_store as timing
+
+        profile = self.base / 'connected'
+        profile.mkdir(mode=0o700)
+        home = learning_automation.automatic_policy('home', 'codex', 'fixture')
+        home['automation']['harnesses']['codex']['codex_home'] = str(self.owner / 'codex-fixture')
+        write_json(self.owner / learning.CONFIG, home)
+        commands = {'home': ['enable', str(self.owner)], 'project': ['enable', str(self.project)],
+                    'hermes': ['--hermes-home', str(profile), 'enable', str(self.project), '--auto-import']}
+        self.cli(*commands['home'])
+        self.cli(*commands['hermes'])
+        scopes = scheduler.registry.read()
+        self.assertEqual(set(commands), {r['journal_kind'] for r in scopes.values()})
+        for key, record in scopes.items():
+            kind = record['journal_kind']
+            with self.subTest(kind=kind):
+                cached = scheduler._current(record, clock_only=True)
+                with learning.connection(cached) as db:
+                    seq = db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                                     "VALUES('codex','local','test','user','{}')").lastrowid
+                    timing.begin(db, seq, {'live': True, 'provider': 'shared'})
+                records = {key: record}
+                route = priority.resource('opencode', 'shared/demo')
+                self.assertEqual({route}, priority.foreground(records=records, current=cached))
+                with learning.connection(cached) as db:
+                    (cached['state'] / 'enabled').unlink()
+                    with patch.object(scheduler, '_journal', wraps=scheduler._journal) as journal:
+                        self.assertEqual(set(), priority.foreground(records=records, current=cached))
+                        self.assertTrue(scheduler.preflight_deferred(db, cached))
+                        self.assertTrue(scheduler.defer_worker(cached))
+                        self.assertNotIn(cached['state'], [c.args[0] for c in journal.call_args_list])
+                self.cli(*commands[kind])
+                self.assertEqual({route}, priority.foreground(records=records, current=cached))
 
     def test_inaccessible_marker_does_not_keep_a_missing_or_unsafe_peer_live(self):
         from scripts import learning_priority as priority, learning_scheduler as scheduler

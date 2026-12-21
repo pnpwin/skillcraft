@@ -112,6 +112,8 @@ def _start_idle_timer(config, *, environment=None):
             command.extend(('--hermes-home', str(config['task_profile'])))
         command.extend(('idle-timer', str(config['root']), str(lock.fileno())))
         with private_worker_file(state / 'worker.log') as log:
+            if not launch_approved(config, scheduled=True):
+                return
             subprocess.Popen(command, cwd=config['root'], env=environment, stdin=subprocess.DEVNULL, stdout=log,
                              stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
 
@@ -803,7 +805,7 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
 
 
 @contextmanager
-def _snapshot(path, *, read_only=False):
+def _snapshot(path, *, read_only=False, approved=None):
     """Use immutable input even if SQLite switches to WAL during a preview."""
     uri = path.as_uri() + '?mode=ro&immutable=1'
 
@@ -843,6 +845,9 @@ def _snapshot(path, *, read_only=False):
                 check()
             return
         with closing(sqlite3.connect(':memory:')) as db:
+            if approved is not None and not approved():
+                yield None
+                return
             try:
                 source.backup(db)
             finally:
@@ -895,12 +900,54 @@ def _login_retry_at(db, config):
 
 
 def _foreground_wait(config, now, active=None):
-    held = active() if active is not None else priority.foreground(current=config)
+    held = active() if active is not None else priority.foreground()
     if priority.UNAVAILABLE in held:
         return {'reason': 'foreground_unavailable', 'next_due_at': now + WATCH_INTERVAL_SECONDS}
     if priority.conflicts(priority.resources(config), held):
         return {'reason': 'foreground_active', 'next_due_at': now + WATCH_INTERVAL_SECONDS}
     return {}
+
+
+def _wake_approved(config, record, *, local_worker=False):
+    """A missing prompt hint is not permission to start a stale worker."""
+    try:
+        fresh = _current(record, clock_only=True, local_worker=local_worker) if record else None
+    except (OSError, ValueError, registry.EnrollmentUnavailable):
+        return False
+    return fresh is not None and config is not None and fresh.get('fingerprint') == config.get('fingerprint')
+
+
+def launch_approved(config, *, scheduled):
+    """Recheck after acquiring the worker lock, including timerless wakes."""
+    if not scheduled and config.get('automation') is None:
+        # A recovery-only scope has no policy. Legacy enrolled skills do,
+        # even though they have no automation section.
+        if 'fingerprint' not in config:
+            return True
+        from scripts.learning import config_for
+        try:
+            fresh = config_for(config['root'], trusted_internal=True, _clock_only=True)
+            return bool(fresh and fresh['state'] == config['state']
+                        and not fresh.get('automation_needs_approval')
+                        and fresh['fingerprint'] == config['fingerprint'])
+        except (OSError, ValueError, registry.EnrollmentUnavailable):
+            return False
+    return _wake_approved(config, registry.scope(config), local_worker=not scheduled and not policy(config))
+
+
+def _inspection(db, config, record):
+    identity = record or registry.scope(config)
+    return registry.Inspection(db, lambda: _wake_approved(config, identity))
+
+
+def _wake_times(db, config, record, now):
+    """Recheck between the idle snapshot, retry scan and queue inspection."""
+    db.check()
+    seq, activity, idle_until = _idle_activity(db, config, record, now)
+    db.check()
+    retry_at = max(record.get('retry_at') or 0, _login_retry_at(db, config))
+    db.check()
+    return seq, activity, idle_until, retry_at
 
 
 def defer_worker(config):
@@ -909,16 +956,21 @@ def defer_worker(config):
     record = registry.read().get(registry.key(identity)) if identity else None
     if not record or record['state'] != identity['state']:
         raise ValueError('Scheduled Learning registration changed')
+    if not _wake_approved(config, record):
+        return True
     path = _journal(Path(config['state']))
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
         now = time.time()
-        seq, activity, idle_until = _idle_activity(db, config, record, now)
-        retry_at = max(record.get('retry_at') or 0, _login_retry_at(db, config))
+        try:
+            seq, activity, idle_until, retry_at = _wake_times(_inspection(db, config, record), config, record, now)
+        except registry.InspectionStopped:
+            return True
     deadline = max(idle_until, retry_at)
     wait = (_foreground_wait(config, now) if now >= deadline else
             {'reason': 'retry_wait' if retry_at > now else 'idle_wait', 'next_due_at': deadline})
     if not wait:
-        return False
+        # A withdrawal during the scan can itself make the route look idle.
+        return not _wake_approved(config, record)
     _update(identity, {
         **wait,
         'last_check_at': now, 'last_message_seq': seq, 'last_activity_at': activity,
@@ -954,34 +1006,47 @@ def preflight_deferred(db, config, *, routed=False):
     try:
         records = registry.read()
         record = _registered_scope(config, records=records) or {}
+        identity = record or registry.scope(config)
         now = time.time()
         # A routed wake owns an exact intake. If the timer cannot drain it,
         # keep this worker and wait at dispatch instead of losing the wake.
         can_resume = not routed or (record and settings['drain_queue'])
         if can_resume and (wait := _foreground_wait(
-                config, now, lambda: priority.foreground(records=records, current=config))):
+                config, now, lambda: priority.foreground(records=records))):
             if record:
                 _update(registry.scope(config), {**wait, 'last_check_at': now}, snapshot=record)
+            return True
+        # A registered scope can disappear from the live set on withdrawal.
+        # Check the wake itself before reading retry state or starting work,
+        # including routed transfers that cannot yield to the timer.
+        if not _wake_approved(config, identity):
             return True
     except (OSError, ValueError):
         # A malformed or unreadable registry gives no assurance of capacity.
         return True
     if not settings['retry_transient_errors']:
         return False
-    login_retry = _login_retry_at(db, config)
-    # A missing login on an early task alone does not delay a native completion.
-    if not login_retry and record.get('last_worker_result') != 'service_unavailable':
-        return False
-    now = time.time()
-    return now < max(login_retry, record.get('retry_at') or 0, _idle_activity(db, config, record, now)[2])
+    db = _inspection(db, config, record)
+    try:
+        login_retry = _login_retry_at(db, config)
+        db.check()
+        # A missing login on an early task alone does not delay a native completion.
+        if not login_retry and record.get('last_worker_result') != 'service_unavailable':
+            return False
+        now = time.time()
+        deadline = max(login_retry, record.get('retry_at') or 0, _idle_activity(db, config, record, now)[2])
+        db.check()
+        return now < deadline
+    except registry.InspectionStopped:
+        return True
 
 
 def _inspect(db, config, record, now, *, check_linked=True):
     from scripts.learning_batch import _utc
     from scripts.learning_activity import PREFIX
 
-    seq, last_activity, idle_until = _idle_activity(db, config, record, now)
-    retry_at = max(record.get('retry_at') or 0, _login_retry_at(db, config))
+    db = _inspection(db, config, record)
+    seq, last_activity, idle_until, retry_at = _wake_times(db, config, record, now)
     current = _timestamp(now)
     oldest = None
     if _table(db, 'after_turn_queue'):
@@ -1007,6 +1072,7 @@ def _inspect(db, config, record, now, *, check_linked=True):
         deadlines.append(_utc(deadline[0]).timestamp() if deadline and deadline[0] else now)
     include_queue = (record.get('last_worker_result') != 'service_unavailable'
                      or policy(config)['retry_transient_errors'])
+    db.check()
     pending = ready(db, config, now=current, include_queue=include_queue) or (
         check_linked and (Path(config['state']) / 'linked-pending.json').is_file())
     if pending:
@@ -1017,6 +1083,7 @@ def _inspect(db, config, record, now, *, check_linked=True):
         budget_resume = budget_resume_at(db, now=current)
         if budget_resume is not None:
             deadlines.append(budget_resume.timestamp())
+    db.check()
     next_due = min(deadlines) if deadlines else None
     if next_due is not None:
         next_due = max(next_due, idle_until, retry_at)
@@ -1068,7 +1135,8 @@ def _recheck_after(waited):
 def _admit(report, config, record, now, occupied, active):
     if report['reason'] != 'ready':
         return False
-    held, readings = active() if active else _demand(current=config)
+    held, readings = active() if active else _demand()
+    reason = None
     since = min(now, record.get('capacity_wait_at') or now)
     waited = now - since
     routes = priority.resources(config)
@@ -1083,8 +1151,11 @@ def _admit(report, config, record, now, occupied, active):
             delay = advice.delay_ms / 1000
         elif not learning_capacity.available(routes, occupied, advice.limit):
             reason = 'tick_capacity'
-        else:
-            return True
+    if not _wake_approved(config, record):
+        report['reason'] = 'policy_unavailable_or_disabled'
+        return False
+    if reason is None:
+        return True
     report.update(reason=reason, capacity_wait_at=since, next_due_at=now + delay)
     return False
 
@@ -1110,14 +1181,18 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
                                   for name in limited):
                 return recovery
         review = recovery['reason']
-    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
-        db.row_factory = sqlite3.Row
-        report = _inspect(db, config, record, now, check_linked=not review)
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+            db.row_factory = sqlite3.Row
+            report = _inspect(db, config, record, now, check_linked=not review)
+    except registry.InspectionStopped:
+        # Roll back any schedule writes before reporting to either timer.
+        return {'reason': 'policy_unavailable_or_disabled'}
     report['publication_recovery'] = review
     if not _admit(report, config, record, now, occupied, active):
         return report
     if wake(config, scheduler=True) is None:
-        report['reason'] = 'worker_busy'
+        report['reason'] = 'worker_busy' if _wake_approved(config, record) else 'policy_unavailable_or_disabled'
     else:
         report.update(reason='started', last_started_at=now)
     return report
@@ -1133,14 +1208,16 @@ def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
         recovery = _recover_revoked_publication(record, dry_run=True, config=config)
         if recovery is not None:
             return recovery
-        with _snapshot(path) as db:
+        with _snapshot(path, approved=lambda: _wake_approved(config, record)) as db:
+            if db is None:
+                return {'reason': 'policy_unavailable_or_disabled'}
             report = _inspect(db, config, record, now)
             admitted = _admit(report, config, record, now, occupied, active)
             if admitted or report['reason'] == 'tick_capacity':
                 if _held(state / 'worker.lock'):
                     report['reason'] = 'worker_busy'
                 elif admitted:
-                    report['reason'] = 'would_start'
+                    report['reason'] = 'would_start' if _wake_approved(config, record) else 'policy_unavailable_or_disabled'
         return report
     with private_worker_file(state / 'timer.lock') as lock:
         try:
@@ -1237,6 +1314,8 @@ def _tick(records, *, dry_run, retry_only=False):
                 path = _journal(Path(record['state']))
                 routes = priority.resources(config) if config else {None}
                 update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active, occupied=occupied)
+        except registry.InspectionStopped:
+            update = {'reason': 'policy_unavailable_or_disabled'}
         except FileNotFoundError:
             update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}
         except WalSnapshotUnavailable:

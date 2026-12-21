@@ -980,6 +980,11 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
             # its own lock. Wait here so the child starts with fresh policy.
             fcntl.flock(lock, fcntl.LOCK_EX)
         with private_worker_file(config['state'] / 'worker.log') as log:
+            # A routed worker may have waited for a prior worker to finish.
+            # Recovery-only scopes intentionally have no automation policy.
+            from scripts.learning_scheduler import launch_approved
+            if not launch_approved(config, scheduled=scheduler):
+                return
             return subprocess.Popen(
                 [*command, *args, '--lock-fd', str(lock.fileno())],
                 cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,

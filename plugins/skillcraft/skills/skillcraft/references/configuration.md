@@ -343,6 +343,13 @@ inherits periodic Improve when `periodic_review` is omitted.
   event or a Project to Home transfer waits in place for competing turns to
   finish. It checks its own approved journal and eligible registered peers.
   This does not register a timer or provide a restart after process loss.
+  At startup, a scheduled worker checks its current approval before reading
+  the idle clock. A native wake also checks approval before proceeding, even
+  when its timer registration is pending. Each check of open prompts uses
+  the current permissions for every journal, including the worker's own.
+  A connected Hermes profile needs both the shared and profile approvals.
+  Withdrawing either excludes the profile's prompts from competing workers'
+  decisions. An approved peer can still delay a worker on the same provider.
   Automatic workers check live interactive demand again before each model
   submission, including the next item, a nested check and a retry. A competing
   request waits without spending an attempt. A temporary failure to read an

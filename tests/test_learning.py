@@ -45,6 +45,7 @@ class LearningTest(unittest.TestCase):
         write_json(self.project / learning.CONFIG, self.configuration)
         self.enterContext(patch.object(Path, 'home', return_value=self.home))
         self.enterContext(patch.dict(os.environ, {learning.INTERNAL: '0'}))
+        self.real_wake = learning.wake
         self.wake = self.enterContext(patch.object(learning, 'wake'))
         self.config = learning.config_for(self.project, enrolling=True)
 
@@ -52,6 +53,26 @@ class LearningTest(unittest.TestCase):
         self.config['state'].mkdir(parents=True, exist_ok=True)
         write_json(self.config['state'] / 'enabled', learning.approval_record(self.config))
         self.config = learning.config_for(self.project)
+
+    def test_legacy_wake_rechecks_enrollment_after_opening_the_log(self):
+        self.enable()
+        self.assertIsNone(self.config['automation'])
+        opening = learning.private_worker_file
+
+        def withdraw(path):
+            stream = opening(path)
+            if path.name == 'worker.log':
+                (self.config['state'] / 'enabled').unlink()
+            return stream
+
+        with patch.object(learning.subprocess, 'Popen') as spawn:
+            with patch.object(learning, 'private_worker_file', side_effect=withdraw):
+                self.real_wake(self.config)
+            self.assertIsNone(learning.config_for(self.project))
+            spawn.assert_not_called()
+            self.enable()
+            self.real_wake(self.config)
+            spawn.assert_called_once()
 
     def pending_model_evidence(self):
         with learning.connection(self.config) as db:

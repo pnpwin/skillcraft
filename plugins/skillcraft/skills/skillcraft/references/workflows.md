@@ -239,11 +239,17 @@ flowchart TD
     TWO_SLOTS --> ROOM
     COOL --> ROOM
     ROOM -->|No| HOLD
-    ROOM -->|Yes| QUIET{"Still idle, past the retry deadline and clear of live turns at worker startup?"}
+    ROOM -->|Yes| WAKE_APPROVED{"Is the scheduled worker still approved before reading the idle clock?"}
+    WAKE_APPROVED -->|No| WAIT
+    WAKE_APPROVED -->|Yes| QUIET{"Still idle, past the retry deadline and clear of currently approved live turns?"}
     QUIET -->|Yes| DUE
     QUIET -->|No| WAIT
     QUIET -.->|Every automatic call and retry| BG_CHECK{"Current approval and no competing user turn?"}
-    DIRECT_WAKE["Automatic call after a native event or Home transfer with the timer disabled"] --> BG_CHECK
+    DIRECT_WAKE["Native event or Home transfer"] --> NATIVE_TIMER{"Scheduler enabled?"}
+    NATIVE_TIMER -->|No| BG_CHECK
+    NATIVE_TIMER -->|Yes| NATIVE_APPROVAL{"Is the wake still approved, even if registration is pending?"}
+    NATIVE_APPROVAL -->|No| WAIT
+    NATIVE_APPROVAL -->|Yes| BG_CHECK
     BG_CHECK -->|Approval lost| BG_STOP["Stop before sending"]
     BG_CHECK -->|Active or uncertain| BG_HOLD["Keep the item and release the database writer"]
     BG_HOLD -->|Recheck without new input| BG_CHECK
