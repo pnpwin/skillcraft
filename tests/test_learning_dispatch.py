@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 import json
+import sqlite3
 import sys
 from threading import Event
 from unittest import TestCase
@@ -140,6 +141,25 @@ class DispatchTests(TestCase):
                 lookup.return_value = {**config, 'learning_permissions': {flag: False}}
                 with patch.object(priority, 'live', side_effect=AssertionError('read after revocation')):
                     self.assertIsNone(worker.demand(route))
+
+    def test_timerless_worker_does_not_assume_an_unreadable_live_journal_is_idle(self):
+        config = self.fixture.scope('unscheduled', register=False)
+        config['automation']['scheduler']['enabled'] = False
+        self.fixture.start(config)
+        route = priority.resource('opencode', 'shared/demo')
+        with (learning.connection(config) as db,
+              patch.object(learning, 'config_for', return_value=config),
+              patch.object(scheduler.registry, 'read', return_value={}),
+              dispatch.automatic(config, db, background=True)):
+            worker = dispatch.current()
+            self.assertEqual('foreground_active', worker.demand(route))
+            for error in (PermissionError(), ValueError(), sqlite3.OperationalError('I/O error')):
+                with self.subTest(error=type(error)), patch.object(scheduler, '_journal', side_effect=error):
+                    self.assertEqual('foreground_unavailable', worker.demand(route))
+            self.assertEqual('foreground_active', worker.demand(route))
+            timing.discard(db, ('opencode', 'session', 'active'))
+            db.commit()
+            self.assertIsNone(worker.demand(route))
 
     def test_legacy_auto_wake_still_checks_registered_peers(self):
         self.config['continuous_v1'] = False

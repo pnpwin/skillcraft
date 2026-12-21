@@ -178,9 +178,12 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
         except scheduler.JournalSnapshotUnavailable:
             active.add(UNAVAILABLE)
         except sqlite3.OperationalError as error:
-            if (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if (record is local_worker or
+                    (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
                 active.add(UNAVAILABLE)
         except (OSError, ValueError, sqlite3.DatabaseError):
-            # A deleted, invalid or withdrawn enrollment supplies no evidence.
-            continue
+            # A stale peer must not stop other scopes. A failed read of the
+            # active worker's own journal cannot establish that it is idle.
+            if record is local_worker:
+                active.add(UNAVAILABLE)
     return active

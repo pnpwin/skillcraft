@@ -25,14 +25,9 @@ def current():
     return _worker.get()
 
 
-def granted():
-    """A native reconnect may ask again after receiving the first grant."""
-    ticket = _ticket.get()
-    return ticket is not None and ticket.granted
-
-
 class Deferred(Exception):
     """Keep the current durable slot open. No new request was admitted."""
+    previous_attempts = 0
 
     def __init__(self, reason):
         super().__init__(reason)
@@ -439,6 +434,8 @@ def observe_outcome(reading):
 
 
 def run_attempt(execute, prompt, output, model, **options):
+    from scripts.runtime import ModelLaunchDenied
+
     before_attempt(model, options)
     if current() is None or options.get('operation', 'run') != 'run':
         return execute(prompt, output, model, **options)
@@ -451,6 +448,11 @@ def run_attempt(execute, prompt, output, model, **options):
             elif result.get('status') in ('timeout', 'timed_out') and ticket.pressure is None:
                 ticket.pressure = 'provider_failure'
             return result
+        except (Deferred, ModelLaunchDenied) as error:
+            # A private gateway reconnect can fail after a first admission.
+            if ticket.granted:
+                error.previous_attempts = max(1, error.previous_attempts)
+            raise
         finally:
             _ticket.reset(token)
 

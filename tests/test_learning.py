@@ -411,11 +411,13 @@ class LearningTest(unittest.TestCase):
         self.enable()
         self.assertIsInstance(learning.require_model_approval(self.config), dict)
 
-    def check_checkpoint_after_wait(self, *, revoke, reconnect=False):
+    def check_checkpoint_after_wait(self, scenario):
         from scripts import learning_dispatch, learning_priority, runtime
 
         self.configuration['skills']['demo']['auto_apply'] = False
-        write_json(self.project / learning.CONFIG, self.configuration)
+        policy = self.project / learning.CONFIG
+        write_json(policy, self.configuration)
+        original = policy.read_bytes()
         self.config = learning.config_for(self.project, enrolling=True)
         self.enable()
         with learning.connection(self.config) as db:
@@ -424,50 +426,65 @@ class LearningTest(unittest.TestCase):
                             'case:fail', 'fail', 'correction', 'Keep the supplied date.', True)
         self.assertIsNone(self.config['automation'])
         busy = {None}
+        grants = []
 
         def finish(_):
-            send.assert_not_called()
-            if revoke:
+            launch.assert_not_called()
+            if scenario == 'malformed':
+                policy.write_text('{')
+            elif scenario == 'revoked':
                 (self.config['state'] / 'enabled').unlink()
             busy.clear()
 
         def execute(*args, **kwargs):
-            if reconnect:
+            if scenario == 'unavailable' and launch.call_count == 1:
+                raise learning_dispatch.Deferred('service_unavailable')
+            learning_dispatch._ticket.get().granted = True
+            grants.append(launch.call_count)
+            if scenario == 'reconnect':
                 # Hermes may seek a second admission on the same ticket.
-                learning_dispatch._ticket.get().granted = True
                 (self.config['state'] / 'enabled').unlink()
-                with self.assertRaises(runtime.ModelLaunchDenied) as denial:
-                    runtime.require_model_consent()
-                raise denial.exception
+                runtime.require_model_consent()
+                self.fail('Reconnect continued after revocation')
             return {'status': 'failed'}
 
         with (learning.private_worker_file(self.config['state'] / 'worker.lock') as lock,
               patch.object(learning_priority, 'foreground', return_value=busy),
               patch.object(learning_dispatch, 'sleep', side_effect=finish) as wait,
-              patch.object(runtime, '_run_once', side_effect=execute) as send):
-            learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
+              patch.object(runtime, '_run_once', side_effect=execute) as launch):
+            first = learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
             wait.assert_called_once()
-            self.assertEqual(0 if revoke else 1, send.call_count)
-            with learning.connection(self.config) as db:
-                self.assertEqual('blocked', db.execute('SELECT status FROM revisions').fetchone()[0])
-            if revoke or reconnect:
+            admitted = scenario in {'failed', 'reconnect'}
+            self.assertEqual(int(admitted), len(grants))
+            if scenario == 'unavailable':
+                self.assertEqual('service_unavailable', first['status'])
+            if scenario == 'malformed':
+                policy.write_bytes(original)
+            elif scenario in {'revoked', 'reconnect'}:
                 self.enable()
             with learning.connection(self.config) as db:
                 learning.queue(db, 'second-wake')
             learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
-            send.assert_called_once()
+            self.assertEqual(1, len(grants))
             with learning.connection(self.config) as db:
-                second = db.execute('SELECT status FROM revisions ORDER BY id DESC LIMIT 1').fetchone()
-                self.assertEqual('blocked' if revoke else 'retry_suppressed', second[0])
+                states = [row[0] for row in db.execute('SELECT status FROM revisions ORDER BY id')]
+            self.assertEqual(['interrupted' if scenario == 'unavailable' else 'blocked',
+                              'retry_suppressed' if admitted else 'blocked'], states)
 
     def test_automatic_checkpoint_rechecks_enrollment_after_foreground_wait(self):
-        self.check_checkpoint_after_wait(revoke=True)
+        self.check_checkpoint_after_wait('revoked')
+
+    def test_checkpoint_can_resume_after_unreadable_consent_is_restored(self):
+        self.check_checkpoint_after_wait('malformed')
 
     def test_automatic_checkpoint_resumes_once_after_foreground_wait(self):
-        self.check_checkpoint_after_wait(revoke=False)
+        self.check_checkpoint_after_wait('failed')
 
     def test_denial_after_first_checkpoint_grant_does_not_authorize_replay(self):
-        self.check_checkpoint_after_wait(revoke=False, reconnect=True)
+        self.check_checkpoint_after_wait('reconnect')
+
+    def test_checkpoint_can_recover_when_the_native_client_exits_before_grant(self):
+        self.check_checkpoint_after_wait('unavailable')
 
     def test_changed_fixture_blocks_model_until_owner_reenables(self):
         fixture = self.project / 'fixture.txt'
