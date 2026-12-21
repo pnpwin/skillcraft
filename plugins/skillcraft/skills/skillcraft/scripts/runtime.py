@@ -160,8 +160,7 @@ def run_model(prompt, output, model, **kwargs):
     execute = measured(_run_once)
 
     def attempt(prompt, output, model, **options):
-        learning_dispatch.before_attempt(model, options)
-        return execute(prompt, output, model, **options)
+        return learning_dispatch.run_attempt(execute, prompt, output, model, **options)
 
     return run(attempt, prompt, output, model, **kwargs)
 

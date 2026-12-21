@@ -85,6 +85,74 @@ class DesktopRecoveryTests(unittest.TestCase):
             return [db.execute('SELECT count(*) FROM ' + name).fetchone()[0] for name in
                     ('messages', 'observed_turns', 'observations', 'pending_feedback', 'artifact_turn_snapshots')]
 
+    def desktop_process(self, event, check):
+        # A fresh interpreter is essential for testing the first import.
+        code = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts import learning_desktop as desktop
+event = json.load(sys.stdin)
+""" + check
+        result = subprocess.run([sys.executable, '-IB', '-c', code, str(Path(learning.__file__).resolve().parents[1])],
+                                input=json.dumps(event), text=True, capture_output=True, timeout=30,
+                                env={**os.environ, 'HOME': str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_open_turn_scan_skips_history_processing_and_capacity_estimation(self):
+        self.write_rollout(self.rows[:4])
+        event = dict(self.event, hook_event_name='UserPromptSubmit')
+        receipt, loaded = self.desktop_process(event, """
+receipt = desktop.reconcile(event['cwd'], event)
+print(json.dumps([receipt, sorted(set(sys.modules) & {
+    'scripts.learning_history', 'scripts.learning_capacity_signals'
+})]))
+""")
+        self.assertEqual(receipt['status'], 'reconciled')
+        self.assertEqual(receipt['recovered'], 0)
+        self.assertEqual(loaded, [])
+
+    def assert_revoked_during_import(self, action):
+        result = self.desktop_process(self.event, """
+class Revoke:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == 'scripts.learning_history':
+            config = Path(event['cwd']) / desktop.learning.CONFIG
+            config.write_text(json.dumps({**json.loads(config.read_text()), 'enabled': False}))
+
+sys.meta_path.insert(0, Revoke())
+""" + action)
+        self.assertFalse(json.loads(self.config.read_text())['enabled'])
+        self.assertEqual(self.counts(), [0] * 5)
+        return result
+
+    def test_cold_scan_rechecks_approval_after_loading_history(self):
+        self.write_rollout(self.rows[:1] + self.completed_rows())
+        result = self.assert_revoked_during_import("""
+event.update(hook_event_name='SessionStart', turn_id=None)
+print(json.dumps(desktop.reconcile(event['cwd'], event)))
+""")
+        self.assertEqual(result['status'], 'policy_inactive')
+
+    def test_cold_stop_rechecks_approval_after_loading_history(self):
+        self.write_rollout(self.rows)
+        self.assertFalse(self.assert_revoked_during_import("""
+print(json.dumps(desktop.recover_stop(event['cwd'], event)))
+"""))
+
+    def test_cold_manual_recovery_rechecks_approval_after_loading_history(self):
+        self.write_rollout(self.rows[:1] + self.completed_rows())
+        result = self.assert_revoked_during_import("""
+from scripts.learning_recover_codex import recover
+try:
+    result = recover(event['cwd'], event['transcript_path'], event['session_id'], [event['turn_id']], save=True)
+except ValueError as exc:
+    result = str(exc)
+print(json.dumps(result))
+""")
+        self.assertEqual(result, 'Desktop recovery approval changed')
+
     def test_clock_rechecks_consent_without_scanning_skills_under_locks(self):
         from scripts import learning_scheduler as scheduler
 

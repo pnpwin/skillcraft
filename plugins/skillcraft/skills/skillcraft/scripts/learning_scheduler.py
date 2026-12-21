@@ -12,12 +12,22 @@ import subprocess
 import sys
 import time
 
+from scripts import learning_capacity, learning_capacity_signals
 from scripts import learning_priority as priority, learning_scheduler_registry as registry
 from scripts.learning_automation import options
 
 
 RETRY_DELAYS = (60, 120, 300, 600, 900)
 WATCH_INTERVAL_SECONDS = 60
+_RESUME = {
+    'foreground_active': 'foreground_clear',
+    'foreground_unavailable': 'foreground_check_available',
+    'tick_capacity': 'provider_capacity',
+    'provider_capacity': 'provider_capacity',
+    'provider_throttled': 'provider_recheck',
+    'provider_failure': 'provider_recheck',
+    'foreground_slowdown': 'provider_recheck',
+}
 AUTHORIZATION_ERROR = re.compile(
     r'\b(?:401|403|unauthorized|unauthenticated|authentication required|not logged in|'
     r'not authenticated|invalid api key|log ?in required|sign-in required)\b', re.IGNORECASE,
@@ -238,10 +248,11 @@ def watch(descriptor):
                     _handover_watch(entry, descriptor)
                 if not any(_live_scopes(recover=True)):
                     return
+                delay = WATCH_INTERVAL_SECONDS
                 if not _launchagent_active() and watch_allowed():
                     _notify_failure(report_failure)
-                    tick(_fallback=True)
-                time.sleep(WATCH_INTERVAL_SECONDS)
+                    delay = recheck_delay(tick(_fallback=True))
+                time.sleep(delay)
     except (OSError, ValueError, subprocess.SubprocessError):
         return
 
@@ -403,9 +414,9 @@ def serve(root, home, descriptor):
         if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        resume = False
+        resume = None
         while _standard_timer_allowed():
-            delay = WATCH_INTERVAL_SECONDS if resume else 60 * policy(config)['idle_minutes']
+            delay = resume if resume is not None else 60 * policy(config)['idle_minutes']
             if not _wait_for_idle(delay):
                 return
             try:
@@ -424,10 +435,12 @@ def serve(root, home, descriptor):
                 config = current
                 try:
                     journal = _journal(Path(identity['state']))
-                    update = _run_scope(record, config, journal, capacity=True, now=now)
+                    update = _run_scope(record, config, journal, now=now)
                 except (OSError, sqlite3.OperationalError):
                     update = _retry(record, now, 'temporarily_unavailable')
-                resume = update.get('reason') in ('foreground_active', 'foreground_unavailable')
+                resume = max(1, update['next_due_at'] - now) if update['reason'] in _RESUME else None
+                for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
+                    update.setdefault(field, None)
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
             except FileNotFoundError:
                 # The registry or timer can disappear while local Learning is disabled.
@@ -1029,7 +1042,42 @@ def _retry(record, now, reason):
     return {'consecutive_failures': count, 'retry_at': now + RETRY_DELAYS[count - 1], 'reason': reason}
 
 
-def _run_scope(record, config, path, *, capacity, now, active=None):
+def _demand(**options):
+    readings = learning_capacity_signals.Signals()
+    return priority.foreground(signals=readings, **options), readings
+
+
+def _recheck_after(waited):
+    # Vary the phase of a retry so short bursts on a minute boundary cannot
+    # keep hiding an otherwise idle provider. Bound work under sustained use.
+    return WATCH_INTERVAL_SECONDS / (2 + min(4, waited / WATCH_INTERVAL_SECONDS))
+
+
+def _admit(report, config, record, now, occupied, active):
+    if report['reason'] != 'ready':
+        return False
+    held, readings = active() if active else _demand(current=config)
+    since = min(now, record.get('capacity_wait_at') or now)
+    waited = now - since
+    routes = priority.resources(config)
+    delay = _recheck_after(waited)
+    if wait := _foreground_wait(config, now, lambda: held):
+        reason = wait['reason']
+    else:
+        advice = readings.advice(routes, waited_ms=int(waited * 1000))
+        report.update(provider_limit=advice.limit, capacity_basis=advice.basis)
+        if advice.delay_ms:
+            reason = advice.basis
+            delay = advice.delay_ms / 1000
+        elif not learning_capacity.available(routes, occupied, advice.limit):
+            reason = 'tick_capacity'
+        else:
+            return True
+    report.update(reason=reason, capacity_wait_at=since, next_due_at=now + delay)
+    return False
+
+
+def _run_scope(record, config, path, *, occupied=(), now, active=None):
     from scripts.learning import wake
 
     review = None
@@ -1054,20 +1102,16 @@ def _run_scope(record, config, path, *, capacity, now, active=None):
         db.row_factory = sqlite3.Row
         report = _inspect(db, config, record, now, check_linked=not review)
     report['publication_recovery'] = review
-    if report['reason'] != 'ready':
+    if not _admit(report, config, record, now, occupied, active):
         return report
-    if wait := _foreground_wait(config, now, active):
-        report.update(wait)
-    elif not capacity:
-        report['reason'] = 'tick_capacity'
-    elif wake(config, scheduler=True) is None:
+    if wake(config, scheduler=True) is None:
         report['reason'] = 'worker_busy'
     else:
         report.update(reason='started', last_started_at=now)
     return report
 
 
-def _tick_scope(record, config, path, *, dry_run, capacity, now, active=None):
+def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
     from scripts.learning import private_worker_file
 
     state = path.parent
@@ -1079,11 +1123,12 @@ def _tick_scope(record, config, path, *, dry_run, capacity, now, active=None):
             return recovery
         with _snapshot(path) as db:
             report = _inspect(db, config, record, now)
-            if report['reason'] == 'ready' and (wait := _foreground_wait(config, now, active)):
-                report.update(wait)
-            elif report['reason'] == 'ready':
-                report['reason'] = ('worker_busy' if _held(state / 'worker.lock') else
-                                    'would_start' if capacity else 'tick_capacity')
+            admitted = _admit(report, config, record, now, occupied, active)
+            if admitted or report['reason'] == 'tick_capacity':
+                if _held(state / 'worker.lock'):
+                    report['reason'] = 'worker_busy'
+                elif admitted:
+                    report['reason'] = 'would_start'
         return report
     with private_worker_file(state / 'timer.lock') as lock:
         try:
@@ -1093,7 +1138,7 @@ def _tick_scope(record, config, path, *, dry_run, capacity, now, active=None):
         current = _current(record)
         if current is None:
             return _recover_revoked_publication(record, dry_run=False)
-        return _run_scope(record, current, path, capacity=capacity, now=now, active=active)
+        return _run_scope(record, current, path, occupied=occupied, now=now, active=active)
 
 
 def _mechanism():
@@ -1106,24 +1151,35 @@ def _public(record):
               'last_activity_at', 'next_due_at', 'retry_at')
     result = {field: record.get(field) for field in fields}
     phase = record.get('dispatch_state')
-    if phase in ('foreground_active', 'foreground_unavailable', 'resumed', 'stopped'):
+    if phase in (*_RESUME, 'resumed', 'stopped'):
         result['dispatch_state'] = phase
-        if phase in ('foreground_active', 'foreground_unavailable'):
-            result['dispatch_resume_when'] = ('foreground_clear' if phase == 'foreground_active'
-                                               else 'foreground_check_available')
+        if phase in _RESUME:
+            result['dispatch_resume_when'] = _RESUME[phase]
         elif type(record.get('dispatch_wait_ms')) is int and record['dispatch_wait_ms'] >= 0:
             result['dispatch_wait_ms'] = record['dispatch_wait_ms']
-    if result['reason'] == 'foreground_active':
-        result['resume_when'] = 'foreground_clear'
-    if result['reason'] == 'foreground_unavailable':
-        result['resume_when'] = 'foreground_check_available'
+    if isinstance(result['reason'], str) and result['reason'] in _RESUME:
+        result['resume_when'] = _RESUME[result['reason']]
+    if record.get('capacity_basis') in ('unmeasured', 'healthy_overlap', 'recovering', 'foreground_slowdown',
+                                        'provider_throttled', 'provider_failure') and record.get('provider_limit') in (1, 2):
+        result.update(capacity_basis=record['capacity_basis'], provider_limit=record['provider_limit'])
     for field in result:
         if field.endswith('_at') and result[field] is not None:
             result[field] = _timestamp(result[field]).isoformat()
     return result
 
 
-def _tick(records, *, dry_run):
+def recheck_delay(report):
+    """Keep regular polling unless an eligible scope has an earlier recheck."""
+    now = time.time()
+    delay = WATCH_INTERVAL_SECONDS
+    for row in report.get('scopes', ()):
+        if row.get('reason') in _RESUME and row.get('next_due_at'):
+            due = datetime.fromisoformat(row['next_due_at']).timestamp()
+            delay = min(delay, max(1, due - now))
+    return delay
+
+
+def _tick(records, *, dry_run, retry_only=False):
     reports = []
     now = time.time()
     # Inspect other journals only if there is due work. Reuse this hint for
@@ -1133,10 +1189,10 @@ def _tick(records, *, dry_run):
     def active():
         nonlocal snapshot
         if snapshot is None:
-            snapshot = priority.foreground(records=records, dry_run=dry_run)
+            snapshot = _demand(records=records, dry_run=dry_run)
         return snapshot
 
-    occupied = set()
+    occupied = []
     # A worker inherits its lock before Popen returns. Its parent can die
     # before recording the start, so timestamps alone cannot bound capacity.
     for record in records.values():
@@ -1144,10 +1200,22 @@ def _tick(records, *, dry_run):
             state = Path(record['state'])
             if ((state / 'worker.lock').exists() and (holder := _current(record))
                     and _held(_journal(state).parent / 'worker.lock')):
-                occupied.update(priority.resources(holder))
+                occupied.append(priority.resources(holder))
         except (OSError, ValueError):
             continue
-    for record in sorted(records.values(), key=lambda row: (row.get('last_started_at') or 0, registry.key(row))):
+
+    def order(row):
+        # A first deferral wins. For equal launch histories, give a scope with
+        # observed work a chance before a new, empty periodic scan. These are
+        # hints only. The scope must still pass the live eligibility checks.
+        observed = row.get('last_message_seq') or row.get('oldest_task_age_seconds') is not None
+        return (min(now, row.get('capacity_wait_at') or now), row.get('last_started_at') or 0,
+                not observed, row.get('registered_at', now), registry.key(row))
+
+    for record in sorted(records.values(), key=order):
+        if retry_only and (record.get('reason') not in tuple(_RESUME)
+                           or not record.get('next_due_at') or record['next_due_at'] > now):
+            continue
         identity = {field: record[field] for field in ('root', 'journal_kind', 'profile', 'state')}
         try:
             config = _current(record)
@@ -1156,8 +1224,7 @@ def _tick(records, *, dry_run):
             else:
                 path = _journal(Path(record['state']))
                 routes = priority.resources(config) if config else {None}
-                update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active,
-                                     capacity=not priority.conflicts(routes, occupied))
+                update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active, occupied=occupied)
         except FileNotFoundError:
             update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}
         except WalSnapshotUnavailable:
@@ -1169,7 +1236,9 @@ def _tick(records, *, dry_run):
         except (ValueError, sqlite3.DatabaseError):
             update = {'reason': 'scope_or_journal_invalid'}
         if update['reason'] in {'started', 'would_start'}:
-            occupied.update(routes)
+            occupied.append(routes)
+        for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
+            update.setdefault(field, None)
         update['last_check_at'] = now
         if not dry_run:
             _update(identity, update, snapshot=record)
@@ -1177,8 +1246,8 @@ def _tick(records, *, dry_run):
     return reports
 
 
-def tick(*, dry_run=False, _fallback=False):
-    """Check registered scopes and admit at most one worker per competing provider."""
+def tick(*, dry_run=False, _fallback=False, _retry_only=False):
+    """Check registered scopes against current local demand and measured capacity."""
     report = {'mechanism': 'idle-timer' if _fallback else _mechanism(), 'dry_run': dry_run, 'scopes': []}
     try:
         if not (records := registry.read()):
@@ -1188,12 +1257,12 @@ def tick(*, dry_run=False, _fallback=False):
         else:
             with registry.lock('tick.lock') as acquired:
                 if acquired:
-                    if _fallback:
+                    if _fallback or _retry_only:
                         from scripts.learning_agent_lifecycle import watch_allowed
 
                         if not watch_allowed():
                             return report
-                    report['scopes'] = _tick(registry.read(), dry_run=False)
+                    report['scopes'] = _tick(registry.read(), dry_run=False, retry_only=_retry_only)
                 else:
                     report['reason'] = 'tick_busy'
     except (OSError, ValueError):

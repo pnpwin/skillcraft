@@ -9,10 +9,7 @@ import re
 import stat
 from time import monotonic
 
-from scripts import learning, learning_home, learning_scheduler
-from scripts.codex_history import is_suggestion_request
-from scripts.learning_history import _excerpt
-from scripts.learning_observations import finish_task_prompt, observation_kind, retained_text, save_task_text
+from scripts import learning, learning_home
 
 
 def _policy(project, profile):
@@ -69,14 +66,28 @@ def _visible_answer(text):
     return None
 
 
+def _begin_recovery(db, config, profile, stamp, *, pairs=True):
+    if pairs:
+        # Load the writer's dependencies before taking the SQLite lock and
+        # checking consent. Most interactive scans only advance a cursor.
+        from scripts import learning_history, learning_journal, learning_observations, learning_scheduler
+
+    db.execute('BEGIN IMMEDIATE')
+    current = _policy(str(config['root']), profile)
+    if current and current['fingerprint'] == config['fingerprint'] and _approval_stamp(current) == stamp:
+        return current
+    return None
+
+
 def _record_pair(config, profile, session, turn, prompt, answer, stamp):
     """Only for verified source pairs. Never change the pending turn, wake a worker or credit a skill."""
+    from scripts import learning_scheduler
+
     if not all(text and text.strip() for text in (prompt, answer)):
         return False
     with learning.connection(config) as db:
-        db.execute('BEGIN IMMEDIATE')
-        latest = _policy(str(config['root']), profile)
-        if not latest or latest['fingerprint'] != config['fingerprint'] or _approval_stamp(latest) != stamp:
+        latest = _begin_recovery(db, config, profile, stamp)
+        if not latest:
             return False
         inserted = _insert_pair(db, config, session, turn, prompt, answer, allow_partial=False, live_stop=True)
         if inserted and learning_scheduler.policy(latest):
@@ -85,7 +96,9 @@ def _record_pair(config, profile, session, turn, prompt, answer, stamp):
 
 
 def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None, live_stop=False):
-    from scripts import learning_journal
+    from scripts import learning_journal, learning_scheduler
+    from scripts.learning_history import _excerpt
+    from scripts.learning_observations import finish_task_prompt, observation_kind, retained_text, save_task_text
 
     if not all(text and text.strip() for text in (prompt, answer)):
         return False
@@ -285,6 +298,8 @@ class DesktopTurn:
         """Materialize selected text only after observing native completion."""
         if not (self.valid and self.context and self.prompt and self.answer):
             return None
+        from scripts.codex_history import is_suggestion_request
+
         try:
             def parts(offset, part_type):
                 if type(offset) is not int or not 0 < offset < end:
@@ -438,10 +453,7 @@ def reconcile(project, event):
                 offset, latest, pairs, skipped, more = _scan(
                     stream, size, position, latest, stamp, session, project, event.get('turn_id'),
                     progress=progress, targets=targets)
-                db.execute('BEGIN IMMEDIATE')
-                current = _policy(project, profile)
-                if (not current or current['fingerprint'] != config['fingerprint']
-                        or _approval_stamp(current) != stamp):
+                if not _begin_recovery(db, config, profile, stamp, pairs=bool(pairs)):
                     return {'status': 'policy_inactive'}
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
@@ -464,6 +476,8 @@ def reconcile(project, event):
 
 def _desktop_prompt(event, session, turn, project, profile, stamp):
     """Match a live Stop to a single prompt in the latest native Desktop turn."""
+    from scripts.codex_history import is_suggestion_request
+
     answer = event.get('last_assistant_message')
     if (event.get('stop_hook_active') is not False or event.get('cwd') != project
             or not isinstance(answer, str) or not answer.strip() or not _visible_answer(answer)

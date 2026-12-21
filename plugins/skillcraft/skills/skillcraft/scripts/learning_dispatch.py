@@ -12,11 +12,13 @@ import time
 from time import sleep
 import uuid
 
+from scripts import learning_capacity as capacity, learning_capacity_signals as signals
 from scripts import learning_priority as priority, learning_scheduler_registry as registry
 
 
 _worker = ContextVar('automatic_learning_worker', default=None)
 _reservation = ContextVar('learning_next_attempt', default=None)
+_ticket = ContextVar('learning_capacity_ticket', default=None)
 
 
 def current():
@@ -178,6 +180,9 @@ def automatic(config, db, *, background):
     finally:
         _reservation.reset(claim)
         _worker.reset(token)
+        if active:
+            for ticket in active.cooldowns.values():
+                ticket.close()
         if active and active.issued and not db.in_transaction:
             # If the process exits here, the startup check preserves the charge.
             try:
@@ -257,27 +262,35 @@ class Worker:
         self.owner = get_ident()
         self.identity = registry.scope(config)
         self.lock = Lock()
-        self.waiters = 0
+        self.waiters = {}
         self.issued = []
+        self.cooldowns = {}
 
-    def demand(self, route, *, resolving=False):
+    def demand(self, route, *, resolving=False, ticket=None):
+        readings = signals.Signals() if ticket is not None else None
         try:
             records = registry.read()
             if self.identity:
                 # Native completion can wake us before the timer registers.
                 records.setdefault(registry.key(self.identity), self.identity)
-            active = priority.foreground(records=records, current=self.config)
+            active = priority.foreground(records=records, signals=readings)
         except (ValueError, OSError):
             active = {priority.UNAVAILABLE}
+        # A local Codex thread can discover the route without submitting a
+        # turn. The channel always checks the resolved (or unknown) route.
+        reason = None
         if priority.UNAVAILABLE in active:
-            return 'foreground_unavailable'
-        if resolving and None not in active:
-            # A local Codex thread can discover the route without submitting a
-            # turn. The channel always checks the resolved (or unknown) route.
-            return None
-        if priority.conflicts({route}, active):
-            return 'foreground_active'
-        return None
+            reason = 'foreground_unavailable'
+        elif not (resolving and None not in active) and priority.conflicts({route}, active):
+            reason = 'foreground_active'
+        if ticket is not None:
+            try:
+                if not reason:
+                    return ticket.check(route, readings.advice({route}, waited_ms=ticket.waited_ms))
+                ticket.yield_slot()
+            except (OSError, ValueError) as error:
+                raise Deferred('service_unavailable') from error
+        return reason
 
     def report(self, reason, elapsed=None):
         from scripts.learning_scheduler import _update
@@ -285,10 +298,15 @@ class Worker:
         if not self.identity:
             return
         with self.lock:
-            entering = elapsed is None
-            self.waiters += 1 if entering else -1
-            if self.waiters != int(entering):
-                return
+            previous = next(iter(self.waiters.values()), None)
+            if elapsed is None:
+                self.waiters[get_ident()] = reason
+            else:
+                self.waiters.pop(get_ident(), None)
+            if self.waiters:
+                reason, elapsed = next(iter(self.waiters.values())), None
+                if reason == previous:
+                    return
             fields = {'dispatch_state': reason, 'dispatch_wait_ms': elapsed}
             try:
                 _update(self.identity, fields)
@@ -296,21 +314,23 @@ class Worker:
                 # Reporting cannot authorize dispatch or consume a retry.
                 pass
 
-    def wait(self, route, *, alive=None, resolving=False):
+    def wait(self, route, *, alive=None, resolving=False, ticket=None):
         from scripts.runtime import require_model_consent
 
-        start = None
+        start = previous = None
         status = 'stopped'
         try:
             while True:
                 require_model_consent()
-                reason = self.demand(route, resolving=resolving)
+                reason = self.demand(route, resolving=resolving, ticket=ticket)
                 if not reason:
                     status = 'resumed'
                     return
                 if start is None:
                     start = time.monotonic()
+                if reason != previous:
                     self.report(reason)
+                    previous = reason
                 if alive is not None and not alive():
                     raise BrokenPipeError('Learning runner exited before dispatch')
                 # No SQLite transaction, registry lock or provider slot is held
@@ -320,13 +340,18 @@ class Worker:
             if start is not None:
                 self.report(status, round(1000 * (time.monotonic() - start)))
 
-    def grant(self, send, *, route=None, alive=None, admission=None, prepare=None):
+    def grant(self, send, *, route=None, alive=None, admission=None, prepare=None, ticket=None):
         from scripts.runtime import require_model_consent
 
         def permitted():
             # Resume reporting and foreground reads can both wait for I/O.
-            # Check consent last for both scheduled and after-turn work.
-            if self.demand(route):
+            # Check both before observing history and immediately before issue.
+            require_model_consent()
+            if self.demand(route, ticket=ticket):
+                return False
+            # History reads and the cross-process slot check can both wait.
+            # Take a final live-only observation after those operations.
+            if ticket is not None and self.demand(route):
                 return False
             require_model_consent()
             return True
@@ -349,7 +374,7 @@ class Worker:
                 with connection(self.config) as db:
                     if claim.send(db, send, ready, admission):
                         return
-            self.wait(route, alive=alive)
+            self.wait(route, alive=alive, ticket=ticket)
 
 
 def before_attempt(model, options):
@@ -360,6 +385,59 @@ def before_attempt(model, options):
             worker.wait(route, resolving=True)
         else:
             worker.wait(route)
+
+
+@contextmanager
+def _slot():
+    try:
+        ticket = capacity.Ticket()
+    except (OSError, ValueError) as error:
+        raise Deferred('service_unavailable') from error
+    try:
+        yield ticket
+    finally:
+        if ticket.granted and ticket.pressure and current():
+            # The journal is committed at job exit. Until then, let other
+            # processes and retries see a bounded hold, with no response data.
+            try:
+                ticket.backoff(ticket.pressure)
+            except (OSError, ValueError):
+                ticket.close()
+            else:
+                worker = current()
+                with worker.lock:
+                    previous = worker.cooldowns.get(ticket.route)
+                    worker.cooldowns[ticket.route] = ticket
+                if previous:
+                    previous.close()
+        else:
+            ticket.close()
+
+
+def observe_outcome(reading):
+    ticket = _ticket.get()
+    if ticket is not None and not reading.get('no_dispatch'):
+        if reading.get('throttled') is True:
+            ticket.pressure = 'provider_throttled'
+        elif 'start_ms' in reading and reading.get('outcome') in ('error', 'timeout'):
+            ticket.pressure = 'provider_failure'
+
+
+def run_attempt(execute, prompt, output, model, **options):
+    before_attempt(model, options)
+    if current() is None or options.get('operation', 'run') != 'run':
+        return execute(prompt, output, model, **options)
+    with _slot() as ticket:
+        token = _ticket.set(ticket)
+        try:
+            result = execute(prompt, output, model, **options)
+            if result.get('status') == 'rate_limited' or result.get('error_code') == 'rate_limited':
+                ticket.pressure = 'provider_throttled'
+            elif result.get('status') in ('timeout', 'timed_out') and ticket.pressure is None:
+                ticket.pressure = 'provider_failure'
+            return result
+        finally:
+            _ticket.reset(token)
 
 
 class Channel:
@@ -403,7 +481,7 @@ class Channel:
                 self.final.replace(self.staged)
             raise
 
-    def authorize(self, proc, timeout):
+    def authorize(self, proc, timeout, ticket):
         self.child.close()
         deadline = time.monotonic() + timeout
         # The two Python adapters and the Node adapter request admission
@@ -428,10 +506,11 @@ class Channel:
                 elif line != b'?\n':
                     raise ValueError('Malformed Learning admission signal')
                 start = time.monotonic()
-                self.worker.wait(route, alive=lambda: proc.poll() is None)
+                self.worker.wait(route, alive=lambda: proc.poll() is None, ticket=ticket)
 
-                self.worker.grant(self.send, route=route, alive=lambda: proc.poll() is None,
+                self.worker.grant(self.send, route=route, alive=lambda: proc.poll() is None, ticket=ticket,
                                   admission=self.admission, prepare=None if self.grants else self.prepare)
+                ticket.granted = True
                 deadline += time.monotonic() - start
                 self.grants += 1
         return max(0, deadline - time.monotonic())
@@ -453,23 +532,24 @@ def client_lock(output):
 
 def run(command, request, output, model, *, cwd, env, timeout):
     """Keep control and consent on the original thread, including nested evaluations."""
+    from contextlib import nullcontext
     from scripts.learning_timing_background import launched
     from scripts.runtime import cancel_runner
 
     # Drain diagnostics without blocking an initializing runner on a full pipe.
     with (Channel(request['harness'], model, output) as channel, tempfile.TemporaryFile(mode='w+') as errors,
-          client_lock(output) as guard):
+          client_lock(output) as guard, (nullcontext(_ticket.get()) if _ticket.get() else _slot()) as ticket):
         fd = channel.child.fileno()
         if _reservation.get() is not None:
             relative = output.relative_to(channel.worker.config['state'])
             channel.admission = str(relative), request['run_id']
         proc = subprocess.Popen([*command, f'--learning-dispatch-fd={fd}'], cwd=cwd, env=env,
                                 stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
-                                pass_fds=(fd, guard))
+                                pass_fds=(fd, guard, ticket.fd))
         launched(request)
 
         try:
-            remaining = channel.authorize(proc, timeout)
+            remaining = channel.authorize(proc, timeout, ticket)
             proc.wait(timeout=remaining)
         except (KeyboardInterrupt, subprocess.TimeoutExpired):
             channel.parent.close()

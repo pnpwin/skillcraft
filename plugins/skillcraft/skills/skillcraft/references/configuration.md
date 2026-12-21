@@ -332,7 +332,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   `idle_minutes` sets the quiet period. The default detached timer requires a
   new event after process loss. An explicitly installed [macOS login job](learning.md#resuming-after-login)
   replaces recurring timers for the same home directory and checks registered
-  journals once per minute. A client with a separate home and scheduler
+  journals every minute. A deferred scope can get an earlier recheck.
+  A client with a separate home and scheduler
   registry keeps its own standard timer.
   Both paths recheck enrollment and use the same worker lock. The scheduled
   worker checks quiet time and the retry deadline again at startup. A new
@@ -341,6 +342,11 @@ inherits periodic Improve when `periodic_review` is omitted.
   Automatic workers check live interactive demand again before each model
   submission, including the next item, a nested check and a retry. A competing
   request waits without spending an attempt. A call in progress continues.
+  The scheduler normally admits one automatic call per shared provider.
+  Comparable local timings can allow a second call or briefly delay a start.
+  A recent provider failure or throttling can extend the wait before a retry.
+  The wait applies if either request has an unknown provider.
+  No latency settings, extra model calls or additional permissions are needed.
   The same checks apply when a project sends a lesson to an enrolled Home
   worker. Home saves the intake first. With `drain_queue: false`, the worker
   waits for the competing turn. After a service outage, an allowed retry can
@@ -349,7 +355,7 @@ inherits periodic Improve when `periodic_review` is omitted.
   See [provider matching and signal limits](learning.md#interactive-use-of-a-shared-provider).
   `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
-  delays of 2 and 8 seconds for transient runner or provider errors. This
+  minimum delays of 2 and 8 seconds for transient runner or provider errors. This
   includes confirmed Codex connection failures and stream interruptions.
   A generic failed turn, a permission denial or a validation error does
   not authorize a retry. Each retry of an early or automatically replayed

@@ -135,14 +135,14 @@ def live(db, *, record=None, dry_run=True):
     return active
 
 
-def foreground(*, records=None, dry_run=False, current=None):
-    """Project boundaries stay intact. Only opaque active resources leave this function."""
+def foreground(*, records=None, dry_run=False, current=None, signals=None):
+    """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
 
     active = set()
-    # Reuse the approval just checked by the serving timer or worker. Other
-    # scopes need fresh approval, but never a catalog or model inventory.
-    identity = registry.scope(current) if current else None
+    # A worker can outlive the policy it started with. Recheck even its
+    # own enrollment before reading any historical measurements.
+    identity = registry.scope(current) if current and signals is None else None
     for record in (registry.read() if records is None else records).values():
         try:
             if identity and all(record.get(k) == v for k, v in identity.items()):
@@ -156,6 +156,8 @@ def foreground(*, records=None, dry_run=False, current=None):
             if dry_run:
                 with scheduler._snapshot(path, read_only=True) as db:
                     hints = live(db, record=record)
+                    if signals is not None:
+                        signals.observe(db)
                 active.update(hints)
             else:
                 # Wait briefly behind a local commit. The user capture path
@@ -163,6 +165,8 @@ def foreground(*, records=None, dry_run=False, current=None):
                 with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.01)) as db:
                     db.execute('PRAGMA trusted_schema=OFF')
                     active.update(live(db, record=record, dry_run=False))
+                    if signals is not None:
+                        signals.observe(db)
         except scheduler.JournalSnapshotUnavailable:
             active.add(UNAVAILABLE)
         except sqlite3.OperationalError as error:

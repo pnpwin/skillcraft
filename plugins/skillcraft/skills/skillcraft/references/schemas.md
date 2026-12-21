@@ -45,6 +45,22 @@ with `foreground_check_available`. After the wait it reports `resumed` or
 `stopped` with a nonnegative `dispatch_wait_ms` when available. Parallel
 checks can share a hold. These fields contain no message or model text.
 
+When a scope is ready for a capacity check, the scheduler can report
+`provider_limit` (1 or 2) and `capacity_basis`. The basis is `unmeasured`
+for the conservative default, `healthy_overlap` for two slots, `recovering`
+for a single slot after a slowdown or one of the delay reasons below.
+No provider, prompt or timing sample appears in these fields.
+
+| Timer reason | Waiting worker state | Resume condition |
+| --- | --- | --- |
+| `tick_capacity` | `provider_capacity` | `provider_capacity` |
+| `foreground_slowdown` | `foreground_slowdown` | `provider_recheck` |
+| `provider_throttled` | `provider_throttled` | `provider_recheck` |
+| `provider_failure` | `provider_failure` | `provider_recheck` |
+
+Timer decisions use `resume_when` and `next_due_at`. An active worker uses
+`dispatch_resume_when` and rechecks authorization before it sends.
+
 Before native admission a local automatic run uses `request.pending.json`.
 The parent moves the input to `request.json` before granting submission.
 The request file alone cannot prove execution. A private `retry-pending.json`

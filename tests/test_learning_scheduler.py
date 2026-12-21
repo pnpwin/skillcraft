@@ -90,6 +90,42 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(config['state'].exists())
         self.wake.assert_not_called()
 
+    def test_activity_breaks_a_first_start_tie_and_the_deferred_project_is_next(self):
+        self.check_first_start(queued=False)
+
+    def test_a_known_pending_task_breaks_the_tie_even_without_messages(self):
+        self.check_first_start(queued=True)
+
+    def check_first_start(self, *, queued):
+        empty = self.config('a')
+        active = self.config('z')
+        for config in (empty, active):
+            config['automation'].update(create=True, harnesses={'codex': {'model': 'offline'}})
+            config['sources'] = ['sessions']
+            scheduler.register(config)
+            self.now += 1
+        with learning.connection(empty):
+            pass
+        self.journal(active, queued=queued)
+        if queued:
+            with learning.connection(active) as db:
+                db.execute('DELETE FROM messages')
+        scheduler.tick()
+        self.wake.assert_not_called()
+        self.now += 61
+
+        def reasons(**kwargs):
+            return {row['root']: row['reason'] for row in scheduler.tick(**kwargs)['scopes']}
+
+        waiting, work = str(empty['root']), str(active['root'])
+        self.assertEqual(reasons(dry_run=True), {waiting: 'tick_capacity', work: 'would_start'})
+        self.wake.assert_not_called()
+        self.assertEqual(reasons(), {waiting: 'tick_capacity', work: 'started'})
+        self.wake.assert_called_once_with(active, scheduler=True)
+        self.now += 61
+        self.assertEqual(reasons(), {waiting: 'started', work: 'tick_capacity'})
+        self.wake.assert_called_with(empty, scheduler=True)
+
     def test_first_observation_of_a_legacy_message_starts_the_idle_interval(self):
         config = self.config()
         path = self.journal(config)
