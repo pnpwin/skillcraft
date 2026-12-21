@@ -411,7 +411,7 @@ class LearningTest(unittest.TestCase):
         self.enable()
         self.assertIsInstance(learning.require_model_approval(self.config), dict)
 
-    def check_checkpoint_after_wait(self, *, revoke):
+    def check_checkpoint_after_wait(self, *, revoke, reconnect=False):
         from scripts import learning_dispatch, learning_priority, runtime
 
         self.configuration['skills']['demo']['auto_apply'] = False
@@ -431,24 +431,43 @@ class LearningTest(unittest.TestCase):
                 (self.config['state'] / 'enabled').unlink()
             busy.clear()
 
+        def execute(*args, **kwargs):
+            if reconnect:
+                # Hermes may seek a second admission on the same ticket.
+                learning_dispatch._ticket.get().granted = True
+                (self.config['state'] / 'enabled').unlink()
+                with self.assertRaises(runtime.ModelLaunchDenied) as denial:
+                    runtime.require_model_consent()
+                raise denial.exception
+            return {'status': 'failed'}
+
         with (learning.private_worker_file(self.config['state'] / 'worker.lock') as lock,
               patch.object(learning_priority, 'foreground', return_value=busy),
               patch.object(learning_dispatch, 'sleep', side_effect=finish) as wait,
-              patch.object(runtime, '_run_once', return_value={'status': 'failed'}) as send):
+              patch.object(runtime, '_run_once', side_effect=execute) as send):
             learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
-        wait.assert_called_once()
-        if revoke:
-            send.assert_not_called()
+            wait.assert_called_once()
+            self.assertEqual(0 if revoke else 1, send.call_count)
             with learning.connection(self.config) as db:
                 self.assertEqual('blocked', db.execute('SELECT status FROM revisions').fetchone()[0])
-        else:
+            if revoke or reconnect:
+                self.enable()
+            with learning.connection(self.config) as db:
+                learning.queue(db, 'second-wake')
+            learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
             send.assert_called_once()
+            with learning.connection(self.config) as db:
+                second = db.execute('SELECT status FROM revisions ORDER BY id DESC LIMIT 1').fetchone()
+                self.assertEqual('blocked' if revoke else 'retry_suppressed', second[0])
 
     def test_automatic_checkpoint_rechecks_enrollment_after_foreground_wait(self):
         self.check_checkpoint_after_wait(revoke=True)
 
     def test_automatic_checkpoint_resumes_once_after_foreground_wait(self):
         self.check_checkpoint_after_wait(revoke=False)
+
+    def test_denial_after_first_checkpoint_grant_does_not_authorize_replay(self):
+        self.check_checkpoint_after_wait(revoke=False, reconnect=True)
 
     def test_changed_fixture_blocks_model_until_owner_reenables(self):
         fixture = self.project / 'fixture.txt'

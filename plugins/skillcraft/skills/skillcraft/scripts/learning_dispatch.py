@@ -25,6 +25,12 @@ def current():
     return _worker.get()
 
 
+def granted():
+    """A native reconnect may ask again after receiving the first grant."""
+    ticket = _ticket.get()
+    return ticket is not None and ticket.granted
+
+
 class Deferred(Exception):
     """Keep the current durable slot open. No new request was admitted."""
 

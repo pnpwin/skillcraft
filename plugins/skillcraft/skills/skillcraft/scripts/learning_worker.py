@@ -689,7 +689,9 @@ def failed_optimizer_input_seen(db, name, version, input_hash, attempt):
             report = read_json(report_path)
         except (OSError, ValueError, TypeError):
             continue
-        if (report.get('optimizer', {}).get('input_hash') == input_hash
+        optimizer = report.get('optimizer', {})
+        if (optimizer.get('input_hash') == input_hash
+                and optimizer.get('no_dispatch') is not True
                 and load_saved_proposal(path, report) is None):
             return True
     return False
@@ -882,8 +884,9 @@ def _commit_activation_cases(db, name, version, attempt, promotion):
     save_protected_cases(db, name, version, intent['protected_cases'])
 
 
-def _guard_checkpoint(config, name, settings, source, is_linked):
+def _guard_checkpoint(config, name, settings, source, is_linked, report):
     """Keep the original checkpoint grant live across waits and native sends."""
+    from scripts import learning_dispatch
     from scripts.learning import config_for
     from scripts.runtime import ModelLaunchDenied, guard_model_input
 
@@ -895,6 +898,10 @@ def _guard_checkpoint(config, name, settings, source, is_linked):
                 or current.get('learning_permissions', {}).get('background') is False
                 or current['skills'].get(name) != settings
                 or source_identity(current, settings) != (source, is_linked)):
+            # A checkpoint has one optimizer attempt. A later wake may submit
+            # the same input only if consent stopped it before the first grant.
+            if report.get('status') == 'optimizing' and not learning_dispatch.granted():
+                report['optimizer']['no_dispatch'] = True
             raise ModelLaunchDenied('Owner approval changed before background checkpoint dispatch')
 
     guard_model_input(check)
@@ -1010,7 +1017,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         from scripts.learning_promotion import promote, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
         if not scheduled and learning_dispatch.current() is not None:
-            _guard_checkpoint(config, name, settings, source, is_linked)
+            _guard_checkpoint(config, name, settings, source, is_linked, report)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):
             runtime_dir = tempfile.TemporaryDirectory(prefix='skillcraft-codex-', dir=config['state'])
 
