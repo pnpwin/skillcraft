@@ -321,8 +321,19 @@ flowchart TD
     COVERAGE -->|Personal skill| OWNER_CHECK{"Both scopes allow background work, current version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
     OWNER_CHECK -->|Yes| HANDOFF["Release the project lock and wait for Home if busy"]
-    HANDOFF --> HOME_INTAKE["Home records the approved lesson in its own queue"]
-    HOME_INTAKE -->|Automatic wake| HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
+    HANDOFF --> HOME_GRANTS{"Project and Home still approved before reading and saving?"}
+    HOME_GRANTS -->|No| HOME_RETRY["Roll back unfinished intake. Recheck on a later approved project wake"]
+    HOME_GRANTS -->|Yes| HOME_RECEIPT{"Existing manual receipt or review decision?"}
+    HOME_RECEIPT -->|Yes| HOME_KEEP["Keep the owner's decision"]
+    HOME_RECEIPT -->|No| HOME_TASK_ROUTE{"Current evidence, route and skill version?"}
+    HOME_TASK_ROUTE -->|No| HOME_REVIEW["Keep the rule for manual review"]
+    HOME_TASK_ROUTE -->|Yes| HOME_INTAKE["Reserve one observation and queue entry for this transfer"]
+    HOME_INTAKE -->|Timer confirmed under current approvals| HOME_TASK["Home assesses a separate inferred lesson and rechecks its evidence"]
+    HOME_INTAKE -->|Timer unavailable| HOME_PENDING["Keep unfinished entries for a later approved project wake"]
+    HOME_INTAKE -->|Timer disabled| HOME_DIRECT["Service a due regular pass first, then handle each transfer under the same lock"]
+    HOME_DIRECT -->|Deferred| HOME_PENDING
+    HOME_DIRECT -->|Eligible| HOME_TASK
+    HOME_PENDING --> HOME_GRANTS
     HOME_TASK -.->|Every automatic submission| BG_CHECK
     HOME_TASK --> PREFLIGHT
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}

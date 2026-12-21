@@ -304,6 +304,18 @@ Home before handing off the pending rule. A manual `work` invocation can
 therefore wait for another review to finish. Capture hooks return without
 waiting for that handoff. A targeted retry passes only the selected rule.
 
+Home checks the current project evidence and destination version before
+committing a group of inferred lessons. A concurrent project journal write
+can postpone the group until another eligible project wake. With a timer,
+only a confirmed handoff is eligible for automatic Home processing. Without
+a timer, an unfinished lesson stays eligible for the next project wake.
+
+Through 0.1.16, a pending timerless import and a manual import could both
+have the same `received` receipt. Home keeps these ambiguous entries manual
+on upgrade. To resume one, review the project and Home approvals, then run
+the targeted Home import explicitly with the original project and witness.
+The worker checks the route again and reuses the saved observation.
+
 A combined or ambiguous skill read, a project-bound instruction, a stale skill
 version, or a stale approval keeps a correction from publishing. A route is
 rechecked before review and publication. A replay of the same lesson for the

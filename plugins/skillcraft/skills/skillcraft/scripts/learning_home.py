@@ -1,5 +1,5 @@
 """Route attributable, portable project corrections to an enrolled home skill."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from scripts.learning_automation import permits
+from scripts.learning_scheduler_registry import Inspection, InspectionStopped
 
 
 SCHEMA = (
@@ -88,11 +89,11 @@ def _require_background(config, role):
         raise ValueError(f'Background Learning is disabled for the {role}')
 
 
-def _policy_identity(config):
+def _policy_identity(config, *, check=None):
     from scripts.learning_automation import automation_approval
 
     approved = config.get('automation_inputs')
-    if automation_approval(config) != approved:
+    if automation_approval(config, recheck=check) != approved:
         raise ValueError('Learning inputs changed since approval')
     return _identity([config['fingerprint'], config.get('approval'), approved])
 
@@ -264,43 +265,54 @@ def stage_task_lesson(db, project, target, lesson, rows, proposal):
     return witness
 
 
-def verify_task_review(route, *, original=None):
+def verify_task_review(route, *, original=None, check=None):
     from scripts.learning import config_for
     from scripts.learning_route_proof import verify
 
     root = Path(route['target']['project_root'])
     project = config_for(root, trusted_internal=True)
-    if not project or project['root'] != root or _policy_identity(project) != route['target']['project_policy']:
+    if check and not project:
+        raise InspectionStopped
+    if not project or project['root'] != root or _policy_identity(project, check=check) != route['target']['project_policy']:
         raise ValueError('Origin policy changed since the project assessment')
-    with _origin_outbox(project) as origin:
+    with _origin_outbox(project, check=check) as origin:
         origin.execute('BEGIN')
         _check_task_origin(origin, route)
+        if check:
+            check()
         verify(origin, project, route, original=original)
 
 
-def _origin_outbox(project):
+@contextmanager
+def _origin_outbox(project, *, check=None):
+    if check:
+        check()
     journal = project['state'] / 'journal.sqlite'
     if journal.resolve(strict=True) != journal or not journal.is_file():
         raise ValueError('The origin journal no longer matches its enrolled scope')
-    db = sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True, timeout=2)
-    db.row_factory = sqlite3.Row
-    return closing(db)
+    with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        yield Inspection(db, check) if check else db
 
 
-def _check_task_route(home, project, route, *, check_version=True):
+def _check_task_route(home, project, route, *, check_version=True, check=None):
     from scripts.utils import tree_hash
 
     target = route['target']
     current = home_configuration(project) if project else None
+    if check and current is None:
+        raise InspectionStopped
     if (current is None or home.get('scope') != 'home' or current['root'] != home['root']
-            or _policy_identity(current) != target['home_policy']
-            or _policy_identity(home) != target['home_policy']):
+            or _policy_identity(current, check=check) != target['home_policy']
+            or _policy_identity(home, check=check) != target['home_policy']):
         raise ValueError('Home Learning approval changed before the inferred lesson could be used')
     _require_background(current, 'destination')
     _require_background(project, 'originating project')
-    if (str(project['root']) != target['project_root'] or _policy_identity(project) != target['project_policy']
+    if (str(project['root']) != target['project_root'] or _policy_identity(project, check=check) != target['project_policy']
             or target['name'] in project.get('excluded_skills', ())):
         raise ValueError('Project Learning approval changed before the inferred lesson could be used')
+    if check:
+        check()
     source = _task_source(current, target['name'])
     if str(source) != target['path'] or (check_version and tree_hash(source) != target['version']):
         raise ValueError('The reviewed Home skill moved or changed. Reflect against its current version.')
@@ -319,13 +331,17 @@ def _check_task_route(home, project, route, *, check_version=True):
 
 def _check_task_origin(origin, route):
     """Verify provenance without loading the originating task's prompts, answers, or fixtures."""
+    from scripts.learning_deliverables import digest
+
     saved = origin.execute('''SELECT json_extract(lesson,'$.status') AS status,
+            json_extract(lesson,'$.transfer_review') AS review,
             json_extract(lesson,'$.home_witness') AS witness, json_extract(lesson,'$.source_ids') AS source_ids,
             json_extract(lesson,'$.task_results') AS task_results, json_extract(lesson,'$.name') AS name,
             json_extract(lesson,'$.rule') AS rule, json_extract(lesson,'$.applies_when') AS condition
         FROM learning_lessons WHERE id=?''', (route['origin_lesson'],)).fetchone()
     target = route['target']
     if (not saved or saved['status'] != 'routed_to_home' or saved['witness'] != route['id']
+            or not saved['review'] or digest(json.loads(saved['review'])) != route['review_hash']
             or (saved['name'], saved['rule'], saved['condition']) != (target['name'], route['rule'], route['condition'])):
         raise ValueError('The originating Reflect lesson did not authorize this exact Home route')
     observations = origin.execute('''SELECT id, skill, version,
@@ -344,27 +360,135 @@ def _check_task_origin(origin, route):
         raise ValueError('The originating Reflect result no longer supports this inferred rule')
 
 
+def _task_grants(home, project):
+    """Keep an interrupted handoff distinct from a decision about the rule."""
+    def check():
+        try:
+            current = _recheck_grant(home, 'destination')
+            _recheck_grant(project, 'originating project')
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise InspectionStopped from error
+        if current.get('continuous_v1') != home.get('continuous_v1'):
+            raise InspectionStopped
+        return True
+
+    return check
+
+
+def _verify_intake(home, project, route, origin, check):
+    _check_task_route(home, project, route, check=check)
+    check()
+    verify_task_review(route, check=check)
+    check()
+    _check_task_route(home, project, route, check=check)
+    saved = origin.execute('SELECT route FROM home_task_lessons WHERE witness=?', (route['id'],)).fetchone()
+    if not saved or json.loads(saved['route']) != route:
+        raise ValueError('The project outbox changed during Home intake')
+    _check_task_origin(origin, route)
+    check()
+
+
 def receive_task_lessons(home, project_root, *, witness=None, automatic=False):
     """Owner-only intake, with read-only access to the explicit origin outbox."""
-    from scripts.learning import config_for, connection
-    from scripts.learning_after_turn import enqueue_observations
-    from scripts.learning_observations import write_observation
+    try:
+        with _task_intake(home, project_root) as transfer:
+            return _receive_task_lessons(transfer, witness=witness, automatic=automatic)
+    except InspectionStopped as error:
+        if automatic:
+            return []
+        raise ValueError('Project and Home Learning must both be approved for intake') from error
 
-    project = config_for(project_root, trusted_internal=True)
+
+def _task_project(project_root):
+    from scripts.learning import config_for
+
+    try:
+        project = config_for(project_root, trusted_internal=True, _clock_only=True)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise InspectionStopped from error
     if not project or project.get('scope') != 'project' or project['root'] != project_root:
-        raise ValueError('The origin of a Home lesson must be an enrolled project root')
+        raise InspectionStopped
+    return project
+
+
+def task_launch_approved(home, project_root):
+    try:
+        return _task_grants(home, _task_project(project_root))()
+    except InspectionStopped:
+        return False
+
+
+class _TaskIntake:
+    """One read-only origin and approval snapshot, valid through handoff."""
+
+    def __init__(self, home, project, origin, check):
+        self.home = home
+        self.project = project
+        self.origin = origin
+        self.check = check
+        self.version = origin.execute('PRAGMA data_version').fetchone()[0]
+        self.accepted = {}
+        self.validation_files = any(
+            x.get('datasets', {}).get('holdout') for x in (project.get('approval') or {}).values())
+
+    def proof_current(self):
+        # The runner can wait behind a foreground turn after intake. Watch
+        # the original journal and separate validation files until dispatch.
+        # Route guards check the individual skill version.
+        from scripts.learning_reflection import _holdout_cases
+
+        try:
+            if self.accepted and self.validation_files:
+                _holdout_cases(self.project, self.origin)
+            # Inspection checks both grants before each statement. A rejection
+            # from an unstable snapshot also needs a fresh decision.
+            if self.origin.execute('PRAGMA data_version').fetchone()[0] != self.version:
+                raise InspectionStopped
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
+            raise InspectionStopped from error
+
+    def confirm(self):
+        # A later lesson can outlive an earlier approval or target.
+        for route in self.accepted.values():
+            self.check()
+            try:
+                _check_task_route(self.home, self.project, route, check=self.check)
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                raise InspectionStopped from error
+        self.proof_current()
+        self.check()
+
+
+@contextmanager
+def _task_intake(home, project_root):
+    project = _task_project(project_root)
     if home.get('scope') != 'home' or not _enabled(home):
         raise ValueError('Receive project task lessons from the enrolled Home worker')
-    with _origin_outbox(project) as origin:
-        if not origin.execute("SELECT 1 FROM sqlite_master WHERE name='home_task_lessons'").fetchone():
-            return []
-        entries = origin.execute('SELECT witness,route FROM home_task_lessons WHERE ? IS NULL OR witness=? ORDER BY rowid',
-                                 (witness, witness)).fetchall()
+    check = _task_grants(home, project)
+    with _origin_outbox(project, check=check) as origin:
+        yield _TaskIntake(home, project, origin, check)
+
+
+def _receive_task_lessons(transfer, *, witness, automatic):
+    from scripts.learning import connection
+    from scripts.learning_after_turn import enqueue_observations
+    from scripts.learning_journal_schema import migration
+    from scripts.learning_observations import write_observation
+
+    home, project, origin, check = transfer.home, transfer.project, transfer.origin, transfer.check
+    if not origin.execute("SELECT 1 FROM sqlite_master WHERE name='home_task_lessons'").fetchone():
+        return []
+    entries = origin.execute('SELECT witness,route FROM home_task_lessons WHERE ? IS NULL OR witness=? ORDER BY rowid',
+                             (witness, witness)).fetchall()
+    if not entries:
+        return []
     outcomes = []
-    with connection(home) as db:
-        _schema(db)
-        db.execute(TASK_INTAKE)
+    with connection(home, route_grants=check) as db:
+        with migration(db, check):
+            _schema(db)
+            db.execute(TASK_INTAKE)
         for entry in entries:
+            check()
             witness = entry['witness']
             prior = db.execute('SELECT status FROM received_home_task_status WHERE witness=?', (witness,)).fetchone()
             if automatic and prior and prior[0] != 'awaiting_timer':
@@ -391,22 +515,24 @@ def receive_task_lessons(home, project_root, *, witness=None, automatic=False):
                     if queued and queued['status'] == 'done':
                         outcome['status'] = 'already_received'
                         continue
-                _check_task_route(home, project, route)
-                with _origin_outbox(project) as origin:
-                    _check_task_origin(origin, route)
-                verify_task_review(route)
+                _verify_intake(home, project, route, origin, check)
                 if not original:
                     harnesses = home['automation'].get('harnesses') or {}
                     if not harnesses:
                         raise ValueError('Configure an approved Home model before reviewing the inferred rule')
                     db.execute('INSERT INTO received_home_lessons VALUES(?,?)', (lesson, witness))
+                    check()
                     write_observation(db, next(iter(harnesses)), witness, witness, witness,
                                       TASK_KIND, topic, topic, bindings={target['name']: target['version']},
                                       excerpt=route['rule'], details={'home_inference': route})
+                    check()
                 row = db.execute('SELECT * FROM observations WHERE topic=? AND kind=?', (topic, TASK_KIND)).fetchone()
+                check()
                 enqueue_observations(db, [row], allowed_hermes_turns={witness})
+                check()
                 queued = db.execute('SELECT id FROM after_turn_queue WHERE topic=?', (topic,)).fetchone()
                 outcome.update(status='received', queue_id=queued['id'])
+                transfer.accepted[target['path'], target['version']] = route
             except (OSError, KeyError, TypeError, ValueError) as error:
                 outcome.update(status='needs_review', reason=str(error))
             finally:
@@ -416,12 +542,26 @@ def receive_task_lessons(home, project_root, *, witness=None, automatic=False):
                     status = outcome['status']
                     if 'queue_id' in outcome:
                         if automatic:
+                            # Until the timer or the timerless worker takes over,
+                            # keep the originating project's wake retryable.
                             status = 'awaiting_timer'
                         elif prior and prior[0] in AUTOMATIC_RECEIPTS:
                             status = prior[0]
+                    check()
                     db.execute('INSERT OR REPLACE INTO received_home_task_status VALUES(?,?,?)',
                                (witness, status, outcome.get('reason')))
+        # A writer may have waited while the owner withdrew either grant.
+        # Raising inside the transaction rolls back observations and receipts together.
+        transfer.confirm()
     return outcomes
+
+
+def _acknowledge_intake(db, intake, status, check):
+    check()
+    db.executemany("UPDATE received_home_task_status SET status=? WHERE witness=? AND status='awaiting_timer'",
+                   ((status, entry['witness']) for entry in intake if 'queue_id' in entry))
+    check()
+    db.commit()
 
 
 def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
@@ -435,34 +575,59 @@ def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
 
         if recovered := recover_interrupted(home):
             return {'status': 'interrupted', 'rolled_back': recovered}
-        routed = lock_fd is not None and policy(home) is not None
-        intake = receive_task_lessons(home, project_root, witness=witness, automatic=routed)
-        queue_ids = [item['queue_id'] for item in intake if 'queue_id' in item]
-        # A normal Home wake cannot reconstruct the project's outbox selector.
-        # Make intake durable before yielding to a foreground turn or backoff.
-        with connection(home) as db, automatic(home, db, background=lock_fd is not None):
-            if queue_ids and routed:
-                # A project completion can precede the first native Home event.
-                # Arm the approved timer before deferring the accepted transfer.
-                try:
-                    armed = start(home)
-                except (OSError, ValueError):
-                    armed = False
-                if not armed:
-                    return {'intake': intake, 'review': [], 'status': 'not_due',
-                            'reason': 'scheduler_unavailable', 'preflight_deferred': True}
-                db.executemany("UPDATE received_home_task_status SET status='received_automatic' "
-                               "WHERE witness=? AND status='awaiting_timer'",
-                               ((entry['witness'],) for entry in intake if 'queue_id' in entry))
-                db.commit()
-                if not service_queue_allowed(home) or preflight_deferred(db, home, routed=True):
-                    return {'intake': intake, 'review': [], 'status': 'not_due', 'preflight_deferred': True}
-            review = work_imported_history(home, db, queue_ids)
-    if any(item['status'] == 'scheduled_due' for item in review):
+        background = lock_fd is not None
+        routed = background and policy(home) is not None
+        intake = []
+        review = []
+        try:
+            with _task_intake(home, project_root) as transfer:
+                check = transfer.check
+                intake = _receive_task_lessons(transfer, witness=witness, automatic=background)
+                queue_ids = [item['queue_id'] for item in intake if 'queue_id' in item]
+                if not queue_ids:
+                    return {'intake': intake, 'review': []}
+                # A normal Home wake cannot reconstruct the project's outbox selector.
+                # Make intake durable before yielding to a foreground turn or backoff.
+                with connection(home, route_grants=check) as db, automatic(home, db, background=background):
+                    transfer.confirm()
+                    if routed:
+                        # Arm the timer before acknowledging the project wake.
+                        try:
+                            armed = start(home)
+                        except (OSError, ValueError):
+                            armed = False
+                        if not armed:
+                            return {'intake': intake, 'review': [], 'status': 'not_due',
+                                    'reason': 'scheduler_unavailable', 'preflight_deferred': True}
+                        _acknowledge_intake(db, intake, 'received_automatic', transfer.confirm)
+                        if not service_queue_allowed(home) or preflight_deferred(db, home, routed=True):
+                            return {'intake': intake, 'review': [], 'status': 'not_due', 'preflight_deferred': True}
+                    check()
+                    if background:
+                        review = work_imported_history(home, db, queue_ids, transfer_check=transfer.proof_current)
+                    else:
+                        review = work_imported_history(home, db, queue_ids)
+                    if background and not routed:
+                        # A deferred batch can leave its row and all later rows
+                        # pending. Only the durable queue knows what finished.
+                        check()
+                        done = {row[0] for row in db.execute(
+                            "SELECT id FROM after_turn_queue WHERE status='done' AND id IN (SELECT value FROM json_each(?))",
+                            (json.dumps(queue_ids),))}
+                        _acknowledge_intake(db, [r for r in intake if r.get('queue_id') in done], 'received', check)
+        except InspectionStopped as error:
+            if not background:
+                raise ValueError('Project and Home Learning must both be approved for intake') from error
+            return {'intake': intake, 'review': review, 'status': 'approval_changed'}
+    if (routed or not background) and any(item['status'] == 'scheduled_due' for item in review):
         # Acknowledging intake prevents a second project wake. Release the
         # inherited lock first so the normal Home worker can run its due batch
         # and drain the existing queue under the ordinary budget.
-        wake(home)
+        try:
+            check()
+            wake(home)
+        except InspectionStopped:
+            return {'intake': intake, 'review': review, 'status': 'approval_changed'}
     return {'intake': intake, 'review': review}
 
 
@@ -472,37 +637,47 @@ def wake_task_destination(project, *, witness=None):
     home = home_configuration(project)
     if home is None or not permits(project, 'background') or not permits(home, 'background'):
         return
+    check = _task_grants(home, project)
     try:
-        with _origin_outbox(project) as origin:
+        with _origin_outbox(project, check=check) as origin:
             if not origin.execute("SELECT 1 FROM sqlite_master WHERE name='home_task_lessons'").fetchone():
                 return
             pending = {row['witness'] for row in origin.execute(
                 'SELECT witness FROM home_task_lessons WHERE ? IS NULL OR witness=?', (witness, witness))}
         if (home['state'] / 'journal.sqlite').is_file():
-            with _origin_outbox(home) as owner:
+            with _origin_outbox(home, check=check) as owner:
                 if owner.execute("SELECT 1 FROM sqlite_master WHERE name='received_home_task_status'").fetchone():
                     pending.difference_update(row['witness'] for row in owner.execute(
                         "SELECT witness FROM received_home_task_status WHERE status!='awaiting_timer'"))
-    except (OSError, sqlite3.Error):
+        check()
+    except (InspectionStopped, OSError, sqlite3.Error):
         return
     if pending:
         wake(home, home_lesson_origin=project['root'], **({'home_lesson_witness': witness} if witness else {}))
 
 
-def _validate_task_observation(home, row, route, *, check_version):
-    from scripts.learning import config_for
+class TransferPaused(ValueError):
+    """A missing grant before review is not an evidence verdict."""
 
+
+def _validate_task_observation(home, row, route, *, check_version):
     target = route['target']
     topic = TASK_PREFIX + route['id']
     if (row['kind'] != TASK_KIND or row['topic'] != topic or row['independent'] != topic
             or row['session'] != route['id'] or row['turn'] != route['id']
             or row['excerpt'] != route['rule'] or row['skill'] != target['name'] or row['version'] != target['version']):
         raise ValueError('The inferred Home observation differs from its original route')
-    project = config_for(Path(target['project_root']), trusted_internal=True)
-    _check_task_route(home, project, route, check_version=check_version)
-    with _origin_outbox(project) as origin:
-        saved = origin.execute('SELECT route FROM home_task_lessons WHERE witness=?', (route['id'],)).fetchone()
-        _check_task_origin(origin, route)
+    try:
+        project = _task_project(Path(target['project_root']))
+        check = _task_grants(home, project)
+        check()
+        _check_task_route(home, project, route, check_version=check_version, check=check)
+        with _origin_outbox(project, check=check) as origin:
+            saved = origin.execute('SELECT route FROM home_task_lessons WHERE witness=?', (route['id'],)).fetchone()
+            _check_task_origin(origin, route)
+        check()
+    except InspectionStopped as error:
+        raise TransferPaused('The project and Home must both allow the inferred lesson') from error
     if saved is None or json.loads(saved['route']) != route:
         raise ValueError('The project outbox no longer supports this exact Home inference')
 
@@ -661,6 +836,7 @@ def _recheck_grant(approved, role, *, profile=None):
     if not _enabled(current) or any(current.get(key) != approved.get(key) for key in fields):
         raise ValueError(f'Learning approval changed for the {role}')
     _require_background(current, role)
+    return current
 
 
 def _check_target(home, route, *, check_version, harness, after_receipts=None):
@@ -774,7 +950,6 @@ def _forward(home, entry, route, project, *, worker_grants=None):
 
 def dispatch(project, *, worker=False):
     from scripts.learning import config_for, connection, require_worker_enrollment, wake
-    from scripts.learning_scheduler_registry import InspectionStopped
 
     # Only the shared outbox has passed session import and can be verified
     # later by the owner. A profile journal is never a dispatch authority.

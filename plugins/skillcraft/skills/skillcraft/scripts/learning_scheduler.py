@@ -265,31 +265,37 @@ def home_transfers(db, config):
     The queue owns these observations until an exact transfer or explicit
     import finishes. A due batch must not take them over or replan them.
     """
-    from scripts.learning_home import AUTOMATIC_RECEIPTS, TASK_PREFIX
+    from scripts.learning_home import TASK_PREFIX
 
-    if (config.get('scope') != 'home' or (policy(config) or {}).get('drain_queue', True)
-            or not _table(db, 'received_home_task_status') or not _table(db, 'after_turn_queue')):
+    if (config.get('scope') != 'home' or not _table(db, 'received_home_task_status')
+            or not _table(db, 'after_turn_queue')):
         return None, {}
+    drain = (policy(config) or {}).get('drain_queue', True)
     routed, owned = None, {}
     for row in db.execute(
             "SELECT q.id,q.status,q.witness,q.row_ids,h.status FROM after_turn_queue q "
             "JOIN received_home_task_status h ON h.witness=substr(q.topic,?) "
             "WHERE instr(q.topic,?)=1 AND q.status IN ('running','pending') "
             "ORDER BY CASE q.status WHEN 'running' THEN 0 ELSE 1 END,q.id", (len(TASK_PREFIX) + 1, TASK_PREFIX)):
+        # A project may still own the wake. A generic drain cannot take an
+        # unconfirmed intake, a manual import or a rejected route.
+        if drain and row[4] == 'received_automatic':
+            continue
         owned[row[0]] = row[3]
-        if routed is None and row[4] in AUTOMATIC_RECEIPTS:
+        if routed is None and row[4] == 'received_automatic':
             routed = row
     return routed, owned
 
 
-def queued(db, config, *, now=None):
+def queued(db, config, *, now=None, reserved=()):
     from scripts.learning_after_turn import budget_available, ensure_schema
     from scripts.learning_activity import PREFIX
 
     ensure_schema(db)
     row = db.execute("SELECT status FROM after_turn_queue WHERE status!='done' AND (? OR instr(witness,?)=1) "
+                     "AND id NOT IN (SELECT value FROM json_each(?)) "
                      "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
-                     (not config.get('task_profile'), PREFIX)).fetchone()
+                     (not config.get('task_profile'), PREFIX, json.dumps(list(reserved)))).fetchone()
     return bool(row and (row[0] == 'running' or budget_available(db, now=now)))
 
 
@@ -334,7 +340,7 @@ def ready(db, config, *, now=None, include_queue=True):
                 return True
         if due(db, automation, now=now, include_catchup=settings['drain_queue']):
             return True
-    if include_queue and settings['drain_queue'] and queued(db, config, now=now):
+    if include_queue and settings['drain_queue'] and queued(db, config, now=now, reserved=owned):
         return True
     if include_queue and routed is not None:
         from scripts.learning_after_turn import budget_available

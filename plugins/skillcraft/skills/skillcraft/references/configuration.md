@@ -369,7 +369,20 @@ inherits periodic Improve when `periodic_review` is omitted.
   The wait applies if either request has an unknown provider.
   No latency settings, extra model calls or additional permissions are needed.
   The same checks apply when a project sends a lesson to an enrolled Home
-  worker. Home saves the intake first. With `drain_queue: false`, the worker
+  worker. Before reading a staged task lesson and before committing its
+  receipt, the worker checks both the project and Home approvals. If either
+  is withdrawn during intake, the uncommitted observation, queue entry and
+  receipt roll back together. The next project wake can retry after approval
+  is restored. Home checks the current evidence, route and skill version again.
+  An automatic wake cannot override an existing manual receipt or a decision
+  that the lesson needs review. When a timer is configured, Home acknowledges
+  the handoff only after the timer starts and both grants still hold.
+  An ordinary Home worker skips unconfirmed transfers, even when it drains
+  other queued work. Without a timer, Home runs an already due regular pass
+  first, under the same worker lock and budget. Each project wake stays
+  retryable until its own queue entry finishes. Recovery after a deferral
+  still needs another eligible wake.
+  With `drain_queue: false`, the worker
   waits for the competing turn. After a service outage, an allowed retry can
   resume that specific transfer without draining the rest of the queue.
   For registered scheduled workers, status shows `dispatch_state` during a wait.

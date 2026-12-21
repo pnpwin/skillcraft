@@ -2371,13 +2371,13 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         return report
 
 
-def work_imported_history(config, db, queue_ids):
+def work_imported_history(config, db, queue_ids, *, transfer_check=None):
     """Run selected historical queue entries while the caller owns the worker lock."""
     from scripts.learning import config_for, sanitize
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, current
     from scripts.learning_retries import WAITING_STATUSES
-    from scripts.learning_scheduler import record_worker
+    from scripts.learning_scheduler import _dispatch_budget_at, home_transfers, policy, record_worker
 
     def reload_config():
         return config_for(config['root'], trusted_internal=True)
@@ -2387,9 +2387,31 @@ def work_imported_history(config, db, queue_ids):
 
     results = []
     routed = current() is not None
+    # A timerless project handoff has no scheduler to resume it. If the
+    # regular interval wins, service it once under this same worker lock.
+    service_due = routed and transfer_check is not None and policy(config) is None
     for queue_id in queue_ids:
+        if transfer_check:
+            transfer_check()
+        selected = {'after_turn_id': queue_id}
+        if transfer_check:
+            selected['transfer_check'] = transfer_check
         try:
-            batch = run_batch(config, db, update=update, reload_config=reload_config, after_turn_id=queue_id)
+            batch = run_batch(config, db, update=update, reload_config=reload_config, **selected)
+            if service_due and batch['status'] == 'scheduled_due':
+                service_due = False
+                if _dispatch_budget_at(db, None):
+                    raise Deferred('deferred_budget')
+                _, reserved = home_transfers(db, config)
+                transfer_check()
+                regular = run_batch(config, db, update=update, reload_config=reload_config, reserved_transfers=reserved)
+                if regular['status'] in WAITING_STATUSES or regular.get('preflight_deferred'):
+                    # The unrelated batch is not evidence about this lesson.
+                    record_worker(config, regular, scheduled=False)
+                    results.append({'queue_id': queue_id, 'batch_id': None, 'status': regular['status'], 'items': []})
+                    break
+                transfer_check()
+                batch = run_batch(config, db, update=update, reload_config=reload_config, **selected)
         except Deferred as pause:
             if not routed:
                 raise

@@ -45,8 +45,9 @@ def guard_model_input(check):
 
 
 @contextmanager
-def model_consent(check):
-    token = _model_consent.set(check)
+def model_consent(check, *, after_inputs=None):
+    """Keep the caller's approval and optional final evidence check in one scope."""
+    token = _model_consent.set((check, after_inputs))
     try:
         yield
     finally:
@@ -54,11 +55,13 @@ def model_consent(check):
 
 
 def require_model_consent():
-    check = _model_consent.get()
+    check, after_inputs = _model_consent.get() or (None, None)
     if check is not None:
         check()
     for guard in _input_guards.get() or ():
         guard(None)
+    if after_inputs is not None:
+        after_inputs()
 
 
 def opencode_runner_executable(runner):
