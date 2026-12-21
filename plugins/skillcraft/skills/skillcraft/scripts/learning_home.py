@@ -426,7 +426,7 @@ def receive_task_lessons(home, project_root, *, witness=None, automatic=False):
 
 def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
     from scripts.learning import connection, wake
-    from scripts.learning_dispatch import automatic, current
+    from scripts.learning_dispatch import automatic
     from scripts.learning_scheduler import policy, preflight_deferred, service_queue_allowed, start
     from scripts.learning_worker import project_lock, work_imported_history
 
@@ -441,7 +441,7 @@ def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
         # A normal Home wake cannot reconstruct the project's outbox selector.
         # Make intake durable before yielding to a foreground turn or backoff.
         with connection(home) as db, automatic(home, db, background=lock_fd is not None):
-            if queue_ids and current():
+            if queue_ids and routed:
                 # A project completion can precede the first native Home event.
                 # Arm the approved timer before deferring the accepted transfer.
                 try:

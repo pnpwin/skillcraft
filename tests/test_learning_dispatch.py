@@ -80,6 +80,77 @@ class DispatchTests(TestCase):
         self.assertTrue((self.output / 'sent-0').exists())
         self.assertEqual('resumed', scheduler.status(self.config)['dispatch_state'])
 
+    def test_native_worker_without_timer_rechecks_before_grant_and_charges_once(self):
+        self.config['automation']['scheduler']['enabled'] = False
+        with scheduler.registry.edit() as records:
+            del records[scheduler.registry.key(scheduler.registry.scope(self.config))]
+        self.assertIsNone(scheduler.policy(self.config))
+        with dispatch.automatic(self.config, self.db, background=True):
+            dispatch.before_attempt('shared/demo', {})
+            self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+            self.assertEqual(0, self.count())
+            self.fixture.start(self.fixture.source)
+
+            def finish(_):
+                self.assertFalse((self.output / 'sent-0').exists())
+                self.assertEqual(0, self.count())
+                self.assertFalse(self.db.in_transaction)
+                self.stop()
+
+            with patch.object(dispatch, 'sleep', side_effect=finish) as wait:
+                self.assertEqual((0, 1), self.run_child())
+            wait.assert_called_once()
+            self.assertEqual(1, self.count())
+        self.assertNotIn(scheduler.registry.key(scheduler.registry.scope(self.config)), scheduler.registry.read())
+
+    def test_timerless_worker_bounds_legacy_starts_without_writing_the_registry(self):
+        config = self.fixture.scope('unscheduled', register=False)
+        config['automation']['scheduler']['enabled'] = False
+        self.fixture.boot.return_value = None
+        seq = self.fixture.start(config)
+        with learning.connection(config) as db:
+            db.execute('DELETE FROM request_routes WHERE seq=?', (seq,))
+            db.commit()
+            with (patch.object(learning, 'config_for', return_value=config),
+                  patch.object(scheduler.registry, 'read', return_value={}),
+                  patch.object(scheduler.registry, 'edit', side_effect=AssertionError('unexpected registration')),
+                  dispatch.automatic(config, db, background=True)):
+                worker = dispatch.current()
+                self.assertEqual('foreground_active', worker.demand(None))
+                self.fixture.advance(priority.MAX_OPEN_SECONDS + 1)
+                self.assertIsNone(worker.demand(None))
+                self.assertIsNone(worker.demand(None))
+
+    def test_timerless_worker_reloads_its_own_permissions_and_ignores_disabled_peers(self):
+        config = self.fixture.scope('unscheduled', register=False)
+        config['automation']['scheduler']['enabled'] = False
+        self.fixture.start(config)
+        self.fixture.source['automation']['scheduler']['enabled'] = False
+        self.fixture.start(self.fixture.source, provider='other')
+        route = priority.resource('opencode', 'shared/demo')
+        with scheduler.registry.edit() as records:
+            del records[scheduler.registry.key(scheduler.registry.scope(self.config))]
+        with (learning.connection(config) as db,
+              dispatch.automatic(config, db, background=True),
+              patch.object(learning, 'config_for', return_value=config) as lookup):
+            worker = dispatch.current()
+            self.assertEqual('foreground_active', worker.demand(route))
+            self.assertIsNone(worker.demand(priority.resource('opencode', 'other/demo')))
+            for flag in ('capture', 'background'):
+                lookup.return_value = {**config, 'learning_permissions': {flag: False}}
+                with patch.object(priority, 'live', side_effect=AssertionError('read after revocation')):
+                    self.assertIsNone(worker.demand(route))
+
+    def test_legacy_auto_wake_still_checks_registered_peers(self):
+        self.config['continuous_v1'] = False
+        self.fixture.start(self.fixture.source)
+        with (dispatch.automatic(self.config, self.db, background=True),
+              patch.object(dispatch, 'sleep', side_effect=lambda _: self.stop()) as wait):
+            dispatch.before_attempt('other/demo', {})
+            wait.assert_not_called()
+            dispatch.before_attempt('shared/demo', {})
+            wait.assert_called_once()
+
     def test_independent_worker_and_replayed_receipts(self):
         self.fixture.start(self.fixture.source, provider='other')
         self.fixture.start(self.fixture.source, provider='shared', turn='history', live=False)

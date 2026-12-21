@@ -168,9 +168,9 @@ def recover_claims(worker):
 
 @contextmanager
 def automatic(config, db, *, background):
-    from scripts.learning_scheduler import policy
-
-    active = Worker(config, db) if background and policy(config) else None
+    # Native completions and routed lessons can wake a worker without a timer.
+    # Only an explicit foreground command may bypass automatic admission.
+    active = Worker(config, db) if background else None
     token = _worker.set(active)
     claim = _reservation.set(None)
     try:
@@ -257,10 +257,16 @@ def pending(witness, batch):
 
 class Worker:
     def __init__(self, config, db):
+        from scripts.learning_scheduler import policy
+
         self.config = config
         self.db = db
         self.owner = get_ident()
         self.identity = registry.scope(config)
+        self.has_timer = policy(config) is not None
+        # Keep the first observation of a legacy prompt across retries even
+        # when this journal has never had a scheduler registration.
+        self.local_clock = dict(self.identity) if self.identity else None
         self.lock = Lock()
         self.waiters = {}
         self.issued = []
@@ -271,9 +277,12 @@ class Worker:
         try:
             records = registry.read()
             if self.identity:
-                # Native completion can wake us before the timer registers.
-                records.setdefault(registry.key(self.identity), self.identity)
-            active = priority.foreground(records=records, signals=readings)
+                key = registry.key(self.identity)
+                # A stale registration must not hide our current journal.
+                if not self.has_timer or records.get(key, {}).get('state') != self.identity['state']:
+                    records[key] = self.local_clock
+            active = priority.foreground(records=records, signals=readings,
+                                         local_worker=None if self.has_timer else self.local_clock)
         except (ValueError, OSError):
             active = {priority.UNAVAILABLE}
         # A local Codex thread can discover the route without submitting a
@@ -295,7 +304,7 @@ class Worker:
     def report(self, reason, elapsed=None):
         from scripts.learning_scheduler import _update
 
-        if not self.identity:
+        if not self.identity or not self.has_timer:
             return
         with self.lock:
             previous = next(iter(self.waiters.values()), None)
