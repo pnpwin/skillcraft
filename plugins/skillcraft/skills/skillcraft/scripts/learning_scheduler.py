@@ -1203,11 +1203,14 @@ def _tick(records, *, dry_run, retry_only=False):
                 occupied.append(priority.resources(holder))
         except (OSError, ValueError):
             continue
+
     def order(row):
-        # A first deferral survives unrelated activity on other projects.
-        # Prefer an older registration over the arbitrary spelling of its path.
+        # A first deferral wins. For equal launch histories, give a scope with
+        # observed work a chance before a new, empty periodic scan. These are
+        # hints only. The scope must still pass the live eligibility checks.
+        observed = row.get('last_message_seq') or row.get('oldest_task_age_seconds') is not None
         return (min(now, row.get('capacity_wait_at') or now), row.get('last_started_at') or 0,
-                row.get('registered_at', now), registry.key(row))
+                not observed, row.get('registered_at', now), registry.key(row))
 
     for record in sorted(records.values(), key=order):
         if retry_only and (record.get('reason') not in tuple(_RESUME)

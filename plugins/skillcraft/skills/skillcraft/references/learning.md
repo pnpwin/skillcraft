@@ -1647,6 +1647,8 @@ failure. This pause also applies before a retry even if the worker has yet
 to save the timing. A hold cannot authorize a retry.
 
 A timer gives priority to scopes that have already waited for capacity.
+When wait and previous start times tie, a recorded message or pending task
+takes precedence over registration order. A deferred scan keeps its turn.
 Waiting never shortens the required quiet period after a new local message,
 a provider failure deadline or a budget hold. An active user retains
 priority. A timer can still miss a short idle gap.
