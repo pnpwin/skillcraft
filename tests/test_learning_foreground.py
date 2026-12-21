@@ -10,6 +10,7 @@ from tests import test_learning_scheduler as fixture
 
 class ForegroundTests(TestCase):
     def setUp(self):
+        self.real_wake = learning.wake
         self.f = fixture.SchedulerTests()
         self.addCleanup(self.f.doCleanups)
         self.f.setUp()
@@ -111,6 +112,455 @@ class ForegroundTests(TestCase):
             self.assertTrue(scheduler.preflight_deferred(db, self.target))
             self.assertEqual(tuple(db.execute('SELECT id,status FROM after_turn_queue').fetchone()), (1, 'pending'))
         self.assertEqual(scheduler.status(self.target)['reason'], 'foreground_active')
+
+    def test_withdrawn_worker_stops_before_reading_idle_or_retry_state(self):
+        key = self.target['root'], None
+        self.f.configs.pop(key)
+        before = scheduler.registry.read()
+        with (learning.connection(self.target) as db,
+              patch.object(scheduler, '_idle_activity', side_effect=AssertionError('idle read')),
+              patch.object(scheduler, '_login_retry_at', side_effect=AssertionError('retry read'))):
+            self.assertTrue(scheduler.defer_worker(self.target))
+            self.assertTrue(scheduler.preflight_deferred(db, self.target))
+            self.assertTrue(scheduler.preflight_deferred(db, self.target, routed=True))
+            self.assertEqual(tuple(db.execute('SELECT id,status FROM after_turn_queue').fetchone()), (1, 'pending'))
+        self.assertEqual(scheduler.registry.read(), before)
+        self.f.configs[key] = self.target
+        self.assertFalse(scheduler.defer_worker(self.target))
+        with learning.connection(self.target) as db:
+            self.assertFalse(scheduler.preflight_deferred(db, self.target))
+
+    def test_scheduled_child_stops_if_approval_changes_during_preflight(self):
+        key = self.target['root'], None
+        read_idle = scheduler._idle_activity
+
+        def withdraw(*args):
+            activity = read_idle(*args)
+            self.f.configs.pop(key)
+            return activity
+
+        with (patch.object(scheduler, '_idle_activity', side_effect=withdraw),
+              patch.object(scheduler, '_login_retry_at', side_effect=AssertionError('retry after withdrawal'))):
+            self.assertTrue(scheduler.defer_worker(self.target))
+        self.assertNotEqual(scheduler.status(self.target)['reason'], 'foreground_active')
+
+    def test_withdrawal_during_retry_scan_cannot_start_a_native_wake(self):
+        def withdraw(*args):
+            self.f.configs.pop((self.target['root'], None))
+            return 0
+
+        with (learning.connection(self.target) as db,
+              patch.object(scheduler, '_login_retry_at', side_effect=withdraw)):
+            self.assertTrue(scheduler.preflight_deferred(db, self.target))
+
+    def test_tick_stops_between_retry_and_queue_inspection(self):
+        import sqlite3
+
+        key = self.target['root'], None
+        read_retry = scheduler._login_retry_at
+        connect = sqlite3.connect
+
+        def watch(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if str(path).startswith((self.target['state'] / 'journal.sqlite').as_uri()) or path == ':memory:':
+                db.set_trace_callback(lambda sql: reads.append(sql) if key not in self.f.configs else None)
+            return db
+
+        def withdraw(db, config):
+            retry = read_retry(db, config)
+            if config is self.target:
+                self.f.configs.pop(key)
+            return retry
+
+        for dry in (False, True):
+            self.f.configs[key] = self.target
+            reads = []
+            with (self.subTest(dry=dry), patch.object(scheduler, '_login_retry_at', side_effect=withdraw),
+                  patch.object(sqlite3, 'connect', side_effect=watch)):
+                self.tick('policy_unavailable_or_disabled', dry=dry)
+                self.assertNotIn(key, self.f.configs)
+                self.assertEqual([], [sql for sql in reads if 'SELECT' in sql.upper()])
+                self.f.wake.assert_not_called()
+
+    def test_tick_rechecks_after_capacity_decision(self):
+        key = self.target['root'], None
+
+        def withdraw(*args):
+            self.f.configs.pop(key)
+            return True
+
+        for dry in (False, True):
+            self.f.configs[key] = self.target
+            with self.subTest(dry=dry), patch.object(scheduler.learning_capacity, 'available', side_effect=withdraw):
+                self.tick('policy_unavailable_or_disabled', dry=dry)
+                self.assertNotIn(key, self.f.configs)
+                self.f.wake.assert_not_called()
+
+    def test_tick_stops_if_enrollment_changes_while_checking_due_work(self):
+        import sqlite3
+
+        key = self.target['root'], None
+        record = scheduler.registry.scope(self.target)
+        uri = (self.target['state'] / 'journal.sqlite').as_uri()
+        connect = sqlite3.connect
+
+        def watch(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if str(path).startswith(uri):
+                db.set_trace_callback(trace)
+            return db
+
+        def trace(sql):
+            if key not in self.f.configs:
+                reads.append(sql.split()[0])
+            elif "name='after_turn_queue'" in sql:
+                self.f.configs.pop(key)
+
+        with patch.object(sqlite3, 'connect', side_effect=watch):
+            reads = []
+            self.tick('policy_unavailable_or_disabled')
+        self.assertNotIn(key, self.f.configs)
+        self.assertNotIn('SELECT', reads)
+        self.f.wake.assert_not_called()
+
+        def withdraw(*args):
+            self.f.configs.pop(key)
+            return None
+
+        for dry in (False, True):
+            self.f.configs[key] = self.target
+            with (self.subTest(dry=dry),
+                  patch.object(scheduler, '_dispatch_budget_at', side_effect=withdraw),
+                  patch.object(scheduler, 'ready', wraps=scheduler.ready) as ready):
+                report = scheduler._tick({scheduler.registry.key(record): record}, dry_run=dry)
+                self.assertEqual('policy_unavailable_or_disabled', report[0]['reason'])
+                self.assertNotIn(key, self.f.configs)
+                ready.assert_not_called()
+                self.f.wake.assert_not_called()
+
+    def test_withdrawal_after_live_read_skips_history_and_scheduled_wake(self):
+        key = self.target['root'], None
+        own = scheduler.registry.scope(self.target)
+        records = {scheduler.registry.key(own): own}
+        signals = scheduler.learning_capacity_signals.Signals()
+        original = scheduler.priority.live
+
+        def withdraw(*args, **kwargs):
+            hints = original(*args, **kwargs)
+            if kwargs['record']['state'] == own['state']:
+                self.f.configs.pop(key)
+            return hints
+
+        with (patch.object(scheduler.priority, 'live', side_effect=withdraw),
+              patch.object(signals, 'observe', side_effect=AssertionError('history after withdrawal'))):
+            scheduler.priority.foreground(records=records, current=self.target, signals=signals)
+            self.assertNotIn(key, self.f.configs)
+            self.f.configs[key] = self.target
+            self.assertTrue(scheduler.defer_worker(self.target))
+            self.assertNotIn(key, self.f.configs)
+
+    def test_withdrawal_while_opening_journal_stops_live_and_idle_reads(self):
+        import sqlite3
+
+        self.start(self.target)
+        key = self.target['root'], None
+        own = scheduler.registry.scope(self.target)
+        records = {scheduler.registry.key(own): own}
+        connect = sqlite3.connect
+
+        def withdraw(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            self.f.configs.pop(key)
+            return db
+
+        for dry in (False, True):
+            self.f.configs[key] = self.target
+            with (self.subTest(dry=dry), patch.object(sqlite3, 'connect', side_effect=withdraw),
+                  patch.object(scheduler.priority, 'live', side_effect=AssertionError('live read'))):
+                self.assertEqual(set(), scheduler.priority.foreground(
+                    records=records, current=self.target, dry_run=dry))
+        self.f.configs[key] = self.target
+        with (patch.object(sqlite3, 'connect', side_effect=withdraw),
+              patch.object(scheduler, '_idle_activity', side_effect=AssertionError('idle read'))):
+            self.assertTrue(scheduler.defer_worker(self.target))
+
+    def test_worker_and_tick_recheck_each_scope_at_live_and_history_reads(self):
+        import sqlite3
+        from scripts import learning_dispatch
+
+        key = self.target['root'], None
+        uri = (self.target['state'] / 'journal.sqlite').as_uri()
+        connect = sqlite3.connect
+        original = scheduler.priority.live
+        signals = scheduler.learning_capacity_signals.Signals
+        reads = []
+
+        def withdraw_on_open(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if str(path).startswith(uri):
+                self.f.configs.pop(key, None)
+            return db
+
+        def withdraw_on_read(db, **kwargs):
+            hints = original(db, **kwargs)
+            if kwargs['record']['state'] == str(self.target['state']):
+                reads.append('live')
+                self.f.configs.pop(key, None)
+            return hints
+
+        def history(db):
+            if db.execute('PRAGMA database_list').fetchone()[2] == str(self.target['state'] / 'journal.sqlite'):
+                reads.append('history')
+
+        with learning.connection(self.target) as db:
+            worker = learning_dispatch.Worker(self.target, db)
+            for path in ('worker', 'tick', 'preview'):
+                for when in ('opening', 'reading'):
+                    self.f.configs[key] = self.target
+                    reads.clear()
+                    opening = withdraw_on_open if when == 'opening' else connect
+                    with (self.subTest(path=path, when=when),
+                          patch.object(sqlite3, 'connect', side_effect=opening),
+                          patch.object(scheduler.priority, 'live', side_effect=withdraw_on_read),
+                          patch.object(signals, 'observe', side_effect=history)):
+                        if path == 'worker':
+                            worker.demand(None)
+                        else:
+                            scheduler._demand(records=scheduler.registry.read(), dry_run=path == 'preview')
+                        self.assertNotIn(key, self.f.configs)
+                        self.assertEqual([] if when == 'opening' else ['live'], reads)
+
+    def test_withdrawn_peer_does_not_block_after_open_or_live(self):
+        import sqlite3
+
+        key = self.source['root'], None
+        self.start(self.source)
+        uri = (self.source['state'] / 'journal.sqlite').as_uri()
+        connect = sqlite3.connect
+        live = scheduler.priority.live
+
+        def blocked(path, *args, **kwargs):
+            if str(path).startswith(uri):
+                self.f.configs.pop(key)
+                raise sqlite3.OperationalError('database is locked')
+            return connect(path, *args, **kwargs)
+
+        def withdraw(db, **kwargs):
+            hints = live(db, **kwargs)
+            if kwargs['record']['state'] == str(self.source['state']):
+                self.assertTrue(hints)
+                self.f.configs.pop(key)
+            return hints
+
+        for when in ('blocked', 'live'):
+            self.f.configs[key] = self.source
+            with (self.subTest(when=when),
+                  patch.object(sqlite3, 'connect', side_effect=blocked if when == 'blocked' else connect),
+                  patch.object(scheduler.priority, 'live', side_effect=withdraw)):
+                self.assertFalse(scheduler.defer_worker(self.target))
+                self.assertNotIn(key, self.f.configs)
+
+    def test_preview_does_not_copy_withdrawn_journal(self):
+        import sqlite3
+
+        key = self.target['root'], None
+        uri = (self.target['state'] / 'journal.sqlite').as_uri()
+        connect = sqlite3.connect
+        backups = []
+
+        class Preview(sqlite3.Connection):
+            def backup(self, *args, **kwargs):
+                backups.append(True)
+                return super().backup(*args, **kwargs)
+
+        def withdraw(path, *args, **kwargs):
+            if str(path).startswith(uri):
+                db = connect(path, *args, factory=Preview, **kwargs)
+                self.f.configs.pop(key)
+                return db
+            return connect(path, *args, **kwargs)
+
+        with patch.object(sqlite3, 'connect', side_effect=withdraw):
+            self.tick('policy_unavailable_or_disabled', dry=True)
+        self.assertNotIn(key, self.f.configs)
+        self.assertEqual([], backups)
+
+    def test_recheck_after_obtaining_the_worker_lock(self):
+        key = self.target['root'], None
+        opening = learning.private_worker_file
+
+        def withdraw(path):
+            stream = opening(path)
+            if path.name == 'worker.log':
+                self.f.configs.pop(key)
+            return stream
+
+        for launch in ('scheduled', 'native', 'idle'):
+            self.f.configs[key] = self.target
+
+            def start():
+                if launch == 'idle':
+                    return scheduler._start_idle_timer(self.target)
+                return self.real_wake(self.target, scheduler=launch == 'scheduled')
+
+            with (self.subTest(launch=launch),
+                  patch.object(learning, 'private_worker_file', side_effect=withdraw),
+                  patch.object(learning.subprocess, 'Popen') as spawn):
+                start()
+                self.assertNotIn(key, self.f.configs)
+                spawn.assert_not_called()
+                self.f.configs[key] = self.target
+                with patch.object(learning, 'private_worker_file', side_effect=opening):
+                    start()
+                spawn.assert_called_once()
+
+    def test_idle_timer_handles_withdrawal_during_queue_scan(self):
+        import os
+
+        def withdraw(*args):
+            self.f.configs.pop((self.target['root'], None), None)
+            return None
+
+        with (learning.private_worker_file(self.target['state'] / 'timer.lock') as lock,
+              patch.object(scheduler, '_dispatch_budget_at', side_effect=withdraw),
+              patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, False]),
+              patch.object(scheduler, '_wait_for_idle', return_value=True)):
+            scheduler.serve(self.target['root'], None, os.dup(lock.fileno()))
+        self.assertNotIn((self.target['root'], None), self.f.configs)
+        self.f.wake.assert_not_called()
+
+    def test_preview_rechecks_after_inspecting_worker_lock(self):
+        def withdraw(path):
+            if path == self.target['state'] / 'worker.lock':
+                self.f.configs.pop((self.target['root'], None))
+            return False
+
+        with patch.object(scheduler, '_held', side_effect=withdraw):
+            self.tick('policy_unavailable_or_disabled', dry=True)
+        self.assertNotIn((self.target['root'], None), self.f.configs)
+        self.f.wake.assert_not_called()
+
+    def test_withdrawal_before_idle_or_retry_data_stops_inspection(self):
+        import sqlite3
+        from scripts import learning_batch
+
+        key = self.target['root'], None
+        self.target['automation']['scheduler']['retry_transient_errors'] = True
+        with learning.connection(self.target) as db:
+            learning_batch._ensure_schema(db)
+
+        def trace(sql):
+            if key not in self.f.configs and sql.startswith('SELECT'):
+                reads.append(sql)
+            elif "name='" + table + "'" in sql:
+                self.f.configs.pop(key)
+
+        connect = sqlite3.connect
+
+        def watch(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            db.set_trace_callback(trace)
+            return db
+
+        for table, native in [('messages', False), ('learning_batches', False), ('learning_batches', True)]:
+            self.f.configs[key] = self.target
+            reads = []
+            with self.subTest(table=table, native=native):
+                if native:
+                    with learning.connection(self.target) as db:
+                        db.set_trace_callback(trace)
+                        self.assertTrue(scheduler.preflight_deferred(db, self.target))
+                else:
+                    with patch.object(sqlite3, 'connect', side_effect=watch):
+                        self.assertTrue(scheduler.defer_worker(self.target))
+                self.assertNotIn(key, self.f.configs)
+                self.assertEqual([], reads)
+
+    def test_withdrawal_between_timing_schema_and_receipts(self):
+        import sqlite3
+
+        self.start(self.target)
+        key = self.target['root'], None
+        record = scheduler.registry.scope(self.target)
+        records = {scheduler.registry.key(record): record}
+        connect = sqlite3.connect
+
+        def watch(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            db.set_trace_callback(trace)
+            return db
+
+        def trace(sql):
+            if key not in self.f.configs:
+                if sql.startswith('SELECT') and 'LIMIT 0' not in sql:
+                    reads.append(sql)
+            elif boundary in sql:
+                self.f.configs.pop(key)
+
+        for boundary in ('FROM request_schema', 'FROM request_starts s,request_queue'):
+            self.f.configs[key] = self.target
+            reads = []
+            with self.subTest(boundary=boundary), patch.object(sqlite3, 'connect', side_effect=watch):
+                active, _ = scheduler._demand(records=records)
+                self.assertNotIn(key, self.f.configs)
+                self.assertEqual([], reads)
+                self.assertFalse(active)
+
+    def test_tick_does_not_inspect_or_start_a_withdrawn_worker(self):
+        import sqlite3
+
+        key = self.target['root'], None
+        uri = (self.target['state'] / 'journal.sqlite').as_uri()
+        connect = sqlite3.connect
+        original = scheduler._demand
+
+        def withdraw_on_open(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if str(path).startswith(uri):
+                self.f.configs.pop(key, None)
+            return db
+
+        def withdraw_after_demand(**kwargs):
+            result = original(**kwargs)
+            self.f.configs.pop(key, None)
+            return result
+
+        for dry in (False, True):
+            for when in ('opening', 'after_demand'):
+                self.f.configs[key] = self.target
+                opening = withdraw_on_open if when == 'opening' else connect
+                with (self.subTest(dry=dry, when=when),
+                      patch.object(sqlite3, 'connect', side_effect=opening),
+                      patch.object(scheduler, '_demand', side_effect=withdraw_after_demand),
+                      patch.object(scheduler, '_idle_activity', wraps=scheduler._idle_activity) as idle):
+                    self.tick('policy_unavailable_or_disabled', dry=dry)
+                    self.assertNotIn(key, self.f.configs)
+                    if when == 'opening':
+                        self.assertFalse(any(c.args[1] is self.target for c in idle.call_args_list))
+                    self.f.wake.assert_not_called()
+
+    def test_live_only_checks_revalidate_capture_and_keep_approved_peers(self):
+        priority = scheduler.priority
+        self.start(self.target)
+        self.start(self.source, provider='other')
+        self.f.configs[self.target['root'], None] = {**self.target, 'learning_permissions': {'capture': False}}
+        before = scheduler.registry.read()
+        for dry in (False, True):
+            with self.subTest(dry=dry), patch.object(priority, 'live', wraps=priority.live) as live:
+                active = priority.foreground(current=self.target, dry_run=dry)
+                self.assertEqual({priority.resource('opencode', 'other/demo')}, active)
+                live.assert_called_once()
+                self.assertEqual(str(self.source['state']), live.call_args.kwargs['record']['state'])
+        self.assertEqual(scheduler.registry.read(), before)
+
+    def test_withdrawal_stops_native_wake_before_scheduler_registration(self):
+        self.f.configs.pop((self.target['root'], None))
+        with scheduler.registry.edit() as records:
+            del records[scheduler.registry.key(scheduler.registry.scope(self.target))]
+        with learning.connection(self.target) as db:
+            self.assertTrue(scheduler.preflight_deferred(db, self.target))
+            self.assertTrue(scheduler.preflight_deferred(db, self.target, routed=True))
+        self.assertFalse(scheduler.status(self.target)['registered'])
 
     def test_explicit_skill_and_periodic_routes_cannot_bypass_a_shared_provider(self):
         self.start(self.source, provider='dedicated')

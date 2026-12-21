@@ -170,49 +170,63 @@ def _possible_journal(record):
     return True
 
 
+def _can_read(record, local_worker):
+    from scripts import learning_scheduler as scheduler
+
+    with registry.checking_enrollment():
+        config = scheduler._current(record, clock_only=True, local_worker=record is local_worker)
+    return config is not None and enabled(config)
+
+
+def _withdrawn(record, local_worker):
+    """Only a confirmed withdrawal can discard an unavailable journal."""
+    try:
+        return not _can_read(record, local_worker)
+    except (registry.EnrollmentUnavailable, OSError, ValueError):
+        return False
+
+
 def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None):
     """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
 
     active = set()
-    # A worker can outlive the policy it started with. Recheck even its
-    # own enrollment before reading any historical measurements.
-    identity = registry.scope(current) if current and signals is None else None
+    # Older callers may pass a cached 'current' configuration. Scans shared
+    # by several workers have no such hint. Neither path can reuse a grant.
     for record in (registry.read() if records is None else records).values():
         approved = False
         try:
-            if identity and all(record.get(k) == v for k, v in identity.items()):
-                config = current
-            else:
-                # Only this worker's own journal may lack a timer. Re-read the
-                # approval even for live-only checks and never enroll it here.
-                with registry.checking_enrollment():
-                    config = scheduler._current(record, clock_only=True, local_worker=record is local_worker)
-            if config is None or not enabled(config):
+            if not _can_read(record, local_worker):
                 continue
             approved = True
             path = scheduler._journal(Path(record['state']))
             # A dry run must not change WAL read marks or create sidecars.
-            if dry_run:
-                with scheduler._snapshot(path, read_only=True) as db:
-                    hints = live(db, record=record)
-                    if signals is not None:
-                        signals.observe(db)
-                active.update(hints)
-            else:
-                # Wait briefly behind a local commit. The user capture path
-                # never waits for a scheduler lock to release a read snapshot.
-                with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.01)) as db:
-                    db.execute('PRAGMA trusted_schema=OFF')
-                    active.update(live(db, record=record, dry_run=False))
-                    if signals is not None:
-                        signals.observe(db)
+            reader = (scheduler._snapshot(path, read_only=True) if dry_run else
+                      closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.01)))
+            with reader as source:
+                if not dry_run:
+                    source.execute('PRAGMA trusted_schema=OFF')
+                # Opening a snapshot and processing live receipts can each
+                # wait for another process. Recheck before each kind of read.
+                db = registry.Inspection(source, lambda: _can_read(record, local_worker))
+                db.check()
+                hints = live(db, record=record, dry_run=dry_run)
+                if signals is not None:
+                    db.check()
+                    signals.observe(db)
+                if hints:
+                    db.check()
+                    active.update(hints)
+        except registry.InspectionStopped:
+            continue
         except scheduler.JournalSnapshotUnavailable:
-            active.add(UNAVAILABLE)
+            if not _withdrawn(record, local_worker):
+                active.add(UNAVAILABLE)
         except (registry.EnrollmentUnavailable, OSError, ValueError, sqlite3.DatabaseError) as error:
             # A temporary error can occur during path validation, before
             # approval is known. Defer without opening an unapproved journal.
             uncertain = isinstance(error, registry.EnrollmentUnavailable) or _read_unavailable(error)
-            if record is local_worker or (uncertain and (approved or _possible_journal(record))):
+            if record is local_worker or (uncertain and (approved or _possible_journal(record))
+                                          and not (approved and _withdrawn(record, local_worker))):
                 active.add(UNAVAILABLE)
     return active

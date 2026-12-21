@@ -21,6 +21,32 @@ class EnrollmentUnavailable(Exception):
     """A timing check could not establish the current enrollment."""
 
 
+class InspectionStopped(Exception):
+    """An enrollment changed during a journal inspection."""
+
+
+class Inspection:
+    """Recheck a scope between statements, including schema probes and data reads."""
+
+    def __init__(self, db, approved):
+        self._db = db
+        self._approved = approved
+
+    @property
+    def in_transaction(self):
+        return self._db.in_transaction
+
+    def check(self):
+        if not self._approved():
+            raise InspectionStopped
+
+    def execute(self, statement, *args):
+        # A caller must be able to release its read snapshot on withdrawal.
+        if not statement.startswith(('SAVEPOINT ', 'RELEASE ')):
+            self.check()
+        return self._db.execute(statement, *args)
+
+
 @contextmanager
 def checking_enrollment():
     token = _checking.set(True)
