@@ -46,10 +46,7 @@ def recover(project, transcript, session, turns, *, save=False):
     if len(matched) != len(selected):
         raise ValueError('Not all selected turns are eligible. Preview the completed turns separately.')
     with learning.connection(config) as db:
-        db.execute('BEGIN IMMEDIATE')
-        current = desktop._policy(str(root), profile)
-        if (not current or current['fingerprint'] != config['fingerprint']
-                or desktop._approval_stamp(current) != stamp):
+        if not desktop._begin_recovery(db, config, profile, stamp):
             raise ValueError('Desktop recovery approval changed')
         for identity, (prompt, answer, attached) in matched.items():
             if desktop._insert_pair(db, config, session, identity, prompt, answer, allow_partial=True,

@@ -229,7 +229,7 @@ flowchart TD
     TICK --> RECHECK{"Current approval, quiet interval since live activity and lock available?"}
     RECHECK -->|No| WAIT
     RECHECK -->|Yes| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
-    PROVIDER -->|No| HOLD["Keep the queue and first deferral time without spending an attempt"]
+    PROVIDER -->|Conflict or unknown provider during a hold| HOLD["Keep the queue and first deferral time without spending an attempt"]
     HOLD -->|Timer recheck| RECHECK
     PROVIDER -->|Yes| CAPACITY{"Comparable interactive timing under background load?"}
     CAPACITY -->|Unknown| ONE_SLOT["One slot per competing route"]

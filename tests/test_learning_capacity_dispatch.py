@@ -26,6 +26,21 @@ class SlotTests(TestCase):
     def ticket(self):
         return self.enterContext(closing(capacity.Ticket()))
 
+    def test_cooldown_covers_an_unknown_provider_on_either_side(self):
+        for basis, duration in (('provider_throttled', scheduler.RETRY_DELAYS[0]),
+                                ('provider_failure', scheduler.WATCH_INTERVAL_SECONDS)):
+            for failed, route in ((SHARED, None), (None, SHARED), (None, None)):
+                with self.subTest(basis=basis, failed=failed, route=route), \
+                        closing(capacity.Ticket()) as first, closing(capacity.Ticket()) as second, \
+                        patch.object(capacity.time, 'monotonic_ns', return_value=1_000_000_000) as now:
+                    self.assertIsNone(first.check(failed, Advice()))
+                    first.backoff(basis)
+                    now.return_value += duration * 1_000_000_000 - 1
+                    self.assertEqual(second.check(route, TWO), basis)
+                    self.assertFalse(second.running)
+                    now.return_value += 1
+                    self.assertIsNone(second.check(route, TWO))
+
     def test_fifo_coalesces_rechecks_and_skips_an_independent_provider(self):
         first, second, third, other = (self.ticket() for _ in range(4))
         self.assertIsNone(first.check(SHARED, Advice()))
@@ -143,6 +158,22 @@ class ChannelCapacityTests(TestCase):
         self.blocker = self.enterContext(closing(capacity.Ticket()))
         self.assertIsNone(self.blocker.check(SHARED, Advice()))
         self.assertEqual('reserved', after.reserve_attempt(self.f.db, 'task', 1))
+
+    def test_codex_without_provider_waits_for_a_known_throttle_before_spending_an_attempt(self):
+        self.blocker.backoff('provider_throttled')
+
+        def release(_):
+            self.assertEqual(self.f.count(), 0)
+            self.assertFalse(self.f.db.in_transaction)
+            self.assertFalse((self.f.output / 'sent-0').exists())
+            self.assertEqual(scheduler.status(self.f.config)['dispatch_state'], 'provider_throttled')
+            self.blocker.close()
+
+        with patch.object(dispatch, 'sleep', side_effect=release) as slept:
+            self.assertEqual((0, 1), self.f.run_child(harness='codex'))
+        slept.assert_called_once()
+        self.assertEqual(self.f.count(), 1)
+        self.assertEqual(scheduler.status(self.f.config)['dispatch_state'], 'resumed')
 
     def test_resolved_route_waits_without_a_charge_or_a_journal_lock(self):
         def release(_):

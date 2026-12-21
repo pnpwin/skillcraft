@@ -7,7 +7,7 @@ import sqlite3
 from statistics import median
 from threading import Lock
 
-from scripts import learning_timing as clock, learning_timing_store as store
+from scripts import learning_priority as priority, learning_timing as clock, learning_timing_store as store
 
 
 # A bounded view of recent observations, refreshed with every scheduler pass.
@@ -111,8 +111,7 @@ def _foreground_advice(resource, rows, waited_ms, max_delay, now):
     latest = max(foreground, key=lambda row: row.end)
     if (not latest.healthy or not latest.interval or not latest.group
             or sum(row.end == latest.end for row in foreground) > 1
-            or any(row.resource == resource and row.pressure and row.end is not None
-                   and row.end + row.uncertainty >= latest.start for row in peers)):
+            or any(row.pressure and row.end + row.uncertainty >= latest.start for row in peers)):
         return Advice()
 
     background = [row for row in peers if row.kind == 'background' and row.resource == resource
@@ -214,17 +213,17 @@ class Signals:
                       or (row.end is not None and row.end + row.uncertainty > now)}
         incomplete.update(row.resource for row in recent
                           if row.kind == 'background' and not row.interval and not row.pressure)
-        wanted = {route for route in routes if route is not None}
         max_delay = WATCH_INTERVAL_SECONDS * 1000
         holds = {'provider_throttled': 0, 'provider_failure': 0}
         for row in recent:
-            if row.resource in wanted and row.pressure and row.end is not None:
+            if row.pressure and priority.conflicts(routes, {row.resource}):
                 period = RETRY_DELAYS[0] * 1000 if row.pressure == 'provider_throttled' else max_delay
                 holds[row.pressure] = max(holds[row.pressure], row.end + row.uncertainty + period - now)
         for basis, remaining in holds.items():
             if remaining:
                 return Advice(basis=basis, delay_ms=max(holds.values()))
 
+        wanted = {route for route in routes if route is not None}
         if not wanted or not trustworthy:
             return Advice()
         advice = [_foreground_advice(route, recent, clock.number(waited_ms) or 0, max_delay, now) for route in wanted]

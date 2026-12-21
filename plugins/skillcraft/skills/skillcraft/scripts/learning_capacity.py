@@ -120,7 +120,7 @@ class Ticket:
                     continue
                 phase, other, stamp = entry
                 if phase.startswith('provider_'):
-                    if now < stamp and route == other:
+                    if now < stamp and priority.conflicts({route}, {other}):
                         self._write('idle')
                         return phase
                 elif phase == 'running' or (not self.running and (stamp, path.name) < (self.arrival, self.path.name)):

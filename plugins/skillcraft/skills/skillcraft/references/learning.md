@@ -1643,8 +1643,11 @@ three subsequent, non-overlapping healthy turns under load are needed
 to allow the second slot again. This avoids switching back to two slots
 after a single fast turn with a lighter background load. Recent throttling
 and provider errors can hold the affected provider for a minute from the
-failure. This pause also applies before a retry even if the worker has yet
-to save the timing. A hold cannot authorize a retry.
+failure. If either call's provider is unknown, the scheduler applies the
+same pause because it cannot rule out a shared provider. Two known,
+different providers remain independent. The pause also applies before a
+retry even if the worker has yet to save the timing. A hold cannot
+authorize a retry.
 
 A timer gives priority to scopes that have already waited for capacity.
 When wait and previous start times tie, a recorded message or pending task

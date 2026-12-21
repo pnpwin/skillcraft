@@ -345,6 +345,7 @@ inherits periodic Improve when `periodic_review` is omitted.
   The scheduler normally admits one automatic call per shared provider.
   Comparable local timings can allow a second call or briefly delay a start.
   A recent provider failure or throttling can extend the wait before a retry.
+  The wait applies if either request has an unknown provider.
   No latency settings, extra model calls or additional permissions are needed.
   The same checks apply when a project sends a lesson to an enrolled Home
   worker. Home saves the intake first. With `drain_queue: false`, the worker

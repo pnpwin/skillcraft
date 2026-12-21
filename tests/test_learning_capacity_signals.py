@@ -135,6 +135,29 @@ class CapacitySignalsTests(unittest.TestCase):
         rows = [receipt(500, 6999, kind='background'), receipt(650, 699, kind='background')]
         self.assertEqual(self.signals([*series(), *rows]).advice({ROUTE}).limit, 1)
 
+    def test_stored_cooldown_covers_an_unknown_provider_on_either_side(self):
+        for basis, throttle in (('provider_throttled', True), ('provider_failure', False)):
+            for failed, routes in ((ROUTE, {None}), (None, {ROUTE}), (None, {None}), (ROUTE, {OTHER, None})):
+                with self.subTest(basis=basis, failed=failed, routes=routes):
+                    self.now.return_value = 100000
+                    bad = receipt(98000, 99000, kind='background', outcome='error',
+                                  throttled=throttle, resource=failed)
+                    signals = capacity.Signals()
+                    signals.observe(self.open_journal([bad]))
+                    self.assertEqual(signals.advice(routes, waited_ms=100000), capacity.Advice(1, basis, 59000))
+                    self.now.return_value = 159000
+                    self.assertEqual(signals.advice(routes), capacity.Advice())
+
+    def test_expired_unknown_failure_cannot_restore_an_older_two_slot_limit(self):
+        bad = receipt(98000, 99000, kind='background', outcome='error', resource=None)
+        signals = self.signals([*series(), bad])
+        self.now.return_value = 159000
+        self.assertEqual(signals.advice({ROUTE}), capacity.Advice())
+        self.now.return_value = 165000
+        for row in (receipt(160000, 161000), receipt(160500, 162000, kind='background')):
+            signals.add(row)
+        self.assertEqual(signals.advice({ROUTE}), capacity.Advice(2, 'healthy_overlap'))
+
     def test_bad_provider_result_has_fixed_expiry_and_never_uses_waiter_age(self):
         for outcome, throttle, start, basis in (
                 ('error', True, None, 'provider_throttled'),
