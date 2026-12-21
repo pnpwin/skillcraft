@@ -242,10 +242,15 @@ flowchart TD
     ROOM -->|Yes| WAKE_APPROVED{"Is the scheduled worker still approved before reading the idle clock?"}
     WAKE_APPROVED -->|No| WAIT
     WAKE_APPROVED -->|Yes| QUIET{"Still idle, past the retry deadline and clear of currently approved live turns?"}
-    QUIET -->|Yes| DUE
+    QUIET -->|Yes| JOURNAL_APPROVED{"Ordinary worker approved under lock and after opening its journal?"}
+    JOURNAL_APPROVED -->|Yes| DUE
+    JOURNAL_APPROVED -->|No| WAIT
     QUIET -->|No| WAIT
     QUIET -.->|Every automatic call and retry| BG_CHECK{"Current approval and no competing user turn?"}
-    DIRECT_WAKE["Native event or Home transfer"] --> NATIVE_TIMER{"Scheduler enabled?"}
+    DIRECT_WAKE["Native event"] --> NATIVE_JOURNAL{"Worker approved under lock and after opening its journal?"}
+    NATIVE_JOURNAL -->|No| WAIT
+    NATIVE_JOURNAL -->|Yes| NATIVE_TIMER{"Scheduler enabled?"}
+    ROUTED_WAKE["Approved Home transfer"] --> NATIVE_TIMER
     NATIVE_TIMER -->|No| BG_CHECK
     NATIVE_TIMER -->|Yes| NATIVE_APPROVAL{"Is the wake still approved, even if registration is pending?"}
     NATIVE_APPROVAL -->|No| WAIT

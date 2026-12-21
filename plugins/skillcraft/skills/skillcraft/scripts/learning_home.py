@@ -718,10 +718,10 @@ def _check_target(home, route, *, check_version, harness, after_receipts=None):
         recheck()
     else:
         after_receipts.append((check_source, recheck))
-    return project
+    return project, recheck
 
 
-def _forward(home, entry, route, project):
+def _forward(home, entry, route, project, *, worker_grants=None):
     from scripts.learning import connection
     from scripts.learning_after_turn import budget_available, enqueue_observations
     from scripts.learning_observations import write_observation
@@ -734,7 +734,7 @@ def _forward(home, entry, route, project):
     journal = project['state'] / 'journal.sqlite'
     if journal.resolve(strict=True) != journal or not journal.is_file():
         raise ValueError('The origin journal no longer matches its enrolled scope')
-    with connection(home) as db:
+    with connection(home, route_grants=worker_grants) as db:
         # Keep the source receipt and destination queue in one transaction.
         # Neither an interrupted dispatcher nor a competing turn may downgrade
         # an already committed delivery. Never create a missing source journal.
@@ -772,15 +772,16 @@ def _forward(home, entry, route, project):
         return budget_available(db)
 
 
-def dispatch(project):
-    from scripts.learning import config_for, connection, wake
+def dispatch(project, *, worker=False):
+    from scripts.learning import config_for, connection, require_worker_enrollment, wake
+    from scripts.learning_scheduler_registry import InspectionStopped
 
     # Only the shared outbox has passed session import and can be verified
     # later by the owner. A profile journal is never a dispatch authority.
     if (project.get('scope') != 'project' or project.get('hermes') or project.get('task_profile')
             or not permits(project, 'capture') or not permits(project, 'background')):
         return
-    with connection(project) as origin:
+    with connection(project, worker=worker) as origin:
         if not origin.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_lesson_routes'").fetchone():
             return
@@ -795,8 +796,12 @@ def dispatch(project):
             home = (config_for(Path(owner_root), trusted_internal=True) if owner_root else home_configuration(project))
             if home is None:
                 raise ValueError('Destination Learning is no longer approved')
-            _check_target(home, route, check_version=True, harness=entry['harness'])
-            should_wake = _forward(home, entry, route, project)
+            _, recheck = _check_target(home, route, check_version=True, harness=entry['harness'])
+            should_wake = _forward(home, entry, route, project, worker_grants=recheck if worker else None)
+        except InspectionStopped:
+            # A stalled destination must not suppress independent local work.
+            require_worker_enrollment(project)
+            continue
         except sqlite3.OperationalError:
             # Leave it pending. The next completed turn or worker can retry.
             continue
@@ -813,7 +818,7 @@ def dispatch(project):
             else:
                 wake(home)
                 continue
-        with connection(project) as origin:
+        with connection(project, worker=worker) as origin:
             origin.execute('UPDATE home_lesson_routes SET status=?,reason=? WHERE witness=? AND status=? AND target=?',
                            (status, reason, entry['witness'], previous, entry['target']))
 
@@ -838,8 +843,8 @@ def validate_routes(home, rows, *, check_version=True):
         target = meta['target']
         if row['skill'] != target['name'] or row['version'] != target['version']:
             raise ValueError('The home lesson no longer matches the loaded skill')
-        origin = _check_target(home, meta, check_version=check_version, harness=row['harness'],
-                               after_receipts=after_receipts)
+        origin, _ = _check_target(home, meta, check_version=check_version, harness=row['harness'],
+                                  after_receipts=after_receipts)
         journal = origin['state'] / 'journal.sqlite'
         if journal.resolve(strict=True) != journal:
             raise ValueError('The origin journal no longer matches its enrolled scope')

@@ -4,6 +4,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -333,6 +334,53 @@ class HomeConsentTest(unittest.TestCase):
         self.assertEqual(self.routes()[0]['status'], 'forwarded')
         self.assertEqual(self.home_counts(), (1, 1, 1, 0, 0))
 
+    def assert_worker_handoff_interrupted(self, withdrawn):
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        marker = withdrawn['state'] / 'enabled'
+        saved = marker.with_name('withheld')
+        connect = sqlite3.connect
+        statements = []
+
+        def during_open(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if path == self.owner['state'] / 'journal.sqlite':
+                if marker.exists():
+                    marker.rename(saved)
+                db.set_trace_callback(lambda sql: statements.append(sql.split()[0]))
+            return db
+
+        def invoke():
+            with learning.private_worker_file(self.shared['state'] / 'worker.lock') as lock:
+                return learning_worker.work(self.shared, lock_fd=os.dup(lock.fileno()))
+
+        self.wakes.reset_mock()
+        with patch('scripts.learning_batch.run_batch', return_value={'status': 'not_due', 'items': []}) as batch:
+            with patch.object(sqlite3, 'connect', during_open):
+                result = invoke()
+            saved.rename(marker)
+            self.assertEqual([], statements)
+            self.assertEqual('pending', self.routes()[0]['status'])
+            self.assertEqual((0, 0, 0, 0, 0), self.home_counts())
+            if withdrawn is self.shared:
+                self.assertTrue(result['preflight_deferred'])
+                batch.assert_not_called()
+            else:
+                batch.assert_called_once()
+            invoke()
+            self.assertEqual('forwarded', self.routes()[0]['status'])
+            self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+
+    def test_worker_checks_source_during_destination_open(self):
+        self.assert_worker_handoff_interrupted(self.shared)
+
+    def test_worker_keeps_local_work_if_destination_changes_during_open(self):
+        self.assert_worker_handoff_interrupted(self.owner)
+
+    def test_worker_checks_origin_profile_during_destination_open(self):
+        self.assert_worker_handoff_interrupted(self.local)
+
     def test_owner_write_transaction_rechecks_consent_at_the_first_write(self):
         self.send()
         original = learning.connection
@@ -344,8 +392,8 @@ class HomeConsentTest(unittest.TestCase):
                 paused.append(True)
 
         @contextmanager
-        def at_write(config):
-            with original(config) as db:
+        def at_write(config, **kwargs):
+            with original(config, **kwargs) as db:
                 if config.get('root') == self.home:
                     db.set_trace_callback(begin)
                 yield db

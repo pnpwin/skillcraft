@@ -136,16 +136,15 @@ def _repair(db, _count):
     db.execute('DELETE FROM request_inputs WHERE sample NOT IN (SELECT id FROM request_timings)')
 
 
-def _ensure(db, *, create=True):
-    from scripts.learning_journal_schema import _rehearse
+def _ensure(db, *, create=True, check=None):
+    from scripts.learning_journal_schema import _rehearse, migration
 
     installers = {'incomplete': _repair}
     if create:
         installers['absent'] = _install
     layout = _layout(db, writer=True)
     if layout in installers:
-        with db:
-            db.execute('BEGIN IMMEDIATE')
+        with migration(db, check):
             if installer := installers.get(_layout(db, writer=True)):
                 counts = _counts(db)
                 filename = db.execute('PRAGMA database_list').fetchone()[2]
@@ -182,14 +181,14 @@ def _supported(db):
 
 
 @contextmanager
-def recording(db, config):
+def recording(db, config, *, check=None):
     state = 'disabled'
     if installed(db):
         if enabled(config):
-            state = 'ok' if _ensure(db) else 'unsupported_schema'
+            state = 'ok' if _ensure(db, check=check) else 'unsupported_schema'
         elif _exists(db):
             # Source deletion still has to work while measurement is paused.
-            _ensure(db, create=False)
+            _ensure(db, create=False, check=check)
     token = _RECORDING.set((db, state))
     try:
         yield

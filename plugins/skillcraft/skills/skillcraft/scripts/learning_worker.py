@@ -1,6 +1,6 @@
 """Generate, test, and optionally activate one candidate per skill and checkpoint."""
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from difflib import SequenceMatcher, unified_diff
 import fcntl
 import fnmatch
@@ -22,13 +22,14 @@ from scripts.harness import model_ref
 from scripts.approved_binary import stage as stage_binary
 from scripts.learning import (AUTOMATION_APPROVAL_REQUIRED, CONFIG, INTERNAL, SECRET, _reject_out_of_project_fixtures, approval_still_current,
                               connection, dataset_snapshot, local_path, skill_source,
-                              prompt_key, read_regular, require_model_approval, sanitize, wake)
+                              prompt_key, read_regular, require_model_approval, require_worker_enrollment, sanitize, wake)
 from scripts.learning_editable import DEFAULT_EDITABLE
 from scripts.learning_linked_publication import revision_guard
 from scripts.runtime import model_inputs, require_model_consent, run_model
 from scripts.run_quality_eval import run_quality
 from scripts.inputs import input_specs, serial_inputs
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped, checking_enrollment
 from scripts.utils import digest, frontmatter, load_evals, parse_json_response, read_json, snapshot_fixtures, tree_hash, write_json
 
 REPLACEMENTS = {
@@ -2102,6 +2103,34 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
     return recovered
 
 
+@contextmanager
+def _worker_journal(config, *, background, handoff=False):
+    """Initialize an ordinary worker under its lock, keeping rollback separate."""
+    from scripts.learning_dispatch import Deferred
+
+    try:
+        if handoff:
+            from scripts.learning_home import dispatch
+
+            dispatch(config, worker=background)
+        with connection(config, worker=background) as db:
+            yield db
+    except InspectionStopped:
+        if profile := config.get('task_profile'):
+            from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks
+
+            # A temporary read error alone is not evidence of revocation.
+            with suppress(EnrollmentUnavailable), checking_enrollment():
+                scope = profile_context(config['root'], profile)
+                if scope and scope['state'] == config['state'] and not profile_policy(scope, clock_only=True):
+                    recover_revoked_tasks(scope)
+        else:
+            from scripts.learning_experience_publish import recover_interrupted
+
+            recover_interrupted(config)
+        raise Deferred('policy_unavailable_or_disabled') from None
+
+
 def work_profile(project, profile, lock_fd):
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, automatic
@@ -2122,13 +2151,15 @@ def work_profile(project, profile, lock_fd):
             if config is None:
                 recover_revoked_tasks(scope)
                 return
-            with connection(config) as db, automatic(config, db, background=True):
+            with _worker_journal(config, background=True) as db, automatic(config, db, background=True):
+                require_worker_enrollment(config)
                 if preflight_deferred(db, config):
                     return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
                 from scripts.learning_activity import PREFIX
                 from scripts.learning_scheduler import queued
+                require_worker_enrollment(config)
                 report = run_batch(config, db, reload_config=reload_config)
                 allow_queue = service_queue_allowed(config)
                 if allow_queue and report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
@@ -2146,7 +2177,8 @@ def work_profile(project, profile, lock_fd):
             os.environ[INTERNAL] = previous
     # A completion delivered while this worker held the lock can be due now.
     if allow_queue and report.get('status') not in WAITING_STATUSES:
-        wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
+        with suppress(InspectionStopped):
+            wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
     return report
 
 
@@ -2165,19 +2197,20 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         return {**AUTOMATION_APPROVAL_REQUIRED, **({'rolled_back': recovered} if recovered else {})}
     if reflect_topic is not None and not (config.get('automation') or {}).get('reflect'):
         raise ValueError('Early review needs an approved reflection policy')
-    if config.get('scope') == 'project' and not periodic_review_now and not retry_blocked and retry_lesson is None:
-        from scripts.learning_home import dispatch
-
-        dispatch(config)
+    handoff = (config.get('scope') == 'project' and not periodic_review_now
+               and not retry_blocked and retry_lesson is None)
     previous = os.environ.get(INTERNAL)
     report = None
     allow_queue = lock_fd is None or service_queue_allowed(config)
     routed, reserved = None, {}
-    os.environ[INTERNAL] = '1'
     try:
-        with (project_lock(config, lock_fd), connection(config) as db,
+        with (project_lock(config, lock_fd),
+              _worker_journal(config, background=lock_fd is not None, handoff=handoff) as db,
               automatic(config, db, background=lock_fd is not None)):
+            os.environ[INTERNAL] = '1'
             recover_interrupted(config)
+            if lock_fd is not None:
+                require_worker_enrollment(config)
             if (lock_fd is not None and reflect_topic is None and not periodic_review_now
                     and not retry_blocked and retry_lesson is None and preflight_deferred(db, config)):
                 return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
@@ -2227,6 +2260,10 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 from scripts.learning_batch import run_batch
                 # Message/step checkpoints keep their accounting, while only the batch may call models.
                 db.execute("UPDATE checkpoints SET status='done' WHERE status!='done'")
+                if lock_fd is not None:
+                    # The write can wait for another writer. On withdrawal the
+                    # connection context rolls it back, preserving the wake.
+                    require_worker_enrollment(config)
                 db.commit()
                 reload_config = lambda: config_for(config['root'], trusted_internal=True)
                 update = lambda name, settings, rows, batch_id: scheduled_candidate(
@@ -2234,6 +2271,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 from scripts.learning_scheduler import _dispatch_budget_at, home_transfers
 
                 if lock_fd is not None:
+                    require_worker_enrollment(config)
                     routed, reserved = home_transfers(db, config)
                 if lock_fd is not None and _dispatch_budget_at(db, None):
                     report = Deferred('deferred_budget').report()
@@ -2303,7 +2341,8 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         else:
             os.environ[INTERNAL] = previous
     # A hook can enqueue between the last empty query and closing the lock.
-    with connection(config) as db:
+    pending = False
+    with suppress(InspectionStopped), connection(config, worker=lock_fd is not None) as db:
         pending = bool(db.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone())
         if ((config.get('automation') or {}).get('periodic_review') is not None
                 and not periodic_review_now and reflect_topic is None and not retry_blocked):

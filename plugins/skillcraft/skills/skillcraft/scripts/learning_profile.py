@@ -306,7 +306,7 @@ def wake_profile(project, profile, *, after_message=None, recovery_only=False):
         if running:
             wake(config)
         return
-    with connection(config) as db:
+    with connection(config, worker=after_message is not None) as db:
         completions = db.execute(
             "SELECT COUNT(*), COALESCE(MAX(a.seq),0) FROM messages a JOIN messages u "
             "ON a.harness=u.harness AND a.session=u.session AND a.turn=u.turn "
