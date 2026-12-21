@@ -305,7 +305,7 @@ def parse_automation(raw):
     return policy
 
 
-def automation_approval(config):
+def automation_approval(config, *, recheck=None):
     from scripts.approved_binary import describe
     from scripts.grade import FIXTURE_MULTISET_CHECK, check_input_name, check_snapshot, read_verified_check_file
 
@@ -315,13 +315,19 @@ def automation_approval(config):
     for name, splits in automation['cases'].items():
         approved = cases[name] = {}
         for split, relative in splits.items():
+            if recheck:
+                recheck()
             path = local_path(root, relative)
             contents, rows = dataset_snapshot(path)
             fixtures = {}
             row_digests = set()
             for row in rows:
+                if recheck and row.get('files'):
+                    recheck()
                 specs = input_specs(row.get('files', []), root)
                 for entry in specs:
+                    if recheck:
+                        recheck()
                     source = Path(entry['source'])
                     if not source.resolve(strict=True).is_relative_to(root):
                         raise ValueError('Automation fixtures must be within the approved scope')
@@ -335,6 +341,8 @@ def automation_approval(config):
                         name = check_input_name(check)
                         if name not in by_name:
                             raise ValueError('A projected check requires an approved non-artifact fixture')
+                        if recheck:
+                            recheck()
                         source = Path(by_name[name]['source'])
                         data = read_verified_check_file(source, fixtures[source.relative_to(root).as_posix()])
                         result = check_snapshot(check, None, inputs={name: data}, include_input_identity=True)
@@ -347,6 +355,8 @@ def automation_approval(config):
                 if native_cases:
                     approved[split]['native_artifacts'] = native_cases
     codex = automation['harnesses'].get('codex', {})
+    if recheck and 'binary' in codex:
+        recheck()
     result = {'cases': cases, 'binary': describe(codex['binary']) if 'binary' in codex else None}
     periodic = automation.get('periodic_review')
     # Existing owner approvals bind the authored policy and its runner.

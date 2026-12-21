@@ -427,6 +427,7 @@ def basic_evidence(rows, lesson, candidate_text):
 
 def _holdout_cases(config, db):
     from scripts.learning import dataset_snapshot, local_path
+    from scripts.learning_scheduler_registry import Inspection
 
     approvals = (config.get('approval') or {}).values()
     batches = (config.get('automation_inputs') or {}).get('cases', {}).values()
@@ -434,6 +435,8 @@ def _holdout_cases(config, db):
     snapshots.extend(record.get('holdout') for record in batches)
     cases = []
     for relative, expected in dict.fromkeys((item['path'], item['sha256']) for item in snapshots if item):
+        if isinstance(db, Inspection):
+            db.check()
         raw, rows = dataset_snapshot(local_path(config['root'], relative))
         if sha256(raw).hexdigest() != expected:
             raise ValueError('Approved reflection holdout changed; re-enable Learning')
@@ -1532,7 +1535,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
     from scripts.learning_history import (_archived_owner_sources, _legacy_candidate_may_include_archived_prior,
                                           repeated_bindings_match)
-    from scripts.learning_home import TASK_KIND, guard_routes, stage_task_lesson
+    from scripts.learning_home import TASK_KIND, TransferPaused, guard_routes, stage_task_lesson
     from scripts.learning_worker import approved_runner, optimizer_profile
     from scripts.runtime import ModelLaunchDenied, require_model_consent, run_model
     from scripts.utils import parse_json_response, read_json, tree_hash
@@ -1607,6 +1610,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     try:
         routed = guard_routes(config, rows)
     except (OSError, KeyError, TypeError, ValueError) as error:
+        if isinstance(error, TransferPaused) and early_witness:
+            from scripts.learning_dispatch import Deferred, current
+
+            if current() is not None:
+                raise Deferred('approval_changed') from error
         return {'status': 'reflection_preflight_error', 'reason': sanitize(str(error))[:350]}
     home_inference = None
     if any(row['kind'] == TASK_KIND for row in rows):
@@ -2220,6 +2228,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     from scripts.learning_after_turn import release_attempt
 
                     release_attempt(db, early_witness, batch_id)
+                    if isinstance(error.__cause__, TransferPaused):
+                        from scripts.learning_dispatch import Deferred, current
+
+                        if current() is not None:
+                            raise Deferred('approval_changed') from error
                 return {'status': 'blocked' if error.previous_attempts else 'reflection_preflight_error',
                         'lesson_id': identity, 'reason': str(error)}
     if run.get('status') == 'preflight_error':

@@ -1028,6 +1028,10 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
             from scripts.learning_scheduler import launch_approved
             if not launch_approved(config, scheduled=scheduler):
                 return
+            if home_lesson_origin is not None:
+                from scripts.learning_home import task_launch_approved
+                if not task_launch_approved(config, home_lesson_origin):
+                    return
             return subprocess.Popen(
                 [*command, *args, '--lock-fd', str(lock.fileno())],
                 cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,

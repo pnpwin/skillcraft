@@ -1434,7 +1434,8 @@ def _resume_preflight(state, batch_id, slot, reason):
 
 
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
-              after_turn_id=None, retry_lesson=None, automatic_retry=False, reserved_transfers=None):
+              after_turn_id=None, retry_lesson=None, automatic_retry=False, reserved_transfers=None,
+              transfer_check=None):
     """Run or resume one scheduled batch; `update` performs approved model work.
 
     `update(name, settings, observations, batch_id)` receives only eligible,
@@ -1446,6 +1447,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     from scripts.learning_dispatch import Deferred
     from scripts.learning_retries import WAITING_STATUSES, waiting_status
     from scripts.learning_scheduler import RETRY_DELAYS, policy as scheduler_policy
+    from scripts.learning_scheduler_registry import InspectionStopped
     from scripts.runtime import ModelLaunchDenied, model_consent
 
     automation = config.get("automation", {})
@@ -1474,6 +1476,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now, include_catchup=True):
         return {"status": "not_due", "items": []}
     with _batch_lock(config):
+        if transfer_check:
+            transfer_check()
         if after_turn_id is not None and not config.get('continuous_v1'):
             from scripts.learning_activity import PREFIX
             if queued['witness'].startswith(PREFIX):
@@ -1678,6 +1682,17 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             operation = item_row["operation"]
             flag = "reflect" if operation == "reflect-verify" else operation
 
+            def require_transfer():
+                # The input guards can wait while verifying a Home skill.
+                # Check the originating snapshot after those reads.
+                try:
+                    transfer_check()
+                except InspectionStopped as error:
+                    # Preserve a denial through cleanup even when the
+                    # owner restores the same approval immediately.
+                    revoked.set()
+                    raise ModelLaunchDenied('Home transfer approval changed') from error
+
             def require_approval():
                 if not revoked.is_set():
                     try:
@@ -1697,7 +1712,11 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
 
             try:
                 require_approval()
+                if transfer_check:
+                    require_transfer()
             except PermissionError:
+                if transfer_check:
+                    raise InspectionStopped
                 result = {"status": "approval_changed", "reason": "Item is outside the current automation approval"}
                 if operation in {"reflect", "reflect-verify"} and _table_exists(db, "learning_lessons"):
                     from scripts.learning_task_review import recover_revoked_item
@@ -1750,7 +1769,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 reservation = active_queue or retry_reservation
                 from scripts.learning_timing_background import job as timing_job
                 queued_from = ('after', batch['after_turn_id']) if batch['after_turn_id'] else None
-                with (model_consent(require_approval),
+                with (model_consent(require_approval, after_inputs=require_transfer if transfer_check else None),
                       retry_policy(config, db, batch_id, reservation['witness'] if reservation else None),
                       timing_job(db, config, operation, 'item', item_row['id'], queued_from=queued_from,
                                  rows=rows, origin=item_row['source_table'], reload_config=reload_config)):
@@ -1812,6 +1831,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                         else:
                             result = update(item_row["name"], settings, rows, batch_id)
                 status = result.get("status", "candidate_created") if isinstance(result, dict) else "candidate_created"
+                if transfer_check and status == 'reflection_preflight_error':
+                    # A lost grant before the first send is an interruption,
+                    # not a terminal result for this after-turn entry.
+                    if revoked.is_set():
+                        raise InspectionStopped
+                    transfer_check()
                 preflight_pending = (retry_preflight and operation == 'reflect' and status in WAITING_STATUSES
                                      and not result.get('started_attempt'))
                 saved = {"status": status, "candidate": result}
@@ -1839,6 +1864,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 db.commit()
                 raise
             except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
+                if transfer_check and isinstance(error, ModelLaunchDenied) and not error.previous_attempts:
+                    from scripts.learning_home import TransferPaused
+
+                    if revoked.is_set() or isinstance(error.__cause__, TransferPaused):
+                        raise InspectionStopped from error
+                    transfer_check()
                 db.execute(
                     "UPDATE learning_batch_items SET status='blocked',error=?,updated_at=? WHERE id=?",
                     (str(error)[:500], _stamp(), item_row["id"]),
