@@ -16,7 +16,7 @@ SHARED_RUNNER_FILES = [
     'scripts/runtime.py', 'scripts/utils.py', 'scripts/compliance.py',
     'scripts/inputs.py', 'scripts/cli_state.py', 'scripts/evidence.py',
     'scripts/preparation.py', 'scripts/harness.py', 'scripts/learning_dispatch.py',
-    'scripts/learning_priority.py',
+    'scripts/learning_priority.py', 'scripts/learning_capacity.py', 'scripts/learning_capacity_signals.py',
 ]
 HARNESS_RUNNER_FILES = {
     'opencode': ['scripts/scheduler_opencode.py'] + [f'scripts/opencode-runner/{path}' for path in (

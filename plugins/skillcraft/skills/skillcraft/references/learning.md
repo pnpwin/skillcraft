@@ -1377,7 +1377,7 @@ cannot opt in. Each client's first trusted profile supplies its updates.
 An alternate profile cannot silently replace the shared runtime. An older
 pinned client cannot downgrade a newer release. A failed replacement
 restores the previous verified job when possible. The job starts at login
-and checks once per minute.
+and checks every minute. It can recheck deferred work between regular passes.
 During sleep or logout, work waits in the journal. The job uses a minimal
 environment without shell-only credentials. Check the provider login in
 each enrolled profile before relying on unattended work.
@@ -1540,15 +1540,18 @@ The command rearms timers for eligible journals. Later plugin launches respect t
 Before starting a due worker, SkillCraft checks live prompt receipts in
 registered journals for this local user. Each source needs current enrollment,
 capture, background scheduling and request tracking. The check reads timing
-fields only. It never imports another project's messages or runs a model.
+receipts and numeric workload counts. It never imports another project's
+messages or runs a model.
 Delivery of an old turn cannot reopen a live prompt. A terminal receipt,
 cancellation or removal of the source prompt clears its signal.
 
 The timer, login job and automatic worker startup defer a competing launch.
 Look for `foreground_active` and `resume_when: foreground_clear` in scheduler
 status. The next check can run as soon as the foreground clears and the
-existing idle, retry, permission and budget rules allow it. The timer checks
-again in a minute. A hold spends no attempt. Capture continues, and a call
+existing idle, retry, permission and budget rules allow it. A timer can
+recheck between regular passes to find gaps in periodic user activity.
+An explicit `scheduler-tick` still checks once. A hold spends no attempt.
+Capture continues, and a call
 already in progress can finish. A manual command is separate from this
 automatic wake-up check.
 
@@ -1612,6 +1615,43 @@ optimizers before launch. Equal IDs are treated as shared across
 projects and models. Different aliases for a single endpoint may conceal
 contention. A tick also checks held worker locks before allowing another
 worker for the same provider.
+
+#### How the scheduler chooses a start time
+
+The default is one automatic call on a potentially shared provider. Local
+history can raise that limit to two for a known route. SkillCraft checks the
+latest comparable interactive work during an actual background call against
+at least three separate, uncontended turns. It matches the client, model,
+clock source and approximate input, output and tool counts. It compares
+completion time and, when available during contention, time to first text.
+It uses the median and the observed spread of those local samples. A single
+overlap cannot establish that the background call caused a change.
+
+The check uses up to 256 recent timing receipts per approved journal from
+the current boot, within a 30-minute window. It counts mirrored timings once.
+It needs a compatible clock and enough comparable data to allow two calls.
+Missing or uncertain data keeps the conservative limit. The limit can
+drop again without interrupting either call. The next submission then waits
+for capacity. A private, temporary file lock per runner keeps an issued
+call visible across worker exits. The next check retires abandoned slots.
+
+If a comparable response slows down beyond the usual spread, the scheduler
+keeps one slot and can delay new submissions by the extra latency, up to a
+minute. Time since the slow response and time already spent waiting
+reduce this delay. While that slowdown is still in the comparison window,
+three subsequent, non-overlapping healthy turns under load are needed
+to allow the second slot again. This avoids switching back to two slots
+after a single fast turn with a lighter background load. Recent throttling
+and provider errors can hold the affected provider for a minute from the
+failure. This pause also applies before a retry even if the worker has yet
+to save the timing. A hold cannot authorize a retry.
+
+A timer gives priority to scopes that have already waited for capacity.
+Waiting never shortens the required quiet period after a new local message,
+a provider failure deadline or a budget hold. An active user retains
+priority. A timer can still miss a short idle gap.
+
+#### Lifetime of live prompts
 
 The signal uses the clock of the current boot. If the OS cannot identify
 the boot, a local receipt timestamp bounds the hold. For an older start

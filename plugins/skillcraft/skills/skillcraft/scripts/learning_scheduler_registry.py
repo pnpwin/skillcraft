@@ -53,7 +53,7 @@ def private_file(path, flags):
             or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077):
         os.close(fd)
         raise ValueError('Learning scheduler requires a private regular registry file')
-    return os.fdopen(fd, 'rb' if not flags & os.O_WRONLY else 'ab')
+    return os.fdopen(fd, 'r+b' if flags & os.O_RDWR else 'ab' if flags & os.O_WRONLY else 'rb')
 
 
 def journal_stat(path):

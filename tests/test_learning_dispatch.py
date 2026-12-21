@@ -104,10 +104,22 @@ class DispatchTests(TestCase):
 
     def test_private_gateway_reconnect_rechecks_priority_and_shares_initial_budget(self):
         self.assertEqual('reserved', after.reserve_attempt(self.db, 'hermes', 1))
-        demands = [set(), set(), {None}, set(), set()]
-        with patch.object(priority, 'foreground', side_effect=demands) as check, patch.object(dispatch, 'sleep') as hold:
+        send = dispatch.Channel.send
+
+        def between_connections(channel):
+            send(channel)
+            if channel.grants == 0:
+                self.fixture.start(self.fixture.source)
+
+        def resume(_):
+            self.assertTrue((self.output / 'sent-0').exists())
+            self.assertFalse((self.output / 'sent-1').exists())
+            self.assertEqual(1, self.count())
+            self.stop()
+
+        with (patch.object(dispatch.Channel, 'send', between_connections),
+              patch.object(dispatch, 'sleep', side_effect=resume) as hold):
             self.assertEqual((0, 2), self.run_child(harness='hermes', count=2))
-        self.assertEqual(5, check.call_count)
         hold.assert_called_once()
         self.assertTrue((self.output / 'sent-1').exists())
         self.assertEqual(1, self.count())

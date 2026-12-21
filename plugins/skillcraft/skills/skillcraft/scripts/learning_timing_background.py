@@ -110,6 +110,9 @@ def _sample(attempt, folder, result, cancelled, job, index):
     if 'start_ms' in reading and isinstance(admission, str) and admission.strip():
         reading['admitted'] = True
     key = sha256(('timing-v1:' + run_id).encode()).hexdigest()
+    from scripts.learning_dispatch import observe_outcome
+
+    observe_outcome(reading)
     with job['lock']:
         job['samples'].append((key, store._encode(reading)))
 

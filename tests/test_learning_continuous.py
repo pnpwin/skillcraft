@@ -529,6 +529,13 @@ class ContinuousTests(unittest.TestCase):
         case = self.fixture(policy={'scheduler': {'idle_minutes': 1}})
         timer_lock = case.config['state'] / 'timer.lock'
         now = learning_scheduler.time.time()
+        disabled_at = now + 120
+
+        def policy_at_check(root, home, *, clock_only=False):
+            # The worker and the timing reader may both recheck enrollment
+            # in one pass. Withdraw it at the second wake, independent of reads.
+            return case.config if now < disabled_at else None
+
         def advance(seconds):
             nonlocal now
             now += seconds
@@ -540,7 +547,7 @@ class ContinuousTests(unittest.TestCase):
             with patch('subprocess.Popen') as spawn:
                 learning_scheduler.start(case.config)
                 spawn.assert_not_called()
-            with (patch.object(learning_scheduler, '_load', side_effect=[case.config, case.config, None]),
+            with (patch.object(learning_scheduler, '_load', side_effect=policy_at_check),
                   patch.object(learning_scheduler.time, 'sleep', side_effect=advance) as sleep,
                   patch.object(learning, 'wake') as wake):
                 learning_scheduler.serve(case.project, None, os.dup(lock.fileno()))

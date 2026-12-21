@@ -589,6 +589,24 @@ def after_tick(report):
         _timers(True)
     except ERRORS:
         pass
+    # A minute-aligned interactive burst can otherwise hide every free gap
+    # from launchd. Only the installed job may make this extra, targeted pass.
+    from scripts import learning_scheduler as scheduler
+
+    try:
+        delay = scheduler.recheck_delay(report)
+        if delay >= min(agent.INTERVAL_SECONDS, scheduler.WATCH_INTERVAL_SECONDS) or not watch_allowed():
+            return
+        time.sleep(delay)
+        if not watch_allowed() or not _personal(home):
+            return
+        _, current = agent._installed(home / agent.PLIST, home, state)
+        if current == args:
+            agent._validate_job(current)
+            scheduler.tick(_retry_only=True)
+    except ERRORS:
+        # A concurrent reinstall or removal can invalidate the original job.
+        return
 
 
 if __name__ == '__main__':
