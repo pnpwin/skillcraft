@@ -171,7 +171,10 @@ def open_starts(db):
         return db.execute("""SELECT s.seq,s.boot,s.captured_ms,r.resource,r.observed_at
                              FROM request_starts s LEFT JOIN request_routes r ON s.seq=r.seq""").fetchall()
     finally:
-        db.execute('RELEASE foreground_starts')
+        # An I/O error can roll back the transaction, including this savepoint.
+        # Preserve its original result code for the caller's admission decision.
+        if db.in_transaction:
+            db.execute('RELEASE foreground_starts')
 
 
 def _supported(db):

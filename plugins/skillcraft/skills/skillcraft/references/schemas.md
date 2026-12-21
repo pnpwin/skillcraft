@@ -27,8 +27,9 @@ recheck readiness. It is not a provider retry deadline. The local timing
 journal includes an optional provider digest and receipt time for each new
 live start. The route expires with its start. Older v1 journals retain their
 completed measurements during the additive migration.
-If a busy journal or a live WAL prevents a consistent check, the scope can
-report `foreground_unavailable` and `resume_when: foreground_check_available`.
+If a busy journal, a live WAL or a transient read failure prevents a
+consistent check of an approved journal, the scope can report
+`foreground_unavailable` and `resume_when: foreground_check_available`.
 The internal Hermes `observe` protocol reports `request_open` on a user
 receipt. Only an open window needs a `request_route` event
 with the current project, harness, session, turn and provider. It records

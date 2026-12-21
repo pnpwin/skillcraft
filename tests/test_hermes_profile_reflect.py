@@ -69,6 +69,101 @@ class HermesProfileReflectTest(unittest.TestCase):
         with redirect_stdout(StringIO()):
             self.assertEqual(learning.main(list(args)), 0)
 
+    def test_temporary_read_failure_during_enrollment_check_is_not_a_withdrawal(self):
+        from scripts import learning_priority as priority, learning_scheduler as scheduler
+        from scripts import learning_timing_store as timing
+
+        profile = self.base / 'connected'
+        profile.mkdir(mode=0o700)
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        records = scheduler.registry.read()
+        self.assertEqual({'project', 'hermes'}, {r['journal_kind'] for r in records.values()})
+        for key, record in records.items():
+            current = scheduler._current(record, clock_only=True)
+            self.assertIsNotNone(current)
+            with learning.connection(current) as db:
+                seq = db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                                 "VALUES('hermes','local','test','user','{}')").lastrowid
+                timing.begin(db, seq, {'live': True, 'provider': 'shared'})
+            original = learning.read_regular
+
+            def unavailable(path, **kwargs):
+                if path == current['state'] / 'enabled':
+                    raise PermissionError('temporary enrollment read error')
+                return original(path, **kwargs)
+
+            with (self.subTest(kind=record['journal_kind']),
+                  patch.object(learning, 'read_regular', side_effect=unavailable),
+                  patch.object(priority, 'live', side_effect=AssertionError('read before approval'))):
+                self.assertEqual({priority.UNAVAILABLE}, priority.foreground(records={key: record}))
+            if record['profile']:
+                with patch.object(learning_profile, 'journal_stat', side_effect=PermissionError()):
+                    self.assertEqual({priority.UNAVAILABLE}, priority.foreground(records={key: record}))
+                with patch.object(learning_profile, 'automation_approval', side_effect=PermissionError()):
+                    self.assertEqual({priority.UNAVAILABLE}, priority.foreground(records={key: record}))
+            self.assertEqual({priority.resource('opencode', 'shared/demo')}, priority.foreground(records={key: record}))
+
+    def test_withdrawal_of_either_grant_excludes_the_connected_journal(self):
+        from scripts import learning_priority as priority, learning_scheduler as scheduler
+
+        profile = self.base / 'withdrawn'
+        profile.mkdir(mode=0o700)
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        record, = [r for r in scheduler.registry.read().values() if r['profile']]
+        local = Path(record['state']) / 'enabled'
+        shared = learning.learning_state(self.project) / 'enabled'
+        records = {scheduler.registry.key(record): record}
+        original = learning.read_regular
+
+        def unavailable(path, **kwargs):
+            if path == withdrawn:
+                return None
+            if path == blocked:
+                raise PermissionError('temporary marker read error')
+            return original(path, **kwargs)
+
+        for withdrawn, blocked in ((local, shared), (shared, local)):
+            with self.subTest(local=withdrawn == local), patch.object(learning, 'read_regular', side_effect=unavailable):
+                self.assertEqual(set(), priority.foreground(records=records))
+            with (self.subTest(journal=True, local=withdrawn == local),
+                  patch.object(learning, 'read_regular', side_effect=unavailable),
+                  patch.object(learning_profile, 'journal_stat', side_effect=PermissionError())):
+                self.assertEqual(set(), priority.foreground(records=records))
+
+    def test_inaccessible_marker_does_not_keep_a_missing_or_unsafe_peer_live(self):
+        from scripts import learning_priority as priority, learning_scheduler as scheduler
+
+        profile = self.base / 'former'
+        profile.mkdir(mode=0o700)
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        original = learning.read_regular
+        records = scheduler.registry.read()
+        self.assertEqual({'project', 'hermes'}, {r['journal_kind'] for r in records.values()})
+        for key, record in records.items():
+            state = Path(record['state'])
+            with learning.connection(scheduler._current(record, clock_only=True)):
+                pass
+            journal = state / 'journal.sqlite'
+            saved = journal.with_suffix('.offline')
+
+            def unavailable(path, **kwargs):
+                if path == state / 'enabled':
+                    raise PermissionError('temporary read error')
+                return original(path, **kwargs)
+
+            with (patch.object(learning, 'read_regular', side_effect=unavailable),
+                  patch.object(priority, 'live', side_effect=AssertionError('read before approval'))):
+                journal.rename(saved)
+                with self.subTest(kind=record['journal_kind'], peer='missing'):
+                    self.assertEqual(set(), priority.foreground(records={key: record}))
+                    self.assertFalse(journal.exists())
+                journal.symlink_to(saved)
+                with self.subTest(kind=record['journal_kind'], peer='unsafe'):
+                    self.assertEqual(set(), priority.foreground(records={key: record}))
+                journal.unlink()
+                saved.rename(journal)
+                self.assertEqual({priority.UNAVAILABLE}, priority.foreground(records={key: record}))
+
     def install(self, name):
         profile = self.base / name
         plugin = profile / 'plugins/skillcraft'

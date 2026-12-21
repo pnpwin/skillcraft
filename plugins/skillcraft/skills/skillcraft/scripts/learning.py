@@ -491,7 +491,12 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         elif not enrolling:
             try:
                 marker = matching_marker(read_regular(state / 'enabled'), authored_hash)
-            except (OSError, ValueError, TypeError):
+            except OSError as error:
+                from scripts.learning_scheduler_registry import enrollment_error
+
+                enrollment_error(error)
+                return None
+            except (ValueError, TypeError):
                 return None
             if marker is None:
                 return None

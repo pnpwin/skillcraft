@@ -345,7 +345,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   This does not register a timer or provide a restart after process loss.
   Automatic workers check live interactive demand again before each model
   submission, including the next item, a nested check and a retry. A competing
-  request waits without spending an attempt. A call in progress continues.
+  request waits without spending an attempt. A temporary failure to read an
+  approved journal also pauses admission until the worker can recheck demand.
+  A call in progress continues.
   The scheduler normally admits one automatic call per shared provider.
   Comparable local timings can allow a second call or briefly delay a start.
   A recent provider failure or throttling can extend the wait before a retry.

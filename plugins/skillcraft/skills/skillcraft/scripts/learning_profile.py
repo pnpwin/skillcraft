@@ -10,10 +10,11 @@ import stat
 
 from scripts.learning import connection, learning_state, skill_source
 from scripts.learning_automation import automation_approval
-from scripts.learning_scheduler_registry import journal_stat
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, enrollment_error, journal_stat
 
 
-def profile_context(project, profile):
+def profile_location(project, profile):
+    """Validate the profile directories before looking up either approval."""
     root, profile = Path(project).resolve(), Path(profile)
     if not profile.is_absolute() or profile.resolve() != profile:
         return None
@@ -21,12 +22,21 @@ def profile_context(project, profile):
     for path in (profile, profile / 'skillcraft', state.parent, state):
         try:
             info = path.lstat()
-        except OSError:
+        except OSError as error:
+            enrollment_error(error)
             return None
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             return None
     if state.lstat().st_mode & 0o077:
         return None
+    return {'root': root, 'state': state, 'task_profile': profile}
+
+
+def profile_context(project, profile):
+    scope = profile_location(project, profile)
+    if scope is None:
+        return None
+    state = scope['state']
     for name in ('journal.sqlite', 'journal.sqlite-journal', 'journal.sqlite-wal', 'journal.sqlite-shm'):
         try:
             info = journal_stat(state / name)
@@ -35,7 +45,7 @@ def profile_context(project, profile):
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.getuid() or info.st_mode & 0o022):
             return None
-    return {'root': root, 'state': state, 'task_profile': profile}
+    return scope
 
 
 def connected_policies(scope, *, clock_only=False):
@@ -44,19 +54,42 @@ def connected_policies(scope, *, clock_only=False):
     from scripts.learning_automation import permits
 
     root, profile = scope['root'], scope['task_profile']
-    if profile_context(root, profile) != scope:
+    # A clock lookup reads the approvals before inspecting the journal.
+    # Losing either approval excludes the profile, even if the other marker
+    # or the journal is temporarily inaccessible.
+    location = profile_location if clock_only else profile_context
+    if location(root, profile) != scope:
         return None
+
+    def lookup(home):
+        try:
+            return config_for(root, hermes_home=home, trusted_internal=True, _clock_only=clock_only)
+        except OSError as error:
+            enrollment_error(error)
+            return None
+
     try:
-        local = config_for(root, hermes_home=profile, trusted_internal=True, _clock_only=clock_only)
-        shared = config_for(root, trusted_internal=True, _clock_only=clock_only)
-        if (not shared or not local
-                or shared['root'] != root or local['root'] != root or local['state'] != scope['state']
-                or local['fingerprint'] != shared['fingerprint'] or not local['auto_import']
-                or not permits(shared, 'background') or not permits(local, 'background')
-                or 'sessions' not in local['sources'] or 'sessions' not in shared['sources']):
+        grants = []
+        for home in (profile, None):
+            try:
+                grant = lookup(home)
+            except EnrollmentUnavailable:
+                continue
+            if (not grant or grant['root'] != root or not permits(grant, 'background')
+                    or 'sessions' not in grant['sources']):
+                return None
+            if home is not None and (grant['state'] != scope['state'] or not grant['auto_import']):
+                return None
+            grants.append(grant)
+        if len(grants) != 2:
+            raise EnrollmentUnavailable
+        local, shared = grants
+        if local['fingerprint'] != shared['fingerprint']:
+            return None
+        if clock_only and profile_context(root, profile) != scope:
             return None
         return shared, local
-    except (OSError, KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError):
         return None
 
 
@@ -77,7 +110,10 @@ def profile_policy(scope, *, clock_only=False):
                 or not reflection_harnesses({**shared, **scope, 'profile_harnesses': models}, {})
                 or automation_approval(shared) != shared.get('automation_inputs')):
             return None
-    except (OSError, KeyError, TypeError, ValueError):
+    except OSError as error:
+        enrollment_error(error)
+        return None
+    except (KeyError, TypeError, ValueError):
         return None
     # Preserve the shared target selection and approval hashes. Only the journal,
     # artifacts, runner profile and discovery of read-only skills are local.
