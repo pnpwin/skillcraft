@@ -93,17 +93,23 @@ def _layout(db, *, writer=False):
         missing = _DEFINITIONS.keys() - names
         if missing and (writer or missing - {'request_routes', 'timing_route_removed'}):
             return 'incomplete'
-        if 'request_routes' in names:
-            db.execute("SELECT seq,resource,observed_at FROM request_routes LIMIT 0")
-        # Compile the field projection without reading a sample or any chat data.
-        db.execute("""SELECT s.seq,s.boot,s.captured_ms,q.source,q.owner,q.boot,q.queued_ms,
-                       t.id,t.attempt,t.source,t.owner,t.sample,i.sample,i.source,i.owner
-                       FROM request_starts s,request_queue q,request_timings t,request_inputs i LIMIT 0""")
-        for kind in _SOURCES:
-            if f'timing_expire_{kind}' not in names and db.execute(
-                    """SELECT 1 FROM request_queue WHERE source=? UNION ALL
-                       SELECT 1 FROM request_timings WHERE source=? UNION ALL
-                       SELECT 1 FROM request_inputs WHERE source=? LIMIT 1""", (kind, kind, kind)).fetchone():
+        # Compile one projection without reading a sample or any chat data.
+        route_fields = ',r.seq,r.resource,r.observed_at' if 'request_routes' in names else ''
+        route_table = ',request_routes r' if route_fields else ''
+        db.execute(f"""SELECT s.seq,s.boot,s.captured_ms,q.source,q.owner,q.boot,q.queued_ms,
+                        t.id,t.attempt,t.source,t.owner,t.sample,i.sample,i.source,i.owner{route_fields}
+                        FROM request_starts s,request_queue q,request_timings t,request_inputs i{route_table}
+                        LIMIT 0""")
+        # One existence check covers all sources without expiry triggers.
+        # Each SQL statement in an automatic scan needs a fresh grant.
+        unguarded = tuple(kind for kind in _SOURCES if f'timing_expire_{kind}' not in names)
+        if unguarded:
+            slots = ','.join('?' for _ in unguarded)
+            if db.execute(
+                    f"""SELECT 1 FROM request_queue WHERE source IN ({slots}) UNION ALL
+                        SELECT 1 FROM request_timings WHERE source IN ({slots}) UNION ALL
+                        SELECT 1 FROM request_inputs WHERE source IN ({slots}) LIMIT 1""",
+                    unguarded * 3).fetchone():
                 return 'incomplete'
     except sqlite3.OperationalError:
         return 'unsupported'
