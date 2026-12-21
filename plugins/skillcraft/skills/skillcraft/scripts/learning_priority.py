@@ -87,7 +87,11 @@ def _fallback_open(record, estimates, now, dry_run):
     # Use the earliest defensible receipt. A retired start (zero) cannot
     # become live again when another process lacks the boot identifier.
     seen = {key: min(previous.get(key, stamp), stamp) for key, stamp in estimates.items()}
-    if record and not dry_run and seen != previous:
+    if record and not dry_run and 'registered_at' not in record:
+        # Unregistered scope supplied by the active worker. The scheduler
+        # directory might not exist and a live read must not create it.
+        record['legacy_prompts'] = seen
+    elif record and not dry_run and seen != previous:
         with registry.edit() as records:
             row = records.get(registry.key(record))
             if row and row['state'] == record['state']:
@@ -135,7 +139,7 @@ def live(db, *, record=None, dry_run=True):
     return active
 
 
-def foreground(*, records=None, dry_run=False, current=None, signals=None):
+def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None):
     """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
 
@@ -147,6 +151,10 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None):
         try:
             if identity and all(record.get(k) == v for k, v in identity.items()):
                 config = current
+            elif record is local_worker:
+                # Only this worker's own journal may lack a timer. Re-read the
+                # approval even for live-only checks and never enroll it here.
+                config = scheduler._current(record, clock_only=True, local_worker=True)
             else:
                 config = scheduler._current(record, clock_only=True)
             if config is None or not enabled(config):
@@ -170,9 +178,12 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None):
         except scheduler.JournalSnapshotUnavailable:
             active.add(UNAVAILABLE)
         except sqlite3.OperationalError as error:
-            if (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if (record is local_worker or
+                    (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
                 active.add(UNAVAILABLE)
         except (OSError, ValueError, sqlite3.DatabaseError):
-            # A deleted, invalid or withdrawn enrollment supplies no evidence.
-            continue
+            # A stale peer must not stop other scopes. A failed read of the
+            # active worker's own journal cannot establish that it is idle.
+            if record is local_worker:
+                active.add(UNAVAILABLE)
     return active

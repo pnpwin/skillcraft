@@ -243,6 +243,7 @@ flowchart TD
     QUIET -->|Yes| DUE
     QUIET -->|No| WAIT
     QUIET -.->|Every automatic call and retry| BG_CHECK{"Current approval and no competing user turn?"}
+    DIRECT_WAKE["Automatic call after a native event or Home transfer with the timer disabled"] --> BG_CHECK
     BG_CHECK -->|Approval lost| BG_STOP["Stop before sending"]
     BG_CHECK -->|Active or uncertain| BG_HOLD["Keep the item and release the database writer"]
     BG_HOLD -->|Recheck without new input| BG_CHECK

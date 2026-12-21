@@ -339,6 +339,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   worker checks quiet time and the retry deadline again at startup. A new
   message restarts the quiet period. Native completions can still trigger
   work, but cannot bypass a pending scheduled login or service retry.
+  With `scheduler.enabled: false`, an automatic worker started by a native
+  event or a Project to Home transfer waits in place for competing turns to
+  finish. It checks its own approved journal and eligible registered peers.
+  This does not register a timer or provide a restart after process loss.
   Automatic workers check live interactive demand again before each model
   submission, including the next item, a nested check and a retry. A competing
   request waits without spending an attempt. A call in progress continues.
@@ -351,7 +355,7 @@ inherits periodic Improve when `periodic_review` is omitted.
   worker. Home saves the intake first. With `drain_queue: false`, the worker
   waits for the competing turn. After a service outage, an allowed retry can
   resume that specific transfer without draining the rest of the queue.
-  Scheduler status shows `dispatch_state` while a running worker waits.
+  For registered scheduled workers, status shows `dispatch_state` during a wait.
   See [provider matching and signal limits](learning.md#interactive-use-of-a-shared-provider).
   `drain_queue` continues full batches and eligible retry work.
   `retry_transient_errors` allows up to three optimizer or judge attempts with

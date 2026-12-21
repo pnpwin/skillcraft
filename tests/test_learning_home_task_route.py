@@ -589,10 +589,21 @@ class HomeTaskRouteTest(unittest.TestCase):
             self.assertEqual(model.call_args.args[2], learning_home.TASK_PREFIX + automatic)
 
     def test_routed_worker_waits_in_place_if_timer_cannot_drain_its_queue(self):
+        self.check_routed_wait(timer=True)
+
+    def test_routed_worker_checks_own_foreground_in_place_without_a_timer(self):
+        self.check_routed_wait(timer=False)
+
+    def check_routed_wait(self, *, timer):
         from scripts import learning_dispatch as dispatch, learning_scheduler as scheduler, learning_timing_store as timing
 
-        self.configure_scheduler(drain_queue=False)
-        self.assertTrue(scheduler.register(self.owner))
+        self.configure_scheduler(enabled=timer, drain_queue=False)
+        if timer:
+            self.assertTrue(scheduler.register(self.owner))
+        else:
+            self.timer.reset_mock()
+            with scheduler.registry.edit() as records:
+                records.pop(scheduler.registry.key(scheduler.registry.scope(self.owner)), None)
         witness = self.stage()
         with learning.connection(self.owner) as db:
             seq = db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
@@ -613,6 +624,9 @@ class HomeTaskRouteTest(unittest.TestCase):
             self.run_routed_worker(witness)
             wait.assert_called_once()
             send.assert_called_once()
+        if not timer:
+            self.timer.assert_not_called()
+            self.assertNotIn(scheduler.registry.key(scheduler.registry.scope(self.owner)), scheduler.registry.read())
 
     def test_first_home_schedule_hands_pending_inference_to_unlocked_worker(self):
         self.check_publication(interrupt=False, scheduled=True)

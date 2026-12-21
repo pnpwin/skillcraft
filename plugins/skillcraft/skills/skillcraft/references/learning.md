@@ -1555,6 +1555,14 @@ Capture continues, and a call
 already in progress can finish. A manual command is separate from this
 automatic wake-up check.
 
+Turning off the scheduler disables timer wake-ups. A native event can
+still start an approved automatic worker. Without a timer the worker
+waits in place at dispatch, including for a Project to Home transfer.
+It checks eligible registered peers and its own journal when capture
+and request tracking are authorized. This local check does not register
+the journal for other projects to read. A worker that exits cannot rely
+on a disabled timer to restart it.
+
 An automatic worker checks again before preparing a run and when the
 native client is ready to send. This covers the next item, retries, judges
 and evaluation calls. During a hold the worker keeps its journal's worker
@@ -1582,7 +1590,7 @@ a separate Home transfer. Any new review of that draft stays with its
 original queue entry. An interrupted, unconfirmed swap is rolled back.
 Explicit history imports keep their manual execution path.
 
-Use `status.scheduler.dispatch_state` to distinguish a waiting worker from
+With scheduling enabled, use `status.scheduler.dispatch_state` to distinguish a waiting worker from
 a deferred worker start. `foreground_active` means a potentially competing
 turn is open. `foreground_unavailable` means a consistent check was not
 possible. `resumed` means the hold ended. `stopped` means the wait ended

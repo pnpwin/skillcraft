@@ -351,7 +351,7 @@ def ready(db, config, *, now=None, include_queue=True):
     return False
 
 
-def _load(root, home, *, clock_only=False):
+def _approved_automation(root, home, *, clock_only):
     if home is None:
         from scripts.learning import config_for
         config = config_for(root, trusted_internal=True, _clock_only=clock_only)
@@ -359,9 +359,16 @@ def _load(root, home, *, clock_only=False):
         from scripts.learning_profile import profile_context, profile_policy
         context = profile_context(root, home)
         config = context and profile_policy(context, clock_only=clock_only)
-    if config and config['root'] == root and policy(config):
+    if (config and config['root'] == root and config.get('automation')
+            and not config.get('automation_needs_approval')
+            and config.get('learning_permissions', {}).get('background') is not False):
         return config
     return None
+
+
+def _load(root, home, *, clock_only=False):
+    config = _approved_automation(root, home, clock_only=clock_only)
+    return config if policy(config) else None
 
 
 def arm(project, home):
@@ -608,12 +615,17 @@ def _canonical_path(value):
     return path
 
 
-def _current(record, *, clock_only=False):
+def _current(record, *, clock_only=False, local_worker=False):
     root = _canonical_path(record['root'])
     profile = _canonical_path(record['profile']) if record['profile'] else None
-    config = _load(root, profile, clock_only=True) if clock_only else _load(root, profile)
-    if not policy(config):
-        return None
+    if local_worker:
+        config = _approved_automation(root, profile, clock_only=True)
+        if not config:
+            return None
+    else:
+        config = _load(root, profile, clock_only=True) if clock_only else _load(root, profile)
+        if not policy(config):
+            return None
     identity = registry.scope(config)
     if (identity is None or Path(config['state']).absolute() != Path(identity['state'])
             or any(record.get(field) != value for field, value in identity.items())):

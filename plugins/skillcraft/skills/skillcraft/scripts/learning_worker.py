@@ -689,7 +689,9 @@ def failed_optimizer_input_seen(db, name, version, input_hash, attempt):
             report = read_json(report_path)
         except (OSError, ValueError, TypeError):
             continue
-        if (report.get('optimizer', {}).get('input_hash') == input_hash
+        optimizer = report.get('optimizer', {})
+        if (optimizer.get('input_hash') == input_hash
+                and optimizer.get('no_dispatch') is not True
                 and load_saved_proposal(path, report) is None):
             return True
     return False
@@ -882,6 +884,31 @@ def _commit_activation_cases(db, name, version, attempt, promotion):
     save_protected_cases(db, name, version, intent['protected_cases'])
 
 
+def _guard_checkpoint(config, name, settings, source, is_linked):
+    """Keep the original checkpoint grant live across waits and native sends."""
+    from scripts.learning import config_for
+    from scripts.runtime import ModelLaunchDenied, guard_model_input
+
+    def approved():
+        current = config_for(config['root'], trusted_internal=True)
+        return (current and current['root'] == config['root'] and current['state'] == config['state']
+                and current['fingerprint'] == config['fingerprint'] and not current.get('automation_needs_approval')
+                and current.get('approval') == config.get('approval')
+                and current.get('learning_permissions', {}).get('background') is not False
+                and current['skills'].get(name) == settings
+                and source_identity(current, settings) == (source, is_linked))
+
+    def check(_):
+        try:
+            if approved():
+                return
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+            raise ModelLaunchDenied('Cannot verify background checkpoint approval') from error
+        raise ModelLaunchDenied('Owner approval changed before background checkpoint dispatch')
+
+    guard_model_input(check)
+
+
 def _require_scheduled_catalog_approval(config, source, name):
     from scripts.learning import config_for
 
@@ -991,6 +1018,8 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         report.update(source_canonical=str(source), linked_source=is_linked)
         from scripts.learning_promotion import promote, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
+        if not scheduled and learning_dispatch.current() is not None:
+            _guard_checkpoint(config, name, settings, source, is_linked)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):
             runtime_dir = tempfile.TemporaryDirectory(prefix='skillcraft-codex-', dir=config['state'])
 
@@ -1142,10 +1171,18 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             if resume and not retry_point(output, prompt, optimizer_model, optimizer) and output.exists():
                 result = _completed_optimizer(output, prompt, optimizer, optimizer_model)
             else:
+                from scripts.runtime import ModelLaunchDenied
+
                 with runner_environment(optimizer, optimizer_settings):
-                    result = run_model(prompt, output, optimizer_model,
-                                       mode='optimizer', harness=optimizer, timeout=timeout, output_schema=REPLACEMENTS,
-                                       text_only=text_only)
+                    try:
+                        result = run_model(prompt, output, optimizer_model, mode='optimizer', harness=optimizer,
+                                           timeout=timeout, output_schema=REPLACEMENTS, text_only=text_only)
+                    except (ModelLaunchDenied, learning_dispatch.Deferred) as error:
+                        # A later checkpoint may submit unchanged inputs only
+                        # when the first request was positively denied or deferred.
+                        if not scheduled and learning_dispatch.current() and not error.previous_attempts:
+                            report['optimizer']['no_dispatch'] = True
+                        raise
             usage = attempt / 'optimizer/usage.json'
             if usage.is_file():
                 report['optimizer']['usage'] = read_json(usage)
