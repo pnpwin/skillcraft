@@ -264,6 +264,7 @@ def _native_items(db, config, source_ids=()):
             or config.get('automation') is None):
         return []
     from scripts.learning_experience import protected_file_hashes, protected_row_hashes
+    from scripts.learning_scheduler_registry import Inspection
 
     protected = protected_file_hashes(config)
     protected_rows = None
@@ -298,7 +299,7 @@ def _native_items(db, config, source_ids=()):
         relation_rows = proof.get('input_rows_sha256') or ()
         if relation_rows and protected_rows is None:
             try:
-                protected_rows = protected_row_hashes(config)
+                protected_rows = protected_row_hashes(config, recheck=db.check if isinstance(db, Inspection) else None)
             except (OSError, KeyError, TypeError, ValueError):
                 # Keep the observation for diagnosis, but do not queue an
                 # episode while its protected inputs cannot be checked.

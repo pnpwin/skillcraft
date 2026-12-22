@@ -82,11 +82,14 @@ def witness_key(row):
     value = [row['kind'], str(row['topic'] or '').casefold().strip(), row['skill'], authority,
              prompt_identity, feedback_identity, proof_identity]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
-def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None):
+def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None, reader=None):
     """Queue newly created eligible observations; callers own the journal transaction."""
     from scripts.learning_reflection import early_evidence
 
-    ensure_schema(db)
+    # Keep the original recording connection for timing receipts.
+    if reader is None:
+        reader = db
+    ensure_schema(reader)
     queued = []
     allowed_hermes_turns = allowed_hermes_turns or set()
     stamp = _stamp(now)
@@ -101,7 +104,7 @@ def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None):
                 if trigger_turn not in allowed_hermes_turns:
                     continue
             witness = witness_key(row)
-            inserted = db.execute(
+            inserted = reader.execute(
                 "INSERT OR IGNORE INTO after_turn_queue"
                 "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,'pending',?,?)",
@@ -110,7 +113,7 @@ def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None):
             ).rowcount
             if inserted:
                 from scripts import learning_timing_store as timing
-                queued.append(db.execute('SELECT * FROM after_turn_queue WHERE witness=?', (witness,)).fetchone())
+                queued.append(reader.execute('SELECT * FROM after_turn_queue WHERE witness=?', (witness,)).fetchone())
                 timing.queued(db, 'after', queued[-1]['id'])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             continue

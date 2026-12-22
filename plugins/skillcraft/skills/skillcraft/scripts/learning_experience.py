@@ -160,7 +160,7 @@ def protected_file_paths(config):
     return {config['root'] / value for value in relative}
 
 
-def _holdout_relation_hashes(root, snapshot, *, case_files=None, projections=None):
+def _holdout_relation_hashes(root, snapshot, *, case_files=None, projections=None, recheck=None):
     """Derive row identities from approved bytes without changing the saved approval."""
     from scripts.grade import check_input_name, check_snapshot
     from scripts.inputs import input_specs
@@ -169,6 +169,8 @@ def _holdout_relation_hashes(root, snapshot, *, case_files=None, projections=Non
     from scripts.utils import parse_evals
 
     # Dataset approval already accepts manifests larger than input fixtures.
+    if recheck is not None:
+        recheck()
     content = _read_inspection_input(root, local_path(root, snapshot['path']), snapshot['sha256'], max_bytes=None)
     stored = set(snapshot.get('input_rows_sha256', ()))
     hashes = set(stored)
@@ -182,6 +184,8 @@ def _holdout_relation_hashes(root, snapshot, *, case_files=None, projections=Non
         if not checks:
             continue
         if case_files is None:
+            if recheck is not None:
+                recheck()
             specs = input_specs(case.get('files', []), root)
             fixtures = {spec['destination']: Path(spec['source']).relative_to(root).as_posix()
                         for spec in specs if spec['role'] != 'artifact'}
@@ -191,6 +195,8 @@ def _holdout_relation_hashes(root, snapshot, *, case_files=None, projections=Non
         for check in checks:
             name = check_input_name(check)
             path, expected = fixtures[name]
+            if recheck is not None:
+                recheck()
             data = _read_inspection_input(root, local_path(root, path), expected)
             result = check_snapshot(check, None, inputs={name: data}, include_input_identity=True)
             row_hash = result['input_rows_sha256']
@@ -200,14 +206,14 @@ def _holdout_relation_hashes(root, snapshot, *, case_files=None, projections=Non
     return hashes
 
 
-def protected_row_hashes(config, *, projections=None):
+def protected_row_hashes(config, *, projections=None, recheck=None):
     snapshots = [value['holdout'] for value in (config.get('automation_inputs') or {}).get('cases', {}).values()
                  if isinstance(value, dict) and value.get('holdout')]
     hashes = {digest for snapshot in snapshots for digest in snapshot.get('input_rows_sha256', ())}
     if (root := config.get('root')) is None:
         return hashes
     for snapshot in snapshots:
-        hashes.update(_holdout_relation_hashes(root, snapshot, projections=projections))
+        hashes.update(_holdout_relation_hashes(root, snapshot, projections=projections, recheck=recheck))
     for approval in (config.get('approval') or {}).values():
         if not (snapshot := approval.get('datasets', {}).get('holdout')):
             continue
@@ -215,7 +221,8 @@ def protected_row_hashes(config, *, projections=None):
         for item in approval.get('fixtures', []):
             if item['split'] == 'holdout':
                 case_files.setdefault(item['case_id'], {})[item['destination']] = (item['path'], item['sha256'])
-        hashes.update(_holdout_relation_hashes(root, snapshot, case_files=case_files, projections=projections))
+        hashes.update(_holdout_relation_hashes(root, snapshot, case_files=case_files,
+                                               projections=projections, recheck=recheck))
     return hashes
 
 

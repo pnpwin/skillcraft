@@ -60,8 +60,10 @@ def _codex_descriptions_visible(config, settings, name):
     return matches[0][-1] == 'false'
 
 
-def opportunities(config, _db, seen):
+def opportunities(config, db, seen):
     """Consider active enrolled packages, including ones not authored by SkillCraft."""
+    from scripts.learning_scheduler_registry import Inspection
+
     if not enabled(config):
         return {}
     approved = (config.get('automation_inputs') or {}).get('cases', {})
@@ -71,11 +73,13 @@ def opportunities(config, _db, seen):
             continue
         if name not in approved and not {'train', 'holdout'} <= settings.keys():
             continue
+        if isinstance(db, Inspection):
+            db.check()
         try:
             live, linked = source_identity(config, settings)
             if linked or not live.is_dir():
                 continue
-            version = tree_hash(live)
+            version = tree_hash(live, recheck=db.check if isinstance(db, Inspection) else None)
         except (ValueError, OSError):
             continue
         # Keep the event identity of previously approved comparisons.

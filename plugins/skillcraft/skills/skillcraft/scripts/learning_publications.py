@@ -6,10 +6,9 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import tempfile
 import time
-from typing import Collection
+from typing import Callable, Collection
 import hashlib
 
 from scripts import learning_promotion
@@ -24,13 +23,16 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 def _snapshot(state_dir: Path, source: Path, expected_hash: str,
-              expected_modes: str | None, *, name: str | None = None) -> Path:
+              expected_modes: str | None, *, name: str | None = None,
+              recheck: Callable[[], None] | None = None) -> Path:
     """Keep a verified immutable-by-convention tree below the SkillCraft state."""
     state = Path(state_dir).absolute()
     if state.is_symlink() or source.is_symlink() or not source.is_dir():
         raise ValueError("publication_snapshot_invalid")
-    if learning_promotion._tree_hash(source) != expected_hash:
+    if learning_promotion._tree_hash(source, recheck=recheck) != expected_hash:
         raise ValueError("publication_snapshot_hash_mismatch")
+    if recheck is not None:
+        recheck()
     modes = learning_promotion.tree_modes(source)
     if expected_modes is not None and modes != expected_modes:
         raise ValueError("publication_snapshot_mode_mismatch")
@@ -43,20 +45,28 @@ def _snapshot(state_dir: Path, source: Path, expected_hash: str,
     destination = bundle / snapshot_name
     if bundle.exists() or bundle.is_symlink():
         if (bundle.is_symlink() or not bundle.is_dir() or destination.is_symlink()
-                or not destination.is_dir() or not learning_promotion._matches_tree(destination, expected_hash, modes)):
+                or not destination.is_dir()
+                or not learning_promotion._matches_tree(destination, expected_hash, modes, recheck=recheck)):
             raise ValueError("publication_snapshot_collision")
         return destination.resolve(strict=True)
+    def copy_file(src, dst):
+        if recheck is not None:
+            recheck()
+        return shutil.copy2(src, dst)
+
     temporary = Path(tempfile.mkdtemp(prefix=".publication-", dir=root))
     shutil.rmtree(temporary)
     try:
         copy = temporary / snapshot_name
-        shutil.copytree(source, copy, symlinks=False, copy_function=shutil.copy2)
-        if not learning_promotion._matches_tree(copy, expected_hash, modes):
+        shutil.copytree(source, copy, symlinks=False, copy_function=copy_file)
+        if not learning_promotion._matches_tree(copy, expected_hash, modes, recheck=recheck):
             raise ValueError("publication_snapshot_copy_mismatch")
+        if recheck is not None:
+            recheck()
         try:
             os.rename(temporary, bundle)
         except FileExistsError:
-            if not learning_promotion._matches_tree(destination, expected_hash, modes):
+            if not learning_promotion._matches_tree(destination, expected_hash, modes, recheck=recheck):
                 raise ValueError("publication_snapshot_collision")
         return destination.resolve(strict=True)
     finally:
@@ -65,7 +75,7 @@ def _snapshot(state_dir: Path, source: Path, expected_hash: str,
 
 
 def _trusted_before_path(state_dir: Path, candidate_id: str, promotion: dict,
-                         before_hash: str | None) -> str | None:
+                         before_hash: str | None, *, recheck: Callable[[], None] | None = None) -> str | None:
     if not before_hash:
         return None
     state = Path(state_dir).absolute().resolve()
@@ -81,7 +91,7 @@ def _trusted_before_path(state_dir: Path, candidate_id: str, promotion: dict,
             resolved.relative_to(expected_root.resolve(strict=True))
             if resolved.is_symlink() or not resolved.is_dir():
                 continue
-            if learning_promotion._tree_hash(resolved) == before_hash:
+            if learning_promotion._tree_hash(resolved, recheck=recheck) == before_hash:
                 expected_modes = promotion.get("before_modes")
                 if expected_modes is None or learning_promotion.tree_modes(resolved) == expected_modes:
                     return str(resolved)
@@ -130,7 +140,8 @@ def record_publication(state_dir: Path, record: dict, *, origin: str) -> dict:
     return event
 
 
-def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[str] = ()) -> list[dict]:
+def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[str] = (),
+                              recheck: Callable[[], None] | None = None) -> list[dict]:
     """Return active events grouped by canonical target; parent owns its audit watermark."""
     state = Path(state_dir).expanduser().absolute()
     if state.is_symlink():
@@ -142,6 +153,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
     grouped: dict[str, list[dict]] = {}
     entries = sorted(candidates.iterdir()) if candidates.exists() else ()
     for entry in entries:
+        if recheck is not None:
+            recheck()
         if entry.is_symlink() or not entry.is_dir():
             continue
         record_path = entry / "candidate.json"
@@ -153,6 +166,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
             continue
         if not isinstance(record, dict) or not str(record.get("status", "")).startswith("applied_"):
             continue
+        if recheck is not None:
+            recheck()
         event = record.get("publication")
         if (not isinstance(event, dict)
                 and str(record.get("status", "")).startswith("applied_")
@@ -165,17 +180,17 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
             if (after_hash and candidate_path.is_dir() and not candidate_path.is_symlink()
                     and _inside(candidate_path, state)
                     and learning_promotion._matches_tree(
-                        candidate_path, after_hash, record.get("candidate_modes"))):
+                        candidate_path, after_hash, record.get("candidate_modes"), recheck=recheck)):
                 after_path = _snapshot(state, candidate_path, after_hash,
-                                       record.get("candidate_modes"), name=record.get("name"))
+                                       record.get("candidate_modes"), name=record.get("name"), recheck=recheck)
                 before_hash = promotion.get("before_hash")
                 before_path = _trusted_before_path(
-                    state, str(record.get("id", "")), promotion, before_hash)
+                    state, str(record.get("id", "")), promotion, before_hash, recheck=recheck)
                 if before_path:
                     before_path = str(_snapshot(
                         state, Path(before_path), before_hash,
                         promotion.get("before_modes") or learning_promotion.tree_modes(Path(before_path)),
-                        name=record.get("name")))
+                        name=record.get("name"), recheck=recheck))
                 status = str(record.get("status", ""))
                 event = {
                     "event_id": f"{record.get('id')}:{after_hash}",
@@ -203,14 +218,14 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
         after_path = Path(event.get("after_path", ""))
         if not after_path.is_dir() or after_path.is_symlink() or not _inside(after_path, state):
             continue
-        if learning_promotion._tree_hash(after_path) != expected_after:
+        if learning_promotion._tree_hash(after_path, recheck=recheck) != expected_after:
             continue
         before_path = event.get("before_path")
         if before_path:
             before = Path(before_path)
             if not before.is_dir() or before.is_symlink() or not _inside(before, state):
                 before_path = None
-            elif event.get("before_hash") and learning_promotion._tree_hash(before) != event["before_hash"]:
+            elif event.get("before_hash") and learning_promotion._tree_hash(before, recheck=recheck) != event["before_hash"]:
                 before_path = None
         visible = {key: event.get(key) for key in (
             "event_id", "name", "before_hash", "after_hash", "origin", "created_at")}
@@ -223,6 +238,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
     revision_root = state / "revisions"
     if revision_root.is_dir() and not revision_root.is_symlink():
         for report_path in sorted(revision_root.rglob("report.json")):
+            if recheck is not None:
+                recheck()
             if report_path.is_symlink() or not report_path.is_file():
                 continue
             try:
@@ -234,6 +251,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
             promotion = report.get("promotion")
             if report.get("status") != "applied" or not isinstance(promotion, dict):
                 continue
+            if recheck is not None:
+                recheck()
             target = Path(promotion.get("source", ""))
             after_hash = promotion.get("after_hash")
             after_path_value = promotion.get("candidate_snapshot")
@@ -248,10 +267,10 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
             after_path = Path(after_path_value)
             if (after_path.is_symlink() or not after_path.is_dir() or not _inside(after_path, state)
                     or not learning_promotion._matches_tree(after_path, after_hash,
-                                                             promotion.get("after_modes"))):
+                                                             promotion.get("after_modes"), recheck=recheck)):
                 continue
             after_path = _snapshot(state, after_path, after_hash, promotion.get("after_modes"),
-                                    name=report.get("skill") or target.name)
+                                    name=report.get("skill") or target.name, recheck=recheck)
             relative = report_path.relative_to(state).as_posix()
             event_id = "legacy:" + hashlib.sha256(f"{relative}\0{after_hash}".encode()).hexdigest()
             if event_id in excluded:
@@ -265,11 +284,11 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
                     resolved_backup = backup.resolve(strict=True)
                     resolved_backup.relative_to(state.resolve(strict=True))
                     if (not backup.is_symlink() and backup.is_dir()
-                            and learning_promotion._tree_hash(backup) == promotion.get("before_hash")
+                            and learning_promotion._tree_hash(backup, recheck=recheck) == promotion.get("before_hash")
                             and learning_promotion.tree_modes(backup) == promotion.get("before_modes")):
                         before_path = str(_snapshot(state, backup, promotion["before_hash"],
                                                     promotion.get("before_modes"),
-                                                    name=report.get("skill") or target.name))
+                                                    name=report.get("skill") or target.name, recheck=recheck))
                 except (OSError, ValueError):
                     pass
             visible = {
@@ -289,7 +308,7 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
         events.sort(key=lambda event: (event.get("created_at") or 0, event["event_id"]))
         current = Path(target)
         if (current.is_symlink() or not current.is_dir()
-                or not events or learning_promotion._tree_hash(current) != events[-1]["after_hash"]):
+                or not events or learning_promotion._tree_hash(current, recheck=recheck) != events[-1]["after_hash"]):
             continue
         result.append({"target": target, "events": events})
     return result
