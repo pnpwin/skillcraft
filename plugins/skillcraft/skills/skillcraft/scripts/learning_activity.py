@@ -98,20 +98,24 @@ def enqueue(db, config, harness, session, turn, *, fresh, now=None, **context):
     return bool(cursor.rowcount)
 
 
-def plan(config, db, queued, scope_hash, reload_config):
+def plan(config, db, queued, scope_hash, reload_config, *, reader=None):
     from scripts import learning_tasks
 
+    # Keep the original journal connection for comparison timing and dispatch.
+    if reader is None:
+        reader = db
     key = tuple(queued['source_' + k] for k in ('harness', 'session', 'turn'))
     from scripts.learning_semantics import comparisons
-    semantic = comparisons(config, db, reload_config, scope_hash, focus=key, early_witness=queued['witness'])
-    items = learning_tasks.plan(db, config, focus=key, scope_hash=scope_hash, semantic=semantic)
+    semantic = comparisons(config, db, reload_config, scope_hash, focus=key, early_witness=queued['witness'],
+                           reader=reader)
+    items = learning_tasks.plan(reader, config, focus=key, scope_hash=scope_hash, semantic=semantic)
     if items:
         item = items[0]
-        db.execute('UPDATE after_turn_queue SET row_ids=?,topic=? WHERE id=?',
-                   (json.dumps(sorted(row['id'] for row in item['rows'])), item['topic'], queued['id']))
+        reader.execute('UPDATE after_turn_queue SET row_ids=?,topic=? WHERE id=?',
+                       (json.dumps(sorted(row['id'] for row in item['rows'])), item['topic'], queued['id']))
     else:
         # The scheduled batch may have consumed this task or withheld protected evidence.
-        db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?", (_stamp(None), queued['id']))
+        reader.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?", (_stamp(None), queued['id']))
     return items
 
 def settle(db, items):

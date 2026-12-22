@@ -6,8 +6,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import tempfile
+import time
 
 # Largest whole Unix timestamp representable as a UTC datetime.
 MAX_TIMESTAMP = 253402300799
@@ -45,6 +47,63 @@ class Inspection:
         if not statement.startswith(('SAVEPOINT ', 'RELEASE ')):
             self.check()
         return self._db.execute(statement, *args)
+
+
+class WorkerInspection(Inspection):
+    """Keep worker queue reads and claims interruptible during SQLite lock waits."""
+
+    def execute(self, statement, *args):
+        if statement.lstrip()[:6].upper() == 'SELECT':
+            return self._checked(lambda: self._db.execute(statement, *args))
+        return super().execute(statement, *args)
+
+    def commit(self):
+        if not self.in_transaction:
+            self.check()
+            return
+        self._checked(self._db.commit, committing=True)
+
+    def _checked(self, operation, *, committing=False):
+        # A writer can delay a SELECT and a rollback-journal reader can
+        # delay COMMIT. Bring the wait outside SQLite so permission can be
+        # checked again. Retry only a read or a still-open commit, never DML.
+        self.check()
+        db = self._db
+        timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]
+        deadline = time.monotonic() + timeout / 1000
+        delay = 0.001
+        db.execute('PRAGMA busy_timeout=0')
+        try:
+            while True:
+                try:
+                    return operation()
+                except sqlite3.OperationalError as error:
+                    if (getattr(error, 'sqlite_errorcode', None) != sqlite3.SQLITE_BUSY
+                            or (committing and not db.in_transaction)):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(delay, remaining))
+                        delay = min(delay * 2, 0.05)
+                    self.check()
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            db.execute(f'PRAGMA busy_timeout={timeout}')
+
+
+def inspected_schema_current(db, schema):
+    """Avoid reauthorizing a series of no-op DDL statements on an initialized journal."""
+    if not isinstance(db, Inspection):
+        return False
+    # SQLite drops IF NOT EXISTS from stored CREATE statements. Only skip
+    # setup on an exact match. Older or partial layouts take the checked
+    # migration path. This query and the next data read each need approval.
+    expected = [s.strip().replace(' IF NOT EXISTS ', ' ', 1) for s in schema.split(';') if s.strip()]
+    placeholders = ','.join('?' for _ in expected)
+    row = db.execute(f'SELECT COUNT(DISTINCT sql) FROM main.sqlite_master WHERE sql IN ({placeholders})',
+                     expected).fetchone()
+    return row[0] == len(expected)
 
 
 @contextmanager

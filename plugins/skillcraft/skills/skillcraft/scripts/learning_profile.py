@@ -10,7 +10,7 @@ import stat
 
 from scripts.learning import connection, learning_state, skill_source
 from scripts.learning_automation import automation_approval
-from scripts.learning_scheduler_registry import EnrollmentUnavailable, enrollment_error, journal_stat
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, checking_enrollment, enrollment_error, journal_stat
 
 
 def profile_location(project, profile):
@@ -288,10 +288,16 @@ def wake_profile(project, profile, *, after_message=None, recovery_only=False):
     from scripts.learning import wake
     from scripts.learning_batch import due
 
-    scope = profile_context(project, profile)
-    if scope is None:
+    # A missing approval can require recovery. An unreadable one does not
+    # authorize even a recovery-only wake.
+    try:
+        with checking_enrollment():
+            scope = profile_context(project, profile)
+            if scope is None:
+                return
+            config = profile_policy(scope)
+    except (OSError, EnrollmentUnavailable):
         return
-    config = profile_policy(scope)
     if config is None:
         if recover_revoked_tasks(scope, scan_only=True):
             wake(scope)
@@ -306,15 +312,19 @@ def wake_profile(project, profile, *, after_message=None, recovery_only=False):
         if running:
             wake(config)
         return
+    from scripts.learning_scheduler import queued, worker_reader
+
     with connection(config, worker=after_message is not None) as db:
-        completions = db.execute(
+        reader = worker_reader(config, db, background=after_message is not None)
+        completions = reader.execute(
             "SELECT COUNT(*), COALESCE(MAX(a.seq),0) FROM messages a JOIN messages u "
             "ON a.harness=u.harness AND a.session=u.session AND a.turn=u.turn "
             "WHERE a.harness='hermes' AND a.role='assistant' AND u.role='user'"
         ).fetchone()
-        from scripts.learning_scheduler import queued
-        pending = (queued(db, config) or ((after_message is None or completions[1] > after_message)
-                   and completions[0] >= 2 and due(db, config['automation'], include_catchup=True)))
+        pending = (queued(reader, config) or ((after_message is None or completions[1] > after_message)
+                   and completions[0] >= 2 and due(reader, config['automation'], include_catchup=True)))
+        if after_message is not None:
+            reader.commit()
     if pending:
         wake(config)
 

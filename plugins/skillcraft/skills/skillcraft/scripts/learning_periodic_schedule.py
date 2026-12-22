@@ -85,20 +85,24 @@ def enqueue_completed_turn(db, config, harness, session, turn, *, now=None):
     return True
 
 
-def prepare(db, config, *, force=False, now=None):
+def prepare(db, config, *, force=False, now=None, reader=None):
     """Return the durable active review, or create one when due/forced."""
     policy = _policy(config)
     if policy is None:
         if force:
             raise ValueError('Periodic review is not enabled for this project')
         return None
-    ensure_schema(db)
-    batch = active_batch(db)
+    if reader is None:
+        reader = db
+    ensure_schema(reader)
+    batch = active_batch(reader)
     if batch is not None:
         return batch
-    schedule = db.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
+    schedule = reader.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
     if not force and schedule['next_due_at'] is not None and _utc(schedule['next_due_at']) > _utc(now):
         return None
+    if reader is not db:
+        reader.check()
     if force and schedule['next_due_at'] is None:
         first_deadline = _stamp(_utc(now) + timedelta(days=policy['interval_days']))
         db.execute('UPDATE periodic_review_schedule SET next_due_at=? WHERE id=1', (first_deadline,))

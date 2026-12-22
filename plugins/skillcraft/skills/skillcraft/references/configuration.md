@@ -350,8 +350,13 @@ inherits periodic Improve when `periodic_review` is omitted.
   An automatic worker also checks enrollment under its worker lock and
   again after opening SQLite, before ordinary journal setup or queue reads.
   This includes workers with the timer disabled. The worker rechecks approval
-  before committing schema changes or a checkpoint update. If it loses approval during the
-  write, the checkpoint stays pending. Opening a destination to forward a
+  before committing schema changes or a checkpoint update. If it loses approval
+  during the write, the checkpoint stays pending. Before taking a queued task
+  or retrying a saved lesson, the worker checks again after the previous batch,
+  after a wait for the batch lock and before each attempt to commit the claim,
+  including before retrying a blocked queue read or commit. An unavailable approval leaves
+  the previous result intact and the unclaimed work eligible
+  for a later approved wake. Opening a destination to forward a
   correction requires both current grants. A change to the destination during
   opening leaves the correction pending and lets approved local work continue.
   Recovery of an interrupted publication can still restore the previous version.

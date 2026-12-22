@@ -254,8 +254,11 @@ def review_repeated(config, evidence, attempt, *, skill_name=None, reserve_initi
                             text_only=True)
     except Exception as error:
         from scripts.learning_dispatch import Deferred
+        from scripts.learning_scheduler_registry import InspectionStopped
 
-        if isinstance(error, Deferred):
+        # A stopped worker cannot fall back to ordinary grouping just
+        # because the same approval becomes readable during cleanup.
+        if isinstance(error, (Deferred, InspectionStopped)):
             raise
         raise ValueError('approved optimizer request failed') from error
     if not isinstance(run, dict) or run.get('status') != 'completed':

@@ -60,13 +60,17 @@ def _witness(family, cohort):
     return family + sha256(json.dumps(groups).encode()).hexdigest()
 
 
-def enqueue(db, config, *, after_id, source_ids=()):
+def enqueue(db, config, *, after_id, source_ids=(), reader=None):
     """Schedule new verified cohorts without calling a model in a native hook."""
     automation = config.get('automation') or {}
     if (config.get('automation_needs_approval') or automation.get('reflect') is not True
             or not (automation.get('create') or automation.get('improve'))):
         return False
-    if not db.execute(
+    # Keep the actual recording connection for timing. The worker's reader
+    # checks enrollment before inspecting new evidence and the queue.
+    if reader is None:
+        reader = db
+    if not reader.execute(
         "SELECT 1 FROM observations WHERE id>? AND kind IN ('success','correction') "
         "AND json_extract(details,'$.proof.provenance')='native' LIMIT 1", (after_id,),
     ).fetchone():
@@ -74,33 +78,33 @@ def enqueue(db, config, *, after_id, source_ids=()):
 
     from scripts.learning_after_turn import ensure_schema
 
-    ensure_schema(db)
+    ensure_schema(reader)
     stamp = _stamp()
     queued = False
-    for family, topic, cohort in _eligible(db, config, source_ids=source_ids):
+    for family, topic, cohort in _eligible(reader, config, source_ids=source_ids):
         if not any(max(episode_sources(item)) > after_id for item in cohort):
             continue
         # Coalesce only unreserved work. A running or interrupted attempt keeps
         # its immutable evidence, and a distinct later example gets a successor.
-        pending = db.execute(
+        pending = reader.execute(
             "SELECT id,row_ids FROM after_turn_queue WHERE instr(witness,?)=1 AND status='pending' "
             "AND attempt_batch_id IS NULL ORDER BY id LIMIT 1", (family,),
         ).fetchone()
         cohort = cohort[-MAX_EPISODES:]
         witness = _witness(family, cohort)
         row_ids = _ids(cohort)
-        first = db.execute('SELECT harness,session,turn FROM observations WHERE id=?', (row_ids[0],)).fetchone()
+        first = reader.execute('SELECT harness,session,turn FROM observations WHERE id=?', (row_ids[0],)).fetchone()
         if pending:
             if source_ids and max(row_ids) <= max(json.loads(pending['row_ids'])):
                 continue
-            updated = db.execute(
+            updated = reader.execute(
                 "UPDATE OR IGNORE after_turn_queue SET witness=?,row_ids=?,source_harness=?,source_session=?,"
                 "source_turn=?,updated_at=? WHERE id=? AND witness<>? AND status='pending' AND attempt_batch_id IS NULL",
                 (witness, json.dumps(row_ids), first['harness'], first['session'], first['turn'], stamp,
                  pending['id'], witness))
             queued |= bool(updated.rowcount)
             continue
-        inserted = db.execute(
+        inserted = reader.execute(
             "INSERT OR IGNORE INTO after_turn_queue"
             "(witness,topic,row_ids,source_harness,source_session,source_turn,status,created_at,updated_at) "
             "VALUES(?,?,?,?,?,?,'pending',?,?)",

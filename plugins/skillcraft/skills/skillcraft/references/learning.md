@@ -1575,6 +1575,17 @@ and request tracking are authorized. This local check does not register
 the journal for other projects to read. A worker that exits cannot rely
 on a disabled timer to restart it.
 
+After an ordinary batch, an automatic worker checks enrollment before
+scanning the queue and taking a follow-up task or an eligible lesson retry.
+It checks again after waiting for the batch lock and before saving the
+claim, even when the evidence is gone and the task would normally close.
+If a SQLite lock delays a queue read or commit, the worker rechecks
+approval before retrying within the original SQLite timeout.
+A missing or unreadable approval preserves the previous result and leaves
+unclaimed work pending. A connected Hermes profile needs both approvals.
+When approval returns, the next eligible wake can resume the same entry.
+With the timer off, this still requires a new wake.
+
 An automatic worker checks again before preparing a run and when the
 native client is ready to send. This covers the next item, retries, judges
 and evaluation calls. During a hold the worker keeps its journal's worker

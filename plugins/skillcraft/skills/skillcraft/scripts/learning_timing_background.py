@@ -247,19 +247,23 @@ def _allowed(config):
 
 @contextmanager
 def job(db, config, operation, source, owner, *, queued_from=None, early_witness=None,
-        rows=(), origin=None, reload_config=None):
+        rows=(), origin=None, reload_config=None, reader=None):
     """Bound measurements to the job and evidence that justified it, including on deletion."""
     current = None
     if store.active(db) and _allowed(config) and source in store._SOURCES:
+        # Use the original connection for recording, and the same approval
+        # checks as the pending job when looking up its timing inputs.
+        if reader is None:
+            reader = db
         if early_witness:
-            queued = db.execute('SELECT id FROM after_turn_queue WHERE witness=?', (early_witness,)).fetchone()
+            queued = reader.execute('SELECT id FROM after_turn_queue WHERE witness=?', (early_witness,)).fetchone()
             if queued:
                 queued_from = ('after', queued[0])
         queue = queued_from or (source, owner)
-        receipt = db.execute('SELECT boot,queued_ms FROM request_queue WHERE source=? AND owner=?', queue).fetchone()
+        receipt = reader.execute('SELECT boot,queued_ms FROM request_queue WHERE source=? AND owner=?', queue).fetchone()
         boot = clock.boot_id()
         wait_from = receipt[1] if receipt and boot and boot == receipt[0] else None
-        inputs = _dependencies(db, rows, origin)
+        inputs = _dependencies(reader, rows, origin)
         if queued_from and queued_from != (source, owner):
             inputs.add(queued_from)
         current = {'operation': operation if operation in store._OPERATIONS else 'other',

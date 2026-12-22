@@ -43,6 +43,10 @@ EXPERIENCE_WITNESS_PREFIX = 'verified-experience:'
 
 
 def ensure_schema(db):
+    from scripts.learning_scheduler_registry import inspected_schema_current
+
+    if inspected_schema_current(db, SCHEMA):
+        return
     for statement in SCHEMA.split(';'):
         if statement.strip():
             db.execute(statement)
@@ -135,21 +139,28 @@ def budget_available(db, *, now=None):
     return budget_resume_at(db, now=now) is None
 
 
-def reserve_attempt(db, witness, batch_id, *, now=None, dispatch=False, admission=None):
+def reserve_attempt(db, witness, batch_id, *, now=None, dispatch=False, admission=None, claim_reader=None):
     """Recheck the rolling budget under the writer lock at native admission."""
     from scripts import learning_dispatch
 
-    ensure_schema(db)
+    reader = db if claim_reader is None else claim_reader
+    ensure_schema(reader)
     # This transaction also serializes concurrent reservations from other hooks.
-    if db.in_transaction:
+    # A new automatic retry already holds the writer. Keep its uncommitted
+    # batch and queue changes reversible while checking the reservation.
+    keep_writer = db.in_transaction and claim_reader is not None
+    if db.in_transaction and not keep_writer:
         db.commit()
     try:
-        db.execute('BEGIN IMMEDIATE')
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
     except sqlite3.OperationalError as error:
         # Another process can keep the journal busy past busy_timeout.
         # No write transaction or admission has happened in this caller.
         if (learning_dispatch.current() and
                 getattr(error, 'sqlite_errorcode', 0) & 255 in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
+            if claim_reader is not None:
+                claim_reader.check()
             raise learning_dispatch.Deferred('journal_busy') from error
         raise
     # A busy writer can delay admission past the rolling window boundary.
@@ -157,13 +168,15 @@ def reserve_attempt(db, witness, batch_id, *, now=None, dispatch=False, admissio
     stamp = _stamp(now)
     current = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
     cutoff = _stamp(current - timedelta(seconds=WINDOW_SECONDS))
-    existing = db.execute('SELECT 1 FROM after_turn_attempts WHERE witness=?', (witness,)).fetchone()
+    existing = reader.execute('SELECT 1 FROM after_turn_attempts WHERE witness=?', (witness,)).fetchone()
     if existing:
-        db.commit()
+        if not keep_writer:
+            reader.commit()
         return 'already_reserved'
-    count = db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?', (cutoff,)).fetchone()[0]
+    count = reader.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE reserved_at > ?', (cutoff,)).fetchone()[0]
     if count >= MAX_ATTEMPTS_PER_WINDOW:
-        db.commit()
+        if not keep_writer:
+            reader.commit()
         return 'limit'
     if not dispatch and learning_dispatch.current() is not None:
         learning_dispatch.stage(witness, batch_id)
@@ -174,7 +187,8 @@ def reserve_attempt(db, witness, batch_id, *, now=None, dispatch=False, admissio
             # Bind the charge and the unissued input in the same commit.
             db.execute('INSERT OR REPLACE INTO after_turn_admissions VALUES(?,?,?,?,?)',
                        (witness, batch_id, stamp, *admission))
-    db.commit()
+    if not keep_writer:
+        reader.commit()
     return 'reserved'
 
 
