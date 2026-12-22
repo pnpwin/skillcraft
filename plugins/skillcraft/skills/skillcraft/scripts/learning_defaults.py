@@ -52,14 +52,22 @@ def native_root(project):
 
 
 def _owner_file(path, *, owner_root=None):
+    base = owner_root or Path.home().resolve()
+    return _owner_snapshot(base, path.relative_to(base))
+
+
+def _owner_snapshot(base, relative):
+    """Walk the owner directories once per read, even for the fixed preferences path."""
     from scripts.learning import read_regular
 
-    base = owner_root or Path.home().resolve()
-    relative = path.relative_to(base)
-    for parent in reversed(relative.parents):
-        current = base / parent
+    if relative.anchor or '..' in relative.parts:
+        raise ValueError('Expected settings relative to the owner directory')
+    path = base
+    for part in relative.parts:
+        parent = path
+        path = parent / part
         try:
-            info = current.lstat()
+            info = parent.lstat()
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(info.st_mode):
@@ -76,7 +84,7 @@ def _owner_file(path, *, owner_root=None):
 
 def preferences():
     home = Path.home().resolve()
-    snapshot = _owner_file(home / PREFERENCES, owner_root=home)
+    snapshot = _owner_snapshot(home, PREFERENCES)
     if snapshot is None:
         return {}
     value = json.loads(snapshot[0])

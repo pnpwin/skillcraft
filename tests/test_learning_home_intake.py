@@ -435,6 +435,32 @@ class HomeIntakeTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(result, [])
 
+    def test_new_owner_opt_out_during_proof_pauses_intake_until_a_fresh_retry(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        for timer in (True, False):
+            with self.subTest(timer=timer), staged(timer=timer) as (case, witness):
+                settings = case.home / PREFERENCES
+                self.assertFalse(settings.exists())
+
+                def withdraw(*args, **kwargs):
+                    settings.parent.mkdir(parents=True, exist_ok=True)
+                    settings.write_text('{"enabled":false}')
+
+                def receive():
+                    return transfer.receive_task_lessons(case.owner, case.project, witness=witness, automatic=True)
+
+                with patch.object(transfer, 'verify_task_review', side_effect=withdraw) as review:
+                    self.assertEqual(receive(), [])
+                    review.assert_called_once()
+                self.assertEqual(rows(case.owner), ([], 0, 0, 0, 0))
+                settings.unlink()
+                with patch.object(transfer, 'verify_task_review'):
+                    first, = receive()
+                    retry, = receive()
+                self.assertEqual(first['queue_id'], retry['queue_id'])
+                self.assertEqual(rows(case.owner)[1:], (1, 1, 1, 0))
+
     def test_project_holdout_changes_between_review_and_commit(self):
         with staged(datasets='legacy') as (case, _):
             def change(*args, **kwargs):
