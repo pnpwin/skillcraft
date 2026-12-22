@@ -993,13 +993,54 @@ def private_worker_file(path):
     return os.fdopen(descriptor, 'ab')
 
 
+@contextmanager
+def launch_files(config, *, scheduled, timer=False, wait=False):
+    """Keep the lock and log open through handoff, or yield None to defer."""
+    import fcntl
+    from scripts.learning_scheduler import launch_approved
+
+    state = config['state']
+    profile = config.get('task_profile') is not None
+    lock_path = state / ('timer.lock' if timer else 'worker.lock')
+    log_path = state / 'worker.log'
+
+    def current(*files):
+        if not launch_approved(config, scheduled=scheduled):
+            return False
+        if not profile:
+            return True
+        try:
+            return all(os.path.samestat(path.lstat(), os.fstat(stream.fileno())) for path, stream in files)
+        except OSError:
+            return False
+
+    if profile and not current():
+        yield None
+        return
+    with private_worker_file(lock_path) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                yield None
+                return
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if profile and not current((lock_path, lock)):
+            yield None
+            return
+        with private_worker_file(log_path) as log:
+            if not current((lock_path, lock), (log_path, log)):
+                yield None
+                return
+            yield lock, log
+
+
 def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler=False):
     from scripts.learning_automation import permits
     if config.get('automation_needs_approval') or not permits(config, 'background'):
         return
     # Hand the lock to the child before returning, so repeated delivery while a
     # worker is active cannot create a backlog of redundant processes.
-    import fcntl
     isolation = ['-I', '-S'] if sys.flags.isolated and sys.flags.no_site else []
     command = [sys.executable, *isolation, '-B', str(Path(__file__).resolve())]
     if profile := config.get('task_profile'):
@@ -1011,32 +1052,21 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
         args.extend(('--home-lesson-origin', str(home_lesson_origin)))
         if home_lesson_witness is not None:
             args.extend(('--home-lesson-witness', home_lesson_witness))
-    with private_worker_file(config['state'] / 'worker.lock') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if home_lesson_origin is None:
+    # Only a routed wake must wait. The active Home worker cannot discover
+    # the origin or witness, and the sender has already released its own lock.
+    with launch_files(config, scheduled=scheduler, wait=home_lesson_origin is not None) as files:
+        if files is None:
+            return
+        lock, log = files
+        if home_lesson_origin is not None:
+            from scripts.learning_home import task_launch_approved
+            if not task_launch_approved(config, home_lesson_origin):
                 return
-            # Ordinary hooks can coalesce. A routed wake carries an origin
-            # (and sometimes one witness) that the active Home worker cannot
-            # discover. Only the project worker sends this, after releasing
-            # its own lock. Wait here so the child starts with fresh policy.
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        with private_worker_file(config['state'] / 'worker.log') as log:
-            # A routed worker may have waited for a prior worker to finish.
-            # Recovery-only scopes intentionally have no automation policy.
-            from scripts.learning_scheduler import launch_approved
-            if not launch_approved(config, scheduled=scheduler):
-                return
-            if home_lesson_origin is not None:
-                from scripts.learning_home import task_launch_approved
-                if not task_launch_approved(config, home_lesson_origin):
-                    return
-            return subprocess.Popen(
-                [*command, *args, '--lock-fd', str(lock.fileno())],
-                cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
-            )
+        return subprocess.Popen(
+            [*command, *args, '--lock-fd', str(lock.fileno())],
+            cwd=config['root'], stdin=subprocess.DEVNULL, stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
+        )
 
 
 def binding(config, loaded):

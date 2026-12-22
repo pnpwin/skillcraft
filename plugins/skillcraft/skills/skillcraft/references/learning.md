@@ -422,6 +422,16 @@ both scopes, rechecks approval during model work and before publication, and
 verifies the published skill in the profile's native catalog. Existing
 connected profiles use their current approval.
 
+An automatic wake stays bound to its original project, profile and state
+directories. The worker and idle timer recheck them and both approvals before
+opening the lock, after acquiring it and before passing it to the child.
+If you move a profile, a link or directory copy at the previous path cannot
+redirect an in-flight wake. The directory check lasts for that operation.
+Restore the original location and approvals for the next eligible wake.
+With the timer off, another completion can provide that wake. After withdrawal,
+the original private profile can still resume an interrupted restoration.
+An unreadable approval defers that decision.
+
 After an interrupted automatic sync, reopening or continuing the same session
 lets the adapter check its last completed pair against the shared journal.
 Only the selected profile and session are eligible for this retry. Mirrored

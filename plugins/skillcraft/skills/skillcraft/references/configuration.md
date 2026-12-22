@@ -364,6 +364,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   stays pending and approved local work can continue.
   Recovery of an interrupted publication can still restore the previous version.
   A connected Hermes profile needs both the shared and profile approvals.
+  The worker and idle timer check the original project, profile and state
+  directories before opening their lock and log and before starting the process.
+  A link to a relocated profile cannot redirect an existing wake.
   Withdrawing either excludes the profile's prompts from competing workers'
   decisions. An approved peer can still delay a worker on the same provider.
   Automatic workers check live interactive demand again before each model

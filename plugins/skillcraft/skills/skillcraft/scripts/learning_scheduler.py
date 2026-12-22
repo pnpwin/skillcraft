@@ -97,25 +97,20 @@ def start(config, *, profile_approved=None):
 
 
 def _start_idle_timer(config, *, environment=None):
-    from scripts.learning import private_worker_file
+    from scripts.learning import launch_files
 
-    state = config['state']
     script = Path(__file__).with_name('learning.py').resolve()
-    with private_worker_file(state / 'timer.lock') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with launch_files(config, scheduled=True, timer=True) as files:
+        if files is None:
             return
+        lock, log = files
         isolated = environment is not None or (sys.flags.isolated and sys.flags.no_site)
         command = [sys.executable, *(['-I', '-S'] if isolated else []), '-B', str(script)]
         if config.get('task_profile'):
             command.extend(('--hermes-home', str(config['task_profile'])))
         command.extend(('idle-timer', str(config['root']), str(lock.fileno())))
-        with private_worker_file(state / 'worker.log') as log:
-            if not launch_approved(config, scheduled=True):
-                return
-            subprocess.Popen(command, cwd=config['root'], env=environment, stdin=subprocess.DEVNULL, stdout=log,
-                             stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
+        subprocess.Popen(command, cwd=config['root'], env=environment, stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
 
 
 def _live_scopes(*, recover=False):
@@ -439,7 +434,8 @@ def serve(root, home, descriptor):
                 if (not Path(__file__).is_file() or not path.exists()
                         or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
                     return
-                record = registry.read().get(registry.key(identity), identity)
+                record = _tick_record(registry.read().get(registry.key(identity), identity), config)
+                _check_tick_location(record, current)
                 now = time.time()
                 if not current:
                     update = _recover_revoked_publication(record, dry_run=False)
@@ -457,7 +453,7 @@ def serve(root, home, descriptor):
                 for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
                     update.setdefault(field, None)
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
-            except FileNotFoundError:
+            except (FileNotFoundError, _TickLocationChanged):
                 # The registry or timer can disappear while local Learning is disabled.
                 return
 
@@ -623,6 +619,31 @@ def _canonical_path(value):
     return path
 
 
+class _TickLocationChanged(ValueError):
+    """The selected profile or project directory has been replaced."""
+
+
+def _tick_record(record, selected):
+    # Pass a local copy to the lock and subsequent policy reloads. The
+    # durable registration keeps its path key.
+    if '_profile_directories' in selected:
+        return {**record, '_profile_directories': selected['_profile_directories']}
+    return record
+
+
+def _check_tick_location(record, scope=None):
+    """Keep the original directories even if this tick switches into or out of recovery."""
+    if '_profile_directories' not in record:
+        return
+    if scope is None:
+        from scripts.learning_profile import profile_location
+
+        scope = profile_location(record['root'], record['profile'])
+    if (not scope or str(scope['root']) != record['root'] or str(scope['state']) != record['state']
+            or record['_profile_directories'] != scope.get('_profile_directories')):
+        raise _TickLocationChanged('Hermes directories changed during the Learning tick')
+
+
 def _current(record, *, clock_only=False, local_worker=False):
     root = _canonical_path(record['root'])
     profile = _canonical_path(record['profile']) if record['profile'] else None
@@ -638,6 +659,7 @@ def _current(record, *, clock_only=False, local_worker=False):
     if (identity is None or Path(config['state']).absolute() != Path(identity['state'])
             or any(record.get(field) != value for field, value in identity.items())):
         raise ValueError('Registered Learning scope changed')
+    _check_tick_location(record, config)
     return config
 
 
@@ -681,9 +703,10 @@ def _recovery_scope(record, *, config=None, dry_run=False):
     if profile is not None:
         from scripts.learning_profile import profile_context
 
-        scope['task_profile'] = profile
-        if profile_context(root, profile) != scope:
+        scope = profile_context(root, profile)
+        if not scope or scope['root'] != root or scope['state'] != state:
             raise ValueError('Unsafe Hermes profile for publication recovery')
+        _check_tick_location(record, scope)
     marker = state / 'linked-pending.json'
     if (not marker.exists() and not marker.is_symlink() and not (state / 'candidates').is_dir()
             and not revisions.is_dir() and not revisions.is_symlink()):
@@ -740,6 +763,7 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
     if marker.is_symlink() or (record['profile'] is not None and marker.exists()):
         return {'reason': 'publication_recovery_blocked'}
     worker = state / 'worker.lock'
+    _check_tick_location(record)
     if dry_run:
         return {'reason': 'worker_busy' if _held(worker) else 'would_check_publication_recovery'}
     with private_worker_file(worker) as lock:
@@ -920,11 +944,35 @@ def _wake_approved(config, record, *, local_worker=False):
         fresh = _current(record, clock_only=True, local_worker=local_worker) if record else None
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return False
-    return fresh is not None and config is not None and fresh.get('fingerprint') == config.get('fingerprint')
+    return (fresh is not None and config is not None and fresh.get('fingerprint') == config.get('fingerprint')
+            and fresh.get('_profile_directories') == config.get('_profile_directories'))
+
+
+def _profile_launch_approved(config, *, scheduled):
+    """Keep the caller's literal paths. Resolving a stale scope can select a different profile."""
+    from scripts.learning_profile import profile_context, profile_location, profile_policy, saved_profile_scope
+
+    scope = saved_profile_scope(config)
+    root, profile = scope['root'], scope['task_profile']
+    try:
+        with registry.checking_enrollment():
+            fresh = profile_policy(scope, clock_only=True)
+            if 'fingerprint' not in config:
+                # Only a confirmed withdrawal can still need local restoration.
+                # An unreadable grant or a restored policy needs a fresh wake.
+                return not scheduled and fresh is None and profile_context(root, profile) == scope
+            return bool(fresh and not fresh.get('automation_needs_approval')
+                        and fresh['fingerprint'] == config['fingerprint']
+                        and (policy(fresh) or (not scheduled and not policy(config)))
+                        and profile_location(root, profile) == scope)
+    except (OSError, ValueError, registry.EnrollmentUnavailable):
+        return False
 
 
 def launch_approved(config, *, scheduled):
     """Recheck after acquiring the worker lock, including timerless wakes."""
+    if config.get('task_profile') is not None:
+        return _profile_launch_approved(config, scheduled=scheduled)
     if not scheduled and config.get('automation') is None:
         # A recovery-only scope has no policy. Legacy enrolled skills do,
         # even though they have no automation section.
@@ -1215,6 +1263,14 @@ def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
     from scripts.learning import private_worker_file
 
     state = path.parent
+    # Computing the resource set can outlive the profile location checked by
+    # the tick. A preview also opens the lock if it exists.
+    if record['profile']:
+        if config is not None and not _wake_approved(config, record):
+            return {'reason': 'policy_unavailable_or_disabled'}
+        if config is None and _recovery_scope(record, dry_run=dry_run) is None:
+            return {'reason': 'policy_unavailable_or_disabled'}
+        _check_tick_location(record)
     if dry_run:
         if _held(state / 'timer.lock'):
             return {'reason': 'timer_busy'}
@@ -1237,9 +1293,13 @@ def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {'reason': 'timer_busy'}
+        if record['profile'] and not os.path.samestat((state / 'timer.lock').lstat(), os.fstat(lock.fileno())):
+            return {'reason': 'scope_or_journal_invalid'}
         current = _current(record)
         if current is None:
             return _recover_revoked_publication(record, dry_run=False)
+        if config and current.get('_profile_directories') != config.get('_profile_directories'):
+            return {'reason': 'scope_or_journal_invalid'}
         return _run_scope(record, current, path, occupied=occupied, now=now, active=active)
 
 
@@ -1321,9 +1381,11 @@ def _tick(records, *, dry_run, retry_only=False):
         identity = {field: record[field] for field in ('root', 'journal_kind', 'profile', 'state')}
         try:
             config = _current(record)
-            if config is None and _recovery_scope(record, dry_run=dry_run) is None:
+            selected = config if config is not None else _recovery_scope(record, dry_run=dry_run)
+            if selected is None:
                 update = {'reason': 'policy_unavailable_or_disabled'}
             else:
+                record = _tick_record(record, selected)
                 path = _journal(Path(record['state']))
                 routes = priority.resources(config) if config else {None}
                 update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active, occupied=occupied)

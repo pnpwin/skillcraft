@@ -15,21 +15,35 @@ from scripts.learning_scheduler_registry import EnrollmentUnavailable, checking_
 
 def profile_location(project, profile):
     """Validate the profile directories before looking up either approval."""
-    root, profile = Path(project).resolve(), Path(profile)
-    if not profile.is_absolute() or profile.resolve() != profile:
+    profile = Path(profile)
+    try:
+        root = Path(project).resolve()
+        if not profile.is_absolute() or profile.resolve() != profile:
+            return None
+    except RuntimeError:  # Python 3.11 reports a symlink loop this way.
         return None
     state = learning_state(root, profile)
-    for path in (profile, profile / 'skillcraft', state.parent, state):
+    # Bind this in-flight operation to its directories. Do not persist inode
+    # numbers in the enrollment or use them to grant a future wake.
+    directories = []
+    for index, path in enumerate((root, profile, profile / 'skillcraft', state.parent, state)):
         try:
             info = path.lstat()
         except OSError as error:
             enrollment_error(error)
             return None
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        if not stat.S_ISDIR(info.st_mode):
             return None
-    if state.lstat().st_mode & 0o077:
-        return None
-    return {'root': root, 'state': state, 'task_profile': profile}
+        if index > 0 and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+            return None
+        if path == state and info.st_mode & 0o077:
+            return None
+        directories.append((info.st_dev, info.st_ino))
+    return {'root': root, 'state': state, 'task_profile': profile, '_profile_directories': tuple(directories)}
+
+
+def saved_profile_scope(config):
+    return {key: config.get(key) for key in ('root', 'state', 'task_profile', '_profile_directories')}
 
 
 def profile_context(project, profile):
@@ -123,8 +137,8 @@ def profile_policy(scope, *, clock_only=False):
 
 
 def reload_policy(config):
-    if (profile := config.get('task_profile')) is not None:
-        return profile_policy({'root': config['root'], 'state': config['state'], 'task_profile': profile})
+    if config.get('task_profile') is not None:
+        return profile_policy(saved_profile_scope(config))
     from scripts.learning import config_for
 
     return config_for(config['root'], trusted_internal=True)
