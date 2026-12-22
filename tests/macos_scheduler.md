@@ -76,7 +76,7 @@ can share a scheduled pass. Record a separate result for each project.
 
 ## Set up the test account
 
-Use Bash for the commands. Set `CHECKOUT` to an absolute path to the exact SkillCraft revision or candidate checkout, and `TEST_PYTHON` to an absolute path to a trusted Python 3.11 or newer. Copy the skill into the disposable account. Keep the copy private and leave all production installations untouched.
+Use Bash for the commands. Set `CHECKOUT` to an absolute path to the exact SkillCraft revision or candidate checkout, and `TEST_PYTHON` to an absolute path to a trusted Python 3.14.0 or newer. Copy the skill into the disposable account. Keep the copy private and leave all production installations untouched.
 
 ```bash
 umask 077

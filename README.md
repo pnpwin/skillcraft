@@ -16,7 +16,7 @@ for setup and verification in a local ChatGPT desktop chat.
 
 ## Requirements
 
-- Python **3.11+**. The skill includes a pure Python copy of PyYAML for installations
+- Python **3.14.0 or newer** for Learning and evaluations. The skill includes a pure Python copy of PyYAML for installations
   without the optional virtual environment.
 - For Codex, a CLI with the required App Server APIs, Git and an authorized model connection. See the
   [Codex runner guide](plugins/skillcraft/skills/skillcraft/references/codex-runner.md).
@@ -156,29 +156,37 @@ the same standalone directory.
 
 **Optional Python environment and standalone OpenCode runner**
 
-The Git plugin can run Learning as soon as the harness activates it and can
-find Python 3.11 or newer. The OpenCode Git plugin supplies its runner
-dependencies through the package install.
+The plugin declares `SKILLCRAFT_MIN_PYTHON=3.14.0` in its
+[packaged .env](plugins/skillcraft/.env). CI runs the Python checks on that exact release.
+The OpenCode Git plugin installs its Node dependencies with the package.
 
-On macOS, Desktop may start hooks with an older system Python even when
-your terminal uses Python 3.11 or later. If Codex capture reports
-`python_3_11_required`, use the environment below. Run the setup with
-Python 3.11 or later and keep the default environment location so Desktop
-can find it without a shell export.
+Codex CLI and local Codex in ChatGPT Desktop need `python3` on their launch path.
+On macOS, the system Python 3.9 can start the hook and select a newer interpreter
+for Learning. Desktop can find the default environment below without a shell export.
+Hermes runs the plugin with its own Python.
 
 To use a separate Python environment, set `SKILLCRAFT` to the absolute directory
 containing `SKILL.md`. In a standalone installation this is typically
 `$PWD/.agents/skills/skillcraft`.
 Keep `SKILLCRAFT_VENV` at an absolute, writable path outside the skill directory
 so plugin updates can replace the package without removing Python dependencies.
-The setup below can also recreate a previous package-local virtualenv at the new path.
+Use a fresh directory if the existing environment has an older Python.
+The example selects the minimum supported series. You can substitute a newer Python.
+Continue with dependency installation only if the version check succeeds.
 
 ```sh
 export SKILLCRAFT_VENV="${SKILLCRAFT_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv}"
-python3 -m venv "$SKILLCRAFT_VENV"
+python3.14 -m venv "$SKILLCRAFT_VENV"
+"$SKILLCRAFT_VENV/bin/python" -IB "$SKILLCRAFT/scripts/python_runtime.py"
 "$SKILLCRAFT_VENV/bin/python" -m pip install -r "$SKILLCRAFT/requirements.txt"
 npm --prefix "$SKILLCRAFT/scripts/opencode-runner" ci  # standalone OpenCode runner
 ```
+
+If the selected interpreter fails the check, the collector pauses Learning.
+On an eligible prompt it asks the model to explain the problem and the fix.
+The user can continue the task. For a custom environment, set `SKILLCRAFT_VENV`
+in the client process and restart it. For Hermes, update the host Python and restart Hermes.
+See [interpreter selection and notification limits](plugins/skillcraft/skills/skillcraft/references/configuration.md#python-runtime).
 
 The skill directory is named `skillcraft`, matching its frontmatter name.
 
@@ -346,7 +354,9 @@ flowchart TD
     M["Manual request"] --> S["Private draft"]
     S --> V["Optional A/B on request"] --> X["Explicit apply"]
     S --> X
-    E["Completed turns and accepted evaluations"] --> J["Project, home or Hermes profile journal"]
+    PY{"Learning Python 3.14.0 or newer?"} -->|Yes| E["Completed turns and accepted evaluations"]
+    PY -->|No| MSG["Pause Learning and ask the model to explain on a supported user prompt"]
+    E --> J["Project, home or Hermes profile journal"]
     J --> D{"Batch due or checked task pair ready?"}
     D -->|Yes| R["Rank accumulated candidates"]
     D -->|"No, a new eligible lesson"| F["Review one lesson within the early budget"]
@@ -482,6 +492,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │   └── release.py
 ├── plugins/skillcraft/
 │   ├── .codex-plugin/plugin.json        # Codex manifest
+│   ├── .env                              # Minimum Python version
 │   ├── hooks/
 │   │   ├── hooks.json                   # Codex hook registration
 │   │   └── learning_capture.py          # Codex hook entry point
@@ -504,6 +515,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │       ├── assets/
 │       ├── references/                  # Guides and history-import.schema.json
 │       └── scripts/                     # Shared Learning, A/B, and run adapters
+│           ├── python_runtime.py         # Standalone interpreter check
 │           ├── history_sources.py        # Common local history intake
 │           ├── history_report.py         # Versioned CLI receipts
 │           ├── codex_history.py

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from .src.hermes.hermes_learning import Learning, run_learning
+from .src.hermes.hermes_learning import Learning, check_interpreter, run_learning
 
 
 def cli_arguments(parser):
@@ -33,6 +33,7 @@ def journal_command(args):
     from hermes_constants import get_hermes_home
 
     try:
+        check_interpreter()
         home = get_hermes_home()
         project = args.project.resolve()
         if args.learning_command == 'recover':

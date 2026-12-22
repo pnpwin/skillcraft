@@ -18,12 +18,14 @@ authored Learning policy. Choose a per-skill checkpoint workflow or a
 Set `SKILLCRAFT` to the absolute directory containing the loaded `SKILL.md`.
 For a standalone copy, run `export SKILLCRAFT="$PWD/.agents/skills/skillcraft"`
 from its project root. The Git plugin includes a Python dependency fallback.
-Use these commands for an optional Python environment or the standalone
-OpenCode runner.
+Use a fresh directory for an optional Python environment. Select Python
+3.14.0 or newer. Continue with installation only if the version check succeeds.
+The last command installs the standalone OpenCode runner.
 
 ```sh
 export SKILLCRAFT_VENV="${SKILLCRAFT_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv}"
-python3 -m venv "$SKILLCRAFT_VENV"
+python3.14 -m venv "$SKILLCRAFT_VENV"
+"$SKILLCRAFT_VENV/bin/python" -IB "$SKILLCRAFT/scripts/python_runtime.py"
 "$SKILLCRAFT_VENV/bin/python" -m pip install -r "$SKILLCRAFT/requirements.txt"
 npm --prefix "$SKILLCRAFT/scripts/opencode-runner" ci  # standalone OpenCode runner
 ```
@@ -664,7 +666,7 @@ judge model. For Learning in Hermes, see the
 | Variable | Purpose |
 |---|---|
 | `SKILLCRAFT` | Absolute SkillCraft skill directory used by examples and commands. |
-| `SKILLCRAFT_VENV` | Python virtual environment path used by the setup commands and the Codex and OpenCode collectors. Keep it writable and outside the skill directory. The setup default is `${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv`. Hermes callbacks use the active Hermes interpreter. |
+| `SKILLCRAFT_VENV` | Absolute Python virtual environment directory for setup and the Codex and OpenCode collectors. Keep it writable and outside the skill directory. The setup default is `${XDG_DATA_HOME:-$HOME/.local/share}/skillcraft/venv`. Hermes callbacks use the active Hermes interpreter. |
 | `SKILLCRAFT_SERVER` | Explicit OpenCode server endpoint. Otherwise discover the local server. |
 | `SKILLCRAFT_HEADERS` | Optional JSON object of HTTP headers for an explicit OpenCode server. Treat as secret. Do not put it in config or experiment files. |
 | `SKILLCRAFT_OPENCODE_BINARY` | Optional absolute path to a trusted local OpenCode v2 CLI for publication catalog checks. SkillCraft also checks `PATH` and the macOS desktop bundle. |
@@ -677,11 +679,46 @@ judge model. For Learning in Hermes, see the
 | `SKILLCRAFT_HERMES_PYTHON` | Optional Python executable from a trusted Hermes installation for native catalog checks. Useful if the Hermes launcher is a shell wrapper. Learning workers set it from `harnesses.hermes.python` when configured. |
 | `SKILLCRAFT_TEST_IMAGE` | Ignored on macOS. Elsewhere, names the existing local Docker or Podman image for executable changes. No default. |
 
-Set a custom `SKILLCRAFT_VENV` in the environment of the process that runs the
-collector. Without it, Codex checks a legacy package-local `.venv` first, then
-the data-directory virtualenv, then the standard home data path and its
-current Python. OpenCode checks the data-directory virtualenv and falls back to
-`PYTHON` or `python3`. Hermes uses the active profile's Python for hooks.
+## Python runtime
+
+The plugin ships one line in `plugins/skillcraft/.env`,
+`SKILLCRAFT_MIN_PYTHON=3.14.0`. OpenCode reads the packaged value as data.
+CI selects that exact Python version and checks it against the standalone
+skill's `scripts/python_runtime.py`. Codex and Hermes check that their packaged
+file matches the standalone copy before running Learning. If the file is missing
+or inconsistent, reinstall the plugin. Project files and shell variables cannot
+override this minimum. A 3.14.0 release candidate is below the minimum.
+
+Set `SKILLCRAFT_VENV` in the process that starts Codex or OpenCode.
+An explicit value selects only its `bin/python`. An empty or relative path,
+a missing executable or a failed check pauses Learning. Without this setting,
+the collectors select Python as follows.
+
+- Codex uses the first compatible Python in the legacy skill-local `.venv`,
+  the data-directory environment, the standard home data environment, or
+  the interpreter that started the hook. An older launcher can start a
+  compatible environment. If the client cannot start `python3` at all,
+  the hook cannot send a notice.
+- OpenCode selects the data-directory environment if its Python exists.
+  Otherwise it uses `PYTHON` or `python3`. Use an absolute executable path
+  or a command name found in an absolute directory on `PATH`. If the selected
+  Python is too old, replace that environment or select a compatible one.
+- Hermes checks its active interpreter. Update the Hermes environment itself.
+  The macOS scheduler also checks its own trusted Python before installation.
+
+An eligible primary prompt can carry a request to tell the user why Learning
+paused and how to restore it. Codex uses `UserPromptSubmit` additional context.
+OpenCode V2 uses the primary request's system context. Hermes uses
+`pre_llm_call` context on local surfaces. Hermes 1.0.4 drops this context for
+plain text in `codex_app_server` mode. Background events have no user-facing
+reply. The model determines what the user sees.
+
+Collectors suppress a repeated notice for the same failure in a session
+when state is available. A new failure after recovery can trigger another
+notice. Restart the client after changing its environment. Verify the selected
+Python with the command above and try another turn.
+
+## Credentials and service discovery
 
 Keep credentials in the authorized runtime profile or process environment.
 OpenCode model runs use the configured or discovered service. Publication

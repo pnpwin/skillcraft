@@ -1,6 +1,6 @@
 {
   "name": "opencode-skillcraft",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "description": "SkillCraft for OpenCode with automatic Learning. A/B is off by default; Reflect and reviews can use model quota.",
   "license": "Apache-2.0",
   "type": "module",
@@ -10,6 +10,7 @@
     "./gui-experimental": "./src/opencode/gui-experimental.cjs"
   },
   "files": [
+    ".env",
     "opencode.js",
     "src/opencode/",
     "hooks/",

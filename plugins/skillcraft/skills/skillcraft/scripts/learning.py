@@ -14,6 +14,11 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __name__ == '__main__':
+    from scripts.python_runtime import require_supported
+
+    require_supported()
+
 from scripts.harness import HARNESSES
 from scripts.learning_editable import EDITABLE_DEFAULTS_APPROVAL_VERSION, effective_editable
 from scripts.utils import EXCLUDED, digest, read_json, safe_id, tree_hash

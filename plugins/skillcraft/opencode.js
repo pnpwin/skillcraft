@@ -1,7 +1,7 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, resolve } from 'node:path';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
@@ -12,7 +12,7 @@ import {
   admitTurnTiming, collectStreamTiming, completedModelSteps, completedToolEvents, confirmedNewUserTurn,
   confirmedSkillRead, consumeWithReconnect, deliveryClock, homeLearningModel, homeSkillcraftPackage, initialCursor, learningEventPhase, nativeTerminalTiming,
   inventoryBeforeCompletion, learningEventTypes, localServiceEndpoint, messageText,
-  pendingBeforeToolUse, possibleSkillRead, projectionAnchor, projectionCatalog, reconciledSkillReads, reconcileProjection, selectTurn,
+  packagedPythonMinimum, pendingBeforeToolUse, possibleSkillRead, projectionAnchor, projectionCatalog, reconciledSkillReads, reconcileProjection, selectTurn,
   skillReadFingerprint, skillReadTarget, spawnBounded, startSchedulerLifecycle, turnsAfter, turnTiming, turnUsage, verifiedSkills,
 } from './src/opencode/learning.js';
 
@@ -20,6 +20,13 @@ const skillID = Skill.ID.make('skillcraft');
 const skillPath = fileURLToPath(new URL('./skills/skillcraft/SKILL.md', import.meta.url));
 const learningPath = fileURLToPath(new URL('./skills/skillcraft/scripts/learning.py', import.meta.url));
 const lifecyclePath = fileURLToPath(new URL('./skills/skillcraft/scripts/learning_agent_lifecycle.py', import.meta.url));
+const runtimeManifest = new URL('./.env', import.meta.url);
+const pythonVersionProbe = "import sys; v = sys.version_info; print(f'{v.major}.{v.minor}.{v.micro} {v.releaselevel} {v.serial}')";
+let requiredPython;
+let manifestRetry = Infinity;
+let pythonProbe;
+let pythonRecovery = 0;
+let pythonUnavailable = false;
 let lifecycleStarted = false;
 
 function localClient(endpoint) {
@@ -34,8 +41,10 @@ async function checkSchedulerOnStartup() {
   // OpenCode can set up one module for several Locations in the same service.
   if (lifecycleStarted || process.platform !== 'darwin' || process.env.SKILLCRAFT_LEARNING_INTERNAL === '1'
       || !existsSync(lifecyclePath)) return;
-  lifecycleStarted = true;
   const home = await realpath(homedir());
+  const { executable } = await pythonRuntime();
+  if (!executable || lifecycleStarted) return;
+  lifecycleStarted = true;
   const signal = AbortSignal.timeout(5000);
   while (!signal.aborted) {
     const endpoint = await localServiceEndpoint(serviceRegistration(), process.pid).catch((error) => {
@@ -45,7 +54,8 @@ async function checkSchedulerOnStartup() {
     if (endpoint) {
       const packageSpec = await homeSkillcraftPackage(localClient(endpoint), home, process.pid, skillPath, signal);
       if (packageSpec) {
-        startSchedulerLifecycle(lifecyclePath, packageSpec);
+        const runtime = await pythonRuntime();
+        if (runtime.executable) startSchedulerLifecycle(lifecyclePath, packageSpec);
         return;
       }
     }
@@ -53,17 +63,122 @@ async function checkSchedulerOnStartup() {
   }
 }
 
+function executableIdentity(path) {
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile()) return null;
+    accessSync(path, constants.X_OK);
+    return { path, identity: [stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size].join(':') };
+  } catch {
+    return null;
+  }
+}
+
 function pythonExecutable() {
   const configured = process.env.SKILLCRAFT_VENV;
-  const dataDirectory = process.env.XDG_DATA_HOME || resolve(homedir(), '.local/share');
-  const candidate = configured
-    ? resolve(configured, 'bin/python')
-    : resolve(dataDirectory, 'skillcraft/venv/bin/python');
-  return existsSync(candidate) ? candidate : (process.env.PYTHON || 'python3');
+  if (configured !== undefined) {
+    if (!isAbsolute(configured)) return { failure: 'nonabsolute-venv' };
+    return executableIdentity(resolve(configured, 'bin/python')) ?? { failure: 'missing-venv' };
+  }
+  const dataHome = process.env.XDG_DATA_HOME;
+  const home = homedir();
+  const dataDirectory = dataHome && isAbsolute(dataHome) ? dataHome : isAbsolute(home) ? resolve(home, '.local/share') : null;
+  if (dataDirectory) {
+    const candidate = resolve(dataDirectory, 'skillcraft/venv/bin/python');
+    if (existsSync(candidate)) return executableIdentity(candidate) ?? { failure: 'unavailable' };
+  }
+  const command = process.env.PYTHON || 'python3';
+  if (isAbsolute(command)) return executableIdentity(command) ?? { failure: 'unavailable' };
+  if (basename(command) !== command) return { failure: 'unavailable' };
+  for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(delimiter)) {
+    if (!isAbsolute(directory)) continue;
+    const found = executableIdentity(resolve(directory, command));
+    if (found) return found;
+  }
+  return { failure: 'unavailable' };
+}
+
+async function probePython(selected, minimum) {
+  if (!selected.path) return { minimum, failure: selected.failure };
+  const result = await spawnBounded(selected.path, ['-I', '-S', '-B', '-c', pythonVersionProbe], {
+    cwd: '/', stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' },
+  }, { captureStdout: true, timeoutMs: 1000, maxStdoutBytes: 64 });
+  const version = result?.code === 0
+    ? /^(\d{1,3})\.(\d{1,3})\.(\d{1,3}) (alpha|beta|candidate|final) (\d{1,3})\n(?![\s\S])/.exec(result.stdout) : null;
+  if (!version) return { minimum, failure: 'unverified' };
+  const actual = version.slice(1, 4).map(Number);
+  const required = minimum.split('.').map(Number);
+  const difference = actual.map((part, index) => part - required[index]).find((part) => part !== 0) ?? 0;
+  if (difference > 0 || difference === 0 && version[4] === 'final') {
+    return { executable: selected.path, identity: selected.identity, minimum };
+  }
+  const suffix = { alpha: 'a', beta: 'b', candidate: 'rc', final: '' }[version[4]];
+  return { minimum, failure: 'version', detected: actual.join('.') + (suffix ? suffix + Number(version[5]) : '') };
+}
+
+function minimumPython() {
+  if (!requiredPython || performance.now() >= manifestRetry) {
+    manifestRetry = Infinity;
+    requiredPython = packagedPythonMinimum(runtimeManifest).catch(() => undefined).then((minimum) => {
+      if (!minimum) manifestRetry = performance.now() + 10_000;
+      return minimum;
+    });
+  }
+  return requiredPython;
+}
+
+async function pythonRuntime(refreshFailure = false) {
+  const minimum = await minimumPython();
+  if (!minimum) {
+    pythonUnavailable = true;
+    return { failure: 'manifest' };
+  }
+  const selected = pythonExecutable();
+  const key = JSON.stringify([selected, process.env.SKILLCRAFT_VENV, process.env.XDG_DATA_HOME, process.env.PYTHON, process.env.PATH]);
+  if (pythonProbe?.key === key && (!pythonProbe.result
+      || (pythonProbe.result.executable || !refreshFailure) && performance.now() < pythonProbe.expires)) {
+    return pythonProbe.promise;
+  }
+  const check = { key };
+  pythonProbe = check;
+  check.promise = probePython(selected, minimum).catch(() => ({ minimum, failure: 'unverified' })).then((result) => {
+    check.result = result;
+    check.expires = performance.now() + (result.executable ? 60_000 : 10_000);
+    if (pythonProbe === check) {
+      if (result.executable && pythonUnavailable) pythonRecovery += 1;
+      pythonUnavailable = !result.executable;
+    }
+    return result;
+  });
+  return check.promise;
+}
+
+async function runLearning(args, options, limits) {
+  const { executable, identity } = await pythonRuntime();
+  if (!executable || executableIdentity(executable)?.identity !== identity) return null;
+  return spawnBounded(executable, args, options, limits);
+}
+
+function pythonAdvisory({ minimum, detected, failure }) {
+  const issue = {
+    'nonabsolute-venv': 'SKILLCRAFT_VENV must be an absolute path.',
+    'missing-venv': 'The configured SKILLCRAFT_VENV has no executable Python.',
+  }[failure] ?? 'A compatible Python runtime could not be verified.';
+  const detail = minimum
+    ? `Python ${minimum} or newer is required. ${detected ? `Detected Python ${detected}.` : issue} `
+      + `Create a virtual environment using Python ${minimum} or newer, set SKILLCRAFT_VENV to its absolute path, and restart OpenCode.`
+    : 'The SkillCraft package is missing a valid Python requirement. Reinstall the SkillCraft plugin and restart OpenCode.';
+  return `SkillCraft Learning is paused. ${detail} In your reply to this turn only, briefly tell the user in their language what failed, the Python versions if known and how to fix it. Continue their request. Do not repeat this notice from history.`;
+}
+
+function isNoticeTurn(messages, userID) {
+  const turn = turnsAfter(messages).at(-1);
+  return turn?.user.id === userID && !turn.failed && pendingBeforeToolUse(turn)
+    && !turn.segment.some((message) => message.type === 'synthetic');
 }
 
 async function observeReceipt(input) {
-  const result = await spawnBounded(pythonExecutable(), ['-B', learningPath, 'observe'], {
+  const result = await runLearning(['-B', learningPath, 'observe'], {
     cwd: input.project,
     stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, SKILLCRAFT_CAPTURE_RECEIPT: '2' },
@@ -94,7 +209,7 @@ function projectInventoryArgs(project) {
 }
 
 export async function inventory(project) {
-  const result = await spawnBounded(pythonExecutable(), projectInventoryArgs(project), {
+  const result = await runLearning(projectInventoryArgs(project), {
     cwd: project,
     stdio: ['ignore', 'pipe', 'ignore'],
     env: process.env,
@@ -156,7 +271,7 @@ function withScopeRoot(input, scopeRoot) {
 
 async function bootstrap(project, model) {
   const args = nativeInventoryArgs(project, model);
-  const result = await spawnBounded(pythonExecutable(), args, {
+  const result = await runLearning(args, {
     cwd: project,
     stdio: ['ignore', 'pipe', 'ignore'],
     env: process.env,
@@ -403,11 +518,24 @@ export default Plugin.define({
         content: source.slice(frontmatter[0].length),
       });
     });
+    await minimumPython();
+    const internalRuntime = process.env.SKILLCRAFT_LEARNING_INTERNAL === '1';
     const abort = new AbortController();
     const sessions = new Map();
     const initializing = new Map();
     const confirmedTurns = new Map();
     const modelsByTurn = new Map();
+    const noticeAdmissions = new Map();
+    const noticeRequests = new Map();
+    const sentNotices = new Map();
+    let seenRecovery = pythonRecovery;
+    const noticeReason = ({ failure, minimum, detected }) => {
+      if (seenRecovery !== pythonRecovery) {
+        sentNotices.clear();
+        seenRecovery = pythonRecovery;
+      }
+      return JSON.stringify([failure, minimum, detected]);
+    };
     const bootstrapInFlight = new Set();
     const bootstrapAttempted = new Map();
     const bootstrappedProjects = new Set();
@@ -415,7 +543,7 @@ export default Plugin.define({
     const scopeRoots = new Map();
     const inspectSession = async (sessionID) => {
       const session = await ctx.session.get({ sessionID });
-      if (!session?.id || session.parentID || session.metadata?.skillcraft === true) return null;
+      if (!session?.id || session.id !== sessionID || session.parentID || session.metadata?.skillcraft === true) return null;
       // The event stream can include other locations, whose skill catalogs differ.
       if (resolve(session.location.directory) !== resolve(ctx.location.directory)) return null;
       return { session, messages: await ctx.session.context({ sessionID }) };
@@ -520,17 +648,58 @@ export default Plugin.define({
     const promptRegistration = await ctx.session.hook('prompt', async (input) => {
       try {
         const projection = await inspectSession(input.sessionID);
-        if (projection) await ensureSession(projection, { admittedID: input.messageID });
+        if (!projection) return;
+        const newTurn = noticeAdmissions.get(input.sessionID) !== input.messageID;
+        noticeAdmissions.set(input.sessionID, input.messageID);
+        const runtime = await pythonRuntime(newTurn);
+        if (runtime.executable) await ensureSession(projection, { admittedID: input.messageID });
       } catch {
         // The event subscriber still handles prompts that the hook cannot inspect.
       }
     });
+    const contextRegistration = Promise.resolve().then(() => ctx.session.hook('context', async (input) => {
+      const request = noticeRequests.get(input.sessionID);
+      if (!request || abort.signal.aborted) return;
+      const user = input.messages?.findLast((message) => message.role === 'user');
+      if (!user || (user.id !== undefined && user.id !== request.userID)
+          || input.agent !== request.agent || resolvedModelArgument(input.model) !== request.model) return;
+      try {
+        const projection = await inspectSession(input.sessionID);
+        if (!projection || !isNoticeTurn(projection.messages, request.userID)) return;
+        const runtime = await pythonRuntime();
+        const reason = noticeReason(runtime);
+        if (abort.signal.aborted || sentNotices.get(input.sessionID) === reason || noticeRequests.get(input.sessionID) !== request
+            || runtime.executable) return;
+        input.system.push({ type: 'text', text: pythonAdvisory(runtime) });
+        sentNotices.set(input.sessionID, reason);
+        noticeRequests.delete(input.sessionID);
+      } catch {
+        // A missing projection or context hook must leave chat available.
+      }
+    })).catch(() => undefined);
     const modelRegistration = await ctx.session.hook('experimental.model.resolve', async (input) => {
+      // Title generation can overlap the primary request. It has its own hook
+      // and must not consume the pending context for this user message.
+      if (input.kind === 'title') return;
+      noticeRequests.delete(input.sessionID);
       if (input.kind !== 'primary' || !resolvedModelArgument(input.model)) return;
       const projection = await inspectSession(input.sessionID);
       if (!projection) return;
       const turn = selectTurn(projection.messages);
       if (!turn || turn.final) return;
+      const project = projection.session.location.directory;
+      const runtime = await pythonRuntime();
+      const reason = noticeReason(runtime);
+      if (!runtime.executable) {
+        if (!abort.signal.aborted && process.env.SKILLCRAFT_LEARNING_INTERNAL !== '1' && sentNotices.get(input.sessionID) !== reason
+            && noticeAdmissions.get(input.sessionID) === turn.user.id && isNoticeTurn(projection.messages, turn.user.id)) {
+          noticeRequests.set(input.sessionID, {
+            userID: turn.user.id, agent: input.agent, model: resolvedModelArgument(input.model),
+          });
+        }
+        return;
+      }
+      if (!internalRuntime) void checkSchedulerOnStartup().catch(() => {});
       const key = `${input.sessionID}\0${turn.user.id}`;
       modelsByTurn.set(key, input.model);
       await maybeBootstrap(input.sessionID, turn.user.id, input.model);
@@ -538,7 +707,6 @@ export default Plugin.define({
       const unrecorded = state ? turnsAfter(projection.messages, state.cursor) : [];
       const pending = unrecorded.at(-1);
       if (pending?.user.id !== turn.user.id || !pendingBeforeToolUse(pending)) return;
-      const project = projection.session.location.directory;
       const scopeRoot = scopeRoots.get(resolve(project));
       try {
         await state.startInFlight;
@@ -622,6 +790,7 @@ export default Plugin.define({
         if (!session.id || session.parentID || session.metadata?.skillcraft === true) continue;
         const projection = await inspectSession(session.id);
         if (!projection) continue;
+        if (!(await pythonRuntime()).executable) continue;
         const state = await ensureSession(projection);
         await captureProjection(ctx, projection, state, {
           scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
@@ -632,6 +801,12 @@ export default Plugin.define({
       (signal) => ctx.event.subscribe({ types: learningEventTypes, signal }),
       async (event, arrival, currentEvent) => {
         const sessionID = event.data.sessionID;
+        if (event.type === 'session.deleted') {
+          noticeAdmissions.delete(sessionID);
+          noticeRequests.delete(sessionID);
+          sentNotices.delete(sessionID);
+          return;
+        }
         const known = sessions.get(sessionID);
         if (collectStreamTiming(currentEvent ? known : undefined, event, arrival)) return;
         if (currentEvent && known && event.type === 'session.inbox.enqueued') {
@@ -643,6 +818,14 @@ export default Plugin.define({
         if (!phase) return;
         const projection = await inspectSession(sessionID);
         if (!projection) return;
+        if (currentEvent && event.type === 'session.inbox.enqueued' && !noticeAdmissions.has(sessionID)) {
+          noticeAdmissions.set(sessionID, event.data.inboxID);
+        } else if (currentEvent && event.type.startsWith('session.execution.')) {
+          noticeRequests.delete(sessionID);
+          const current = selectTurn(projection.messages);
+          if (current?.user.id === noticeAdmissions.get(sessionID)) noticeAdmissions.delete(sessionID);
+        }
+        if (!(await pythonRuntime()).executable) return;
         const state = await ensureSession(projection, {
           includePending: phase === 'start', admittedID: phase === 'start' ? event.data.inboxID : undefined,
         });
@@ -716,15 +899,19 @@ export default Plugin.define({
       abort.signal,
       { onConnected: reconcileAll, clock: deliveryClock },
     );
-    void checkSchedulerOnStartup().catch(() => {});
+    if (!internalRuntime) void checkSchedulerOnStartup().catch(() => {});
     return () => {
       abort.abort();
+      void contextRegistration.then((registration) => registration?.dispose()).catch(() => {});
       void promptRegistration.dispose();
       void modelRegistration.dispose();
       void beforeRead.dispose();
       void afterRead.dispose();
       confirmedTurns.clear();
       modelsByTurn.clear();
+      noticeAdmissions.clear();
+      noticeRequests.clear();
+      sentNotices.clear();
       bootstrapAttempted.clear();
       bootstrappedProjects.clear();
       scopeRoots.clear();

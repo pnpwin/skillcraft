@@ -13,7 +13,10 @@ import sys
 from threading import Lock
 from time import monotonic_ns, time_ns
 
+from ...skills.skillcraft.scripts import python_runtime
+
 SCRIPT = Path(__file__).resolve().parents[2] / 'skills/skillcraft/scripts/learning.py'
+PACKAGE_VALID = python_runtime.valid_package(Path(__file__).resolve().parents[2])
 LOCAL_SURFACES = {'cli', 'tui', 'desktop'}
 MAX_SESSIONS = 128
 MAX_SKILL_VIEW_HISTORY = 256
@@ -24,7 +27,16 @@ FAILED_TOOL_STATUSES = {'error', 'timeout', 'denied', 'unavailable'}
 LOG = logging.getLogger(__name__)
 
 
+def check_interpreter():
+    if not PACKAGE_VALID:
+        raise RuntimeError(python_runtime.PACKAGE_ERROR)
+    if not python_runtime.supported(sys.version_info):
+        raise RuntimeError('SkillCraft Learning is paused. ' + python_runtime.requirement(sys.version_info)
+                           + ' Use a compatible Python for Hermes and restart Hermes.')
+
+
 def run_learning(home, verb, *args, payload=None, interactive=False):
+    check_interpreter()
     # Learning uses its bundled YAML fallback when the interpreter has no
     # PyYAML. Pass the skill root for descendant workers that use
     # `python -m scripts.hermes_runner` and exclude inherited Python paths.
@@ -545,6 +557,7 @@ class Learning:
         self.context = context
         self.get_home = get_home
         self.sessions = OrderedDict()
+        self.python_notices = OrderedDict()
         self.lock = Lock()
         self.lifecycle_at_turn_start = False
         # Hermes may rebuild its plugin registry between post_tool_call and
@@ -559,15 +572,16 @@ class Learning:
                 identity = sha256(os.fsencode(home) + Path(__file__).read_bytes()).hexdigest()
                 key = f'_skillcraft_turns_{os.getpid()}_{identity}'
                 state = ModuleType(key)
-                state.sessions, state.lock = self.sessions, self.lock
+                state.sessions, state.lock, state.python_notices = self.sessions, self.lock, self.python_notices
                 state = sys.modules.setdefault(key, state)
                 self.sessions, self.lock = state.sessions, state.lock
+                self.python_notices = state.python_notices
         except (AttributeError, OSError, TypeError, ValueError):
             pass
 
     def session_opened(self, *, platform=None, reason=None, session_id=None, **_):
         if (platform not in LOCAL_SURFACES or reason not in {'create', 'resume'}
-                or sys.platform != 'darwin' or sys.version_info < (3, 11)
+                or sys.platform != 'darwin' or not PACKAGE_VALID or not python_runtime.supported(sys.version_info)
                 or os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1'):
             return
         try:
@@ -684,12 +698,29 @@ class Learning:
         key = self.key(session_id, turn_id)
         if not key or parent_session_id:
             return
+        if not PACKAGE_VALID or not python_runtime.supported(sys.version_info):
+            if not self.context.session_cwd() or not isinstance(user_message, str) or not user_message.strip():
+                return
+            for name in ('fork_origin', 'turn_origin'):
+                origin = getattr(self.context, name, None)
+                if callable(origin) and origin():
+                    return
+            with self.lock:
+                if self.python_notices.get(key) == sys.version_info:
+                    return
+                self.python_notices[key] = sys.version_info
+                self.python_notices.move_to_end(key)
+                if len(self.python_notices) > MAX_SESSIONS:
+                    self.python_notices.popitem(last=False)
+            return {'context': python_runtime.notice(sys.version_info, hermes=True,
+                                                     package_error=not PACKAGE_VALID)}
         if self.lifecycle_at_turn_start:
             self.lifecycle_at_turn_start = False
             self.session_opened(platform=self.context.session_surface(), reason='create')
         trusted_plugin = _trusted_owner_plugin(key[0])
         cwd = self.context.session_cwd()
         with self.lock:
+            self.python_notices.pop(key, None)
             prior = self.sessions.get(key)
             if prior and (prior.id == turn_id or turn_id in prior.prior_turn_ids):
                 return
@@ -813,8 +844,8 @@ class Learning:
         elif stable_id and tool.startswith('mcp') and isinstance(args, dict):
             if isinstance(result, str) and len(result) <= 8192:
                 event['result_sample'] = result
-            for field in ('page_id', 'issue_id', 'issue_key', 'presentation_id'):
-                if isinstance(value := args.get(field), (str, int)) and len(str(value)) <= 512:
+            for field_name in ('page_id', 'issue_id', 'issue_key', 'presentation_id'):
+                if isinstance(value := args.get(field_name), (str, int)) and len(str(value)) <= 512:
                     service = tool.rpartition('__')[0]
                     if service:
                         event['target'] = [service, str(value)]
@@ -1000,8 +1031,8 @@ class Learning:
                         existing.pop('skill_view_stub', None)
                         turn.dispute_view(call_id)
                     event = dict(existing)
-                    for field in ('task_file', 'command_sample', 'result_sample', 'target'):
-                        existing.pop(field, None)
+                    for field_name in ('task_file', 'command_sample', 'result_sample', 'target'):
+                        existing.pop(field_name, None)
                     if not file_calls and not event.get('task_file', {}).get('not_run'):
                         event.pop('task_file', None)
                     # Raw command/output evidence lives only until this

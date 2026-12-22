@@ -1137,11 +1137,15 @@ does not start a model or publish. Later runs can send the recovered
 text to the configured model provider. Redaction is best effort. Use only
 turns approved for that scope and provider. See `codex_capture` in `status` and the bounded local diagnostic log
 under `$PLUGIN_DATA/learning-capture/diagnostics.jsonl` for hook outcomes.
-If the hook reports `python_3_11_required`, create a virtual environment
-with Python 3.11 or later in `$HOME/.local/share/skillcraft/venv` and
-retry with a new turn. If `SKILLCRAFT_VENV` is set, the hook uses that
-environment exclusively. A missing interpreter there reports `python_unavailable`.
-Check which Python the app can start even if the terminal already works.
+If Codex reports `python_3_14_required`, the selected Python is too old.
+Older records can contain `python_3_11_required`. A missing or unverifiable
+interpreter in an explicit environment gives `python_unavailable`.
+For `python_requirement_unavailable`, reinstall the plugin to restore its packaged `.env`.
+Use the [setup commands](configuration.md#choose-an-operating-mode) to create a
+fresh virtual environment with Python 3.14.0 or newer. If you set
+`SKILLCRAFT_VENV`, the app uses that environment exclusively. Restart the
+app and retry with a new turn. See [Python runtime](configuration.md#python-runtime)
+for the model notice and client-specific limits.
 
 The existing `reflect`, `auto_apply` and applicable `create` or `improve`
 permissions govern publication. Two independent tasks with matching checks on
@@ -1381,7 +1385,7 @@ never changes scope permissions, enables A/B or authorizes new publications.
 Standalone users can switch modes with the commands below. No settings
 file needs editing.
 
-Use a trusted installation with a stable Python 3.11+ interpreter. Inspect
+Use a trusted installation with a stable Python 3.14.0 or newer. Inspect
 the [Learning permissions](configuration.md#learning-permissions) first.
 Installation can immediately start already due work in any eligible
 registered scope, including model calls or authorized publication.

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { packagedPythonMinimum } from '../../plugins/skillcraft/src/opencode/learning.js';
 import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, confirmedSkillRead, homeLearningModel, homeSkillcraftPackage, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint, projectionAnchor, reconcileProjection } from '../../plugins/skillcraft/src/opencode/learning.js';
 
-async function openCaptureFixture(t) {
+async function openCaptureFixture(t, { version = '3.14.0 final 0', rejectContext = false } = {}) {
   const project = await mkdtemp(join(tmpdir(), 'skillcraft-opencode-capture-'));
   t.after(() => rm(project, { recursive: true, force: true }));
   const path = join(project, 'SKILL.md');
@@ -24,11 +25,28 @@ async function openCaptureFixture(t) {
   const capture = {
     messages: [],
     observed: [],
+    pythonCalls: [],
+    version,
     receipt: (input) => ({ status: input.role === 'abandoned' ? 'abandoned' : 'inserted' }),
   };
+  const venv = join(project, 'venv');
+  await mkdir(join(venv, 'bin'), { recursive: true });
+  capture.python = join(venv, 'bin', 'python');
+  await writeFile(capture.python, '', { mode: 0o700 });
+  const previousVenv = process.env.SKILLCRAFT_VENV;
+  process.env.SKILLCRAFT_VENV = venv;
+  t.after(() => {
+    if (previousVenv === undefined) delete process.env.SKILLCRAFT_VENV;
+    else process.env.SKILLCRAFT_VENV = previousVenv;
+  });
   const hookSlot = Symbol.for('skillcraft-opencode-capture-fixture');
   globalThis[hookSlot] = {
-    spawnBounded: async (_executable, args, options, { input } = {}) => {
+    spawnBounded: async (executable, args, options, { input, timeoutMs } = {}) => {
+      capture.pythonCalls.push({ executable, args, input, timeoutMs });
+      if (args[3] === '-c') {
+        capture.probeOptions = options;
+        return capture.version ? { code: 0, stdout: `${capture.version}\n` } : null;
+      }
       if (args[2] === 'inventory') return { code: 0, stdout: JSON.stringify([enrolled]) };
       if (args[2] !== 'observe') return null;
       assert.equal(options.env.SKILLCRAFT_CAPTURE_RECEIPT, '2');
@@ -46,7 +64,11 @@ async function openCaptureFixture(t) {
   adapter.searchParams.set('fixture', project);
   const native = new URL('../../plugins/skillcraft/src/opencode/learning.js', import.meta.url);
   const modules = new Map([
-    ['@opencode/plugin', 'export const Plugin = { define: (plugin) => plugin }; export const Skill = { ID: { make: (id) => id } };'],
+    ['@opencode/plugin', `
+      const make = (value) => value;
+      export const Plugin = { define: (plugin) => plugin };
+      export const Skill = { ID: { make }, Name: { make }, Info: { fields: { path: { make } } } };
+    `],
     ['@opencode/client', 'export const OpenCode = {};'],
     ['@opencode/client/service', 'export const fallback = () => null; export const Service = {};'],
     ['yaml', 'export const parse = () => ({ name: "skillcraft", description: "Fixture" });'],
@@ -69,12 +91,13 @@ async function openCaptureFixture(t) {
   } finally {
     loader.deregister();
   }
-  const sessionID = 'session-fixture';
+  capture.sessionID = 'session-fixture';
   const location = { directory: project };
   const hooks = new Map();
   const register = async (event, fn) => {
+    if (event === 'context' && rejectContext) throw Error('Fixture registration rejected');
     hooks.set(event, fn);
-    return { dispose() {} };
+    return { dispose() { hooks.delete(event); } };
   };
   const internal = process.env.SKILLCRAFT_LEARNING_INTERNAL;
   process.env.SKILLCRAFT_LEARNING_INTERNAL = '1';
@@ -82,20 +105,24 @@ async function openCaptureFixture(t) {
     const dispose = await plugin.setup({
       location,
       session: {
-        get: async () => ({ id: sessionID, location }), context: async () => capture.messages,
+        get: async ({ sessionID }) => ({ id: sessionID, location, ...capture.session }), context: async () => capture.messages,
         list: async () => ({ data: [] }), hook: register,
       },
-      skill: { transform: async () => {}, list: async () => ({ data: [skill] }) },
+      skill: {
+        transform: async (transform) => transform({ get: () => undefined, add: (value) => { capture.skill = value; } }),
+        list: async () => ({ data: [skill] }),
+      },
       tool: { hook: register },
     });
+    capture.dispose = dispose;
     t.after(dispose);
   } finally {
     if (internal === undefined) delete process.env.SKILLCRAFT_LEARNING_INTERNAL;
     else process.env.SKILLCRAFT_LEARNING_INTERNAL = internal;
   }
-  capture.event = (type, data) => capture.emit({ type, data: { sessionID, ...data } });
+  capture.event = (type, data) => capture.emit({ type, data: { sessionID: capture.sessionID, ...data } });
   capture.start = (inboxID) => capture.event('session.inbox.delivered', { inboxID });
-  capture.hook = (event, input) => hooks.get(event)({ sessionID, ...input });
+  capture.hook = (event, input) => hooks.get(event)?.({ sessionID: capture.sessionID, ...input });
   return { capture, enrolled, content };
 }
 
@@ -106,6 +133,163 @@ function userTurn(id) {
 function assistantTurn(id, content, finish = 'stop') {
   return { type: 'assistant', id, content, finish, time: { completed: 2 } };
 }
+
+const interactiveModel = { kind: 'primary', model: { providerID: 'fixture', id: 'model' }, agent: 'default' };
+
+async function interactiveTurn(capture, id) {
+  await capture.hook('prompt', { messageID: id });
+  capture.messages = [userTurn(id)];
+  await capture.hook('experimental.model.resolve', interactiveModel);
+  return interactiveContext(capture, id);
+}
+
+async function interactiveContext(capture, id) {
+  const system = [];
+  await capture.hook('context', { ...interactiveModel, system, messages: [{ role: 'user', id }] });
+  return system;
+}
+
+test('requires a regular packaged file containing exactly the supported Python minimum', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'skillcraft-runtime-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, '.env');
+  for (const version of ['3.11.0', '3.14.1', '3.14.0\nEXTRA=private', '3.14.0\r', '3.14.0']) {
+    await writeFile(path, `SKILLCRAFT_MIN_PYTHON=${version}\n`);
+    assert.equal(await packagedPythonMinimum(path), version === '3.14.0' ? version : undefined);
+  }
+  const alias = join(root, 'alias');
+  await symlink(path, alias);
+  await assert.rejects(packagedPythonMinimum(alias));
+  assert.equal(await packagedPythonMinimum(root), undefined);
+});
+
+test('withholds Learning from unsupported Python and advises only a live primary turn', async (t) => {
+  const { capture } = await openCaptureFixture(t, { version: '3.13.5 final 0' });
+  const system = await interactiveTurn(capture, 'private-fixture');
+  assert.deepEqual(capture.pythonCalls.map(({ args, input }) => [args[3], input]), [['-c', undefined]]);
+  assert.deepEqual(capture.probeOptions, {
+    cwd: '/', stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' },
+  });
+  assert.equal(system.length, 1);
+  assert.equal(capture.skill.name, 'skillcraft');
+  assert.match(system[0].text, /Python 3\.14\.0 or newer is required\. Detected Python 3\.13\.5\./);
+  assert.doesNotMatch(system[0].text, /private-fixture|skillcraft-opencode-capture/);
+  assert.deepEqual(await interactiveTurn(capture, 'follow-up'), []);
+  capture.sessionID = 'other-root-session';
+  assert.equal((await interactiveTurn(capture, 'separate-session')).length, 1);
+});
+
+test('a concurrent title resolution cannot discard the pending primary notice', async (t) => {
+  const { capture } = await openCaptureFixture(t, { version: '3.11.18 final 0' });
+  await capture.hook('prompt', { messageID: 'first' });
+  capture.messages = [userTurn('first')];
+  await capture.hook('experimental.model.resolve', interactiveModel);
+  await capture.hook('experimental.model.resolve', { ...interactiveModel, kind: 'title' });
+  const [notice] = await interactiveContext(capture, 'first');
+  assert.match(notice.text, /3\.11\.18/);
+  assert.deepEqual(await interactiveContext(capture, 'first'), []);
+});
+
+test('retries a failed check on the next prompt and rechecks a replaced Python executable', async (t) => {
+  const { capture } = await openCaptureFixture(t, { version: '3.14.0 candidate 1' });
+  const probes = () => capture.pythonCalls.filter(({ args }) => args[3] === '-c');
+  const first = await interactiveTurn(capture, 'release-candidate');
+  assert.match(first[0].text, /Detected Python 3\.14\.0rc1\./);
+  assert.deepEqual(probes().map(({ executable }) => executable), [capture.python]);
+  capture.version = '3.14.0 final 0';
+  assert.deepEqual(await interactiveTurn(capture, 'recovered'), []);
+  assert.equal(probes().length, 2);
+  assert.equal(capture.pythonCalls.some(({ args }) => args[2] === 'observe'), true);
+
+  capture.version = '3.14.0 candidate 1';
+  await writeFile(capture.python, '# Different executable identity\n', { mode: 0o700 });
+  const renewed = await interactiveTurn(capture, 'replaced');
+  assert.match(renewed[0].text, /Detected Python 3\.14\.0rc1\./);
+  assert.equal(probes().length, 3);
+  assert.deepEqual(await interactiveContext(capture, 'replaced'), []);
+});
+
+test('blocks explicit relative or missing virtual environments without trying PYTHON', async (t) => {
+  const { capture } = await openCaptureFixture(t);
+  const previous = process.env.PYTHON;
+  process.env.PYTHON = capture.python;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PYTHON;
+    else process.env.PYTHON = previous;
+  });
+  process.env.SKILLCRAFT_VENV = 'relative/venv';
+  assert.match((await interactiveTurn(capture, 'relative'))[0].text, /SKILLCRAFT_VENV must be an absolute path/);
+  process.env.SKILLCRAFT_VENV = join(capture.python, 'missing');
+  assert.match((await interactiveTurn(capture, 'missing'))[0].text, /configured SKILLCRAFT_VENV has no executable Python/);
+  assert.deepEqual(capture.pythonCalls, []);
+});
+
+test('only resolves a fallback Python from an absolute interpreter or PATH directory', async (t) => {
+  const { capture } = await openCaptureFixture(t, { version: '3.13.5 final 0' });
+  const overrides = ['PYTHON', 'PATH', 'XDG_DATA_HOME', 'SKILLCRAFT_MIN_PYTHON'];
+  const previous = Object.fromEntries(overrides.map((key) => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of overrides) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  });
+  delete process.env.SKILLCRAFT_VENV;
+  process.env.XDG_DATA_HOME = join(capture.python, 'missing-data');
+  process.env.SKILLCRAFT_MIN_PYTHON = '0.0.0';
+  process.env.PYTHON = './venv/bin/python';
+  process.env.PATH = 'venv/bin';
+  assert.match((await interactiveTurn(capture, 'relative-python'))[0].text, /could not be verified/);
+  process.env.PYTHON = 'python';
+  assert.deepEqual(await interactiveTurn(capture, 'relative-path'), []);
+  assert.deepEqual(capture.pythonCalls, []);
+  process.env.PATH = join(capture.python, '..');
+  const found = await interactiveTurn(capture, 'absolute-path');
+  assert.match(found[0].text, /Python 3\.14\.0 or newer is required\. Detected Python 3\.13\.5\./);
+  assert.deepEqual(capture.pythonCalls.map(({ executable }) => executable), [capture.python]);
+});
+
+test('advises only the admitted unfinished user in the verified root session', async (t) => {
+  const { capture } = await openCaptureFixture(t, { version: '3.13.5 final 0' });
+  const sessionCases = [
+    { parentID: 'parent' },
+    { metadata: { skillcraft: true } },
+    { location: { directory: '/fixture/other' } },
+    { id: 'foreign-session' },
+  ];
+  for (const [index, session] of sessionCases.entries()) {
+    capture.session = session;
+    assert.deepEqual(await interactiveTurn(capture, `excluded-${index}`), []);
+  }
+  capture.session = undefined;
+  capture.messages = [userTurn('restored')];
+  await capture.hook('experimental.model.resolve', interactiveModel);
+  assert.deepEqual(await interactiveContext(capture, 'restored'), []);
+  await capture.hook('prompt', { messageID: 'next' });
+  capture.messages = [userTurn('next'), { type: 'assistant', id: 'failed', finish: 'error' }, { type: 'synthetic', id: 'control' }];
+  await capture.hook('experimental.model.resolve', interactiveModel);
+  assert.deepEqual(await interactiveContext(capture, 'next'), []);
+  capture.messages = [userTurn('next')];
+  await capture.hook('experimental.model.resolve', interactiveModel);
+  assert.deepEqual(await interactiveContext(capture, 'different-id'), []);
+  await capture.hook('experimental.model.resolve', { ...interactiveModel, kind: 'compaction' });
+  assert.deepEqual(await interactiveContext(capture, 'next'), []);
+  await capture.hook('experimental.model.resolve', interactiveModel);
+  assert.equal((await interactiveContext(capture, 'next')).length, 1);
+});
+
+test('keeps chat and skill registration available after a probe timeout or rejected context hook', async (t) => {
+  const { capture } = await openCaptureFixture(t, { version: null, rejectContext: true });
+  assert.deepEqual(await interactiveTurn(capture, 'timeout'), []);
+  assert.equal(capture.skill.name, 'skillcraft');
+  assert.equal(capture.pythonCalls.length, 1);
+  assert.equal(capture.pythonCalls[0].timeoutMs, 1000);
+  assert.equal(capture.pythonCalls[0].input, undefined);
+  assert.equal(capture.pythonCalls[0].args[3], '-c');
+  capture.dispose();
+  assert.deepEqual(await interactiveTurn(capture, 'disposed'), []);
+  assert.equal(capture.pythonCalls.length, 1);
+});
 
 test('sum native token fields once per assistant step, leaving missing or disputed totals unknown', async (t) => {
   const { capture } = await openCaptureFixture(t);

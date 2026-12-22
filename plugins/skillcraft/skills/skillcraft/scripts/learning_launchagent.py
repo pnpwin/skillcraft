@@ -157,13 +157,17 @@ def _checked_python(path):
     _directory(executable.parent, interpreter=True)
     with _file(executable):
         if not os.access(executable, os.X_OK):
-            raise ValueError('Install the scheduler with trusted Python 3.11 or newer')
+            raise ValueError('Install the scheduler with a trusted, executable Python interpreter')
     return executable
 
 
 def _python():
-    if sys.version_info < (3, 11):
-        raise ValueError('Install the scheduler with trusted Python 3.11 or newer')
+    # This file is also the standalone verifier. Never import the skill there
+    # before verifying its private snapshot.
+    from scripts import python_runtime
+
+    if not python_runtime.supported(sys.version_info):
+        raise ValueError('Cannot install the scheduler. ' + python_runtime.requirement(sys.version_info))
     return _checked_python(sys._base_executable or sys.executable)
 
 
