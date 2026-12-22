@@ -1,6 +1,7 @@
 """Exercise the registered Hermes completion hook and detached profile worker."""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing, redirect_stdout
+import fcntl
 import importlib.util
 from io import StringIO
 import json
@@ -26,6 +27,14 @@ from scripts.utils import tree_hash, write_json
 # A disposable runner confirms that the actual hook, CLI and detached worker
 # select the normal Reflect path. No provider credentials or live model are used.
 FIXTURE_RUNNER = '''
+if "work" in sys.argv and "--lock-fd" in sys.argv:
+    # Queue checks and follow-up launches can outlive worker.lock. Leave
+    # this non-inheritable descriptor to the OS until process exit, since
+    # an atexit callback can still run before other shutdown work.
+    import fcntl
+    _worker_runtime_fd = os.open(__file__, os.O_RDONLY)
+    fcntl.flock(_worker_runtime_fd, fcntl.LOCK_SH)
+
 def run_model(prompt, attempt, model, **options):
     import json
     import os
@@ -213,6 +222,7 @@ class HermesProfileReflectTest(unittest.TestCase):
         runtime = plugin / 'skills/skillcraft/scripts/runtime.py'
         with runtime.open('a') as stream:
             stream.write(FIXTURE_RUNNER)
+        self.addCleanup(self.wait_for_workers, profile, runtime)
         module_name = f'_skillcraft_profile_test_{name}'
         spec = importlib.util.spec_from_file_location(module_name, plugin / '__init__.py')
         module = importlib.util.module_from_spec(spec)
@@ -239,15 +249,38 @@ class HermesProfileReflectTest(unittest.TestCase):
         for _ in range(2 if replay else 1):
             hooks['post_llm_call'](**ids, conversation_history=[reply], assistant_response=answer)
 
-    def wait_for(self, predicate, profile):
-        state = learning.learning_state(self.project, profile)
+    def wait_for_workers(self, profile, runtime):
+        from scripts.learning_scheduler import _held
+
+        # periodic-turn starts a shared Project worker. Reflect uses the
+        # profile journal. Both inherit worker.lock before importing runtime.
+        locks = [learning.learning_state(self.project, home) / 'worker.lock' for home in (None, profile)]
+
+        def finished():
+            with runtime.open('rb') as guard:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                return not any(_held(path) for path in locks)
+
+        self.wait_for(finished, profile, 'Timed out waiting for detached workers to exit before cleanup')
+
+    def wait_for(self, predicate, profile, failure='Profile worker did not reach the expected state'):
+        from scripts.learning_scheduler import _held
+
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             if value := predicate():
                 return value
             time.sleep(.025)
-        log = state / 'worker.log'
-        self.fail(f'Profile worker did not reach the expected state. Log: {log.read_text() if log.exists() else "missing"}')
+        details = [f'{failure} for {profile.name}.']
+        for label, home in (('Project', None), ('Profile', profile)):
+            state = learning.learning_state(self.project, home)
+            held = _held(state / 'worker.lock')
+            log = state / 'worker.log'
+            details.append(f'{label} worker.lock held={held}, worker.log={log.read_text() if log.exists() else "missing"}')
+        self.fail('\n'.join(details))
 
     def batch_state(self, profile):
         state = learning.learning_state(self.project, profile)
