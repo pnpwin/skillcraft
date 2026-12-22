@@ -1,5 +1,5 @@
 """Exercise Home handoff with disposable enrollments and an offline runner."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -381,7 +381,149 @@ class HomeConsentTest(unittest.TestCase):
     def test_worker_checks_origin_profile_during_destination_open(self):
         self.assert_worker_handoff_interrupted(self.local)
 
-    def test_owner_write_transaction_rechecks_consent_at_the_first_write(self):
+    @contextmanager
+    def withdraw_during_transfer(self, config, statement):
+        marker = config['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        connect = sqlite3.connect
+
+        def withdraw(sql):
+            if sql.startswith(statement) and marker.exists():
+                marker.rename(held)
+
+        def trace_owner(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if path == self.owner['state'] / 'journal.sqlite':
+                db.set_trace_callback(withdraw)
+            return db
+
+        try:
+            with patch.object(sqlite3, 'connect', trace_owner):
+                yield
+            self.assertTrue(held.exists())
+        finally:
+            if held.exists():
+                held.rename(marker)
+
+    def assert_recoverable_transfer(self):
+        self.assertEqual('pending', self.routes()[0]['status'])
+        self.assertEqual(0, self.count(self.owner, 'received_home_lessons'))
+        self.assertEqual((0, 0, 0, 0, 0), self.home_counts())
+        for _ in range(2):
+            learning_home.dispatch(self.shared)
+        self.assertEqual('forwarded', self.routes()[0]['status'])
+        self.assertEqual(1, self.count(self.owner, 'received_home_lessons'))
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+        for _ in range(2):
+            learning_worker.work(self.owner)
+        self.assertEqual((1, 1), self.home_counts()[3:])
+
+    def assert_worker_transfer_revoked(self, config):
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        with (self.withdraw_during_transfer(config, 'UPDATE project_outbox.home_lesson_routes'),
+              patch('scripts.learning_batch.run_batch', return_value={'status': 'not_due', 'items': []}) as batch,
+              learning.private_worker_file(self.shared['state'] / 'worker.lock') as lock):
+            report = learning_worker.work(self.shared, lock_fd=os.dup(lock.fileno()))
+        if config is self.shared:
+            self.assertTrue(report['preflight_deferred'])
+            batch.assert_not_called()
+        else:
+            batch.assert_called_once()
+        self.assert_recoverable_transfer()
+
+    def test_worker_rolls_back_correction_when_source_is_withdrawn(self):
+        self.assert_worker_transfer_revoked(self.shared)
+
+    def test_worker_keeps_local_work_when_owner_is_withdrawn_during_transfer(self):
+        self.assert_worker_transfer_revoked(self.owner)
+
+    def test_worker_keeps_local_work_when_profile_is_withdrawn_during_transfer(self):
+        self.assert_worker_transfer_revoked(self.local)
+
+    def test_completed_turn_survives_source_withdrawal_during_delivery(self):
+        with self.withdraw_during_transfer(self.shared, 'INSERT OR IGNORE INTO received_home_lessons'):
+            self.send('codex')
+        self.assertEqual(4, self.count(self.shared, 'messages'))
+        self.assert_recoverable_transfer()
+
+    def test_import_rechecks_profile_after_queue_insert(self):
+        self.send()
+        enqueue = learning_after_turn.enqueue_observations
+        marker = self.local['state'] / 'enabled'
+        original = marker.read_bytes()
+        self.assertTrue(json.loads(original)['auto_import'])
+
+        def interrupt(db, rows, **kwargs):
+            value = enqueue(db, rows, **kwargs)
+            if any(row['independent'].startswith('home:') for row in rows):
+                self.assertEqual(1, db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0])
+                write_json(marker, {**json.loads(original), 'auto_import': False})
+            return value
+
+        with patch.object(learning_after_turn, 'enqueue_observations', interrupt):
+            self.sync()
+        self.assertFalse(json.loads(marker.read_bytes())['auto_import'])
+        marker.write_bytes(original)
+        self.assert_recoverable_transfer()
+
+    def test_interrupted_duplicate_preserves_the_original_delivery(self):
+        self.send('opencode', session='first')
+        first, = self.routes()
+        statement = "UPDATE project_outbox.home_lesson_routes SET status='duplicate'"
+        with self.withdraw_during_transfer(self.owner, statement):
+            self.send('opencode', session='second')
+        pending, original = self.routes()
+        self.assertEqual(first, original)
+        self.assertEqual('pending', pending['status'])
+        learning_home.dispatch(self.shared)
+        duplicate, original = self.routes()
+        self.assertEqual('duplicate', duplicate['status'])
+        self.assertEqual(first, original)
+        with learning.connection(self.owner) as db:
+            receipt, = db.execute('SELECT witness FROM received_home_lessons')
+            self.assertEqual(first['witness'], receipt[0])
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+
+    def test_correction_commit_rechecks_consent_after_a_reader_blocks_it(self):
+        self.send()
+        connect = sqlite3.connect
+        marker = self.local['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        with closing(connect(self.shared['state'] / 'journal.sqlite')) as reader:
+            class Writer(sqlite3.Connection):
+                def commit(self):
+                    try:
+                        super().commit()
+                    except sqlite3.OperationalError as error:
+                        if error.sqlite_errorcode == sqlite3.SQLITE_BUSY and reader.in_transaction:
+                            marker.rename(held)
+                            reader.rollback()
+                        raise
+
+            def open_journal(path, *args, **kwargs):
+                if path == self.owner['state'] / 'journal.sqlite':
+                    kwargs.update(factory=Writer, timeout=0.2)
+                return connect(path, *args, **kwargs)
+
+            enqueue = learning_after_turn.enqueue_observations
+
+            def block(db, rows, **kwargs):
+                result = enqueue(db, rows, **kwargs)
+                if any(row['independent'].startswith('home:') for row in rows):
+                    reader.execute('BEGIN')
+                    reader.execute('SELECT witness FROM home_lesson_routes').fetchall()
+                return result
+
+            with (patch.object(sqlite3, 'connect', open_journal),
+                  patch.object(learning_after_turn, 'enqueue_observations', block)):
+                self.sync()
+        self.assertTrue(held.exists())
+        held.rename(marker)
+        self.assert_recoverable_transfer()
+
+    def test_interrupted_owner_transaction_can_resume_after_the_writer_lock(self):
         self.send()
         original = learning.connection
         paused = []
@@ -401,8 +543,8 @@ class HomeConsentTest(unittest.TestCase):
         with patch.object(learning, 'connection', at_write):
             self.sync()
         self.assertTrue(paused)
-        self.assertEqual(self.routes()[0]['status'], 'needs_review')
-        self.assertEqual(self.home_counts(), (0, 0, 0, 0, 0))
+        self.cli('--hermes-home', str(self.profile), 'enable', str(self.project), '--auto-import')
+        self.assert_recoverable_transfer()
 
     def test_owner_receipt_survives_revocation_between_commit_and_wake(self):
         self.send()
@@ -428,7 +570,7 @@ class HomeConsentTest(unittest.TestCase):
         learning_worker.work(self.owner)
         self.assertEqual(self.home_counts(), (1, 1, 0, 1, 1))
 
-    def test_profile_revocation_while_opening_destination_prevents_intake(self):
+    def test_interrupted_profile_delivery_can_resume_after_opening_destination(self):
         self.send()
         original = learning_home._forward
 
@@ -438,9 +580,421 @@ class HomeConsentTest(unittest.TestCase):
 
         with patch.object(learning_home, '_forward', revoke):
             self.sync()
-        self.assertEqual(self.routes()[0]['status'], 'needs_review')
-        self.assertIn('profile', self.routes()[0]['reason'])
-        self.assertEqual(self.home_counts(), (0, 0, 0, 0, 0))
+        self.cli('--hermes-home', str(self.profile), 'enable', str(self.project), '--auto-import')
+        self.assert_recoverable_transfer()
+
+    def test_owner_withdrawal_while_checking_the_last_grant_aborts_commit(self):
+        self.send()
+        owner = self.owner['state'] / 'enabled'
+        held = owner.with_name('withheld')
+        read = learning.read_regular
+        enqueue = learning_after_turn.enqueue_observations
+        staged = False
+
+        def watch(db, rows, **kwargs):
+            nonlocal staged
+            result = enqueue(db, rows, **kwargs)
+            if any(row['independent'].startswith('home:') for row in rows):
+                staged = True
+            return result
+
+        def withdraw(path, **kwargs):
+            result = read(path, **kwargs)
+            if staged and path == self.local['state'] / 'enabled' and owner.exists():
+                owner.rename(held)
+            return result
+
+        with (patch.object(learning_after_turn, 'enqueue_observations', watch),
+              patch.object(learning, 'read_regular', withdraw)):
+            self.sync()
+        self.assertTrue(held.exists())
+        held.rename(owner)
+        self.assert_recoverable_transfer()
+
+    def test_delivery_never_reopens_a_prior_review_decision(self):
+        self.send(text='Correction: Fix this project report.', session='one-time', harness='opencode')
+        decision, = self.routes()
+        self.assertEqual('needs_review', decision['status'])
+        self.send()
+        with self.withdraw_during_transfer(self.owner, 'UPDATE project_outbox.home_lesson_routes'):
+            self.sync()
+        self.assertEqual(decision, self.routes()[1])
+        self.assert_recoverable_transfer()
+        self.assertEqual(decision, self.routes()[1])
+
+    def test_retry_while_profile_is_still_paused_keeps_the_correction_pending(self):
+        self.send()
+        with self.withdraw_during_transfer(self.local, 'UPDATE project_outbox.home_lesson_routes'):
+            self.sync()
+            learning_home.dispatch(self.shared, worker=True)
+            learning_home.dispatch(self.shared)
+        self.assert_recoverable_transfer()
+
+    def test_profile_move_after_staging_preserves_the_original_route(self):
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        moved = self.home / 'moved-profile'
+        enqueue = learning_after_turn.enqueue_observations
+
+        def relocate(*args, **kwargs):
+            result = enqueue(*args, **kwargs)
+            self.profile.rename(moved)
+            self.profile.symlink_to(moved, target_is_directory=True)
+            return result
+
+        with patch.object(learning_after_turn, 'enqueue_observations', relocate):
+            learning_home.dispatch(self.shared)
+        self.assertTrue(self.profile.is_symlink())
+        self.assertEqual('pending', self.routes()[0]['status'])
+        learning_home.dispatch(self.shared)
+        self.profile.unlink()
+        moved.rename(self.profile)
+        self.assert_recoverable_transfer()
+
+    def test_unresolvable_profile_path_does_not_abort_project_work(self):
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        moved = self.home / 'moved-profile'
+        self.profile.rename(moved)
+        self.profile.symlink_to(self.profile.name, target_is_directory=True)
+        learning_home.dispatch(self.shared, worker=True)
+        self.profile.unlink()
+        moved.rename(self.profile)
+        self.assert_recoverable_transfer()
+
+    def test_paused_profile_cannot_hide_a_later_approved_correction(self):
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+            with learning.connection(self.shared) as db:
+                # Put a full page of pending deliveries ahead of another client.
+                target = json.loads(db.execute('SELECT target FROM home_lesson_routes').fetchone()[0])
+                for index in range(20):
+                    db.execute("""INSERT INTO home_lesson_routes
+                                  SELECT ?,harness,session,turn,source_turn,?,rule,status,reason
+                                  FROM home_lesson_routes ORDER BY rowid LIMIT 1""",
+                               (f'paused-{index}', json.dumps(target) + ' ' * (index + 1)))
+            self.send('codex', session='ordinary')
+        marker = self.local['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        marker.rename(held)
+        with patch.object(learning_home, '_check_target', wraps=learning_home._check_target) as check:
+            learning_home.dispatch(self.shared)
+        self.assertEqual(1, sum(call.kwargs['harness'] == 'hermes' for call in check.call_args_list))
+        self.assertEqual('forwarded', self.routes()[0]['status'])
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+
+        def counts():
+            with learning.connection(self.shared) as db:
+                return dict(db.execute('SELECT status, COUNT(*) FROM home_lesson_routes GROUP BY status'))
+
+        self.assertEqual({'forwarded': 1, 'pending': 21}, counts())
+        held.rename(marker)
+        learning_home.dispatch(self.shared)
+        self.assertEqual({'forwarded': 1, 'duplicate': 20, 'pending': 1}, counts())
+        learning_home.dispatch(self.shared)
+        self.assertEqual({'forwarded': 1, 'duplicate': 21}, counts())
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+
+    def test_loss_during_initial_version_check_keeps_the_correction_pending(self):
+        from scripts import utils
+
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        marker = self.local['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        tree_hash = utils.tree_hash
+
+        def pause(source, *args, **kwargs):
+            version = tree_hash(source, *args, **kwargs)
+            if Path(source) == self.skill.parent and marker.exists():
+                marker.rename(held)
+            return version
+
+        with patch.object(utils, 'tree_hash', pause):
+            learning_home.dispatch(self.shared)
+        held.rename(marker)
+        self.assert_recoverable_transfer()
+
+    def test_owner_withdrawal_during_final_profile_read_skips_the_wake(self):
+        self.send()
+        deliver = learning_home._forward
+        read = learning.read_regular
+        owner = self.owner['state'] / 'enabled'
+        held = owner.with_name('withheld')
+        delivered = False
+        profile_reads = 0
+
+        def watch(*args, **kwargs):
+            nonlocal delivered
+            result = deliver(*args, **kwargs)
+            delivered = True
+            return result
+
+        def withdraw(path, **kwargs):
+            nonlocal profile_reads
+            result = read(path, **kwargs)
+            if delivered and path == self.local['state'] / 'enabled':
+                profile_reads += 1
+                if profile_reads == 2:
+                    owner.rename(held)
+            return result
+
+        with (patch.object(learning_home, '_forward', watch),
+              patch.object(learning, 'read_regular', withdraw)):
+            self.sync()
+        self.assertTrue(held.exists())
+        held.rename(owner)
+        route, = self.routes()
+        self.assertEqual('forwarded', route['status'])
+        self.assertIn('wake', route['reason'] or '')
+        self.assertEqual((1, 1, 0, 0, 0), self.home_counts())
+
+    def assert_managed_owner_interruption(self, pause):
+        from scripts.learning_defaults import PREFERENCES, enroll_native_scope
+
+        owner = self.home / 'team' / 'owner'
+        target = owner / '.agents/skills/report-labels'
+        target.parent.mkdir(parents=True)
+        self.skill.parent.rename(target)
+        (owner / '.git').mkdir()
+        (owner.parent / '.git').mkdir()
+        write_json(self.home / PREFERENCES, {'permissions': {'publication': False}})
+        with patch.object(learning, 'register_enrollment'):
+            self.assertEqual(owner, enroll_native_scope(owner, 'codex', 'gpt-test'))
+        destination = learning.config_for(owner)
+        self.assertTrue(destination['managed_defaults'])
+        self.assertFalse(destination['automation']['auto_apply'])
+        link = self.project / '.agents/skills/report-labels'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target, target_is_directory=True)
+        policy = self.project / learning.CONFIG
+        write_json(policy, {**json.loads(policy.read_bytes()), 'linked_skill_roots': [str(target.parent)]})
+        self.cli('enable', str(self.project))
+        self.shared = learning.config_for(self.project)
+        read = learning.read_regular
+        enqueue = learning_after_turn.enqueue_observations
+        restore = None
+        staged = False
+
+        def watch(db, rows, **kwargs):
+            nonlocal staged
+            result = enqueue(db, rows, **kwargs)
+            if any(row['independent'].startswith('home:') for row in rows):
+                staged = True
+            return result
+
+        def disable_owner(path, **kwargs):
+            nonlocal restore
+            result = read(path, **kwargs)
+            if staged and path == self.shared['state'] / 'enabled' and restore is None:
+                restore = pause(owner, destination)
+            return result
+
+        with (patch.object(learning, 'read_regular', disable_owner),
+              patch.object(learning_after_turn, 'enqueue_observations', watch)):
+            self.send('codex')
+        self.assertIsNotNone(restore)
+        try:
+            current = learning.config_for(owner)
+        except ValueError:
+            current = None
+        self.assertIsNone(current)
+        restore()
+        self.assertEqual('pending', self.routes()[0]['status'])
+        self.assertEqual(0, self.count(destination, 'observations'))
+        learning_home.dispatch(self.shared)
+        self.assertEqual('forwarded', self.routes()[0]['status'])
+        self.assertEqual(1, self.count(destination, 'observations'))
+
+    def test_new_parent_policy_can_pause_a_managed_linked_owner_during_commit(self):
+        def pause(owner, destination):
+            replacement = owner.parent / learning.CONFIG
+            write_json(replacement, {'schema_version': 1, 'enabled': False})
+            return replacement.unlink
+
+        self.assert_managed_owner_interruption(pause)
+
+    def test_moved_managed_root_interrupts_delivery_before_commit(self):
+        def pause(owner, destination):
+            marker = owner / '.git'
+            marker.rmdir()
+            return marker.mkdir
+
+        self.assert_managed_owner_interruption(pause)
+
+    def test_unavailable_managed_state_interrupts_delivery_before_commit(self):
+        def pause(owner, destination):
+            state = destination['state']
+            mode = state.stat().st_mode & 0o777
+            state.chmod(mode | 0o020)
+            return lambda: state.chmod(mode)
+
+        self.assert_managed_owner_interruption(pause)
+
+    def owner_cases(self):
+        policy = self.home / learning.CONFIG
+        raw = json.loads(policy.read_bytes())
+        cases = {'train': 'train.json', 'holdout': 'holdout.json'}
+        for split, filename in cases.items():
+            write_json(self.home / filename, {'evals': [{
+                'id': split, 'prompt': f'Complete the {split} report.',
+                'expectations': ['Include the original label.'],
+            }]})
+        raw['automation']['cases'] = {'report-labels': cases}
+        write_json(policy, raw)
+        self.cli('enable', str(self.home))
+        self.owner = learning.config_for(self.home)
+        self.wakes.reset_mock()
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        return self.home / 'train.json'
+
+    def test_owner_case_change_while_waiting_does_not_cancel_approved_delivery(self):
+        path = self.owner_cases()
+        original = path.read_bytes()
+        path.write_bytes(original + b' ')
+        learning_home.dispatch(self.shared)
+        path.write_bytes(original)
+        self.assert_recoverable_transfer()
+
+    def test_owner_case_change_before_commit_interrupts_delivery(self):
+        path = self.owner_cases()
+        original = path.read_bytes()
+        enqueue = learning_after_turn.enqueue_observations
+
+        def change(*args, **kwargs):
+            result = enqueue(*args, **kwargs)
+            path.write_bytes(original + b' ')
+            return result
+
+        with patch.object(learning_after_turn, 'enqueue_observations', change):
+            learning_home.dispatch(self.shared)
+        self.assertNotEqual(original, path.read_bytes())
+        path.write_bytes(original)
+        self.assert_recoverable_transfer()
+
+    def test_owner_case_change_after_commit_preserves_receipt_without_wake(self):
+        from scripts import utils
+
+        path = self.owner_cases()
+        tree_hash = utils.tree_hash
+        deliver = learning_home._forward
+        delivered = False
+
+        def watch(*args, **kwargs):
+            nonlocal delivered
+            result = deliver(*args, **kwargs)
+            delivered = True
+            return result
+
+        def change(source, *args, **kwargs):
+            result = tree_hash(source, *args, **kwargs)
+            if delivered and Path(source) == self.skill.parent:
+                path.write_bytes(path.read_bytes() + b' ')
+            return result
+
+        with patch.object(learning_home, '_forward', watch), patch.object(utils, 'tree_hash', change):
+            learning_home.dispatch(self.shared)
+        route, = self.routes()
+        self.assertEqual('forwarded', route['status'])
+        self.assertIn('wake', route['reason'] or '')
+        self.assertEqual((1, 1, 0, 0, 0), self.home_counts())
+
+    def assert_runner_change(self, *, bundled):
+        from scripts import learning_automation
+
+        root = self.home / ('Example.app' if bundled else 'example')
+        root.mkdir()
+        runner = root / 'codex'
+        runner.write_bytes(b'\x7fELF synthetic preview executable')
+        runner.chmod(0o700)
+        resource = root / 'resource'
+        resource.write_bytes(b'original')
+        changed = resource if bundled else runner
+        original = changed.read_bytes()
+        policy = self.home / learning.CONFIG
+        raw = json.loads(policy.read_bytes())
+        raw['automation']['harnesses']['codex']['binary'] = str(runner)
+        write_json(policy, raw)
+        self.cli('enable', str(self.home))
+        self.owner = learning.config_for(self.home)
+        self.wakes.reset_mock()
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        enqueue = learning_after_turn.enqueue_observations
+        approval = learning_automation.automation_approval
+        staged = False
+
+        def watch(*args, **kwargs):
+            nonlocal staged
+            result = enqueue(*args, **kwargs)
+            staged = True
+            return result
+
+        def update(config, **kwargs):
+            if staged and config['root'] == self.project:
+                changed.write_bytes(original + b' updated')
+            return approval(config, **kwargs)
+
+        with (patch.object(learning_after_turn, 'enqueue_observations', watch),
+              patch.object(learning_automation, 'automation_approval', update)):
+            learning_home.dispatch(self.shared)
+        self.assertNotEqual(original, changed.read_bytes())
+        changed.write_bytes(original)
+        self.assert_recoverable_transfer()
+
+    def test_runner_update_during_project_approval_interrupts_delivery(self):
+        self.assert_runner_change(bundled=False)
+
+    def test_app_resource_update_during_project_approval_interrupts_delivery(self):
+        self.assert_runner_change(bundled=True)
+
+    def test_managed_profile_directory_change_interrupts_delivery(self):
+        from scripts import learning_automation
+        from scripts.learning_defaults import PREFERENCES, enroll_native_scope
+
+        self.project = self.home / 'managed'
+        (self.project / '.git').mkdir(parents=True)
+        write_json(self.home / PREFERENCES, {'permissions': {'publication': False}})
+        with patch.object(learning, 'register_enrollment'):
+            enroll_native_scope(self.project, 'hermes', 'offline:test-model', hermes_home=self.profile)
+        self.shared = learning.config_for(self.project)
+        self.local = learning.config_for(self.project, hermes_home=self.profile)
+        self.assertTrue(self.local['managed_defaults'])
+        self.assertFalse(self.shared['automation']['auto_apply'])
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        state = self.local['state']
+        mode = state.stat().st_mode & 0o777
+        approval = learning_automation.automation_approval
+        enqueue = learning_after_turn.enqueue_observations
+        staged = False
+
+        def watch(*args, **kwargs):
+            nonlocal staged
+            result = enqueue(*args, **kwargs)
+            staged = True
+            return result
+
+        def update(config, **kwargs):
+            if staged and config['root'] == self.home:
+                state.chmod(mode | 0o020)
+            return approval(config, **kwargs)
+
+        with (patch.object(learning_after_turn, 'enqueue_observations', watch),
+              patch.object(learning_automation, 'automation_approval', update)):
+            learning_home.dispatch(self.shared)
+        with self.assertRaisesRegex(ValueError, 'controlled by the local user'):
+            learning.config_for(self.project, hermes_home=self.profile)
+        state.chmod(mode)
+        self.assert_recoverable_transfer()
 
     def test_destination_revoked_during_retry_delay_keeps_the_first_charge(self):
         self.send()

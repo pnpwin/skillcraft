@@ -163,7 +163,15 @@ flowchart TD
     G --> HOME_ROUTE{"Proven home skill and portable project correction?"}
     U -->|Automatic sync with profile approval| HOME_ROUTE
     HOME_ROUTE -->|Yes| HOME_BG{"Project, owner and any Hermes profile allow capture and background work?"}
-    HOME_BG -->|Yes| HOME_LESSON["Queue one portable lesson in the owner journal"]
+    HOME_BG -->|Yes| HOME_OPEN{"Grants still current on opening and after the writer lock?"}
+    HOME_OPEN -->|Yes| HOME_STAGE["Stage the source receipt and owner queue together"]
+    HOME_OPEN -->|No| HOME_PENDING
+    HOME_STAGE --> HOME_COMMIT{"All grants valid before this commit attempt?"}
+    HOME_COMMIT -->|No| HOME_PENDING["Roll back both journals and keep the correction pending"]
+    HOME_COMMIT -->|Yes| HOME_WRITE{"Commit succeeded?"}
+    HOME_WRITE -->|Reader blocked it, retry possible| HOME_COMMIT
+    HOME_WRITE -->|Wait expired| HOME_PENDING
+    HOME_WRITE -->|Yes| HOME_LESSON["Record delivery once and recheck before waking the owner"]
     HOME_BG -->|No| HOME_PREVIEW["Keep authorized capture and the reason in the project"]
     HOME_ROUTE -->|Attribution or rule unresolved| HOME_PREVIEW
     HOME_LESSON --> HOME_LIVE{"Outbox, approvals and version still valid before the call or retry?"}
