@@ -70,7 +70,10 @@ def _begin_recovery(db, config, profile, stamp, *, pairs=True):
     if pairs:
         # Load the writer's dependencies before taking the SQLite lock and
         # checking consent. Most interactive scans only advance a cursor.
-        from scripts import learning_history, learning_journal, learning_observations, learning_scheduler
+        from importlib import import_module
+
+        for module in ('learning_history', 'learning_journal', 'learning_observations', 'learning_scheduler'):
+            import_module(f'scripts.{module}')
 
     db.execute('BEGIN IMMEDIATE')
     current = _policy(str(config['root']), profile)
@@ -575,7 +578,7 @@ def diagnostics(project):
     reasons = {
         'timeout', 'nonzero_exit', 'launch_failed', 'invalid_receipt', 'invalid_payload',
         'script_unavailable', 'capture_failed', 'not_inserted', 'python_unavailable', 'python_3_11_required',
-        'state_unavailable',
+        'python_3_14_required', 'python_requirement_unavailable', 'state_unavailable',
         'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
         'scan_pending', 'reconciled', 'recovered', 'skipped',
     }

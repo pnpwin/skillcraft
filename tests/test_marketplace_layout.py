@@ -7,6 +7,20 @@ from scripts.utils import ROOT, read_json
 
 
 class MarketplaceLayoutTests(unittest.TestCase):
+    def test_plugin_ci_and_standalone_skill_share_the_python_floor(self):
+        from scripts import python_runtime
+
+        plugin = SKILL.parents[1]
+        self.assertIn('.env', read_json(plugin / 'package.json')['files'])
+        self.assertEqual((plugin / '.env').read_bytes(), b'SKILLCRAFT_MIN_PYTHON=3.14.0\n')
+        self.assertEqual(python_runtime.REQUIRED, '3.14.0')
+        workflow = (REPO / '.github/workflows/ci.yml').read_text()
+        self.assertIn('cat plugins/skillcraft/.env', workflow)
+        self.assertIn('python-version: ${{ steps.python_floor.outputs.version }}', workflow)
+        for path in (REPO / 'README.md', SKILL / 'SKILL.md', SKILL / 'references/configuration.md'):
+            with self.subTest(path=path):
+                self.assertIn(python_runtime.REQUIRED, path.read_text())
+
     def test_both_loaders_resolve_one_skill_in_the_plugin_package(self):
         catalog = read_json(REPO / '.agents/plugins/marketplace.json')
         [entry] = catalog['plugins']

@@ -2,7 +2,7 @@
 name: skillcraft
 description: Create or revise agent skills and reusable prompts, compare versions with A/B tests, diagnose skill selection, and review evaluation evidence for Codex, OpenCode v2, and Hermes Agent. Use when turning a recurring workflow into a skill, improving instructions, or checking a candidate against a baseline.
 license: Apache-2.0
-compatibility: Evaluations require Python 3.11+, a configured model, and the Codex App Server or OpenCode V2 APIs used by SkillCraft. The OpenCode runner also requires Node.js 22+ and shared absolute filesystem paths. Hermes file A/B requires the local Hermes Chat CLI on macOS and sandbox-exec.
+compatibility: Learning and evaluations require Python 3.14.0 or newer. Evaluations use a configured model and the corresponding runner APIs. The OpenCode V2 runner also requires Node.js 22+ and shared absolute filesystem paths. Codex uses the App Server. Hermes file A/B requires the local Hermes Chat CLI on macOS and sandbox-exec.
 ---
 
 # SkillCraft

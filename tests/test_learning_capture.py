@@ -74,11 +74,12 @@ class LearningCaptureTests(unittest.TestCase):
             for name, request, extra, reason in (
                 ('invalid event', {}, {}, 'invalid_payload'),
                 ('missing environment', event, {'SKILLCRAFT_VENV': str(root / 'missing')}, 'python_unavailable'),
-                ('old launcher', event, {}, 'python_3_11_required'),
+                ('old launcher', event, {}, 'python_3_14_required'),
             ):
                 with self.subTest(name=name), \
                         mock.patch.dict(os.environ, {**base, **extra}, clear=True), \
                         mock.patch.object(capture.sys, 'version_info', (3, 9, 6)), \
+                        mock.patch.object(capture.sys, 'stdout', io.StringIO()), \
                         mock.patch.object(capture, 'installed_user_plugin', return_value=True), \
                         mock.patch.object(capture, 'diagnostic') as diagnostic, \
                         mock.patch.object(capture.subprocess, 'run') as run:
@@ -91,7 +92,7 @@ class LearningCaptureTests(unittest.TestCase):
             root = Path(directory).resolve()
             python = root / '.local/share/skillcraft/venv/bin/python'
             python.parent.mkdir(parents=True)
-            python.touch()
+            python.symlink_to(sys.executable)
             with mock.patch.dict(os.environ, {'HOME': str(root)}, clear=True), \
                     mock.patch.object(capture.sys, 'version_info', (3, 9, 6)):
                 self.assertEqual(capture.python_executable(root / 'plugin'), str(python))
@@ -107,7 +108,9 @@ class LearningCaptureTests(unittest.TestCase):
                     mock.patch.object(capture.sys, 'version_info', (3, 9, 6)), \
                     mock.patch.object(capture, 'installed_user_plugin', return_value=True):
                 self.invoke({'cwd': str(root), 'session_id': 's', 'hook_event_name': 'SessionStart'})
-                self.assertEqual([row['reason'] for row in diagnostics(root)], ['python_3_11_required'])
+                self.assertEqual([row['reason'] for row in diagnostics(root)], ['python_3_14_required'])
+                capture.diagnostic(root, 'prompt', 'python_3_11_required')
+                self.assertIn('python_3_11_required', [row['reason'] for row in diagnostics(root)])
                 self.assertEqual(diagnostics(root / 'another-project'), [])
 
     def test_native_inventory_passes_the_active_codex_profile(self):
@@ -132,12 +135,13 @@ class LearningCaptureTests(unittest.TestCase):
             (project / '.skillcraft/learning.json').write_text(json.dumps({
                 'schema_version': 1, 'enabled': True, 'sources': ['sessions'],
             }))
-            for source in (CAPTURE, IMPLEMENTATION):
+            scripts = CAPTURE.parents[1] / 'skills/skillcraft/scripts'
+            for source in (CAPTURE, IMPLEMENTATION, CAPTURE.parents[1] / '.env',
+                           scripts / '__init__.py', scripts / 'python_runtime.py'):
                 target = root / source.relative_to(CAPTURE.parents[1])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
             script = root / 'skills/skillcraft/scripts/learning.py'
-            script.parent.mkdir(parents=True)
             script.write_text("import json, sys\n"
                               "if sys.argv[1] == 'inventory': print('[]')\n"
                               "else: json.load(sys.stdin)\n")

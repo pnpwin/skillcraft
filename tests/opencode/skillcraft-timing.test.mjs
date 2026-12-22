@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -186,6 +186,9 @@ test('replayed events older than a fresh subscription cannot turn history into a
 async function assertLiveSubscription(t, relative, userStatus, discontinuity = false, replay = false) {
   const project = await mkdtemp(join(tmpdir(), 'skillcraft-opencode-timing-'));
   t.after(() => rm(project, { recursive: true, force: true }));
+  const bin = join(project, 'skillcraft', 'venv', 'bin');
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, 'python'), '', { mode: 0o700 });
   const savedEnvironment = { ...process.env };
   process.env.XDG_DATA_HOME = project;
   process.env.SKILLCRAFT_LEARNING_INTERNAL = '1';
@@ -211,6 +214,7 @@ async function assertLiveSubscription(t, relative, userStatus, discontinuity = f
       wall: () => 1800000000000 + now + (discontinuity && now >= 1040 ? 30000 : 0),
     },
     spawnBounded: async (_executable, args, _options, { input } = {}) => {
+      if (args[3] === '-c') return { code: 0, stdout: '3.14.0 final 0\n' };
       if (args[2] === 'inventory') return { code: 0, stdout: '[]' };
       if (args[2] !== 'observe') return null;
       const observation = JSON.parse(input);

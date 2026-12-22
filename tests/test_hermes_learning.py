@@ -75,6 +75,66 @@ class HermesLearningTest(unittest.TestCase):
     def start(self, turn, text='Apply demo to these notes.', **extra):
         self.emit('pre_llm_call', turn, user_message=text, **extra)
 
+    def test_incompatible_host_notifies_the_model_once_before_learning(self):
+        self.home.mkdir(exist_ok=True)
+        self.context.fork_origin.return_value = None
+        self.context.turn_origin.return_value = None
+        args = {'session_id': 's', 'turn_id': 't', 'user_message': 'private prompt'}
+        first = Learning(self.context, self.constants.get_hermes_home)
+        with patch.object(hermes_learning.sys, 'version_info', (3, 13, 5)), \
+                patch.object(hermes_learning, 'run_learning') as run:
+            response = first.start(**args)
+            self.assertEqual(set(response), {'context'})
+            for detail in ('3.14.0', '3.13.5', 'restart Hermes', 'tell the user'):
+                self.assertIn(detail, response['context'])
+            for private in ('private prompt', str(self.project), 'SKILLCRAFT_VENV'):
+                self.assertNotIn(private, response['context'])
+            reloaded = Learning(self.context, self.constants.get_hermes_home)
+            self.assertIsNone(reloaded.start(**{**args, 'turn_id': 'second'}))
+            self.assertEqual(reloaded.start(**{**args, 'session_id': 'other'}), response)
+            run.assert_not_called()
+        with patch.object(hermes_learning, 'run_learning', return_value=None) as run:
+            self.assertIsNone(reloaded.start(**args))
+            run.assert_called_once()
+        with patch.object(hermes_learning.sys, 'version_info', (3, 13, 5)):
+            self.assertEqual(reloaded.start(**args), response)
+
+    def test_incompatible_hermes_avoids_background_and_child_notices(self):
+        self.context.fork_origin.return_value = None
+        self.context.turn_origin.return_value = None
+        start = self.hooks['pre_llm_call']
+        args = {'session_id': 's', 'turn_id': 't', 'user_message': 'private'}
+        with patch.object(hermes_learning.sys, 'version_info', (3, 13, 5)), \
+                patch.object(subprocess, 'Popen') as launch:
+            self.assertIsNone(start(**args, parent_session_id='p'))
+            with patch.dict(os.environ, SKILLCRAFT_LEARNING_INTERNAL='1'):
+                self.assertIsNone(start(**args))
+            self.context.session_surface.return_value = 'gateway'
+            self.assertIsNone(start(**args))
+            self.context.session_surface.return_value = 'desktop'
+            for method in (self.context.fork_origin, self.context.turn_origin):
+                method.return_value = 'background'
+                self.assertIsNone(start(**args))
+                method.return_value = None
+            self.assertIn('3.13.5', start(**args)['context'])
+            with self.assertRaisesRegex(RuntimeError, '3.14.0.*3.13.5'):
+                hermes_learning.run_learning(self.home, 'inventory', str(self.project))
+            with patch('plugins.skillcraft.src.hermes.hermes_history.recover') as recover:
+                with self.assertRaisesRegex(SystemExit, '3.14.0.*3.13.5'):
+                    self.command('recover', '--session', 'fixture')
+                recover.assert_not_called()
+            launch.assert_not_called()
+
+    def test_incomplete_hermes_package_requires_reinstallation(self):
+        self.context.fork_origin.return_value = None
+        self.context.turn_origin.return_value = None
+        with patch.object(hermes_learning, 'PACKAGE_VALID', False), patch.object(subprocess, 'Popen') as launch:
+            context = self.hooks['pre_llm_call'](session_id='s', turn_id='t', user_message='private')
+            self.assertIn('Reinstall the SkillCraft plugin', context['context'])
+            with self.assertRaisesRegex(SystemExit, 'Reinstall'):
+                self.command('status')
+            launch.assert_not_called()
+
     def view(self, turn, *, source=None, content=None, file_path=None):
         self.emit('post_tool_call', turn, tool_name='skill_view', status='ok',
                   args={'name': 'demo', 'file_path': file_path},
@@ -866,7 +926,12 @@ class HermesLearningTest(unittest.TestCase):
 
     def test_journal_child_can_use_bundled_yaml_without_managed_dependencies(self):
         bare = self.home.with_name('bare-python')
-        EnvBuilder(with_pip=False).create(bare)
+        # Match python -m venv on POSIX. A copied macOS executable may look
+        # for libpython beside the copy instead of the original interpreter.
+        EnvBuilder(with_pip=False, symlinks=True).create(bare)
+        subprocess.run([str(bare / 'bin/python'), '-I', '-c',
+                        'import importlib.util; assert importlib.util.find_spec("yaml") is None'],
+                       check=True, timeout=10)
         inherited = os.pathsep.join((str(self.project / 'extra-packages'), ''))
         with (patch('plugins.skillcraft.src.hermes.hermes_learning.sys.executable', str(bare / 'bin/python')),
               patch.dict(os.environ, {'PYTHONPATH': inherited, 'PYTHONHOME': str(self.project)}),

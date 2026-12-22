@@ -15,6 +15,12 @@ import sys
 import tempfile
 from urllib.parse import unquote, urlsplit
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'skills/skillcraft'))
+
+from scripts import python_runtime
+
 SUBPROCESS_TIMEOUT_SECONDS = 4
 RECONCILE_TIMEOUT_SECONDS = 1.25
 DIAGNOSTIC_BYTES = 128 * 1024
@@ -98,23 +104,97 @@ def write_state(path, value):
             pass
 
 
+class PythonUnavailable(Exception):
+    def __init__(self, version=None, *, package_error=False):
+        self.version = version
+        self.package_error = package_error
+
+
+def _interpreter_version(path):
+    """Only ask for the version. Do not send project input to an unchecked runtime."""
+    try:
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            return None
+        result = subprocess.run(
+            [str(path), '-I', '-S', '-B', '-c', 'import sys; print(*sys.version_info)'],
+            cwd='/', env={'PATH': os.defpath}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    version = re.fullmatch(rb'(\d{1,3}) (\d{1,3}) (\d{1,3}) (alpha|beta|candidate|final) (\d{1,3})\n',
+                           result.stdout)
+    if version:
+        major, minor, micro, level, serial = version.groups()
+        return int(major), int(minor), int(micro), level.decode('ascii'), int(serial)
+    return None
+
+
 def python_executable(plugin_root):
     configured = os.environ.get('SKILLCRAFT_VENV')
-    if configured:
+    if configured is not None:
         candidate = Path(configured) / 'bin/python'
-        return str(candidate) if candidate.is_file() else None
+        version = _interpreter_version(candidate)
+        if version and python_runtime.supported(version):
+            return str(candidate)
+        raise PythonUnavailable(version)
     xdg_data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
     candidates = [
         plugin_root / 'skills/skillcraft/.venv/bin/python',
         xdg_data / 'skillcraft/venv/bin/python',
         Path.home() / '.local/share/skillcraft/venv/bin/python',
     ]
-    for candidate in candidates:
-        if candidate.is_file():
+    detected = None
+    for candidate in dict.fromkeys(candidates):
+        version = _interpreter_version(candidate)
+        if version and python_runtime.supported(version):
             return str(candidate)
+        detected = detected or version
     # Desktop can run the hook with Apple's Python 3.9, even when a newer
     # Python comes first in the user's interactive shell.
-    return sys.executable if sys.version_info >= (3, 11) else None
+    if sys.executable and python_runtime.supported(sys.version_info):
+        return sys.executable
+    raise PythonUnavailable(detected or sys.version_info)
+
+
+def _new_python_notice(state_path, message):
+    """Coalesce duplicate prompts without overwriting a pending turn or keeping its text."""
+    if not state_path:
+        return True
+    marker = state_path.with_suffix('.python-notice')
+    try:
+        if marker.parent.is_symlink():
+            return True
+        if message is None and not marker.exists():
+            return False
+        # diagnostic() creates the private data directory before we get here.
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(marker, flags | (os.O_CREAT if message is not None else 0), 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                return True
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            if message is None:
+                # Reset only the private digest on the descriptor we checked.
+                if info.st_size == hashlib.sha256().digest_size:
+                    os.ftruncate(fd, 0)
+                return False
+            digest = hashlib.sha256(message.encode()).digest()
+            if os.read(fd, len(digest) + 1) == digest:
+                return False
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, digest, 0)
+        finally:
+            os.close(fd)
+    except OSError:
+        # A read-only profile can still receive a warning.
+        pass
+    return True
 
 
 def inventory(python, script, project, *, activate=False, model=None):
@@ -493,7 +573,7 @@ def merge_tool_event(previous, incoming):
     return merged
 
 
-def read_checkpoint(event, identity, state, plugin_root, script, project, automatic):
+def read_checkpoint(event, identity, state, python, script, project, automatic):
     """Record a fresh inventory only for a candidate read in the pending turn."""
     versions = state.get('versions')
     if not isinstance(versions, list) or not versions or (automatic and not state.get('automation')):
@@ -509,9 +589,6 @@ def read_checkpoint(event, identity, state, plugin_root, script, project, automa
                               event['turn_id'], versions, identity=identity)
     if not names_skill and not matches:
         return []
-    python = python_executable(plugin_root)
-    if not python:
-        return []
     current = inventory(python, script, project)
     if not isinstance(current, list):
         return []
@@ -525,7 +602,7 @@ def read_checkpoint(event, identity, state, plugin_root, script, project, automa
                     for key in ('hash', 'snapshot_hash'))]
 
 
-def post_tool_use(event, state_path, turn, state, *, plugin_root, script, project, automatic):
+def post_tool_use(event, state_path, turn, state, *, python, script, project, automatic):
     if not state_path or state.get('pending_turn') != turn or event.get('agent_id') or event.get('agent_type'):
         return
     tool, identity = event.get('tool_name'), event.get('tool_use_id')
@@ -542,7 +619,7 @@ def post_tool_use(event, state_path, turn, state, *, plugin_root, script, projec
                 status = 'error'
             elif tool == 'Bash':
                 status = 'ok'
-    checkpoint = (read_checkpoint(event, identity, state, plugin_root, script, project, automatic)
+    checkpoint = (read_checkpoint(event, identity, state, python, script, project, automatic)
                   if status != 'error' and tool.lower() in COMMAND_TOOLS else [])
     path = tool_state_path(state_path, turn)
     lock_path = path.with_suffix('.lock')
@@ -1163,34 +1240,54 @@ def capture(event):
     session_key = hashlib.sha256(session.encode()).hexdigest()
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path, project) if state_path else {}
-    automatic = installed_user_plugin(plugin_root) and not (event.get('agent_id') or event.get('agent_type'))
-    if automatic and event_name == 'SessionStart' and event.get('source') in ('startup', 'resume'):
-        start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
+    child = bool(event.get('agent_id') or event.get('agent_type'))
+    automatic = installed_user_plugin(plugin_root) and not child
     if automatic and isinstance(state.get('learning_root'), str):
         project = state['learning_root']
-    if not automatic and not enabled(project, automation=event_name == 'PostToolUse'):
-        if event_name == 'Stop' and (python := python_executable(plugin_root)):
-            # Inventory starts rollback-only recovery if the approval was revoked
-            # after an automatic tree swap. It will still reject normal capture.
-            inventory(python, script, project)
+    stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop',
+             'PostToolUse': 'tool', 'PostModelRequest': 'hook'}.get(event_name)
+    if not stage or (event_name == 'SessionStart' and not automatic):
         return 0
+    if event_name in {'PostToolUse', 'PostModelRequest'} and (
+            child or not state_path or state.get('pending_turn') != turn):
+        return 0
+    active = automatic or enabled(project, automation=event_name == 'PostToolUse')
+    if not active and event_name != 'Stop':
+        return 0
+    prompt = event_name == 'UserPromptSubmit' and not child
+    try:
+        if not python_runtime.valid_package(Path(__file__).resolve().parents[2]):
+            raise PythonUnavailable(package_error=True)
+        python = python_executable(plugin_root)
+    except PythonUnavailable as error:
+        if active:
+            reason = 'python_3_14_required' if error.version else 'python_unavailable'
+            diagnostic(project, stage, 'python_requirement_unavailable' if error.package_error else reason)
+            if prompt:
+                message = python_runtime.notice(error.version, package_error=error.package_error)
+                if _new_python_notice(state_path, message):
+                    print(json.dumps({'hookSpecificOutput': {
+                        'hookEventName': 'UserPromptSubmit', 'additionalContext': message,
+                    }}))
+        return 0
+    if not active:
+        # Inventory starts rollback-only recovery if the approval was revoked
+        # after an automatic tree swap. It will still reject normal capture.
+        inventory(python, script, project)
+        return 0
+    if prompt:
+        _new_python_notice(state_path, None)
     if event_name == 'PostToolUse':
-        post_tool_use(event, state_path, turn, state, plugin_root=plugin_root, script=script,
+        post_tool_use(event, state_path, turn, state, python=python, script=script,
                       project=project, automatic=automatic)
         return 0
     if event_name == 'PostModelRequest':
         if state_path:
             completed_model_request(event, project, session, turn, state_path, state)
         return 0
-    if event_name not in {'SessionStart', 'UserPromptSubmit', 'Stop'}:
-        return 0
-    if (event_name == 'SessionStart' and not automatic) or (automatic and not state_path):
-        return 0
-    python = python_executable(plugin_root)
-    if not python:
-        reason = 'python_unavailable' if os.environ.get('SKILLCRAFT_VENV') else 'python_3_11_required'
-        stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop'}[event_name]
-        diagnostic(project, stage, reason)
+    if automatic and event_name == 'SessionStart' and event.get('source') in ('startup', 'resume'):
+        start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
+    if automatic and not state_path:
         return 0
     if event_name == 'SessionStart':
         reconcile(python, script, project, event)

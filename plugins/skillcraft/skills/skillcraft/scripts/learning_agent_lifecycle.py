@@ -9,6 +9,13 @@ import sys
 import tempfile
 import time
 
+if __name__ == '__main__':
+    if len(sys.argv) != 2 or not sys.flags.isolated or not sys.flags.no_site:
+        raise SystemExit('Expected an isolated SkillCraft plugin launch')
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import learning_launchagent as agent, python_runtime
+
 
 def _retry_with_supported_python():
     """A stale SkillCraft venv can precede a supported Homebrew interpreter."""
@@ -17,7 +24,7 @@ def _retry_with_supported_python():
             python = str(agent._checked_python(candidate))
             flags = [python, '-I', '-S', '-B']
             probe = subprocess.run(
-                [*flags, '-c', 'import sys; sys.exit(sys.version_info < (3, 11))'],
+                [*flags, str(Path(python_runtime.__file__).resolve())],
                 cwd='/', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=3,
             )
@@ -25,17 +32,10 @@ def _retry_with_supported_python():
                 os.execv(python, [*flags, str(Path(__file__).resolve()), sys.argv[1]])
         except (OSError, ValueError, subprocess.TimeoutExpired):
             continue
-    raise SystemExit('SkillCraft requires Python 3.11 or later')
+    raise SystemExit(python_runtime.requirement(sys.version_info))
 
 
-if __name__ == '__main__':
-    if len(sys.argv) != 2 or not sys.flags.isolated or not sys.flags.no_site:
-        raise SystemExit('Expected an isolated SkillCraft plugin launch')
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from scripts import learning_launchagent as agent
-
-if __name__ == '__main__' and sys.version_info < (3, 11):
+if __name__ == '__main__' and not python_runtime.supported(sys.version_info):
     _retry_with_supported_python()
 
 

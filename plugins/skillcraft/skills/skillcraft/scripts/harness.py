@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 
+from scripts.python_runtime import require_supported
 from scripts.utils import parse_model
 
 
@@ -31,6 +32,8 @@ def resolve_harness(override=None, *, environ=None, required=True):
 
 
 def add_harness_arg(parser):
+    # Common CLI boundary for evaluation, grading and optimization.
+    require_supported()
     parser.add_argument('--harness', choices=HARNESS_CHOICES,
                         help='Override autodetection. chatgpt is an alias for the local Codex runner.')
 

@@ -9,6 +9,23 @@ import { isDeepStrictEqual } from 'node:util';
 
 const SKILLCRAFT_GIT_SOURCE = /^github:pnpwin\/skillcraft#(?:main|[0-9a-f]{40})::path:plugins\/skillcraft$/;
 
+export async function packagedPythonMinimum(path) {
+  // Only accept the declaration that accompanies this release. The standalone
+  // Python runtime enforces the same contract even outside the plugin.
+  const supported = '3.14.0';
+  const expected = Buffer.from(`SKILLCRAFT_MIN_PYTHON=${supported}\n`);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size !== expected.length) return undefined;
+    const data = Buffer.alloc(expected.length + 1);
+    const { bytesRead } = await file.read(data);
+    return data.subarray(0, bytesRead).equals(expected) ? supported : undefined;
+  } finally {
+    await file.close();
+  }
+}
+
 export async function localServiceEndpoint(path, pid) {
   if (!isAbsolute(path) || !process.getuid) return null;
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -92,6 +109,7 @@ export function startSchedulerLifecycle(script, packageSpec) {
 
 export const learningEventTypes = [
   'session.inbox.enqueued', 'session.inbox.delivered',
+  'session.deleted',
   'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted',
   'session.status', 'session.idle',
   'session.text.started', 'session.text.delta', 'session.text.ended',
@@ -774,10 +792,13 @@ export function messageText(message) {
   return message.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n').trim();
 }
 
-export function spawnBounded(command, args, options, { timeoutMs = 10_000, input, captureStdout = false } = {}) {
+export function spawnBounded(command, args, options, {
+  timeoutMs = 10_000, input, captureStdout = false, maxStdoutBytes = Infinity,
+} = {}) {
   return new Promise((resolveResult) => {
     let settled = false;
     let stdout = '';
+    let stdoutBytes = 0;
     let forceKillTimer;
     const child = spawn(command, args, options);
     let timeoutTimer;
@@ -791,16 +812,22 @@ export function spawnBounded(command, args, options, { timeoutMs = 10_000, input
       if (!preserveForceKill) clearTimeout(forceKillTimer);
       resolveResult(result);
     };
-    timeoutTimer = setTimeout(() => {
+    const terminate = () => {
       child.kill('SIGTERM');
       forceKillTimer = setTimeout(() => child.kill('SIGKILL'), 200);
       forceKillTimer.unref?.();
       finish(null, true);
-    }, timeoutMs);
+    };
+    timeoutTimer = setTimeout(terminate, timeoutMs);
     timeoutTimer.unref?.();
     if (captureStdout) {
       child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.stdout.on('data', (chunk) => {
+        if (settled) return;
+        stdoutBytes += Buffer.byteLength(chunk);
+        if (stdoutBytes > maxStdoutBytes) terminate();
+        else stdout += chunk;
+      });
     }
     child.once('error', () => finish(null));
     child.once('close', (code) => finish({ code, stdout }));

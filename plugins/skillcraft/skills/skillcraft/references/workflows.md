@@ -58,6 +58,18 @@ flowchart TD
 
 ## Learning
 
+Check the [selected Python](configuration.md#python-runtime) before collecting a turn.
+
+```mermaid
+flowchart TD
+    HOST["Native collector"] --> PY{"Selected Python 3.14.0 or newer?"}
+    PY -->|Yes| OK["Clear the notice on a new prompt and check Learning eligibility"]
+    PY -->|No or unknown| SKIP["Skip Learning and let the task continue"]
+    SKIP --> USER{"New failure on a primary prompt with a model context hook?"}
+    USER -->|Yes| ASK["Ask the model to tell the user the cause, versions and recovery step"]
+    USER -->|No| QUIET["Skip the model notice"]
+```
+
 The [native session location](learning.md#automatic-learning-after-activation)
 selects the journal for a built-in policy. Authored project configuration
 takes precedence. Home collection stops at project boundaries.
