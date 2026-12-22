@@ -941,6 +941,13 @@ def launch_approved(config, *, scheduled):
     return _wake_approved(config, registry.scope(config), local_worker=not scheduled and not policy(config))
 
 
+def worker_reader(config, db, *, background):
+    """Recheck approval between automatic queue queries, even without a timer."""
+    if not background:
+        return db
+    return registry.WorkerInspection(db, lambda: launch_approved(config, scheduled=False))
+
+
 def _inspection(db, config, record):
     identity = record or registry.scope(config)
     return registry.Inspection(db, lambda: _wake_approved(config, identity))

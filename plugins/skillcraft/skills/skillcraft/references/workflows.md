@@ -266,7 +266,7 @@ flowchart TD
     BG_BUDGET -->|Changed demand| BG_HOLD
     BG_BUDGET -->|Yes| BG_ADMIT["Grant submission and hold the slot until the client finishes"]
     BG_ADMIT --> BG_TIMES
-    RECHECK -->|Eligible retry| RETRY
+    RECHECK -->|Automatic lesson retry| FOLLOWUP
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
     OSWAIT --> SERVICE_RETRY{"Retry transient errors?"}
@@ -279,9 +279,15 @@ flowchart TD
     FOCUS --> PREFLIGHT
     AUTO -->|No| REV["Ordinary revision worker; model calls need approved per-skill inputs and evidence"]
     AUTO -->|Yes| DUE{"Daily or configured interval due, catch-up available, checked pair ready, or resuming?"}
-    DUE -->|No| EARLY{"Pending signal or lesson and early budget available?"}
+    DUE -->|No| FOLLOWUP{"Still enrolled before scanning for automatic follow-up work?"}
+    FOLLOWUP -->|No or unreadable| KEEP_FIRST["Keep the previous result and leave unclaimed work pending"]
+    KEEP_FIRST --> WAIT
+    FOLLOWUP -->|Yes| EARLY{"Pending signal or lesson and early budget available?"}
     EARLY -->|No| WAIT["Keep the evidence and schedule"]
-    EARLY -->|Yes| REFLECT
+    EARLY -->|Yes| CLAIM{"Approval current after lock waits and before committing the claim?"}
+    CLAIM -->|No or unreadable| KEEP_FIRST
+    CLAIM -->|After-turn task| REFLECT
+    CLAIM -->|Lesson retry| RETRY
     DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
     SCAN --> PAIRS["Compare eligible cross-session procedures with grounded quotes"]
     QUEUE -.->|Tracking enabled| ENQUEUED["Remember original queue time"]

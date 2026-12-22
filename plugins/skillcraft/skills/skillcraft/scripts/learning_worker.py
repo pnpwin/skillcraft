@@ -2104,6 +2104,18 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
 
 
 @contextmanager
+def _check_busy_worker(config, *, background):
+    """A writer may time out before either a claim or a final wake check."""
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        if (background and getattr(error, 'sqlite_errorcode', 0) & 255
+                in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
+            require_worker_enrollment(config)
+        raise
+
+
+@contextmanager
 def _worker_journal(config, *, background, handoff=False):
     """Initialize an ordinary worker under its lock, keeping rollback separate."""
     from scripts.learning_dispatch import Deferred
@@ -2113,17 +2125,19 @@ def _worker_journal(config, *, background, handoff=False):
             from scripts.learning_home import dispatch
 
             dispatch(config, worker=background)
-        with connection(config, worker=background) as db:
+        with _check_busy_worker(config, background=background), connection(config, worker=background) as db:
             yield db
     except InspectionStopped:
         if profile := config.get('task_profile'):
             from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks
 
             # A temporary read error alone is not evidence of revocation.
-            with suppress(EnrollmentUnavailable), checking_enrollment():
+            revoked = False
+            with suppress(OSError, EnrollmentUnavailable), checking_enrollment():
                 scope = profile_context(config['root'], profile)
-                if scope and scope['state'] == config['state'] and not profile_policy(scope, clock_only=True):
-                    recover_revoked_tasks(scope)
+                revoked = scope and scope['state'] == config['state'] and not profile_policy(scope, clock_only=True)
+            if revoked:
+                recover_revoked_tasks(scope)
         else:
             from scripts.learning_experience_publish import recover_interrupted
 
@@ -2131,23 +2145,43 @@ def _worker_journal(config, *, background, handoff=False):
         raise Deferred('policy_unavailable_or_disabled') from None
 
 
+def _follow_up(config, db, reader, **options):
+    """Selection may have waited for journal access or evidence validation."""
+    from scripts.learning_batch import run_batch
+
+    if reader is not db:
+        reader.check()
+        options['claim_reader'] = reader
+    return run_batch(config, db, **options)
+
+
 def work_profile(project, profile, lock_fd):
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
-    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
+    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed, worker_reader
 
-    scope = profile_context(project, profile)
+    try:
+        with checking_enrollment():
+            scope = profile_context(project, profile)
+    except (OSError, EnrollmentUnavailable):
+        os.close(lock_fd)
+        return Deferred('policy_unavailable_or_disabled').report()
     if scope is None:
         os.close(lock_fd)
         return
+    report = None
     previous = os.environ.get(INTERNAL)
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(scope, lock_fd):
             reload_config = lambda: profile_policy(scope)
-            config = reload_config()
+            try:
+                with checking_enrollment():
+                    config = reload_config()
+            except (OSError, EnrollmentUnavailable):
+                return Deferred('policy_unavailable_or_disabled').report()
             if config is None:
                 recover_revoked_tasks(scope)
                 return
@@ -2162,13 +2196,16 @@ def work_profile(project, profile, lock_fd):
                 require_worker_enrollment(config)
                 report = run_batch(config, db, reload_config=reload_config)
                 allow_queue = service_queue_allowed(config)
-                if allow_queue and report.get('status') in {'not_due', 'no_evidence'} and queued(db, config):
-                    task = db.execute("SELECT id FROM after_turn_queue WHERE status!='done' AND instr(witness,?)=1 "
-                                      "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
-                                      (PREFIX,)).fetchone()
+                reader = worker_reader(config, db, background=True)
+                if allow_queue and report.get('status') in {'not_due', 'no_evidence'} and queued(reader, config):
+                    task = reader.execute(
+                        "SELECT id FROM after_turn_queue WHERE status!='done' AND instr(witness,?)=1 "
+                        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1", (PREFIX,)).fetchone()
                     if task:
-                        report = run_batch(config, db, reload_config=reload_config, after_turn_id=task[0])
+                        report = _follow_up(config, db, reader, reload_config=reload_config, after_turn_id=task[0])
     except Deferred as pause:
+        if report is not None and pause.reason == 'policy_unavailable_or_disabled':
+            return report
         return pause.report()
     finally:
         if previous is None:
@@ -2177,7 +2214,7 @@ def work_profile(project, profile, lock_fd):
             os.environ[INTERNAL] = previous
     # A completion delivered while this worker held the lock can be due now.
     if allow_queue and report.get('status') not in WAITING_STATUSES:
-        with suppress(InspectionStopped):
+        with suppress(InspectionStopped), _check_busy_worker(config, background=True):
             wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
     return report
 
@@ -2187,7 +2224,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
     from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_experience_publish import recover_interrupted
     from scripts.learning_retries import WAITING_STATUSES
-    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed
+    from scripts.learning_scheduler import preflight_deferred, service_queue_allowed, worker_reader
 
     if config.get('learning_permissions', {}).get('background') is False:
         raise ValueError('Background Learning is disabled by the owner')
@@ -2226,6 +2263,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             periodic_policy = (config.get('automation') or {}).get('periodic_review')
             if periodic_review_now and periodic_policy is None:
                 raise ValueError('Periodic review is not enabled for this project')
+            reader = worker_reader(config, db, background=lock_fd is not None)
 
             def run_periodic(*, force=False):
                 from scripts.learning_periodic_schedule import mark_handled, mark_running, prepare
@@ -2234,19 +2272,23 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 from scripts.runtime import model_consent
 
                 reload_config = lambda: config_for(config['root'], trusted_internal=True)
-                periodic_batch = prepare(db, config, force=force)
+                periodic_batch = prepare(db, config, force=force, reader=reader)
                 if periodic_batch is None:
+                    if lock_fd is not None:
+                        reader.commit()
                     return None
+                if lock_fd is not None:
+                    reader.check()
                 review_id = int(periodic_batch['id'])
                 mark_running(db, review_id)
-                db.commit()
+                reader.commit()
                 from scripts.learning_retries import retry_policy
                 def consent():
                     _require_current(config, reload_config=reload_config)
 
                 from scripts.learning_timing_background import job as timing_job
                 with (model_consent(consent), retry_policy(config, db, review_id),
-                      timing_job(db, config, 'periodic', 'periodic', review_id,
+                      timing_job(db, config, 'periodic', 'periodic', review_id, reader=reader,
                                  rows=[periodic_batch], origin='periodic', reload_config=reload_config)):
                     periodic_report = run_review(config, db, review_id, reload_config=reload_config)
                 mark_handled(db, review_id, config, periodic_report)
@@ -2272,18 +2314,20 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
 
                 if lock_fd is not None:
                     require_worker_enrollment(config)
-                    routed, reserved = home_transfers(db, config)
-                if lock_fd is not None and _dispatch_budget_at(db, None):
+                    routed, reserved = home_transfers(reader, config)
+                if lock_fd is not None and _dispatch_budget_at(reader, None):
                     report = Deferred('deferred_budget').report()
                 else:
+                    if lock_fd is not None:
+                        reader.check()
                     report = run_batch(config, db, reflect_topic=reflect_topic,
                                        reload_config=reload_config, update=update, reserved_transfers=reserved)
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
                                                              budget_available, ensure_schema)
-                    ensure_schema(db)
-                    queued = routed or db.execute(
+                    ensure_schema(reader)
+                    queued = routed or reader.execute(
                         "SELECT id,status,witness,row_ids FROM after_turn_queue WHERE status IN ('running','pending') "
                         "AND id NOT IN (SELECT value FROM json_each(?)) "
                         "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) "
@@ -2291,23 +2335,27 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                         (json.dumps(list(reserved)), config.get('activity_v1') is True,
                          REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX),
                     ).fetchone()
-                    if queued and (queued['status'] == 'running' or budget_available(db)):
-                        report = run_batch(config, db, after_turn_id=queued['id'],
-                                           reload_config=reload_config, update=update)
+                    if queued and (queued['status'] == 'running' or budget_available(reader)):
+                        report = _follow_up(config, db, reader, after_turn_id=queued['id'],
+                                            reload_config=reload_config, update=update)
                         if queued['witness'].startswith(EXPERIENCE_WITNESS_PREFIX):
                             from scripts.learning_experience import enqueue
 
-                            enqueue(db, config, after_id=max(json.loads(queued['row_ids'])))
-                            db.commit()
+                            if lock_fd is not None:
+                                reader.check()
+                            enqueue(db, config, after_id=max(json.loads(queued['row_ids'])), reader=reader)
+                            reader.commit()
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and not retry_blocked and config.get('activity_v1')):
                     from scripts.learning_replay import automatic_lesson
                     from scripts.learning_scheduler import policy
                     if (policy(config) or {}).get('drain_queue'):
-                        lesson = automatic_lesson(config, db)
+                        if lock_fd is not None:
+                            reader.check()
+                        lesson = automatic_lesson(config, reader)
                         if lesson:
-                            report = run_batch(config, db, retry_lesson=lesson, automatic_retry=True,
-                                               reload_config=reload_config, update=update)
+                            report = _follow_up(config, db, reader, retry_lesson=lesson, automatic_retry=True,
+                                                reload_config=reload_config, update=update)
             # Keep the existing Learning batch first in a normal worker pass.
             # An explicit reflection/retry owns the pass; periodic review waits
             # for a later ordinary completion turn instead of delaying it.
@@ -2318,6 +2366,10 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 from scripts.learning_periodic import _require_current
                 try:
                     _require_current(config)
+                except OSError:
+                    if lock_fd is None:
+                        raise
+                    return report
                 except ValueError:
                     return report
                 periodic_report = run_periodic()
@@ -2334,6 +2386,9 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 if not pending:
                     break
     except Deferred as pause:
+        # A denied follow-up must not replace the completed batch's receipt.
+        if report is not None and pause.reason == 'policy_unavailable_or_disabled':
+            return report
         return pause.report()
     finally:
         if previous is None:
@@ -2341,21 +2396,22 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         else:
             os.environ[INTERNAL] = previous
     # A hook can enqueue between the last empty query and closing the lock.
-    pending = False
-    with suppress(InspectionStopped), connection(config, worker=lock_fd is not None) as db:
-        pending = bool(db.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone())
+    should_wake = False
+    with (suppress(InspectionStopped), _check_busy_worker(config, background=lock_fd is not None),
+          connection(config, worker=lock_fd is not None) as db):
+        reader = worker_reader(config, db, background=lock_fd is not None)
+        pending = bool(reader.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone())
         if ((config.get('automation') or {}).get('periodic_review') is not None
                 and not periodic_review_now and reflect_topic is None and not retry_blocked):
             from scripts.learning_periodic_schedule import active_batch, ensure_schema
-            ensure_schema(db)
-            pending = pending or active_batch(db) is not None
+            ensure_schema(reader)
+            pending = pending or active_batch(reader) is not None
         if report is not None and (config.get('automation') or {}).get('reflect') is True:
             from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
-                                                     budget_available, ensure_schema)
+                                                     budget_available)
             from scripts.learning_batch import due
-            ensure_schema(db)
-            if not pending and routed is None and service_queue_allowed(config) and budget_available(db):
-                pending = db.execute(
+            if not pending and routed is None and service_queue_allowed(config) and budget_available(reader):
+                pending = reader.execute(
                     "SELECT 1 FROM after_turn_queue WHERE status='pending' "
                     "AND id NOT IN (SELECT value FROM json_each(?)) "
                     "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) LIMIT 1",
@@ -2364,8 +2420,11 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
             if config.get('activity_v1') is True and not report.get('preflight_deferred'):
                 from scripts.learning_scheduler import policy
                 drain_queue = (policy(config) or {}).get('drain_queue', False)
-                pending = pending or due(db, config['automation'], include_catchup=drain_queue)
-    if pending and (report is None or report.get('status') not in WAITING_STATUSES):
+                pending = pending or due(reader, config['automation'], include_catchup=drain_queue)
+        if lock_fd is not None:
+            reader.commit()
+        should_wake = pending
+    if should_wake and (report is None or report.get('status') not in WAITING_STATUSES):
         wake(config)
     if report is not None:
         return report

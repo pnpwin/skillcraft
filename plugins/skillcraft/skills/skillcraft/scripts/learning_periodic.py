@@ -1005,16 +1005,28 @@ def _review_evidence(config, db, plan, entry, reload_config):
 
 def run_review(config, db, review_id, *, reload_config=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
+    from scripts import learning_dispatch
+
     policy = config['automation']['periodic_review']
     directory = config['state'] / 'periodic-reviews' / str(review_id)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     _ensure_review_state(db)
     cohort = directory / 'cohort.json'
     report_path = directory / 'report.json'
-    if cohort.is_file():
+    frozen_exists = cohort.is_file()
+    if not frozen_exists or learning_dispatch.current() is not None:
+        # The running slot was already committed. Leave it resumable if
+        # approval changes while opening the review, before planning or
+        # loading a saved cohort. Explicit commands retain their error.
+        try:
+            _require_current(config, reload_config=reload_config)
+        except (OSError, ValueError) as error:
+            if learning_dispatch.current() is not None:
+                raise learning_dispatch.Deferred('policy_unavailable_or_disabled') from error
+            raise
+    if frozen_exists:
         frozen = read_json(cohort)
     else:
-        _require_current(config, reload_config=reload_config)
         frozen = {'plans': _plans(config, db, policy), 'policy_hash': config['fingerprint'],
                   'continuous_v1': bool(config.get('continuous_v1')),
                   'continuous_disabled': bool(config.get('continuous_disabled'))}

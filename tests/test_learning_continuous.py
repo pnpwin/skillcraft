@@ -1,6 +1,7 @@
 """Synthetic, disposable acceptance checks for the continuous Learning path."""
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -96,6 +97,119 @@ class ContinuousTests(unittest.TestCase):
         self.send(case, 'ack', 0, prompt='Спасибо!')
         self.assertEqual(0, case.batch()['candidate_count'])
         self.assertEqual([], case.calls)
+
+    def test_queued_comparison_stops_before_reading_details_after_withdrawal(self):
+        from scripts import learning_semantics
+
+        case = self.fixture(policy={'auto_apply': False})
+        case.batch()
+        self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+        self.send(case, 'two', 10, session='b', prompt='Собери аварии с вечера')
+        marker = case.config['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        factory = learning_semantics.comparisons
+        reads = []
+
+        def watch(config, db, *args, **kwargs):
+            compare = factory(config, db, *args, **kwargs)
+            if not kwargs.get('early_witness'):
+                return compare
+
+            def withdraw(available, reviewed):
+                marker.rename(held)
+                db.set_trace_callback(lambda sql: reads.append(sql) if 'SELECT details FROM observations' in sql else None)
+                return compare(available, reviewed)
+
+            return withdraw
+
+        with (learning.private_worker_file(case.config['state'] / 'worker.lock') as lock,
+              patch.object(learning_semantics, 'comparisons', watch),
+              patch.object(learning_scheduler, 'preflight_deferred', return_value=False),
+              patch('scripts.learning_history_repeated.review_repeated', return_value=[]) as review):
+            report = learning_worker.work(case.config, lock_fd=os.dup(lock.fileno()))
+        self.assertTrue(held.exists())
+        held.rename(marker)
+        self.assertEqual('not_due', report['status'])
+        self.assertEqual([], reads)
+        review.assert_not_called()
+        self.assertEqual(0, learning_after_turn.status(case.db)['attempts_24h'])
+        self.assertEqual(1, learning_after_turn.status(case.db)['pending'])
+        case.decision = 'skip'
+        with (learning.private_worker_file(case.config['state'] / 'worker.lock') as lock,
+              patch.object(learning_scheduler, 'preflight_deferred', return_value=False),
+              patch('scripts.learning_history_repeated.review_repeated', return_value=[]) as review):
+            learning_worker.work(case.config, lock_fd=os.dup(lock.fileno()))
+            learning_worker.work(case.config, lock_fd=os.dup(lock.fileno()))
+        review.assert_called_once()
+        self.assertEqual(0, learning_after_turn.status(case.db)['pending'])
+
+    def test_queued_comparison_keeps_a_denial_through_reservation_cleanup(self):
+        from scripts import learning_timing_background as timing
+
+        for moment in ('reservation', 'timeout', 'timing', 'consent'):
+            with self.subTest(moment=moment):
+                case = self.fixture(policy={'auto_apply': False})
+                case.batch()
+                self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+                self.send(case, 'two', 10, session='b', prompt='Собери аварии с вечера')
+                marker = case.config['state'] / 'enabled'
+                held = marker.with_name('withheld')
+                observed = []
+                original = learning_after_turn.reserve_attempt
+                job = timing.job
+
+                def consent():
+                    if moment != 'consent':
+                        return runtime.require_model_consent()
+                    marker.rename(held)
+                    observed.append('consent')
+                    try:
+                        runtime.require_model_consent()
+                    finally:
+                        held.rename(marker)
+
+                def reserve(db, witness, *args, **kwargs):
+                    if not witness.endswith(':procedure-comparison') or moment == 'timing':
+                        return original(db, witness, *args, **kwargs)
+                    if moment == 'timeout':
+                        case.db.execute('BEGIN IMMEDIATE')
+                        db.execute('PRAGMA busy_timeout=1')
+
+                    def trace(sql):
+                        if sql == 'BEGIN IMMEDIATE':
+                            marker.rename(held)
+                            observed.append('waiting')
+
+                    db.set_trace_callback(trace)
+                    try:
+                        return original(db, witness, *args, **kwargs)
+                    finally:
+                        db.set_trace_callback(None)
+                        case.db.rollback()
+                        if held.exists():
+                            held.rename(marker)
+
+                def measure(db, config, operation, *args, **kwargs):
+                    if operation == 'comparison' and moment == 'timing':
+                        observed.append('timing')
+                        marker.rename(held)
+                        db.set_trace_callback(lambda sql: observed.append('read') if 'FROM after_turn_queue' in sql else None)
+                    return job(db, config, operation, *args, **kwargs)
+
+                with (learning.private_worker_file(case.config['state'] / 'worker.lock') as lock,
+                      patch.object(learning_after_turn, 'reserve_attempt', reserve),
+                      patch.object(timing, 'job', measure),
+                      patch('scripts.learning_history_repeated.require_model_consent', consent),
+                      patch.object(learning_scheduler, 'preflight_deferred', return_value=False),
+                      patch('scripts.learning_history_repeated.run_model') as model):
+                    report = learning_worker.work(case.config, lock_fd=os.dup(lock.fileno()))
+                if held.exists():
+                    held.rename(marker)
+                self.assertEqual([moment if moment in ('timing', 'consent') else 'waiting'], observed)
+                self.assertEqual({'status': 'not_due', 'items': []}, report)
+                self.assertEqual(0, learning_after_turn.status(case.db)['attempts_24h'])
+                self.assertEqual(1, learning_after_turn.status(case.db)['pending'])
+                model.assert_not_called()
 
     def test_early_grouping_uses_an_attempt_and_respects_the_cap(self):
         case = self.fixture()
@@ -317,6 +431,42 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(original, saved[0])
         self.assertEqual(saved[0]['lesson_id'], saved[1]['retry_of'])
         self.assertEqual('unmeasured', saved[1]['benefit'])
+
+    def test_interrupted_retry_reservation_does_not_commit_the_claim(self):
+        case = self.fixture(existing=True, native=True, policy={'auto_apply': False})
+        case.capture('west')
+        case.capture('east')
+        with patch('scripts.learning_reflection._draft', side_effect=ValueError(
+                'The complete current instructions of the covering skill were unavailable to compare')):
+            case.batch()
+        lesson = learning_replay.automatic_lesson(case.config, case.db)
+        self.assertTrue(lesson)
+        marker = case.config['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        original = learning_after_turn.reserve_attempt
+
+        def reserve(*args, **kw):
+            result = original(*args, **kw)
+            self.assertEqual('reserved', result)
+            marker.rename(held)
+            return result
+
+        def receipts():
+            return {table: [tuple(row) for row in case.db.execute('SELECT * FROM ' + table + ' ORDER BY rowid')]
+                    for table in ('learning_batches', 'learning_batch_items', 'learning_lessons', 'after_turn_attempts')}
+
+        before = receipts()
+        with (learning.private_worker_file(case.config['state'] / 'worker.lock') as lock,
+              patch.object(learning_after_turn, 'reserve_attempt', reserve),
+              patch.object(learning_scheduler, 'preflight_deferred', return_value=False),
+              patch('scripts.runtime.run_model') as model):
+            report = learning_worker.work(case.config, lock_fd=os.dup(lock.fileno()))
+        self.assertTrue(held.exists())
+        held.rename(marker)
+        self.assertEqual('not_due', report['status'])
+        self.assertEqual(before, receipts())
+        model.assert_not_called()
+        self.assertEqual(lesson, learning_replay.automatic_lesson(case.config, case.db))
 
     def test_automatic_replay_charges_transport_retries_and_stops_at_budget(self):
         case = self.fixture(existing=True, native=True)

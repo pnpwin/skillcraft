@@ -5,24 +5,36 @@ import json
 from scripts.learning_automation import options
 
 
-def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witness=None):
+def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witness=None, reader=None):
     from scripts import learning_dispatch
     from scripts.learning_batch import _scope_hash, _table_exists
     from scripts.learning_history_repeated import MAX_OBSERVATIONS, review_repeated
     from scripts.learning_profile import reflection_harnesses, reflection_optimizer
     from scripts.learning_retries import retry_policy
+    from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
     from scripts.learning_tasks import _details, _turn_key
     from scripts.runtime import model_consent
 
     if (not reload_config or not config.get('activity_v1') or not config.get('continuous_v1')
             or not options(config['automation'], 'continuous_learning')['semantic_grouping']):
         return None
+    if reader is None:
+        reader = db
+    claim_reader = reader if reader is not db else None
 
     def current():
-        policy = reload_config()
-        if (not policy or not policy.get('continuous_v1') or policy['root'] != config['root'] or policy['state'] != config['state']
-                or _scope_hash(policy) != scope_hash or policy.get('automation_needs_approval')):
-            raise PermissionError('Learning approval changed before comparison')
+        try:
+            policy = reload_config()
+            if (not policy or not policy.get('continuous_v1') or policy['root'] != config['root']
+                    or policy['state'] != config['state'] or _scope_hash(policy) != scope_hash
+                    or policy.get('automation_needs_approval')):
+                raise PermissionError('Learning approval changed before comparison')
+        except (OSError, ValueError, EnrollmentUnavailable) as error:
+            # A denied automatic claim must not become an ordinary failed
+            # comparison, even if the same policy is immediately restored.
+            if claim_reader is not None:
+                raise InspectionStopped from error
+            raise
 
     def group(available, reviewed):
         pool = []
@@ -60,10 +72,10 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         from scripts.learning_history import _excerpt
         records = []
         for index, row in enumerate(selected, 1):
-            values = _details(db, row)
+            values = _details(reader, row)
             request, answer = (_excerpt(values[key], limit=None) for key in ('prompt', 'answer'))
             from scripts.learning_turn_facts import turn_facts
-            actions = turn_facts(db, *_turn_key(row), config=config).get('actions', [])
+            actions = turn_facts(reader, *_turn_key(row), config=config).get('actions', [])
             sequence = ['/'.join(str(a.get(k, '')) for k in ('area', 'operation', 'status')) for a in actions]
             outcome = {'answer': answer[:500], 'actions': sequence[-12:]}
             if previous := values.get('previous_dialogue'):
@@ -76,14 +88,14 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
             return set()
         approved = {**config, 'automation': {**config['automation'], 'harnesses': harnesses, 'optimizer': override}}
         # The batch lock serializes creation. Release the SQLite writer before inference.
-        db.commit()
-        batch_id = db.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence "
-                              "WHERE name='learning_batches'),0)+1").fetchone()[0]
+        reader.commit()
+        batch_id = reader.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence "
+                                  "WHERE name='learning_batches'),0)+1").fetchone()[0]
         witness = early_witness + ':procedure-comparison' if early_witness else None
-        if witness and learning_dispatch.current() and _table_exists(db, 'after_turn_attempts'):
+        if witness and learning_dispatch.current() and _table_exists(reader, 'after_turn_attempts'):
             # Planning precedes the batch insert. Another batch may have taken
             # the next ID while this exact turn was waiting for retry budget.
-            previous = db.execute('SELECT batch_id FROM after_turn_attempts WHERE witness=?', (witness,)).fetchone()
+            previous = reader.execute('SELECT batch_id FROM after_turn_attempts WHERE witness=?', (witness,)).fetchone()
             if previous:
                 batch_id = previous[0]
         attempt = config['state'] / 'batches' / str(batch_id) / 'procedure-comparison'
@@ -93,14 +105,16 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
                 return
             from scripts.learning_after_turn import reserve_attempt
 
-            if reserve_attempt(db, witness, batch_id) != 'reserved':
+            if reserve_attempt(db, witness, batch_id, claim_reader=claim_reader) != 'reserved':
                 raise ValueError('The procedure comparison has no available initial attempt')
 
         try:
             from scripts.learning_timing_background import job as timing_job
+            if claim_reader is not None:
+                claim_reader.check()
             with (model_consent(current), retry_policy(config, db, batch_id, witness),
                   timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
-                             early_witness=early_witness, rows=selected, origin='observations',
+                             early_witness=early_witness, rows=selected, origin='observations', reader=reader,
                              reload_config=reload_config)):
                 lessons = review_repeated(approved, records, attempt, skill_name=name,
                                           reserve_initial=reserve_initial)
