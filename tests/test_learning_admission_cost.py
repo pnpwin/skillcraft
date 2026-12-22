@@ -55,6 +55,46 @@ class AdmissionCostTests(unittest.TestCase):
         self.settings.parent.chmod(0o700)
         self.assertEqual(defaults.preferences(), {})
 
+    def test_preferences_start_with_the_known_relative_path_and_reread_the_leaf(self):
+        with patch.object(Path, 'relative_to', side_effect=AssertionError('rebuilding the preferences path')):
+            self.assertEqual(defaults.preferences(), {})
+            self.settings.write_text('{"enabled":false}')
+            self.assertEqual(defaults.preferences(), {'enabled': False})
+
+    def test_owner_file_rejects_a_parent_step_before_reading(self):
+        with self.assertRaises(ValueError):
+            defaults._owner_file(self.settings.parent / '..' / 'other')
+
+    def test_whole_snapshots_skip_buffering_but_bounded_reads_still_enforce_the_limit(self):
+        path = self.home / 'snapshot'
+        data = bytes(range(256)) * 1024 + b'end'
+        path.write_bytes(data)
+        path.chmod(0o600)
+        with patch.object(os, 'fdopen', wraps=os.fdopen) as opened:
+            self.assertEqual(learning.read_regular(path), (data, 0o600))
+            self.assertEqual(opened.call_args.kwargs.get('buffering'), 0)
+            self.assertEqual(learning.read_regular(path, max_bytes=len(data)), (data, 0o600))
+            self.assertNotEqual(opened.call_args.kwargs.get('buffering'), 0)
+            self.assertIsNone(learning.read_regular(path, max_bytes=len(data) - 1))
+        path.write_bytes(b'')
+        self.assertEqual(learning.read_regular(path), (b'', 0o600))
+
+    def test_direct_home_does_not_build_ancestors_but_descendants_check_project_boundaries(self):
+        policy = learning_automation.automatic_policy('home', 'opencode', 'local/demo')
+        policy['automation'].update(auto_apply=False, ab_before_apply=False)
+        write_json(self.home / learning.CONFIG, policy)
+        approved = learning.config_for(self.home, enrolling=True)
+        write_json(approved['state'] / 'enabled', learning.approval_record(approved))
+        child = self.home / 'child'
+        child.mkdir()
+        with patch.object(learning, 'has_project_boundary', wraps=learning.has_project_boundary) as boundary:
+            self.assertEqual(learning.config_for(self.home, _clock_only=True)['root'], self.home)
+            boundary.assert_not_called()
+            self.assertEqual(learning.config_for(child, _clock_only=True)['root'], self.home)
+            boundary.assert_called_once_with(child, self.home)
+            (child / '.git').mkdir()
+            self.assertIsNone(learning.config_for(child, _clock_only=True))
+
     def test_absent_preferences_do_not_validate_an_empty_policy_or_mask_io_errors(self):
         self.settings.unlink()
         with patch.object(learning_automation, 'permission_settings') as validate:

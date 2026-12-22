@@ -346,7 +346,9 @@ def read_regular(path, *, dir_fd=None, max_bytes=None):
                      getattr(os, 'O_NONBLOCK', 0), dir_fd=dir_fd)
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, 'rb') as stream:
+    # Whole snapshots are read once. Keep buffering for bounded reads, where
+    # one short raw read could hide bytes beyond the limit.
+    with os.fdopen(fd, 'rb', buffering=0 if max_bytes is None else -1) as stream:
         metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError(f'Learning file must be a regular file: {path}')
@@ -458,7 +460,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         if scope == 'home':
             if root != Path.home().resolve():
                 raise ValueError('Home learning must be configured in the home directory')
-            if has_project_boundary(path, root):
+            if path != root and has_project_boundary(path, root):
                 return None
         sources = raw.get('sources', ['sessions', 'evals'])
         if not isinstance(sources, list) or any(x not in {'sessions', 'evals'} for x in sources):
