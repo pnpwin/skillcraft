@@ -61,7 +61,7 @@ def run_model(prompt, attempt, model, **options):
 '''
 
 
-class HermesProfileReflectTest(unittest.TestCase):
+class _ProfileFixture(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.owner = self.base / 'owner'
@@ -70,6 +70,7 @@ class HermesProfileReflectTest(unittest.TestCase):
         self.project.mkdir()
         self.enterContext(patch.dict(os.environ, {'HOME': str(self.owner), learning.INTERNAL: '0'}))
         policy = learning_automation.automatic_policy('project', 'codex', 'fixture')
+        policy['automation']['scheduler']['enabled'] = self.scheduler_enabled
         policy['automation']['harnesses']['codex']['codex_home'] = str(self.owner / 'codex-fixture')
         write_json(self.project / learning.CONFIG, policy)
         self.cli('enable', str(self.project))
@@ -77,6 +78,10 @@ class HermesProfileReflectTest(unittest.TestCase):
     def cli(self, *args):
         with redirect_stdout(StringIO()):
             self.assertEqual(learning.main(list(args)), 0)
+
+
+class HermesProfilePriorityTest(_ProfileFixture):
+    scheduler_enabled = True
 
     def test_temporary_read_failure_during_enrollment_check_is_not_a_withdrawal(self):
         from scripts import learning_priority as priority, learning_scheduler as scheduler
@@ -215,6 +220,12 @@ class HermesProfileReflectTest(unittest.TestCase):
                 saved.rename(journal)
                 self.assertEqual({priority.UNAVAILABLE}, priority.foreground(records={key: record}))
 
+
+class HermesProfileReflectTest(_ProfileFixture):
+    # Native turns start their own workers. An idle timer would sleep past
+    # the lifetime of the disposable project and its installed profiles.
+    scheduler_enabled = False
+
     def install(self, name):
         profile = self.base / name
         plugin = profile / 'plugins/skillcraft'
@@ -265,6 +276,8 @@ class HermesProfileReflectTest(unittest.TestCase):
                 return not any(_held(path) for path in locks)
 
         self.wait_for(finished, profile, 'Timed out waiting for detached workers to exit before cleanup')
+        for label, lock in zip(('Project', profile.name), locks):
+            self.assertFalse(_held(lock.with_name('timer.lock')), f'Idle timer still running for {label}')
 
     def wait_for(self, predicate, profile, failure='Profile worker did not reach the expected state'):
         from scripts.learning_scheduler import _held
