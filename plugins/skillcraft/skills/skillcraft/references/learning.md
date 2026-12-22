@@ -882,6 +882,16 @@ Use `work "$PWD" --periodic-review-now` to request a review immediately without
 moving that deadline. Configure and approve the policy as described in the
 [configuration reference](configuration.md#periodic-review).
 
+The worker records the review ID before selecting skills. During automatic
+planning it rechecks the grant between sources, before journal reads and
+after waiting for SQLite. If approval changes or cannot be read, the review
+stays open with its original deadline. Restoring approval lets the next
+eligible wake resume that ID. It rebuilds an unfinished selection or reuses
+the saved list and skips finished items. A completed rollback is recorded
+before updating the journal so resuming does not repeat the change.
+The preceding Learning result is kept.
+A forced review reports a planning approval error directly.
+
 Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles
 separately from the optimizer route and profile. Audit records the comparison

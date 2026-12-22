@@ -497,6 +497,7 @@ def _contains_holdout_text(value, matches):
 
 def _holdout_relation_turns(db, config):
     from scripts.learning_experience import protected_row_hashes
+    from scripts.learning_scheduler_registry import Inspection
 
     protected = None
     turns = {}
@@ -510,7 +511,7 @@ def _holdout_relation_turns(db, config):
         if not isinstance(digests, list) or not digests:
             continue
         if protected is None:
-            protected = protected_row_hashes(config)
+            protected = protected_row_hashes(config, recheck=db.check if isinstance(db, Inspection) else None)
         if any(isinstance(digest, str) and digest in protected for digest in digests):
             key = row['harness'], row['session'], row['turn']
             turns.setdefault(key, set()).add(detail.get('hermes_profile') if row['harness'] == 'hermes' else None)
@@ -2827,7 +2828,6 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
     from scripts.learning_history import repeated_bindings_match, require_known_prior_lineage
     from scripts.learning_home import TASK_KIND, guard_routes, validate_routes
     from scripts.learning_worker import EDITABLE, editable_path, source_identity
-    from scripts.utils import tree_hash
 
     row = db.execute('SELECT rowid, * FROM learning_lessons WHERE id=?', (lesson_id,)).fetchone()
     if row is None or not row['candidate_id']:

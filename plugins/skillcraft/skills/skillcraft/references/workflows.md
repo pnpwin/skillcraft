@@ -496,8 +496,13 @@ run this scheduled catalog probe.
 flowchart TD
     T["Completed turn or periodic-review-now"] --> D{"Periodic deadline due or forced?"}
     D -->|No| W["Keep the deadline"]
-    D -->|Yes| P["Group pending SkillCraft publications by target"]
-    D -->|Eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
+    D -->|Yes| CLAIM["Claim or resume the same review ID"]
+    CLAIM --> CHECK{"Approval current during selection and resume?"}
+    CHECK -->|No, automatic| PAUSE["Keep the deadline, prior result and finished items"]
+    PAUSE -->|Next eligible wake| CLAIM
+    CHECK -->|No, forced planning| ERROR["Report the approval error"]
+    CHECK -->|Yes| P["Select targets or resume unfinished items"]
+    CHECK -->|Eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
     VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
     VISIBLE -->|Yes| TRIGGER{"Repeated misses on training positives?"}
     TRIGGER -->|No| END

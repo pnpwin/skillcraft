@@ -20,7 +20,7 @@ import time
 from scripts.compliance import require_standard
 from scripts.harness import model_ref
 from scripts.approved_binary import stage as stage_binary
-from scripts.learning import (AUTOMATION_APPROVAL_REQUIRED, CONFIG, INTERNAL, SECRET, _reject_out_of_project_fixtures, approval_still_current,
+from scripts.learning import (AUTOMATION_APPROVAL_REQUIRED, INTERNAL, SECRET, _reject_out_of_project_fixtures, approval_still_current,
                               connection, dataset_snapshot, local_path, skill_source,
                               prompt_key, read_regular, require_model_approval, require_worker_enrollment, sanitize, wake)
 from scripts.learning_editable import DEFAULT_EDITABLE
@@ -30,7 +30,7 @@ from scripts.run_quality_eval import run_quality
 from scripts.inputs import input_specs, serial_inputs
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped, checking_enrollment
-from scripts.utils import digest, frontmatter, load_evals, parse_json_response, read_json, snapshot_fixtures, tree_hash, write_json
+from scripts.utils import digest, frontmatter, parse_json_response, read_json, snapshot_fixtures, tree_hash, write_json
 
 REPLACEMENTS = {
     'type': 'object', 'additionalProperties': False, 'required': ['rationale', 'changes'],
@@ -2104,14 +2104,17 @@ def recover_revoked_scope(project, lock_fd=None, *, current_root=None):
 
 
 @contextmanager
-def _check_busy_worker(config, *, background):
+def _check_busy_worker(config, *, background, reader=None):
     """A writer may time out before either a claim or a final wake check."""
     try:
         yield
     except sqlite3.OperationalError as error:
         if (background and getattr(error, 'sqlite_errorcode', 0) & 255
                 in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
-            require_worker_enrollment(config)
+            if reader is not None:
+                reader.check()
+            else:
+                require_worker_enrollment(config)
         raise
 
 
@@ -2176,7 +2179,9 @@ def work_profile(project, profile, lock_fd):
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(scope, lock_fd):
-            reload_config = lambda: profile_policy(scope)
+            def reload_config():
+                return profile_policy(scope)
+
             try:
                 with checking_enrollment():
                     config = reload_config()
@@ -2221,10 +2226,14 @@ def work_profile(project, profile, lock_fd):
 
 def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False, retry_blocked=False,
          retry_lesson=None):
+    from scripts.learning import config_for
     from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_experience_publish import recover_interrupted
     from scripts.learning_retries import WAITING_STATUSES
     from scripts.learning_scheduler import preflight_deferred, service_queue_allowed, worker_reader
+
+    def reload_config():
+        return config_for(config['root'], trusted_internal=True)
 
     if config.get('learning_permissions', {}).get('background') is False:
         raise ValueError('Background Learning is disabled by the owner')
@@ -2252,26 +2261,23 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     and not retry_blocked and retry_lesson is None and preflight_deferred(db, config)):
                 return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
             if retry_lesson is not None:
-                from scripts.learning import config_for
                 from scripts.learning_batch import run_batch
 
                 if reflect_topic is not None or retry_blocked or periodic_review_now or lock_fd is not None:
                     raise ValueError('Retry a saved lesson separately from other work')
                 return run_batch(config, db, retry_lesson=retry_lesson,
-                                 reload_config=lambda: config_for(config['root'], trusted_internal=True),
+                                 reload_config=reload_config,
                                  update=lambda *args: scheduled_candidate(config, db, *args))
             periodic_policy = (config.get('automation') or {}).get('periodic_review')
             if periodic_review_now and periodic_policy is None:
                 raise ValueError('Periodic review is not enabled for this project')
             reader = worker_reader(config, db, background=lock_fd is not None)
 
-            def run_periodic(*, force=False):
+            def run_periodic(*, force=False, review_db=None):
                 from scripts.learning_periodic_schedule import mark_handled, mark_running, prepare
-                from scripts.learning import config_for
-                from scripts.learning_periodic import _require_current, run_review
+                from scripts.learning_periodic import _require_current, review_policy, review_reader, run_review
                 from scripts.runtime import model_consent
 
-                reload_config = lambda: config_for(config['root'], trusted_internal=True)
                 periodic_batch = prepare(db, config, force=force, reader=reader)
                 if periodic_batch is None:
                     if lock_fd is not None:
@@ -2282,23 +2288,33 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 review_id = int(periodic_batch['id'])
                 mark_running(db, review_id)
                 reader.commit()
+                if review_db is None:
+                    review_db = review_reader(config, db)
                 from scripts.learning_retries import retry_policy
+
+                def reload_review():
+                    if review_db is db:
+                        return reload_config()
+                    return config_for(config['root'], trusted_internal=True, _recheck=review_db.check)
+
                 def consent():
-                    _require_current(config, reload_config=reload_config)
+                    _require_current(config, reload_config=reload_review)
+
+                def timing_policy():
+                    return reload_config() if review_db is db else review_policy(config)
 
                 from scripts.learning_timing_background import job as timing_job
                 with (model_consent(consent), retry_policy(config, db, review_id),
-                      timing_job(db, config, 'periodic', 'periodic', review_id, reader=reader,
-                                 rows=[periodic_batch], origin='periodic', reload_config=reload_config)):
-                    periodic_report = run_review(config, db, review_id, reload_config=reload_config)
-                mark_handled(db, review_id, config, periodic_report)
-                db.commit()
+                      timing_job(db, config, 'periodic', 'periodic', review_id, reader=review_db,
+                                 rows=[periodic_batch], origin='periodic', reload_config=timing_policy)):
+                    periodic_report = run_review(config, db, review_id, reload_config=reload_review, reader=review_db)
+                mark_handled(review_db, review_id, config, periodic_report)
+                review_db.commit()
                 return periodic_report
 
             if periodic_review_now:
                 report = {'periodic_review': run_periodic(force=True)}
             if config.get('automation') is not None and report is None:
-                from scripts.learning import config_for
                 from scripts.learning_batch import run_batch
                 # Message/step checkpoints keep their accounting, while only the batch may call models.
                 db.execute("UPDATE checkpoints SET status='done' WHERE status!='done'")
@@ -2307,9 +2323,9 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     # connection context rolls it back, preserving the wake.
                     require_worker_enrollment(config)
                 db.commit()
-                reload_config = lambda: config_for(config['root'], trusted_internal=True)
-                update = lambda name, settings, rows, batch_id: scheduled_candidate(
-                    config, db, name, settings, rows, batch_id)
+                def update(name, settings, rows, batch_id):
+                    return scheduled_candidate(config, db, name, settings, rows, batch_id)
+
                 from scripts.learning_scheduler import _dispatch_budget_at, home_transfers
 
                 if lock_fd is not None:
@@ -2363,16 +2379,23 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     and reflect_topic is None and not retry_blocked):
                 # A revocation during the first batch must preserve its result.
                 # Leave pending work for a worker with a current grant.
-                from scripts.learning_periodic import _require_current
+                from scripts.learning_periodic import _require_current, review_reader
+                review_db = review_reader(config, db)
                 try:
-                    _require_current(config)
-                except OSError:
-                    if lock_fd is None:
-                        raise
-                    return report
-                except ValueError:
-                    return report
-                periodic_report = run_periodic()
+                    try:
+                        _require_current(config, reader=review_db)
+                    except OSError:
+                        if lock_fd is None:
+                            raise
+                        return report
+                    except ValueError:
+                        return report
+                    with _check_busy_worker(config, background=lock_fd is not None, reader=review_db):
+                        periodic_report = run_periodic(review_db=review_db)
+                except InspectionStopped:
+                    # The locked worker already ran recovery on entry. Stopping
+                    # selection must not start a second scan of staged records.
+                    raise Deferred('policy_unavailable_or_disabled') from None
                 if periodic_report is not None:
                     report = ({'periodic_review': periodic_report} if report is None else
                               {**report, 'learning': report, 'periodic_review': periodic_report})

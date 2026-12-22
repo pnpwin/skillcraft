@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from typing import Callable
 import uuid
 
 SAFE_SUFFIXES = frozenset({
@@ -25,7 +26,7 @@ EXECUTABLE_MANIFESTS = frozenset({
 })
 
 
-def _tree_hash(path: Path) -> str:
+def _tree_hash(path: Path, *, recheck: Callable[[], None] | None = None) -> str:
     """Match scripts.utils.tree_hash without importing its optional YAML stack."""
     root = Path(path)
     digest = hashlib.sha256()
@@ -41,8 +42,9 @@ def _tree_hash(path: Path) -> str:
             continue
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Unsupported filesystem entry: {item}")
-        if stat.S_ISREG(info.st_mode):
-            digest.update(item.relative_to(root).as_posix().encode() + b"\0" + item.read_bytes() + b"\0")
+        if recheck is not None:
+            recheck()
+        digest.update(item.relative_to(root).as_posix().encode() + b"\0" + item.read_bytes() + b"\0")
     return digest.hexdigest()
 
 
@@ -69,8 +71,10 @@ def directory_identity(path: Path) -> dict | None:
     return identity
 
 
-def _matches_tree(path: Path, expected_hash: str, expected_modes: str | None = None) -> bool:
-    return _tree_hash(path) == expected_hash and (expected_modes is None or tree_modes(path) == expected_modes)
+def _matches_tree(path: Path, expected_hash: str, expected_modes: str | None = None, *,
+                  recheck: Callable[[], None] | None = None) -> bool:
+    return (_tree_hash(path, recheck=recheck) == expected_hash
+            and (expected_modes is None or tree_modes(path) == expected_modes))
 
 
 def _changed_files(original: Path | None, candidate: Path) -> list[str]:

@@ -481,6 +481,8 @@ when omitted. An optional `optimizer` selects a separate route with `harness`,
 OpenCode, or `home` and `python` for Hermes. For an on-prem route, use a configured
 provider in the OpenCode server or a supported local endpoint in the Hermes profile.
 See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
+If approval becomes unavailable during automatic selection, the next eligible
+wake resumes the open review. Its deadline stays unchanged until completion.
 Automatic A/B, including periodic audit, post-publication review, selection,
 description and Curator consolidation, runs only when `ab_before_apply: true`.
 When A/B is required for automatic publication and disabled, the candidate

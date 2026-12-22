@@ -46,7 +46,7 @@ def _skill_id(skill_file: Path) -> str | None:
         return None
 
 
-def _managed_hermes(skills_root: Path) -> tuple[set[str], set[Path], bool]:
+def _managed_hermes(skills_root: Path, *, recheck=None) -> tuple[set[str], set[Path], bool]:
     """Return bundled names and Hub-managed paths from Hermes native metadata."""
     manifest = skills_root / ".bundled_manifest"
     hub = skills_root / ".hub"
@@ -58,6 +58,8 @@ def _managed_hermes(skills_root: Path) -> tuple[set[str], set[Path], bool]:
     names: set[str] = set()
     manifest_valid = True
     try:
+        if recheck is not None:
+            recheck()
         with manifest.open("r", encoding="utf-8") as stream:
             for line in stream:
                 line = line.strip()
@@ -76,6 +78,8 @@ def _managed_hermes(skills_root: Path) -> tuple[set[str], set[Path], bool]:
     lock_valid = manifest_valid
     if lock_path.exists():
         try:
+            if recheck is not None:
+                recheck()
             payload = json.loads(lock_path.read_text(encoding="utf-8"))
             installed = payload["installed"]
             if not isinstance(installed, dict):
@@ -177,7 +181,7 @@ def _has_managed_ancestry(path: Path) -> bool:
     return False
 
 
-def _canonical_hermes_excluded(target: Path) -> bool:
+def _canonical_hermes_excluded(target: Path, *, recheck=None) -> bool:
     """Check bundle and Hub provenance roots along the canonical ancestry."""
     for ancestor in target.parents:
         manifest = ancestor / ".bundled_manifest"
@@ -186,7 +190,7 @@ def _canonical_hermes_excluded(target: Path) -> bool:
         if not (manifest.exists() or manifest.is_symlink() or hub.is_symlink()
                 or lock_path.exists() or lock_path.is_symlink()):
             continue
-        names, paths, lock_valid = _managed_hermes(ancestor)
+        names, paths, lock_valid = _managed_hermes(ancestor, recheck=recheck)
         if _is_excluded(target, ancestor, names, paths, lock_valid):
             return True
     return False
@@ -204,7 +208,7 @@ def _has_repo_below(root: Path, target: Path) -> bool:
     return False
 
 
-def _canonical_link_target(link: Path) -> Path | None:
+def _canonical_link_target(link: Path, *, recheck=None) -> Path | None:
     """Resolve a leaf link without reading skill contents."""
     try:
         if not link.is_symlink() or safe_id(link.name) != link.name:
@@ -216,7 +220,7 @@ def _canonical_link_target(link: Path) -> Path | None:
         skill_file = target / "SKILL.md"
         if (not target.is_dir() or target.name != link.name
                 or skill_file.is_symlink() or not skill_file.is_file()
-                or _has_managed_ancestry(target) or _canonical_hermes_excluded(target)):
+                or _has_managed_ancestry(target) or _canonical_hermes_excluded(target, recheck=recheck)):
             return None
         return target
     except (OSError, RuntimeError, ValueError):
@@ -280,19 +284,19 @@ def _scope_roots(root: Path, scope: str, hermes_home: Path | None) -> dict[Path,
     return roots
 
 
-def _scope_candidates(root: Path, scope: str, *, include_links: bool, hermes_home: Path | None):
+def _scope_candidates(root: Path, scope: str, *, include_links: bool, hermes_home: Path | None, recheck=None):
     for relative, hermes in _scope_roots(root, scope, hermes_home).items():
         skills_root = root / relative
         if _crosses_managed_directory(root, relative) or not skills_root.is_dir():
             continue
-        names, paths, valid = _managed_hermes(skills_root) if hermes else (set(), set(), True)
+        names, paths, valid = _managed_hermes(skills_root, recheck=recheck) if hermes else (set(), set(), True)
         for candidate in _skill_directories(skills_root, hermes=hermes, include_links=include_links):
             linked = candidate.is_symlink()
             if not _is_excluded(candidate, skills_root, names, paths, valid, linked=linked):
                 yield candidate, linked
 
 
-def linked_skill_target(link: Path, linked_skill_roots: tuple[Path, ...]) -> Path | None:
+def linked_skill_target(link: Path, linked_skill_roots: tuple[Path, ...], *, recheck=None) -> Path | None:
     """Return an approved canonical skill directory for a safe leaf symlink.
 
     Approved roots are checked again at use time. The target must be strictly
@@ -301,10 +305,12 @@ def linked_skill_target(link: Path, linked_skill_roots: tuple[Path, ...]) -> Pat
     link = Path(link)
     if not linked_skill_roots:
         return None
-    target = _canonical_link_target(link)
+    target = _canonical_link_target(link, recheck=recheck)
     if target is None or not _inside_linked_roots(target, linked_skill_roots):
         return None
     skill_file = target / "SKILL.md"
+    if recheck is not None:
+        recheck()
     if _skill_id(skill_file) != link.name:
         return None
     return target
@@ -357,6 +363,7 @@ def discover_local_skills(
     scope: str,
     linked_skill_roots: tuple[Path, ...] = (),
     hermes_home: Path | None = None,
+    recheck=None,
 ) -> dict[str, list[str]]:
     """Return exact skill IDs mapped to scope-relative source paths.
 
@@ -369,16 +376,18 @@ def discover_local_skills(
         return {}
     found: dict[str, set[str]] = {}
     for skill_dir, linked in _scope_candidates(
-        root, scope, include_links=bool(linked_skill_roots), hermes_home=hermes_home,
+        root, scope, include_links=bool(linked_skill_roots), hermes_home=hermes_home, recheck=recheck,
     ):
         if linked:
-            if linked_skill_target(skill_dir, linked_skill_roots) is None:
+            if linked_skill_target(skill_dir, linked_skill_roots, recheck=recheck) is None:
                 continue
             skill_id = skill_dir.name
         else:
             skill_file = skill_dir / "SKILL.md"
             if skill_file.is_symlink():
                 continue
+            if recheck is not None:
+                recheck()
             skill_id = _skill_id(skill_file)
         if skill_id:
             found.setdefault(skill_id, set()).add(skill_dir.relative_to(root).as_posix())

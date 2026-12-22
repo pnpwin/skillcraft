@@ -20,6 +20,7 @@ from scripts.learning_promotion import requires_code_verification, write_recover
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
 from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _script_ab_attempts, _summary
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped, WorkerInspection
 from scripts.learning_worker import (
     EDITABLE, REPLACEMENTS, SCHEDULED_DRAFT_EDITABLE, apply_replacements, approved_runner, fingerprint,
     optimizer_profile, selected_files, source_identity, validate_proposal, _commit_activation_cases,
@@ -30,20 +31,62 @@ from scripts.utils import digest, frontmatter, parse_json_response, read_json, t
 ERRORS = (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
-def _require_current(config, *, publish=False, reload_config=None, skill_name=None):
-    current = reload_config() if reload_config else config_for(config['root'], trusted_internal=True)
+def _same_review(config, current):
     policy = (current or {}).get('automation') or {}
     review = policy.get('periodic_review') or {}
-    if (not current or not review or not review.get('enabled', True)
-            or current['fingerprint'] != config['fingerprint']
-            or review != config['automation']['periodic_review']
-            or policy.get('ab_before_apply') != config['automation'].get('ab_before_apply')
-            or (config.get('continuous_v1') and not current.get('continuous_v1'))
-            or (current.get('continuous_disabled') and not config.get('continuous_disabled'))
-            or current.get('approval') != config.get('approval')
-            or current.get('automation_inputs') != config.get('automation_inputs')
-            or automation_approval(current) != config.get('automation_inputs')):
+    return (current and review and review.get('enabled', True)
+            and current['fingerprint'] == config['fingerprint']
+            and review == config['automation']['periodic_review']
+            and policy.get('ab_before_apply') == config['automation'].get('ab_before_apply')
+            and (not config.get('continuous_v1') or current.get('continuous_v1'))
+            and (not current.get('continuous_disabled') or config.get('continuous_disabled'))
+            and current.get('approval') == config.get('approval')
+            and current.get('automation_inputs') == config.get('automation_inputs'))
+
+
+def review_policy(config):
+    """Recheck a grant without scanning skill trees under a lock or on exit."""
+    try:
+        current = config_for(config['root'], trusted_internal=True, _clock_only=True)
+        if (_same_review(config, current) and permits(current, 'background')
+                and current['root'] == config['root'] and current['state'] == config['state']):
+            return current
+    except (OSError, ValueError, EnrollmentUnavailable):
+        pass
+    return None
+
+
+def review_reader(config, db):
+    """Recheck the review's grant between automatic reads and on SQLite retries."""
+    from scripts import learning_dispatch
+
+    if learning_dispatch.current() is None:
+        return db
+    return WorkerInspection(db, lambda: review_policy(config) is not None)
+
+
+def _check_reader(reader):
+    if isinstance(reader, Inspection):
+        reader.check()
+
+
+def _require_current(config, *, publish=False, reload_config=None, skill_name=None, reader=None):
+    recheck = reader.check if isinstance(reader, Inspection) else None
+    try:
+        current = reload_config() if reload_config else config_for(
+            config['root'], trusted_internal=True, _recheck=recheck)
+    except (OSError, ValueError, EnrollmentUnavailable) as error:
+        if recheck is not None:
+            raise InspectionStopped from error
+        raise
+    if not _same_review(config, current):
+        if recheck is not None:
+            raise InspectionStopped
         raise ValueError('Periodic review approval changed; re-enable Learning')
+    if automation_approval(current, recheck=recheck) != config.get('automation_inputs'):
+        raise ValueError('Periodic review approval changed; re-enable Learning')
+    policy = current['automation']
+    review = policy['periodic_review']
     settings = {}
     if skill_name is not None:
         if skill_name in current.get('excluded_skills', ()):
@@ -56,10 +99,10 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
         raise ValueError('Periodic publication is outside the approved policy')
 
 
-def _snapshot(path, version, root):
+def _snapshot(path, version, root, *, recheck=None):
     location = Path(path)
     if (location.is_symlink() or not location.is_dir() or not location.resolve().is_relative_to(root.resolve())
-            or tree_hash(location) != version):
+            or tree_hash(location, recheck=recheck) != version):
         raise ValueError('Periodic review snapshot changed or is outside its scope')
     return location
 
@@ -433,7 +476,7 @@ def _ensure_review_state(db):
         db.execute('ALTER TABLE learning_periodic_seen ADD COLUMN audit_start_event_id TEXT')
 
 
-def _legacy_audit_starts(state, seen):
+def _legacy_audit_starts(state, seen, *, recheck=None):
     """Recover the saved comparison window of audits written before the journal stored it."""
     unresolved = {event_id for event_id, row in seen.items()
                   if row['regressed'] and not row['considered_improvement'] and not row['audit_start_event_id']}
@@ -441,11 +484,16 @@ def _legacy_audit_starts(state, seen):
     root = state / 'periodic-reviews'
     cohorts = (path for path in root.glob('*/cohort.json') if path.parent.name.isdecimal())
     for path in sorted(cohorts, key=lambda path: int(path.parent.name), reverse=True):
+        if recheck is not None:
+            recheck()
         report = path.with_name('report.json')
         if path.parent.is_symlink() or path.is_symlink() or report.is_symlink():
             continue
         try:
-            for plan, item in zip(read_json(path)['plans'], read_json(report)['items']):
+            plans = read_json(path)['plans']
+            if recheck is not None:
+                recheck()
+            for plan, item in zip(plans, read_json(report)['items']):
                 latest, start = plan.get('latest'), plan.get('start')
                 if not latest or not start:
                     continue
@@ -463,10 +511,10 @@ def _legacy_audit_starts(state, seen):
     return starts
 
 
-def _active_sources(config):
+def _active_sources(config, *, recheck=None):
     from scripts.learning import approved_skill_sources
 
-    yield from approved_skill_sources(config)
+    yield from approved_skill_sources(config, recheck=recheck)
 
 
 def _record_target(db, target, kind, review_id, evidence_hash=None):
@@ -503,9 +551,11 @@ def _plans(config, db, policy):
 
     pair = permits(config, 'comparison')
     improve = policy['mode'] == 'improve' and config['automation']['improve']
-    active = dict(_active_sources(config))
+    recheck = db.check if isinstance(db, Inspection) else None
+    active = dict(_active_sources(config, recheck=recheck))
+    _check_reader(db)
     groups = {}
-    for group in list_pending_publications(config['state']):
+    for group in list_pending_publications(config['state'], recheck=recheck):
         event = group['events'][-1]
         if active.get(event['name']) == (group['target'], event['after_hash']):
             groups[event['name']] = group
@@ -605,7 +655,8 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
             recovered = None
             if not anchor:
                 if legacy_starts is None:
-                    legacy_starts = _legacy_audit_starts(config['state'], seen)
+                    legacy_starts = _legacy_audit_starts(
+                        config['state'], seen, recheck=db.check if isinstance(db, Inspection) else None)
                 recovered = legacy_starts.get(audited['event_id'])
                 if (recovered and recovered['target'] == group['target']
                         and recovered['active_hash'] == audited['after_hash']):
@@ -917,13 +968,16 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     return retry
 
 
-def _review_evidence(config, db, plan, entry, reload_config):
+def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
     """Inspect the active version and hand appropriate evidence to scheduled Reflect."""
+    if reader is None:
+        reader = db
+    recheck = reader.check if isinstance(reader, Inspection) else None
     name = plan['name']
     policy = config['automation']['periodic_review']
 
     def guard():
-        _require_current(config, reload_config=reload_config, skill_name=name)
+        _require_current(config, reload_config=reload_config, skill_name=name, reader=reader)
 
     guard()
     if reason := plan.get('blocked_reason'):
@@ -939,8 +993,8 @@ def _review_evidence(config, db, plan, entry, reload_config):
     improve = policy['mode'] == 'improve' and config['automation']['improve']
     if latest is None and not (improve and policy.get('include_existing', True)):
         raise ValueError('Periodic review of existing skills is disabled')
-    snapshot = _snapshot(latest['after_path'], version, config['state']) if latest else None
-    if tree_hash(live) != version:
+    snapshot = _snapshot(latest['after_path'], version, config['state'], recheck=recheck) if latest else None
+    if tree_hash(live, recheck=recheck) != version:
         raise ValueError('Active skill changed since selecting the periodic cohort')
 
     evidence = plan.get('evidence') or []
@@ -952,7 +1006,7 @@ def _review_evidence(config, db, plan, entry, reload_config):
     }
     observations = []
     if observation_ids:
-        rows = db.execute(
+        rows = reader.execute(
             "SELECT * FROM observations WHERE skill=? AND version=? AND kind IN ('correction','success') "
             "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
             (name, version, json.dumps(sorted(observation_ids))),
@@ -961,12 +1015,12 @@ def _review_evidence(config, db, plan, entry, reload_config):
         # queue boundary so a changed holdout or an outdated cohort cannot leak.
         from scripts.learning_reflection import _holdout_cases, _without_holdout, early_evidence
 
-        eligible = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
+        eligible = _without_holdout(reader, rows, _holdout_cases(config, reader), config=config)
         observations = [row for row in eligible
                         if row['harness'] != 'hermes' and early_evidence(row)]
 
     guard()
-    if tree_hash(live) != version or (snapshot and tree_hash(snapshot) != version):
+    if tree_hash(live, recheck=recheck) != version or (snapshot and tree_hash(snapshot, recheck=recheck) != version):
         raise ValueError('Periodic source or frozen snapshot changed during review')
 
     queue = {'status': 'no_eligible_signal', 'eligible': len(observations), 'enqueued': 0,
@@ -976,7 +1030,7 @@ def _review_evidence(config, db, plan, entry, reload_config):
     if observations and can_queue and config.get('activity_v1') is True:
         from scripts.learning_after_turn import enqueue_observations
 
-        queued = enqueue_observations(db, observations)
+        queued = enqueue_observations(db, observations, reader=reader)
         queue.update(status='enqueued' if queued else 'duplicate', enqueued=len(queued),
                      duplicates=len(observations) - len(queued))
     elif observations:
@@ -988,7 +1042,7 @@ def _review_evidence(config, db, plan, entry, reload_config):
     if can_queue and experience:
         from scripts.learning_experience import enqueue
 
-        if enqueue(db, config, after_id=0, source_ids=experience):
+        if enqueue(db, config, after_id=0, source_ids=experience, reader=reader):
             queue.update(status='enqueued', enqueued=queue['enqueued'] + 1)
         elif queue['status'] != 'enqueued':
             queue['status'] = 'duplicate'
@@ -1003,40 +1057,49 @@ def _review_evidence(config, db, plan, entry, reload_config):
     return False
 
 
-def run_review(config, db, review_id, *, reload_config=None):
+def run_review(config, db, review_id, *, reload_config=None, reader=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
     from scripts import learning_dispatch
 
-    policy = config['automation']['periodic_review']
-    directory = config['state'] / 'periodic-reviews' / str(review_id)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _ensure_review_state(db)
-    cohort = directory / 'cohort.json'
-    report_path = directory / 'report.json'
-    frozen_exists = cohort.is_file()
-    if not frozen_exists or learning_dispatch.current() is not None:
-        # The running slot was already committed. Leave it resumable if
-        # approval changes while opening the review, before planning or
-        # loading a saved cohort. Explicit commands retain their error.
+    if reader is None:
+        reader = review_reader(config, db)
+
+    def check_plan():
+        # A committed review must remain resumable on withdrawal. Explicit
+        # commands retain their diagnostic instead of a worker deferral.
         try:
-            _require_current(config, reload_config=reload_config)
+            _require_current(config, reload_config=reload_config, reader=reader)
         except (OSError, ValueError) as error:
             if learning_dispatch.current() is not None:
                 raise learning_dispatch.Deferred('policy_unavailable_or_disabled') from error
             raise
+        _check_reader(reader)
+
+    policy = config['automation']['periodic_review']
+    directory = config['state'] / 'periodic-reviews' / str(review_id)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_review_state(reader)
+    cohort = directory / 'cohort.json'
+    report_path = directory / 'report.json'
+    frozen_exists = cohort.is_file()
+    if not frozen_exists or reader is not db:
+        check_plan()
     if frozen_exists:
         frozen = read_json(cohort)
+        _check_reader(reader)
     else:
-        frozen = {'plans': _plans(config, db, policy), 'policy_hash': config['fingerprint'],
+        frozen = {'plans': _plans(config, reader, policy), 'policy_hash': config['fingerprint'],
                   'continuous_v1': bool(config.get('continuous_v1')),
                   'continuous_disabled': bool(config.get('continuous_disabled'))}
+        check_plan()
         write_json(cohort, frozen)
-        db.commit()
+        reader.commit()
     plans = frozen['plans']
     report = read_json(report_path) if report_path.is_file() else {
         'review_id': review_id, 'mode': policy['mode'], 'items': [],
         'report_html': str(directory / 'report.html'),
     }
+    _check_reader(reader)
     # The owner's switch can change independently of the authored policy hash.
     if (frozen.get('policy_hash') != config['fingerprint']
             or (frozen.get('continuous_v1') and not config.get('continuous_v1'))
@@ -1045,8 +1108,10 @@ def run_review(config, db, review_id, *, reload_config=None):
         _write_report(directory, report)
         return report
     for index, plan in enumerate(plans):
-        if index < len(report['items']) and report['items'][index].get('finished'):
+        prior = report['items'][index] if index < len(report['items']) else {}
+        if prior.get('finished'):
             continue
+        _check_reader(reader)
         latest, start = plan['latest'], plan.get('start')
         item_directory = directory / sha256(plan['target'].encode()).hexdigest()[:16]
         item_directory.mkdir(exist_ok=True, mode=0o700)
@@ -1060,32 +1125,48 @@ def run_review(config, db, review_id, *, reload_config=None):
         pair = permits(config, 'comparison')
         static = plan.get('evidence_review') or plan.get('outcome_only') or not pair
         try:
-            with periodic_plan(db, plan):
-                if static:
+            with periodic_plan(reader, plan):
+                _check_reader(reader)
+                if prior.get('status') == 'rolled_back':
+                    # The filesystem mutation survived an interrupted journal
+                    # transaction. Only finish bookkeeping for that same item.
+                    if (not entry['previous_hash'] or prior.get('restored_hash') != entry['previous_hash']
+                            or any(prior.get(key) != entry[key] for key in
+                                   ('name', 'target', 'active_hash', 'previous_hash', 'publications'))):
+                        raise ValueError('Saved rollback result does not match the periodic cohort')
+                    entry.update(prior)
+                    retry = False
+                elif static:
                     if plan.get('description'):
                         raise ValueError('A/B is disabled for this saved selection comparison')
-                    retry = _review_evidence(config, db, plan, entry, reload_config)
+                    retry = _review_evidence(config, db, plan, entry, reload_config, reader=reader)
                 elif plan.get('description'):
+                    recheck = reader.check if isinstance(reader, Inspection) else None
                     if not policy.get('include_existing', True) and not any(
                             group['target'] == plan['target']
                             and group['events'][-1]['after_hash'] == entry['active_hash']
-                            for group in list_pending_publications(config['state'])):
+                            for group in list_pending_publications(config['state'], recheck=recheck)):
                         raise ValueError('Periodic review of existing skills is disabled')
                     from scripts.learning_description import review as review_description
                     retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
                 else:
                     retry = _review_item(config, db, plan, entry, item_directory, policy,
                                          lambda: _write_report(directory, report), reload_config)
+                    if entry['status'] == 'rolled_back':
+                        # Do not rescan artifacts or issue another checked query
+                        # before recording the completed rollback.
+                        write_json(report_path, report)
         except ERRORS as error:
             entry.update(status='blocked', reason=sanitize(str(error))[:350])
             retry = True
-        _record_target(db, plan['target'], 'visit', review_id)
+        _record_target(reader, plan['target'], 'visit', review_id)
         if not retry and plan.get('evidence_review'):
-            _record_target(db, plan['target'], policy['mode'], review_id, plan['evidence_hash'])
+            _record_target(reader, plan['target'], policy['mode'], review_id, plan['evidence_hash'])
         if (not retry or entry.get('regressions')) and not plan.get('evidence_review') and pair:
             considered = (policy['mode'] == 'improve' and config['automation']['improve'] and not retry
                           and not static)
             regressed = bool(entry.get('regressions'))
+            _check_reader(reader)
             db.executemany(
                 '''INSERT OR REPLACE INTO learning_periodic_seen
                    (event_id, evidence_hash, regressed, completed, considered_improvement, audit_start_event_id)
@@ -1093,9 +1174,10 @@ def run_review(config, db, review_id, *, reload_config=None):
                 [(event, plan['evidence_hash'], regressed, not retry, considered,
                   start['event_id'] if regressed else None) for event in plan['events']],
             )
-        db.commit()
+        reader.commit()
         entry['finished'] = True
         _write_report(directory, report)
+    _check_reader(reader)
     continuous = continuous_controls(config)
     if continuous.get('curator') and 'curator' not in report:
         from scripts.learning_library import maintain
@@ -1108,6 +1190,7 @@ def run_review(config, db, review_id, *, reload_config=None):
             report['curator'] = maintain(config, db, guard=curator_guard, directory=directory)
         except ERRORS as error:
             report['curator'] = {'status': 'blocked', 'reason': sanitize(str(error))[:350]}
+    _check_reader(reader)
     report['status'] = 'done' if plans else 'empty'
     _write_report(directory, report)
     return report

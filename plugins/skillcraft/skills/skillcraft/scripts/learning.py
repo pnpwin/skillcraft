@@ -193,12 +193,12 @@ def configured_linked_roots(raw, selection):
     return tuple(dict.fromkeys(roots))
 
 
-def approved_link_target(root, source, linked_roots):
+def approved_link_target(root, source, linked_roots, *, recheck=None):
     from scripts.learning_selection import linked_skill_target
 
     relative = relative_path(source)
     parent = local_path(root, relative.parent.as_posix(), directory=True)
-    return linked_skill_target(parent / relative.name, linked_roots)
+    return linked_skill_target(parent / relative.name, linked_roots, recheck=recheck)
 
 
 def skill_source(config, settings):
@@ -212,17 +212,19 @@ def skill_source(config, settings):
     return target
 
 
-def approved_skill_sources(config):
+def approved_skill_sources(config, *, recheck=None):
     """Yield current local Learning targets independently of A/B dataset approval."""
     for name, settings in config.get('skills', {}).items():
         if name in config.get('excluded_skills', ()) or 'linked_target' in settings:
             continue
+        if recheck is not None:
+            recheck()
         try:
             source = skill_source(config, settings)
             manifest = source / 'SKILL.md'
             if not manifest.is_symlink() and manifest.is_file():
                 # tree_hash rejects links anywhere inside a package too.
-                yield name, (str(source), tree_hash(source))
+                yield name, (str(source), tree_hash(source, recheck=recheck))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             continue
 
@@ -245,7 +247,7 @@ def archive_protection(settings):
     return value
 
 
-def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home=None):
+def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home=None, recheck=None):
     from scripts.learning_linked_publication import AUTO_APPLY, validate_policy
 
     overrides = raw.get('skills', {})
@@ -272,6 +274,8 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
             if source.name == name and not source.exists():
                 from scripts.learning_curator import archived_skill_source
 
+                if recheck is not None:
+                    recheck()
                 if archived_skill_source(root, name, source.relative_to(root).as_posix()):
                     continue
             if not source.is_dir():
@@ -298,7 +302,7 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
     excluded = set(exclude)
     running_skill = Path(__file__).resolve().parents[1]
     discovered = discover_local_skills(
-        root, scope=scope, linked_skill_roots=linked_roots, hermes_home=hermes_home,
+        root, scope=scope, linked_skill_roots=linked_roots, hermes_home=hermes_home, recheck=recheck,
     )
     for name, paths in discovered.items():
         if name in excluded:
@@ -311,7 +315,7 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
             target = root / path
             linked = target.is_symlink()
             if linked:
-                target = approved_link_target(root, path, linked_roots)
+                target = approved_link_target(root, path, linked_roots, recheck=recheck)
             if target is not None and target != running_skill and (target not in candidates or not linked):
                 candidates[target] = (path, linked)
         if len(candidates) != 1:
@@ -433,7 +437,8 @@ def learning_policy_source(path, *, allow_defaults, hermes_home=None):
     return authored
 
 
-def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=None, _clock_only=False):
+def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=None, _clock_only=False,
+               _recheck=None):
     if os.environ.get(INTERNAL) == '1' and not trusted_internal:
         return None
     path = Path(project).resolve()
@@ -534,12 +539,12 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         # A scheduler clock recheck needs the current policy and approval marker,
         # never a skill inventory. Do not traverse skill trees under writer locks.
         skills = {} if _clock_only else selected_skills(
-            root, raw, scope, selection, linked_roots, hermes_home=discovery_home)
+            root, raw, scope, selection, linked_roots, hermes_home=discovery_home, recheck=_recheck)
         excluded = list(dict.fromkeys((*raw.get('exclude', []), *owner_options.get('exclude', []))))
         excluded_sources = {name: settings for name, settings in skills.items() if name in excluded}
         if not _clock_only and selection == 'all' and raw.get('exclude'):
             discoverable = selected_skills(root, {**raw, 'exclude': []}, scope, selection,
-                                           linked_roots, hermes_home=discovery_home)
+                                           linked_roots, hermes_home=discovery_home, recheck=_recheck)
             excluded_sources.update((name, discoverable[name]) for name in excluded if name in discoverable)
         skills = {name: settings for name, settings in skills.items() if name not in excluded}
         if editable_defaults_approved:
