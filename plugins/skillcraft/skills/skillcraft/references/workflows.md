@@ -147,7 +147,12 @@ flowchart TD
     HISTORY_SAVE -->|Save| HISTORY_LATER["Leave eligible work queued without advancing live activity"]
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
-    PROFILE_TASKS -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
+    PROFILE_TASKS -->|Yes| PROFILE_WAKE{"Original locations and approvals current before lock, after lock and at handoff?"}
+    PROFILE_WAKE -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
+    PROFILE_WAKE -->|No| PROFILE_DEFER["Leave work pending for a fresh wake"]
+    PROFILE_TASKS -->|Interrupted task after withdrawal| PROFILE_RESTORE{"Original private journal and withdrawal confirmed?"}
+    PROFILE_RESTORE -->|Yes| PROFILE_RECOVER["Recover the interrupted task locally"]
+    PROFILE_RESTORE -->|No| PROFILE_DEFER
     PROFILE_BATCH --> REFLECT
     J -->|No| K["Keep evidence in the Hermes profile journal"]
     J -->|Yes, with shared enrollment| PROFILE_ID{"Copy of a journal already bound to another location?"}
