@@ -7,7 +7,7 @@ import re
 import sqlite3
 
 from scripts.learning_automation import permits
-from scripts.learning_scheduler_registry import Inspection, InspectionStopped
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped, WorkerInspection
 
 
 SCHEMA = (
@@ -52,6 +52,7 @@ _RECIPIENT = re.compile(
 _QUOTED = re.compile(r"'[^']+'")
 TASK_KIND = 'home_inference'
 TASK_PREFIX = 'home-inference:'
+_DISPATCH_LIMIT = 20
 AUTOMATIC_RECEIPTS = ('awaiting_timer', 'received_automatic')
 TASK_OUTBOX = """CREATE TABLE IF NOT EXISTS home_task_lessons (
     witness TEXT PRIMARY KEY, route TEXT NOT NULL
@@ -827,10 +828,27 @@ def import_profile_routes(db, profile_db, session, project, profile):
         db.execute('INSERT OR IGNORE INTO home_lesson_routes VALUES(?,?,?,?,?,?,?,?,?)', tuple(row))
 
 
+class _CorrectionPaused(ValueError):
+    """A pending rule still needs its original approvals before it can move."""
+
+
+def _require_profile_location(profile):
+    if not profile.is_absolute():
+        raise ValueError('The originating Hermes profile is not absolute')
+    try:
+        current = profile.resolve(strict=True)
+    except (OSError, RuntimeError) as error:  # Python 3.11 raises RuntimeError for a link loop.
+        raise _CorrectionPaused('The originating Hermes profile is unavailable') from error
+    if current != profile:
+        raise _CorrectionPaused('The originating Hermes profile moved')
+
+
 def _recheck_grant(approved, role, *, profile=None):
     """Re-read consent after the slower source and version checks, without another inventory."""
     from scripts.learning import config_for
 
+    if profile is not None:
+        _require_profile_location(profile)
     current = config_for(approved['root'], trusted_internal=True, hermes_home=profile, _clock_only=True)
     fields = ('root', 'scope', 'state', 'fingerprint', 'approval', 'automation_inputs', 'auto_import')
     if not _enabled(current) or any(current.get(key) != approved.get(key) for key in fields):
@@ -839,22 +857,108 @@ def _recheck_grant(approved, role, *, profile=None):
     return current
 
 
-def _check_target(home, route, *, check_version, harness, after_receipts=None):
-    from scripts.learning import config_for, skill_source
+def _correction_config(root, *, profile=None):
+    from scripts.learning import config_for
+
+    try:
+        return config_for(root, trusted_internal=True, hermes_home=profile)
+    except (EnrollmentUnavailable, OSError, KeyError, TypeError, ValueError) as error:
+        raise _CorrectionPaused('Cannot confirm Learning approval for the correction') from error
+
+
+def _matches_policy(config, identity):
+    try:
+        return _policy_identity(config) == identity
+    except (OSError, KeyError, TypeError, ValueError):
+        # An approved case, fixture or runner may be temporarily unavailable.
+        return False
+
+
+def _input_paths(config):
+    """Cover the files in an already verified automation approval, including app resources."""
+    inputs = config['automation_inputs']
+    for splits in inputs['cases'].values():
+        for case in splits.values():
+            yield config['root'] / case['path']
+            for name in case['fixtures']:
+                yield config['root'] / name
+    binary = inputs['binary']
+    if not binary:
+        return
+    configured, runner = Path(binary['configured_path']), Path(binary['path'])
+    if configured.resolve(strict=True) != runner:
+        raise _CorrectionPaused('The approved runner moved')
+    yield configured
+    yield runner
+    bundle = binary.get('package_root') or binary.get('bundle')
+    if bundle:
+        root = Path(bundle)
+        if root.resolve(strict=True) != root:
+            raise _CorrectionPaused('The approved runner package moved')
+        yield root
+        yield from root.rglob('*')
+
+
+def _grant_versions(scopes, *, inputs):
+    """Detect a change to an earlier grant while reading the remaining ones."""
+    from scripts.learning import CONFIG
+    from scripts.learning_defaults import PREFERENCES, RECORD, native_root
+
+    home = Path.home().resolve()
+    paths = {home / PREFERENCES}
+    directories = {home / parent for parent in PREFERENCES.parents}
+    for config in scopes:
+        root = config['root']
+        paths.add(root / CONFIG)
+        marker = config['state'] / 'enabled'
+        if config.get('hermes'):
+            location = config['hermes_skill_home']
+            _require_profile_location(location)
+            directories.add(location)
+        if config.get('managed_defaults'):
+            if native_root(root) != root:
+                raise _CorrectionPaused('The managed Learning root changed')
+            # Managed records depend on the directory owners and modes, and
+            # an authored policy at an ancestor can supersede the record.
+            if config.get('hermes'):
+                base = config['hermes_skill_home']
+            else:
+                marker = config['state'] / RECORD
+                base = home
+            directories.update(base / p for p in marker.relative_to(base).parents)
+            paths.update(parent / CONFIG for parent in root.parents)
+        paths.add(marker)
+        if inputs and not config.get('hermes'):
+            paths.update(_input_paths(config))
+    versions = {}
+    for path in paths | directories:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        # Creating the journal can change directory timestamps.
+        versions[path] = (info.st_dev, info.st_ino, info.st_uid, info.st_mode)
+        if path not in directories:
+            versions[path] += (info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+    return versions
+
+
+def _check_target(home, route, *, check_version, harness, after_receipts=None, before_wake=False):
+    from scripts.learning import skill_source
     from scripts.utils import tree_hash
 
     target = route['target']
     owner_path = Path(target['owner_root']) if 'owner_root' in target else Path.home().resolve()
-    current_home = config_for(owner_path, trusted_internal=True)
+    current_home = _correction_config(owner_path)
     if (not _enabled(current_home) or current_home['root'] != home['root']
             or current_home['root'] != owner_path or current_home['scope'] != ('project' if 'owner_root' in target else 'home')
-            or _policy_identity(current_home) != target['home_policy']):
-        raise ValueError('Destination Learning approval changed before the lesson could be used')
+            or not _matches_policy(current_home, target['home_policy'])):
+        raise _CorrectionPaused('Destination Learning approval changed before the lesson could be used')
     path = Path(target['project_root'])
-    project = config_for(path, trusted_internal=True)
+    project = _correction_config(path)
     if (not _enabled(project) or project['scope'] != 'project' or project['root'] != path
-            or _policy_identity(project) != target['project_policy']):
-        raise ValueError('Project Learning approval changed before the home lesson could be used')
+            or not _matches_policy(project, target['project_policy'])):
+        raise _CorrectionPaused('Project Learning approval changed before the home lesson could be used')
     _require_background(project, 'originating project')
     _require_background(current_home, 'destination')
     if 'owner_root' in target and (owner_path == path or 'project_link' not in target):
@@ -863,12 +967,11 @@ def _check_target(home, route, *, check_version, harness, after_receipts=None):
         raise ValueError('The lesson does not match the originating Hermes profile')
     if 'profile' in target:
         location = Path(target['profile'])
-        if not location.is_absolute() or location.resolve() != location:
-            raise ValueError('The originating Hermes profile moved')
-        profile = config_for(path, hermes_home=location, trusted_internal=True)
+        _require_profile_location(location)
+        profile = _correction_config(path, profile=location)
         if (not _enabled(profile) or not profile.get('auto_import') or profile['root'] != path
                 or profile['fingerprint'] != project['fingerprint']):
-            raise ValueError('The originating Hermes profile is no longer approved')
+            raise _CorrectionPaused('The originating Hermes profile is no longer approved')
         _require_background(profile, 'originating Hermes profile')
     if route['rule'] != _portable_rule(route['rule'], path):
         raise ValueError('The project lesson is not portable')
@@ -883,22 +986,63 @@ def _check_target(home, route, *, check_version, harness, after_receipts=None):
                     or skill_source(project, settings) != source):
                 raise ValueError('The original project link to the home skill changed')
 
-    def recheck():
+    def recheck(*, stable=False, inputs=False):
+        if stable:
+            scopes = (current_home, project, profile) if 'profile' in target else (current_home, project)
+            before = _grant_versions(scopes, inputs=inputs)
         _recheck_grant(current_home, 'destination')
         _recheck_grant(project, 'originating project')
         if 'profile' in target:
             _recheck_grant(profile, 'originating Hermes profile', profile=location)
+        if inputs and (not _matches_policy(current_home, target['home_policy'])
+                       or not _matches_policy(project, target['project_policy'])):
+            raise _CorrectionPaused('Learning inputs changed during the correction transfer')
+        if stable and _grant_versions(scopes, inputs=inputs) != before:
+            raise _CorrectionPaused('Learning approval changed during the correction check')
 
     if after_receipts is None:
         check_source()
-        recheck()
+        try:
+            recheck(stable=True, inputs=before_wake)
+        except (EnrollmentUnavailable, OSError, KeyError, TypeError, ValueError) as error:
+            raise _CorrectionPaused('Learning approval changed during the source check') from error
     else:
         after_receipts.append((check_source, recheck))
     return project, recheck
 
 
-def _forward(home, entry, route, project, *, worker_grants=None):
+@contextmanager
+def _correction_transaction(home, journal, route, harness, grants):
     from scripts.learning import connection
+
+    def approved(*, committing=False):
+        try:
+            grants(stable=True, inputs=committing)
+        except (EnrollmentUnavailable, OSError, KeyError, TypeError, ValueError):
+            return False
+        return True
+
+    with connection(home, route_grants=grants) as db:
+        # Never create a missing source. Both journals must roll back together.
+        db.execute('ATTACH DATABASE ? AS project_outbox', (journal.as_uri() + '?mode=rw',))
+        db.execute('BEGIN IMMEDIATE')
+        # A writer may have delayed BEGIN. Distinguish an interrupted grant
+        # from a source or version mismatch that actually needs review.
+        guard = WorkerInspection(db, approved)
+        guard.check()
+        try:
+            _check_target(home, route, check_version=True, harness=harness)
+        except (OSError, KeyError, TypeError, ValueError):
+            guard.check()
+            raise
+
+        yield db
+        # A reader of either journal can block COMMIT. Recheck all grants on
+        # each attempt, including early returns for existing receipts.
+        WorkerInspection(db, lambda: approved(committing=True)).commit()
+
+
+def _forward(home, entry, route, project, *, grants):
     from scripts.learning_after_turn import budget_available, enqueue_observations
     from scripts.learning_observations import write_observation
 
@@ -910,13 +1054,7 @@ def _forward(home, entry, route, project, *, worker_grants=None):
     journal = project['state'] / 'journal.sqlite'
     if journal.resolve(strict=True) != journal or not journal.is_file():
         raise ValueError('The origin journal no longer matches its enrolled scope')
-    with connection(home, route_grants=worker_grants) as db:
-        # Keep the source receipt and destination queue in one transaction.
-        # Neither an interrupted dispatcher nor a competing turn may downgrade
-        # an already committed delivery. Never create a missing source journal.
-        db.execute('ATTACH DATABASE ? AS project_outbox', (journal.as_uri() + '?mode=rw',))
-        db.execute('BEGIN IMMEDIATE')
-        _check_target(home, route, check_version=True, harness=entry['harness'])
+    with _correction_transaction(home, journal, route, entry['harness'], grants) as db:
         current = db.execute(
             """UPDATE project_outbox.home_lesson_routes SET status='forwarded',reason=NULL
                WHERE witness=? AND status='pending' AND harness=? AND session=? AND turn=?
@@ -948,34 +1086,72 @@ def _forward(home, entry, route, project, *, worker_grants=None):
         return budget_available(db)
 
 
+def _pending_corrections(project, *, worker):
+    """Scan only the current backlog. Release each read before attaching the outbox."""
+    from scripts.learning import connection
+
+    cursor, through = 0, None
+    while True:
+        with connection(project, worker=worker) as origin:
+            if through is None:
+                if not origin.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_lesson_routes'").fetchone():
+                    return
+                through = origin.execute('SELECT MAX(rowid) FROM home_lesson_routes').fetchone()[0]
+            rows = origin.execute(
+                """SELECT rowid,* FROM home_lesson_routes
+                   WHERE status='pending' AND rowid>? AND rowid<=? ORDER BY rowid LIMIT ?""",
+                (cursor, through, _DISPATCH_LIMIT)).fetchall()
+        yield from rows
+        if len(rows) < _DISPATCH_LIMIT or rows[-1]['rowid'] == through:
+            return
+        cursor = rows[-1]['rowid']
+
+
 def dispatch(project, *, worker=False):
-    from scripts.learning import config_for, connection, require_worker_enrollment, wake
+    from scripts.learning import connection, require_worker_enrollment, wake
 
     # Only the shared outbox has passed session import and can be verified
     # later by the owner. A profile journal is never a dispatch authority.
     if (project.get('scope') != 'project' or project.get('hermes') or project.get('task_profile')
             or not permits(project, 'capture') or not permits(project, 'background')):
         return
-    with connection(project, worker=worker) as origin:
-        if not origin.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_lesson_routes'").fetchone():
+    remaining = _DISPATCH_LIMIT
+    paused = set()
+    entries = _pending_corrections(project, worker=worker)
+    while remaining:
+        entry = next(entries, None)
+        if entry is None:
             return
-        entries = origin.execute(
-            "SELECT * FROM home_lesson_routes WHERE status='pending' ORDER BY rowid LIMIT 20").fetchall()
-    for entry in entries:
+        remaining -= 1
         try:
-            route = {'id': entry['witness'], 'target': json.loads(entry['target']), 'rule': entry['rule']}
-            if not isinstance(route['target'], dict) or route['target'].get('project_root') != str(project['root']):
+            target = json.loads(entry['target'])
+            if not isinstance(target, dict) or target.get('project_root') != str(project['root']):
                 raise ValueError('The lesson does not match the originating project')
-            owner_root = route['target'].get('owner_root')
-            home = (config_for(Path(owner_root), trusted_internal=True) if owner_root else home_configuration(project))
+            owner_root = target.get('owner_root')
+            key = (entry['harness'], owner_root, target.get('profile'), target['project_policy'], target['home_policy'])
+            if key in paused:
+                remaining += 1
+                continue
+            route = {'id': entry['witness'], 'target': target, 'rule': entry['rule']}
+            home = _correction_config(Path(owner_root)) if owner_root else home_configuration(project)
             if home is None:
-                raise ValueError('Destination Learning is no longer approved')
+                raise _CorrectionPaused('Destination Learning is no longer approved')
             _, recheck = _check_target(home, route, check_version=True, harness=entry['harness'])
-            should_wake = _forward(home, entry, route, project, worker_grants=recheck if worker else None)
-        except InspectionStopped:
+            should_wake = _forward(home, entry, route, project, grants=recheck)
+        except (InspectionStopped, _CorrectionPaused):
             # A stalled destination must not suppress independent local work.
-            require_worker_enrollment(project)
+            # A completed turn has already recorded the authorized capture.
+            try:
+                require_worker_enrollment(project)
+            except InspectionStopped:
+                if worker:
+                    raise
+                return
+            # A paused route must not fill the batch and hide approved work.
+            # Remember only denials of this grant set, for this dispatch.
+            paused.add(key)
+            remaining += 1
             continue
         except sqlite3.OperationalError:
             # Leave it pending. The next completed turn or worker can retry.
@@ -986,7 +1162,7 @@ def dispatch(project, *, worker=False):
             if not should_wake:
                 continue
             try:
-                _check_target(home, route, check_version=True, harness=entry['harness'])
+                _check_target(home, route, check_version=True, harness=entry['harness'], before_wake=True)
             except (OSError, KeyError, TypeError, ValueError):
                 previous = status = 'forwarded'
                 reason = 'Delivered. Skipped worker wake because approval or the skill changed.'

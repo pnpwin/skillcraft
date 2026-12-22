@@ -269,8 +269,22 @@ comparison and publication are allowed.
 
 Review `home_lessons` in project `status` or `preview`. A `pending` rule awaits
 delivery. The profile keeps its local record while the shared project tracks
-delivery. The source receipt and the owner queue change in one SQLite
-transaction. A `forwarded` rule reached the owner. If approval changes immediately
+delivery. The source receipt, the owner's record of the rule, the observation
+and the queue entry change in one SQLite transaction. Completed turns and
+workers recheck the project, owner and any originating Hermes profile when
+opening the owner journal, after waiting for a writer and before committing
+the transfer. If a reader blocks the commit, each retry checks again.
+The checks cover the approved evaluation inputs and the identity of
+automatically enrolled projects. Changes observed after a successful
+commit can prevent a wake but cannot undo the receipt.
+If an approved transfer loses a grant during these steps, both journals
+roll back and the rule stays `pending` until the original grants return.
+Retries while a grant is missing leave the rule pending. An existing
+`needs_review` decision stays in place. Workers and completed turns can
+skip a paused route to deliver later approved corrections. A paused owner
+or profile does not stop independent work in an approved project.
+
+A `forwarded` rule reached the owner. If approval changes immediately
 after delivery, the status stays `forwarded` and the reason records the skipped
 worker wake. A `duplicate` matched an existing lesson. Neither status implies
 a model call or publication. A `needs_review`

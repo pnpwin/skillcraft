@@ -356,9 +356,12 @@ inherits periodic Improve when `periodic_review` is omitted.
   after a wait for the batch lock and before each attempt to commit the claim,
   including before retrying a blocked queue read or commit. An unavailable approval leaves
   the previous result intact and the unclaimed work eligible
-  for a later approved wake. Opening a destination to forward a
-  correction requires both current grants. A change to the destination during
-  opening leaves the correction pending and lets approved local work continue.
+  for a later approved wake. Forwarding a correction requires approval from
+  the project, the owner and any originating Hermes profile. Workers and
+  completed turns check these grants when opening the destination, after
+  acquiring the write lock and before each attempt to commit. Losing a grant
+  interrupts an approved transfer. Both journals roll back, the correction
+  stays pending and approved local work can continue.
   Recovery of an interrupted publication can still restore the previous version.
   A connected Hermes profile needs both the shared and profile approvals.
   Withdrawing either excludes the profile's prompts from competing workers'
