@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -292,3 +293,633 @@ class HermesWakeTests(unittest.TestCase):
                 self.profile.unlink()
         self.start('native')
         self.spawn.assert_called_once()
+
+    @contextmanager
+    def displaced_journal(self, *, replace=False):
+        journal = self.state / 'journal.sqlite'
+        with self.moved(journal, link=False) as saved:
+            if replace:
+                shutil.copy2(saved, journal)
+                self.assertFalse(saved.samefile(journal))
+            yield
+            self.assertEqual(journal.exists(), replace)
+            if replace:
+                self.assertTrue(saved.read_bytes() == journal.read_bytes())
+
+    def test_only_first_capture_initializes_an_empty_profile(self):
+        journal = self.state / 'journal.sqlite'
+        self.assertFalse(journal.exists())
+        learning_profile.wake_profile(self.project, self.profile, recovery_only=True)
+        learning_profile.wake_profile(self.project, self.profile)
+        self.assertFalse(journal.exists())
+        self.spawn.assert_not_called()
+        local = learning.config_for(self.project, hermes_home=self.profile)
+        with learning.connection(local) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings) VALUES('hermes','s','t','user','{}')")
+        self.assertTrue(journal.is_file())
+        with learning.connection(self.config) as db:
+            self.assertEqual(1, db.execute('SELECT COUNT(*) FROM messages').fetchone()[0])
+        self.start('native')
+        self.spawn.assert_called_once()
+
+    def test_selected_journal_required_at_each_handoff_check(self):
+        with learning.connection(self.config):
+            pass
+        self.scope = learning_profile.profile_context(self.project, self.profile)
+        opening = learning.private_worker_file
+        read_policy = scheduler.policy
+        for mode in ('native', 'scheduled', 'idle', 'recovery'):
+            if mode == 'recovery':
+                self.markers[0].unlink()
+            lock_name = 'timer.lock' if mode == 'idle' else 'worker.lock'
+            for replace in (False, True):
+                boundaries = (None, lock_name, 'worker.log')
+                for boundary in (boundaries if mode == 'recovery' else (*boundaries, 'final_policy')):
+                    with (self.subTest(mode=mode, replace=replace, boundary=boundary), ExitStack() as cleanup):
+                        opened = []
+                        changed = []
+
+                        def change():
+                            cleanup.enter_context(self.displaced_journal(replace=replace))
+                            changed.append(True)
+
+                        def intercept(path):
+                            opened.append(path.name)
+                            stream = opening(path)
+                            if path.name == boundary:
+                                change()
+                            return stream
+
+                        def decide(config):
+                            result = read_policy(config)
+                            if boundary == 'final_policy' and 'worker.log' in opened and not changed:
+                                change()
+                            return result
+
+                        if boundary is None:
+                            change()
+                        with (patch.object(learning, 'private_worker_file', intercept),
+                              patch.object(scheduler, 'policy', decide)):
+                            self.start(mode)
+                        self.assertEqual([True], changed)
+                        self.spawn.assert_not_called()
+                        expected = [lock_name] if boundary == lock_name else [lock_name, 'worker.log']
+                        self.assertEqual(expected if boundary else [], opened)
+            self.start(mode)
+            self.spawn.assert_called_once()
+
+    def test_child_rejects_a_missing_or_replaced_journal_before_preflight(self):
+        with learning.connection(self.config):
+            pass
+        self.scope = learning_profile.profile_context(self.project, self.profile)
+        for mode in ('native', 'scheduled', 'idle', 'recovery'):
+            if mode == 'recovery':
+                self.markers[0].unlink()
+            for replace in (False, True):
+                def handoff(command, *, pass_fds, **kwargs):
+                    lock, = pass_fds
+                    args = command[command.index('--hermes-home'):]
+                    fd = os.dup(lock)
+                    args[args.index('--lock-fd') + 1 if mode != 'idle' else -1] = str(fd)
+                    with self.displaced_journal(replace=replace):
+                        self.assertEqual(0, learning.main(args))
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+
+                self.spawn.side_effect = handoff
+                with (self.subTest(mode=mode, replace=replace),
+                      patch.object(scheduler, 'defer_worker', return_value=True) as preflight,
+                      patch.object(scheduler, '_standard_timer_allowed', return_value=False),
+                      patch.object(scheduler, '_run_scope') as timer,
+                      patch('scripts.learning_batch.run_batch', return_value={'status': 'not_due'}) as run,
+                      patch.object(learning_profile, 'recover_revoked_tasks') as recover):
+                    self.start(mode)
+                    self.spawn.assert_called_once()
+                    preflight.assert_not_called()
+                    timer.assert_not_called()
+                    run.assert_not_called()
+                    recover.assert_not_called()
+
+    def test_tick_does_not_switch_journals_while_selecting_resources(self):
+        with learning.connection(self.config):
+            pass
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        for dry in (False, True):
+            with self.subTest(dry=dry), ExitStack() as cleanup:
+                record = scheduler.registry.read()[key]
+
+                def exchange(config):
+                    cleanup.enter_context(self.displaced_journal(replace=True))
+                    return {None}
+
+                with (patch.object(scheduler.priority, 'resources', exchange),
+                      patch.object(scheduler, '_inspect', return_value={'reason': 'not_due'}) as inspect):
+                    report, = scheduler._tick({key: record}, dry_run=dry)
+                self.assertIn(report['reason'], ('policy_unavailable_or_disabled', 'scope_or_journal_invalid'))
+                self.assertFalse((self.state / 'timer.lock').exists())
+                inspect.assert_not_called()
+                self.spawn.assert_not_called()
+                self.assertNotIn('_profile_journal', scheduler.registry.read()[key])
+
+    def test_disappearance_at_sqlite_open_cannot_create_a_new_worker_journal(self):
+        from scripts import learning_worker
+
+        with learning.connection(self.config):
+            pass
+        journal = self.state / 'journal.sqlite'
+        connect = sqlite3.connect
+        for moment in ('before', 'after'):
+            with (self.subTest(moment=moment), ExitStack() as cleanup,
+                  learning.private_worker_file(self.state / 'worker.lock') as worker_lock,
+                  patch('scripts.learning_batch.run_batch', return_value={'status': 'not_due'}) as run):
+                observed = []
+                statements = []
+
+                def move(path, *args, **kwargs):
+                    if observed or (path != journal and not str(path).startswith(journal.as_uri())):
+                        return connect(path, *args, **kwargs)
+                    observed.append(True)
+                    if moment == 'before':
+                        cleanup.enter_context(self.displaced_journal())
+                    db = connect(path, *args, **kwargs)
+                    if moment == 'after':
+                        cleanup.enter_context(self.displaced_journal())
+                    db.set_trace_callback(statements.append)
+                    return db
+
+                fd = os.dup(worker_lock.fileno())
+                with patch.object(sqlite3, 'connect', move):
+                    learning_worker.work_profile(self.project, self.profile, fd)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertEqual([True], observed)
+                self.assertEqual([], statements)
+                run.assert_not_called()
+
+    def test_returning_the_original_name_during_open_does_not_authorize_the_copy(self):
+        with learning.connection(self.config):
+            pass
+        journal = self.state / 'journal.sqlite'
+        connect = sqlite3.connect
+        for action in ('work', 'recovery', 'scheduled', 'activity'):
+            with self.subTest(action=action):
+                opened = []
+                statements = []
+
+                def exchange(path, *args, **kwargs):
+                    if path != journal and not str(path).startswith(journal.as_uri()):
+                        return connect(path, *args, **kwargs)
+                    with self.displaced_journal(replace=True):
+                        db = connect(path, *args, **kwargs)
+                        opened.append(True)
+                    db.set_trace_callback(statements.append)
+                    return db
+
+                with patch.object(sqlite3, 'connect', exchange):
+                    if action == 'work':
+                        with self.assertRaises(scheduler.registry.InspectionStopped):
+                            with learning.connection(self.config, worker=True):
+                                self.fail('worker entered the other journal')
+                    elif action == 'recovery':
+                        scope = learning_profile.profile_context(self.project, self.profile)
+                        self.assertFalse(learning_profile.recover_revoked_tasks(scope))
+                    elif action == 'scheduled':
+                        self.assertTrue(scheduler.defer_worker(self.config))
+                    else:
+                        self.assertFalse(scheduler._note_activity(self.config))
+                self.assertEqual([True], opened)
+                self.assertEqual([], statements)
+
+    def test_arm_preserves_journal_selection_across_shared_writer(self):
+        with learning.connection(self.config):
+            pass
+        with ExitStack() as cleanup:
+            starts = []
+
+            def start(config, **kwargs):
+                starts.append(config['state'])
+                if not config.get('task_profile'):
+                    cleanup.enter_context(self.displaced_journal(replace=True))
+
+            with patch.object(scheduler, 'start', start):
+                scheduler.arm(self.project, self.profile)
+            self.assertEqual([learning.learning_state(self.project)], starts)
+        with patch.object(scheduler, 'start') as start_again:
+            scheduler.arm(self.project, self.profile)
+        self.assertEqual([learning.learning_state(self.project), self.state],
+                         [call.args[0]['state'] for call in start_again.call_args_list])
+
+    def test_clock_update_rejects_replacement_before_write(self):
+        with learning.connection(self.config):
+            pass
+        before = scheduler.registry.read()
+        with self.displaced_journal(replace=True), patch.object(scheduler, '_save_clock') as save:
+            self.assertFalse(scheduler._note_activity(self.config))
+            save.assert_not_called()
+        self.assertEqual(before, scheduler.registry.read())
+
+    def test_running_timer_retries_the_original_when_just_the_database_returns(self):
+        with learning.connection(self.config):
+            pass
+        for moment in ('startup', 'startup_policy', 'waiting', 'next_policy', 'recovery'):
+            for replace in (False, True, 'link'):
+                with self.subTest(moment=moment, replace=replace):
+                    self.check_timer_restore(moment, replace)
+
+    def check_timer_restore(self, moment, replace):
+        journal = self.state / 'journal.sqlite'
+        original = journal.stat()
+        run = scheduler._run_scope
+        read_policy = learning_profile.profile_policy
+        with (ExitStack() as cleanup,
+              patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, True, False]),
+              patch.object(scheduler, '_inspect', return_value={'reason': 'not_due'}) as inspect,
+              patch.object(scheduler, '_admit', return_value=False)):
+            calls = []
+
+            def change():
+                if replace == 'link':
+                    cleanup.enter_context(self.moved(journal))
+                else:
+                    cleanup.enter_context(self.displaced_journal(replace=replace))
+
+            def handoff(command, *, pass_fds, **kwargs):
+                lock, = pass_fds
+                args = command[command.index('--hermes-home'):]
+                args[-1] = str(os.dup(lock))
+                if moment == 'startup':
+                    change()
+                with patch.object(learning_profile, 'profile_policy', select):
+                    self.assertEqual(0, learning.main(args))
+
+            def select(*args, **kwargs):
+                if (moment == 'startup_policy' and not calls) or (moment == 'next_policy' and len(calls) == 1):
+                    change()
+                return read_policy(*args, **kwargs)
+
+            def enter_recovery(*args, **kwargs):
+                if moment == 'recovery' and len(calls) == 1:
+                    change()
+                return run(*args, **kwargs)
+
+            def wait(seconds):
+                calls.append(seconds)
+                if len(calls) == 1:
+                    if moment == 'waiting':
+                        change()
+                else:
+                    inspect.assert_not_called()
+                    cleanup.close()
+                return True
+
+            self.spawn.side_effect = handoff
+            with patch.object(scheduler, '_wait_for_idle', wait), patch.object(scheduler, '_run_scope', enter_recovery):
+                self.start('idle')
+            self.spawn.assert_called_once()
+            inspect.assert_called_once()
+            self.assertTrue(os.path.samestat(original, journal.stat()))
+            self.assertEqual(2, len(calls))
+            self.assertTrue(all(delay > 0 for delay in calls))
+
+    def test_withdrawn_timer_waits_only_for_local_restoration(self):
+        with learning.connection(self.config):
+            pass
+        # An empty staging directory is not a pending restoration.
+        (self.state / 'candidates').mkdir(exist_ok=True)
+        for pending in (False, True):
+            if pending:
+                self.stage_interrupted_creation()
+            for replace in (False, True):
+                with (self.subTest(pending=pending, replace=replace), ExitStack() as cleanup,
+                      learning.private_worker_file(self.state / 'timer.lock') as lock,
+                      patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, True, False]),
+                      patch.object(scheduler, '_inspect') as inspect,
+                      patch('scripts.learning_scheduler_creation.recover_creations', return_value=set()) as restore,
+                      ExitStack() as displaced):
+                    delays = []
+
+                    def wait(seconds):
+                        delays.append(seconds)
+                        if len(delays) == 1:
+                            cleanup.enter_context(self.moved(self.markers[0], link=False))
+                            displaced.enter_context(self.displaced_journal(replace=replace))
+                        else:
+                            restore.assert_not_called()
+                            displaced.close()
+                        return True
+
+                    with patch.object(scheduler, '_wait_for_idle', wait):
+                        scheduler.serve(self.project, self.profile, os.dup(lock.fileno()))
+                    inspect.assert_not_called()
+                    self.spawn.assert_not_called()
+                    self.assertEqual(int(pending), restore.call_count)
+                    self.assertEqual(2 if pending else 1, len(delays))
+
+    def stage_interrupted_creation(self):
+        name = 'auto-1-1234567890abcdef'
+        write_json(self.state / 'candidates' / name / 'candidate.json',
+                   {'id': name, 'kind': 'new', 'status': 'applying', 'name': 'synthetic'})
+
+    def test_timer_retries_missing_database_during_local_restoration(self):
+        with learning.connection(self.config):
+            pass
+        self.stage_interrupted_creation()
+        original = scheduler._journal
+        for boundary in (1, 2, 3):
+            with (self.subTest(boundary=boundary), ExitStack() as cleanup, ExitStack() as displaced,
+                  learning.private_worker_file(self.state / 'timer.lock') as lock,
+                  patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, True, False]),
+                  patch.object(scheduler, '_inspect') as inspect,
+                  patch('scripts.learning_scheduler_creation.recover_creations', return_value=set()) as restore):
+                delays = []
+                checks = []
+
+                def wait(seconds):
+                    delays.append(seconds)
+                    if len(delays) == 1:
+                        cleanup.enter_context(self.moved(self.markers[0], link=False))
+                    else:
+                        restore.assert_not_called()
+                        displaced.close()
+                    return True
+
+                def open_journal(state):
+                    if state == self.state and len(delays) == 1:
+                        checks.append(True)
+                        if len(checks) == boundary:
+                            displaced.enter_context(self.displaced_journal())
+                    return original(state)
+
+                with (patch.object(scheduler, '_wait_for_idle', wait),
+                      patch.object(scheduler, '_journal', open_journal)):
+                    scheduler.serve(self.project, self.profile, os.dup(lock.fileno()))
+                self.assertEqual(boundary, len(checks))
+                inspect.assert_not_called()
+                self.spawn.assert_not_called()
+                restore.assert_called_once()
+                self.assertEqual(2, len(delays))
+
+    def test_creation_recovery_rechecks_journal_after_batch_lock(self):
+        from scripts import learning_scheduler_creation as creation
+
+        with learning.connection(self.config):
+            pass
+        self.stage_interrupted_creation()
+        self.markers[0].unlink()
+        (self.state / 'batch.lock').touch(mode=0o600)
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        existing = creation._existing_lock
+        for replace in (False, True):
+            with self.subTest(replace=replace), ExitStack() as cleanup:
+                entered = []
+
+                @contextmanager
+                def exchange(path):
+                    with existing(path):
+                        entered.append(path.name)
+                        cleanup.enter_context(self.displaced_journal(replace=replace))
+                        yield
+
+                with (patch.object(creation, '_existing_lock', exchange),
+                      patch.object(creation, '_recover_one', return_value='needs_review') as one):
+                    scheduler._tick({key: scheduler.registry.read()[key]}, dry_run=False)
+                self.assertEqual(['batch.lock'], entered)
+                one.assert_not_called()
+                self.spawn.assert_not_called()
+        with patch.object(creation, '_recover_one', return_value='needs_review') as one:
+            scheduler._tick({key: scheduler.registry.read()[key]}, dry_run=False)
+        one.assert_called_once()
+
+    def test_interrupted_recovery_check_does_not_hide_another_live_scope(self):
+        with learning.connection(self.config):
+            pass
+        shared = learning.config_for(self.project)
+        with learning.connection(shared):
+            pass
+        self.markers[0].unlink()
+        (self.state / 'revisions').mkdir(exist_ok=True)
+        records = [scheduler.registry.scope(config) for config in (self.config, shared)]
+        ordered = {scheduler.registry.key(row): row for row in records}
+        connect = sqlite3.connect
+        journal = self.state / 'journal.sqlite'
+
+        def exchange(path, *args, **kwargs):
+            if str(path).startswith(journal.as_uri()):
+                with self.displaced_journal(replace=True):
+                    return connect(path, *args, **kwargs)
+            return connect(path, *args, **kwargs)
+
+        with (patch.object(scheduler.registry, 'read', return_value=ordered),
+              patch.object(sqlite3, 'connect', exchange)):
+            self.assertEqual([records[1]], [row for row, _ in scheduler._live_scopes(recover=True)])
+
+    def test_native_managed_profile_arms_both_timers_without_authored_markers(self):
+        project = self.home / 'managed'
+        project.mkdir()
+        profile = self.home / 'managed-hermes'
+        profile.mkdir(mode=0o700)
+        inventory = learning.native_inventory(project, 'hermes', 'test:model', hermes_home=profile)
+        self.assertTrue(inventory['auto_import'])
+        shared = learning.config_for(project)
+        self.assertTrue(shared['managed_defaults'])
+        with learning.connection(shared):
+            pass
+        for role in ('user', 'assistant'):
+            self.assertTrue(learning.observe(project, 'hermes', 'session', 'turn', role, 'test', [],
+                                             hermes_home=profile, arm_on_completion=True, artifact_snapshot=False))
+        local = scheduler._load(project, profile)
+        self.assertIsNotNone(local)
+        records = scheduler.registry.read()
+        for config in (shared, local):
+            self.assertFalse((config['state'] / 'enabled').exists())
+            key = scheduler.registry.key(scheduler.registry.scope(config))
+            self.assertGreater(records[key].get('last_activity_at', 0), 0)
+            self.assertNotIn('profile_timer', records[key])
+
+        # A first authored policy can replace defaults under a live timer.
+        with (learning.private_worker_file(local['state'] / 'timer.lock') as lock,
+              self.moved_copy(local['state'] / 'journal.sqlite')):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with redirect_stdout(StringIO()):
+                self.assertEqual(0, learning.main(['--hermes-home', str(profile), 'enable', str(project),
+                                                   '--harness', 'hermes', '--model', 'test:model']))
+            for role in ('user', 'assistant'):
+                self.assertTrue(learning.observe(project, 'hermes', 'session', 'next', role, 'test', [],
+                                                 hermes_home=profile, arm_on_completion=True, artifact_snapshot=False))
+            fresh = scheduler._load(project, profile)
+            self.assertIsNotNone(fresh)
+            self.assertFalse(fresh['managed_defaults'])
+            self.assertTrue(scheduler._timer_requested(fresh, scheduler._registered_scope(fresh)))
+
+    def test_completion_must_match_the_journal_and_enrollment_that_armed_it(self):
+        journal = self.state / 'journal.sqlite'
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        arm = scheduler.arm
+
+        def observe(turn, role):
+            self.assertTrue(learning.observe(self.project, 'hermes', 'session', turn, role,
+                                             'sample', [], hermes_home=self.profile,
+                                             arm_on_completion=True, artifact_snapshot=False))
+
+        def enable():
+            with redirect_stdout(StringIO()):
+                self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
+                                                   str(self.project), '--auto-import']))
+
+        for case in ('other_file', 'new_approval', 'same_sequence', 'busy'):
+            with (self.subTest(case=case), ExitStack() as cleanup,
+                  learning.private_worker_file(self.state / 'timer.lock') as lock):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                observe(case, 'user')
+                if case in ('same_sequence', 'busy'):
+                    enable()
+                    with learning.connection(self.config) as db:
+                        seq = scheduler._message_seq(db) + 1
+                    with scheduler.registry.edit() as records:
+                        records[key].update(last_message_seq=0 if case == 'busy' else seq, last_activity_at=1)
+
+                def after_commit(*args, **kwargs):
+                    if case == 'other_file':
+                        cleanup.enter_context(self.moved_copy(journal))
+                    if case in ('other_file', 'new_approval'):
+                        enable()
+                    if case == 'busy':
+                        error = sqlite3.OperationalError('database is locked')
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        with patch.object(scheduler, '_existing_journal', side_effect=error):
+                            return arm(*args, **kwargs)
+                    arm(*args, **kwargs)
+
+                with patch.object(scheduler, 'arm', side_effect=after_commit) as invoked:
+                    observe(case, 'assistant')
+                invoked.assert_called_once()
+                row = scheduler.registry.read()[key]
+                self.assertEqual(case in ('same_sequence', 'busy'), row['profile_timer']['armed'])
+                if case in ('same_sequence', 'busy'):
+                    self.assertEqual(seq, row['last_message_seq'])
+                    self.assertGreater(row['last_activity_at'], 1)
+
+    def test_idle_timer_handoff_needs_explicit_renewal_and_new_activity_for_that_file(self):
+        with learning.connection(self.config):
+            pass
+        for case in ('arm_only', 'renew_only', 'before_register', 'third_file', 'after_activity', 'shared', 'shared_turn',
+                     'revoked', 'renew', 'retry', 'busy', 'startup', 'rebuild', 'new_grant', 'new_turn'):
+            with self.subTest(case=case):
+                self.check_timer_handoff(case)
+
+    def check_timer_handoff(self, case):
+        journal = self.state / 'journal.sqlite'
+        original = journal.stat()
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        transfers = []
+        attempts = []
+        delays = []
+        inspected = []
+        register = learning.register_enrollment
+
+        def finish(*args, **kwargs):
+            if case == 'before_register':
+                cleanup.enter_context(self.moved_copy(journal))
+            return register(*args, **kwargs)
+
+        def renew():
+            saved = cleanup.enter_context(self.moved(journal, link=False))
+            shutil.copy2(saved, journal)
+            if case == 'rebuild':
+                (scheduler.registry.directory() / 'registry.json').rename(self.home / 'old-registry')
+            if case != 'arm_only':
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
+                                                      str(self.project), '--auto-import']))
+            if case == 'third_file':
+                cleanup.enter_context(self.moved_copy(journal))
+            if case != 'renew_only':
+                with ExitStack() as during_arm:
+                    if case == 'busy':
+                        error = sqlite3.OperationalError('database is locked')
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        during_arm.enter_context(patch.object(scheduler, '_existing_journal', side_effect=error))
+                    for _ in range(2):
+                        current = scheduler._load(self.project, self.profile)
+                        self.assertTrue(scheduler.start(current))
+            if case == 'after_activity':
+                cleanup.enter_context(self.moved_copy(journal))
+            if case == 'revoked':
+                cleanup.enter_context(self.moved(self.markers[0], link=False))
+            if case in ('shared', 'shared_turn'):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, learning.main(['enable', str(self.project)]))
+                if case == 'shared_turn':
+                    self.assertTrue(scheduler.start(scheduler._load(self.project, self.profile)))
+
+        def receive(command, *, pass_fds, **kwargs):
+            self.assertIn('idle-timer', command)
+            self.assertTrue(scheduler._held(self.state / 'timer.lock'))
+            attempts.append(True)
+            if case == 'retry' and len(attempts) == 1:
+                raise OSError('synthetic spawn error')
+            args = command[command.index('--hermes-home'):]
+            args[-1] = str(os.dup(pass_fds[0]))
+            transfers.append(args)
+
+        def wait(seconds):
+            delays.append(seconds)
+            if len(delays) == 1:
+                renew()
+            return len(delays) <= 2
+
+        def inspect(db, config, record, now, **kwargs):
+            inspected.append(config['_profile_journal'])
+            if case == 'renew':
+                return {'reason': 'idle_wait', 'next_due_at': now + 8}
+            return {'reason': 'not_due'}
+
+        with (ExitStack() as cleanup, patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+              patch.object(scheduler, '_launchagent_active', return_value=False),
+              patch('scripts.learning_agent_lifecycle.scheduler_mode', return_value='standard'),
+              patch.object(learning, 'register_enrollment', finish),
+              patch.object(scheduler, '_inspect', inspect),
+              patch.object(scheduler, '_admit', return_value=False)):
+            self.spawn.side_effect = receive
+            with (learning.private_worker_file(self.state / 'timer.lock') as lock,
+                  patch.object(scheduler, '_wait_for_idle', wait)):
+                scheduler.serve(self.project, self.profile, os.dup(lock.fileno()))
+            self.assertEqual([], inspected)
+            renewed = case in ('renew', 'retry', 'busy', 'startup', 'rebuild', 'new_grant', 'new_turn', 'shared_turn')
+            self.assertEqual(2 if case == 'retry' else int(renewed), len(attempts))
+            self.assertEqual(int(renewed), len(transfers))
+            if renewed:
+                self.assertTrue(scheduler._held(self.state / 'timer.lock'))
+                fresh = journal.stat()
+                self.assertFalse(os.path.samestat(original, fresh))
+                if case == 'startup':
+                    cleanup.enter_context(self.moved_copy(journal))
+                if case in ('new_grant', 'new_turn'):
+                    with redirect_stdout(StringIO()):
+                        self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
+                                                          str(self.project), '--auto-import']))
+                    if case == 'new_turn':
+                        self.assertTrue(scheduler.start(scheduler._load(self.project, self.profile)))
+                with patch.object(scheduler, '_wait_for_idle', side_effect=[True, False]) as idle:
+                    self.assertEqual(0, learning.main(transfers[0]))
+                if case in ('startup', 'new_grant'):
+                    self.assertEqual([], inspected)
+                    self.assertEqual(case == 'startup', scheduler.registry.read()[key]['profile_timer']['armed'])
+                else:
+                    self.assertEqual(0, idle.call_args_list[0].args[0])
+                    if case == 'renew':
+                        self.assertEqual(8, idle.call_args_list[1].args[0])
+                    self.assertEqual([(fresh.st_dev, fresh.st_ino)], inspected)
+                    self.assertNotIn('profile_timer', scheduler.registry.read()[key])
+            self.assertFalse(scheduler._held(self.state / 'timer.lock'))
+        self.assertTrue(os.path.samestat(original, journal.stat()))
+
+    @contextmanager
+    def moved_copy(self, path):
+        other = self.home / 'reapproved-copy'
+        path.rename(other)
+        try:
+            shutil.copy2(other, path)
+            yield
+        finally:
+            other.rename(path)

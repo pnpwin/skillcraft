@@ -159,11 +159,17 @@ flowchart TD
     HISTORY_SAVE -->|Save| HISTORY_LATER["Leave eligible work queued without advancing live activity"]
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
-    PROFILE_TASKS -->|Yes| PROFILE_WAKE{"Original locations and approvals current before lock, after lock and at handoff?"}
-    PROFILE_WAKE -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
+    PROFILE_TASKS -->|Yes| PROFILE_WAKE{"Original locations, selected journal and approvals current before lock, after lock and at handoff?"}
+    PROFILE_WAKE -->|Yes| PROFILE_FILE{"Same journal at worker startup and after opening SQLite?"}
+    PROFILE_FILE -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
+    PROFILE_FILE -->|No| PROFILE_DEFER
     PROFILE_WAKE -->|No| PROFILE_DEFER["Leave work pending for a fresh wake"]
+    PROFILE_DEFER -->|Standard timer and different file| PROFILE_RENEW{"Explicit renewal and new activity for this journal?"}
+    PROFILE_RENEW -->|No| PROFILE_WAIT["Wait for the selected journal"]
+    PROFILE_RENEW -->|Yes| PROFILE_TRANSFER["Pass the held lock to a fresh timer and check remaining delays"]
+    PROFILE_TRANSFER --> PROFILE_WAKE
     PROFILE_TASKS -->|Interrupted task after withdrawal| PROFILE_RESTORE{"Original private journal and withdrawal confirmed?"}
-    PROFILE_RESTORE -->|Yes| PROFILE_RECOVER["Recover the interrupted task locally"]
+    PROFILE_RESTORE -->|Yes| PROFILE_RECOVER["Open the same existing journal and recover the interrupted task locally"]
     PROFILE_RESTORE -->|No| PROFILE_DEFER
     PROFILE_BATCH --> REFLECT
     J -->|No| K["Keep evidence in the Hermes profile journal"]

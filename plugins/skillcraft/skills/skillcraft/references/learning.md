@@ -423,14 +423,37 @@ verifies the published skill in the profile's native catalog. Existing
 connected profiles use their current approval.
 
 An automatic wake stays bound to its original project, profile and state
-directories. The worker and idle timer recheck them and both approvals before
-opening the lock, after acquiring it and before passing it to the child.
-If you move a profile, a link or directory copy at the previous path cannot
-redirect an in-flight wake. The directory check lasts for that operation.
+directories and to the selected profile journal. The worker and idle timer
+recheck them and both approvals before opening the lock, after acquiring it
+and before passing it to the child. The private handoff option
+`--hermes-journal` carries the device and file numbers for that operation.
+The child checks the selection at startup. Task work and recovery open an
+existing database and check the file again before using it. If the file
+disappears or changes identity, restore the original journal before retrying.
+The initial capture in a newly enrolled profile can still create a journal.
+If only the selected journal is missing or replaced, an approved standard
+timer waits for that file to return and checks on its usual idle interval.
+If approval ends while the file is absent, only possible local publication
+recovery can keep the timer waiting. It rechecks approval before acting.
+If the handoff itself was cancelled, the next eligible wake can retry.
+To intentionally use a different existing journal in the same profile,
+run `hermes skillcraft enable PATH --auto-import` again, then complete a new
+turn in that profile. When a standard timer still holds the lock, the
+private registry records a digest of the selection for this handoff.
+New activity binds the request to both current approvals. Managed profiles
+use their existing defaults record. Creating the first explicit Hermes policy
+with `enable PATH --harness hermes --model MODEL` can also select the current
+journal for transfer after a new turn. At its next check the old
+timer can pass its lock to a new timer bound to the approved journal.
+The private `idle-timer --renewal` argument identifies this handoff. The
+new timer clears only the matching request and checks the remaining idle,
+retry and budget delays. Replacing the file alone cannot redirect a timer.
+The launcher checks the original directories through handoff. The child
+checks the selected journal and its inherited lock again at startup.
 Restore the original location and approvals for the next eligible wake.
 With the timer off, another completion can provide that wake. After withdrawal,
 the original private profile can still resume an interrupted restoration.
-An unreadable approval defers that decision.
+The native wake defers that decision if it cannot read an approval.
 
 After an interrupted automatic sync, reopening or continuing the same session
 lets the adapter check its last completed pair against the shared journal.

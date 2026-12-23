@@ -1,5 +1,5 @@
 """Profile-local task Reflect shares only policy and publication identities."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import fcntl
 from hashlib import sha256
 import json
@@ -11,7 +11,7 @@ import stat
 from scripts.learning import connection, learning_state, skill_source
 from scripts.learning_automation import automation_approval
 from scripts.learning_scheduler_registry import (
-    EnrollmentUnavailable, checking_enrollment, enrollment_error, journal_stat, scope_path,
+    EnrollmentUnavailable, InspectionStopped, checking_enrollment, enrollment_error, journal_stat, scope_path,
 )
 
 
@@ -44,8 +44,17 @@ def profile_location(project, profile):
     return {'root': root, 'state': state, 'task_profile': profile, '_profile_directories': tuple(directories)}
 
 
-def saved_profile_scope(config):
-    return {key: config.get(key) for key in ('root', 'state', 'task_profile', '_profile_directories')}
+def saved_profile_scope(config, *, directories_only=False):
+    scope = {key: config.get(key) for key in ('root', 'state', 'task_profile', '_profile_directories')}
+    if not directories_only and '_profile_journal' in config:
+        scope['_profile_journal'] = config['_profile_journal']
+    return scope
+
+
+def same_profile(scope, current):
+    """A first capture can supply the journal. Never switch an existing selection."""
+    return bool(current and saved_profile_scope(current, directories_only='_profile_journal' not in scope)
+                == saved_profile_scope(scope))
 
 
 def profile_context(project, profile):
@@ -61,11 +70,62 @@ def profile_context(project, profile):
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.getuid() or info.st_mode & 0o022):
             return None
+        if name == 'journal.sqlite':
+            scope['_profile_journal'] = (info.st_dev, info.st_ino)
     return scope
+
+
+def _opening_state(path, identity):
+    # A rename away and back can leave the same inode at the name even
+    # though SQLite opened a different file. Treat changes during connect
+    # as a reason to retry, never as proof of approval.
+    try:
+        parent = path.parent.lstat()
+        info = journal_stat(path)
+    except OSError as error:
+        raise InspectionStopped from error
+    if (info.st_dev, info.st_ino) != identity:
+        raise InspectionStopped
+    return parent.st_dev, parent.st_ino, parent.st_ctime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def profile_database(config, *, initialize=False, scan_only=False, immutable=False, timeout=10):
+    """A selected task journal must survive both selection and SQLite open."""
+    root, profile = config['root'], config['task_profile']
+    journal = config['state'] / 'journal.sqlite'
+    before = profile_context(root, profile)
+    if not same_profile(config, before) or (not initialize and '_profile_journal' not in before):
+        raise InspectionStopped
+    identity = before.get('_profile_journal')
+    mode = 'ro&immutable=1' if immutable else 'ro' if scan_only else 'rw'
+    target = journal.as_uri() + '?mode=' + mode if identity else journal
+    opening = _opening_state(journal, identity) if identity else None
+    try:
+        db = sqlite3.connect(target, uri=True, timeout=timeout)
+    except sqlite3.OperationalError as error:
+        if getattr(error, 'sqlite_errorcode', 0) & 0xff == sqlite3.SQLITE_CANTOPEN:
+            raise InspectionStopped from error
+        raise
+    with closing(db):
+        if identity and _opening_state(journal, identity) != opening:
+            raise InspectionStopped
+        current = profile_context(root, profile)
+        if not same_profile(before, current) or '_profile_journal' not in current:
+            raise InspectionStopped
+        # Also bind a configuration used for the very first write to its new file.
+        if '_profile_journal' not in config:
+            config['_profile_journal'] = current['_profile_journal']
+        yield db
 
 
 def connected_policies(scope, *, clock_only=False):
     """Return both approvals for an auto-importing profile at the same root."""
+    connected = _connected(scope, clock_only=clock_only)
+    return connected and connected[:2]
+
+
+def _connected(scope, *, clock_only, directories_only=False):
     from scripts.learning import config_for
     from scripts.learning_automation import permits
 
@@ -73,8 +133,8 @@ def connected_policies(scope, *, clock_only=False):
     # A clock lookup reads the approvals before inspecting the journal.
     # Losing either approval excludes the profile, even if the other marker
     # or the journal is temporarily inaccessible.
-    location = profile_location if clock_only else profile_context
-    if location(root, profile) != scope:
+    current = (profile_location if clock_only else profile_context)(root, profile)
+    if not same_profile(saved_profile_scope(scope, directories_only=clock_only), current):
         return None
 
     def lookup(home):
@@ -102,19 +162,29 @@ def connected_policies(scope, *, clock_only=False):
         local, shared = grants
         if local['fingerprint'] != shared['fingerprint']:
             return None
-        if clock_only and profile_context(root, profile) != scope:
-            return None
-        return shared, local
+        if clock_only:
+            current = (profile_location if directories_only else profile_context)(root, profile)
+            if not same_profile(scope, current):
+                return None
+        return shared, local, current
     except (KeyError, TypeError, ValueError):
         return None
 
 
 def profile_policy(scope, *, clock_only=False):
     """Authorize profile-local task Reflect only for a connected project."""
-    connected = connected_policies(scope, clock_only=clock_only)
+    return _task_policy(_connected(scope, clock_only=clock_only))
+
+
+def timer_wait_policy(location):
+    """Keep waiting while file checks fail. This scope cannot match a selected file."""
+    return _task_policy(_connected(location, clock_only=True, directories_only=True))
+
+
+def _task_policy(connected):
     if not connected:
         return None
-    shared, local = connected
+    shared, local, scope = connected
     profile = scope['task_profile']
     try:
         if shared['scope'] != 'project':
@@ -274,33 +344,41 @@ def _unfinished_task_items(db):
 
 def recover_revoked_tasks(scope, *, scan_only=False):
     """Only still-pending task transactions can require restoration after revocation."""
+    try:
+        with profile_database(scope, scan_only=scan_only) as db, db:
+            return _recover_tasks(scope, db, scan_only=scan_only)
+    except InspectionStopped:
+        return False
+
+
+def _recover_tasks(scope, db, *, scan_only):
     from scripts.learning_task_review import recover_revoked_item
 
-    journal = scope['state'] / 'journal.sqlite'
-    if not journal.is_file():
+    db.row_factory = sqlite3.Row
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'learning_batches', 'learning_batch_items'} <= tables:
         return False
-    mode = 'ro' if scan_only else 'rw'
-    with closing(sqlite3.connect(f'{journal.as_uri()}?mode={mode}', uri=True, timeout=10)) as db, db:
-        db.row_factory = sqlite3.Row
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {'learning_batches', 'learning_batch_items'} <= tables:
-            return False
-        items = _unfinished_task_items(db)
-        if scan_only:
-            return bool(items)
-        for item in items:
-            recovery = recover_revoked_item(scope, db, item) if 'learning_lessons' in tables else None
-            result = {'status': 'approval_changed'}
-            if recovery:
-                result['recovery'] = recovery
-            db.execute("UPDATE learning_batch_items SET status='done',result=? WHERE id=?",
-                       (json.dumps(result), item['id']))
-            db.execute("UPDATE learning_batches SET status='interrupted' WHERE id=?", (item['batch_id'],))
+    items = _unfinished_task_items(db)
+    if scan_only:
         return bool(items)
+    for item in items:
+        recovery = recover_revoked_item(scope, db, item) if 'learning_lessons' in tables else None
+        result = {'status': 'approval_changed'}
+        if recovery:
+            result['recovery'] = recovery
+        db.execute("UPDATE learning_batch_items SET status='done',result=? WHERE id=?",
+                   (json.dumps(result), item['id']))
+        db.execute("UPDATE learning_batches SET status='interrupted' WHERE id=?", (item['batch_id'],))
+    return bool(items)
 
 
-def wake_profile(project, profile, *, after_message=None, recovery_only=False):
+def wake_profile(project, profile, *, after_message=None, recovery_only=False, journal_id=None):
     """Use the existing wake handoff against the profile's own journal."""
+    with suppress(InspectionStopped):
+        _wake_profile(project, profile, after_message, recovery_only, journal_id)
+
+
+def _wake_profile(project, profile, after_message, recovery_only, journal_id):
     from scripts.learning import wake
     from scripts.learning_batch import due
 
@@ -309,7 +387,8 @@ def wake_profile(project, profile, *, after_message=None, recovery_only=False):
     try:
         with checking_enrollment():
             scope = profile_context(project, profile)
-            if scope is None:
+            if not scope or '_profile_journal' not in scope or (
+                    journal_id is not None and scope['_profile_journal'] != journal_id):
                 return
             config = profile_policy(scope)
     except (OSError, EnrollmentUnavailable):

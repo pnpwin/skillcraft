@@ -822,9 +822,15 @@ def connection(config, *, worker=False, route_grants=None):
 
     check()
     state = config['state']
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # The Home handoff attaches the existing project journal in mode=rw.
-    with closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True)) as db:
+    if config.get('task_profile') and (worker or '_profile_directories' in config):
+        from scripts.learning_profile import profile_database
+
+        database = profile_database(config, initialize=not worker)
+    else:
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # The Home handoff attaches the existing project journal in mode=rw.
+        database = closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True))
+    with database as db:
         # Opening SQLite can wait behind a change in owner or profile policy.
         check()
         db.row_factory = sqlite3.Row
@@ -1011,7 +1017,7 @@ def private_worker_file(path):
 
 
 @contextmanager
-def launch_files(config, *, scheduled, timer=False, wait=False):
+def launch_files(config, *, scheduled, timer=False, wait=False, inherited_timer=None):
     """Keep the lock and log open through handoff, or yield None to defer."""
     import fcntl
     from scripts.learning_scheduler import launch_approved
@@ -1020,6 +1026,8 @@ def launch_files(config, *, scheduled, timer=False, wait=False):
     profile = config.get('task_profile') is not None
     lock_path = state / ('timer.lock' if timer else 'worker.lock')
     log_path = state / 'worker.log'
+    if inherited_timer is not None and not timer:
+        raise ValueError('Only an idle timer can transfer its lock')
 
     def current(*files):
         if not launch_approved(config, scheduled=scheduled):
@@ -1034,7 +1042,7 @@ def launch_files(config, *, scheduled, timer=False, wait=False):
     if profile and not current():
         yield None
         return
-    with private_worker_file(lock_path) as lock:
+    with (nullcontext(inherited_timer) if inherited_timer is not None else private_worker_file(lock_path)) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1052,6 +1060,16 @@ def launch_files(config, *, scheduled, timer=False, wait=False):
             yield lock, log
 
 
+def profile_arguments(config):
+    """Carry the selected file across exec, without changing the on-disk registration."""
+    if not (profile := config.get('task_profile')):
+        return []
+    args = ['--hermes-home', str(profile)]
+    if journal := config.get('_profile_journal'):
+        args.extend(('--hermes-journal', str(journal[0]), str(journal[1])))
+    return args
+
+
 def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler=False):
     from scripts.learning_automation import permits
     if config.get('automation_needs_approval') or not permits(config, 'background'):
@@ -1060,8 +1078,7 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
     # worker is active cannot create a backlog of redundant processes.
     isolation = ['-I', '-S'] if sys.flags.isolated and sys.flags.no_site else []
     command = [sys.executable, *isolation, '-B', str(Path(__file__).resolve())]
-    if profile := config.get('task_profile'):
-        command.extend(('--hermes-home', str(profile)))
+    command.extend(profile_arguments(config))
     args = ['work', str(config['root'])]
     if scheduler:
         args.append('--scheduler')
@@ -1371,7 +1388,18 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
     after_turn_pending = False
     periodic_pending = False
     paired = False
-    with connection(config) as db:
+    capture = config
+    observed = None
+    if hermes_home is not None and arm_on_completion and role == 'assistant':
+        from scripts.learning_profile import profile_context
+        from scripts.learning_scheduler import timer_target
+
+        scope = profile_context(config['root'], hermes_home)
+        if not scope:
+            return False
+        capture = {**config, **scope}
+        observed = timer_target(capture)
+    with connection(capture) as db:
         if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
             return False
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
@@ -1581,9 +1609,12 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             and (paired or not inserted)):
         learning_home.dispatch(config)
     if arm_on_completion and inserted and role == 'assistant' and (hermes_home is None or paired):
-        from scripts.learning_scheduler import arm
+        from scripts.learning_scheduler import ProfileCompletion, arm
 
-        arm(project, hermes_home)
+        if hermes_home is None:
+            arm(project, hermes_home)
+        elif observed:
+            arm(project, hermes_home, observed=ProfileCompletion(observed, message.lastrowid))
     if receipt is not None:
         receipt.clear()
         receipt.update(status='inserted' if inserted else 'duplicate')
@@ -2196,7 +2227,22 @@ def write_enrollment(changes, verify):
             temporary.unlink(missing_ok=True)
 
 
-def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
+def _commit_enrollment(config, home, changes, verify):
+    """Bind a possible timer transfer to the file selected before approval."""
+    if home is None:
+        write_enrollment(changes, verify)
+        return None
+    from scripts.learning_profile import profile_context
+    from scripts.learning_scheduler import timer_target
+
+    selected = profile_context(config['root'], home)
+    write_enrollment(changes, verify)
+    if selected:
+        return timer_target({**selected, 'fingerprint': config['fingerprint']}, profile_only=True)
+    return None
+
+
+def enroll_automatic_policy(project, harness, model, *, hermes_home=None, register=False):
     from scripts.learning_automation import automatic_policy, parse_automation
 
     root = project.resolve(strict=True)
@@ -2241,7 +2287,9 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None):
                           'continuous_v1': grants.get('continuous_v1') is True}
             changes.append((marker, read_regular(marker), (json.dumps(enrollment) + '\n').encode()))
             result.update(hermes_journal=str(profile_state), auto_import=True)
-        write_enrollment(changes, verify)
+        renewal = _commit_enrollment(config, hermes_home, changes, verify)
+    if register:
+        register_enrollment(project, hermes_home, result, renewal=renewal)
     return result
 
 
@@ -2331,7 +2379,7 @@ def enable_learning(args, home):
         if (not (harness and model) or (home is not None or args.auto_import) and harness != 'hermes'
                 or args.preview_linked_roots or args.approve_linked_root or args.linked_roots_preview_sha256):
             raise ValueError('Use enable PATH --harness HARNESS --model MODEL to enroll a new policy')
-        return enroll_automatic_policy(args.project, harness, model, hermes_home=home)
+        return enroll_automatic_policy(args.project, harness, model, hermes_home=home, register=True)
     config = config_for(args.project, enrolling=True, hermes_home=home)
     if not config:
         raise ValueError('Project learning is not enabled')
@@ -2477,8 +2525,10 @@ def enable_learning(args, home):
                 if read_regular(shared_path) != shared_original or read_regular(marker) != profile_original:
                     raise ValueError('Learning approval changed during Hermes profile refresh')
 
-        write_enrollment(changes, verify_all)
-    return {'enabled': str(root), 'journal': str(config['state'])}
+        renewal = _commit_enrollment(config, home if args.auto_import else None, changes, verify_all)
+    result = {'enabled': str(root), 'journal': str(config['state'])}
+    register_enrollment(args.project, home, result, renewal=renewal)
+    return result
 
 
 def candidate_action(args, config):
@@ -2701,7 +2751,7 @@ HISTORY_IMPORT_WARNING = (
 )
 
 
-def register_enrollment(project, home, result):
+def register_enrollment(project, home, result, *, renewal=None):
     """Only a successful enrollment can add scopes. No journal is needed yet."""
     from scripts import learning_scheduler
 
@@ -2718,7 +2768,7 @@ def register_enrollment(project, home, result):
         for profile in profiles:
             config = learning_scheduler._load(root, profile)
             if config:
-                learning_scheduler.register(config)
+                learning_scheduler.register(config, renewal=renewal if profile else None)
     except (OSError, ValueError, sqlite3.Error):
         # Approval is already committed and must remain usable by native events.
         result['scheduler_warning'] = 'Registration failed. Check scheduler status and retry enable.'
@@ -2737,6 +2787,10 @@ def _run_worker(args, home, function, *positional, worker_config=None, **options
         # though it already owns worker.lock. Only a dispatched worker waits.
         try:
             worker_config = learning_scheduler._load(args.project.resolve(), home)
+            if home is not None and options.get('journal_id') is not None and (
+                    not worker_config or worker_config.get('_profile_journal') != options['journal_id']):
+                os.close(args.lock_fd)
+                return _SCHEDULED_DEFERRED
             if not worker_config:
                 raise ValueError('Scheduled Learning is no longer authorized')
             deferred = learning_scheduler.defer_worker(worker_config)
@@ -2775,6 +2829,7 @@ def main(argv=None):
 
     cli = CommandParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
+    cli.add_argument('--hermes-journal', type=int, nargs=2, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
     tick = sub.add_parser('scheduler-tick', help='Check registered journals once and wake due workers')
@@ -2784,6 +2839,7 @@ def main(argv=None):
     watch = sub.add_parser('scheduler-watch', help=argparse.SUPPRESS)
     watch.add_argument('descriptor', type=int)
     timer = sub.add_parser('idle-timer', help=argparse.SUPPRESS)
+    timer.add_argument('--renewal', action='store_true', help=argparse.SUPPRESS)
     timer.add_argument('project', type=Path)
     timer.add_argument('descriptor', type=int)
     activate = sub.add_parser('native-inventory', help=argparse.SUPPRESS)
@@ -2907,6 +2963,9 @@ def main(argv=None):
     args = cli.parse_args(argv)
     try:
         home = args.hermes_home
+        journal_id = tuple(args.hermes_journal) if args.hermes_journal else None
+        if journal_id and (home is None or args.command not in ('work', 'idle-timer')):
+            raise ValueError('A journal identity requires a Hermes worker or timer handoff')
         if home is not None:
             journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
                                 'recover-hermes', 'periodic-turn', 'work', 'idle-timer'}
@@ -2931,7 +2990,9 @@ def main(argv=None):
             return 0
         if args.command == 'idle-timer':
             from scripts.learning_scheduler import serve
-            serve(args.project, home, args.descriptor)
+            if args.renewal and not journal_id:
+                raise ValueError('A timer renewal requires its Hermes journal')
+            serve(args.project, home, args.descriptor, journal_id=journal_id, renewal=args.renewal)
             return 0
         if args.command == 'work' and home is not None:
             if (args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None
@@ -2939,7 +3000,7 @@ def main(argv=None):
                 raise ValueError('Profile task work requires the inherited Hermes hook lock')
             from scripts.learning_worker import work_profile
 
-            _run_worker(args, home, work_profile, args.project, home, args.lock_fd)
+            _run_worker(args, home, work_profile, args.project, home, args.lock_fd, journal_id=journal_id)
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)
@@ -2972,8 +3033,13 @@ def main(argv=None):
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             result = {} if protocol == '2' else None
-            inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot,
-                               arm_on_completion=True, receipt=result)
+            from scripts.learning_scheduler_registry import InspectionStopped
+
+            try:
+                inserted = observe(**payload, hermes_home=home, artifact_snapshot=artifact_snapshot,
+                                   arm_on_completion=True, receipt=result)
+            except InspectionStopped:
+                return 1
             if home is not None or receipt:
                 print(json.dumps({'inserted': inserted, **(result or {})}))
             return 0
@@ -3040,8 +3106,6 @@ def main(argv=None):
             return 0
         if args.command == 'enable':
             result = enable_learning(args, home)
-            if result.get('enabled'):
-                register_enrollment(args.project, home, result)
             print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.command == 'periodic-turn':
