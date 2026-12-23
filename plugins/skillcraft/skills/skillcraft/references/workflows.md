@@ -240,18 +240,21 @@ flowchart TD
     VERIFYJOB -->|No| ALERT["Notify once per outage"]
     ALERT --> SAFEJOB{"Verified private runtime and interpreter available?"}
     SAFEJOB -->|Yes| STANDBY["Use the shared timer with the login job environment"]
-    STANDBY --> RECHECK
+    STANDBY --> CHECKPATH
     SAFEJOB -->|No| WAIT
     TICK -->|Last installation gone on consecutive checks| REMOVEJOB{"User confirms removal and still absent?"}
     REMOVEJOB -->|Yes| UNLOAD["Unload job and preserve journals"]
     REMOVEJOB -->|No| TICK
     SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
-    TIMER --> RECHECK
+    TIMER --> CHECKPATH
     TICK -->|Publication revoked during a local revision| SWAP{"Journal, intent and exchange receipts match?"}
     SWAP -->|No or owner changed the directory| BLOCKEDSWAP["Preserve both copies for inspection"]
     SWAP -->|Verified exchange| RESTORESWAP["Restore the previous revision without calling a model"]
     SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
-    TICK --> RECHECK{"Current approval, quiet interval since live activity and lock available?"}
+    TICK --> CHECKPATH{"Registered directory validation"}
+    CHECKPATH -->|Link loop| INVALIDPATH["Skip this scope and keep any existing retry deadline"]
+    CHECKPATH -->|Temporary I/O error| PATHRETRY["Defer this scope and retry later"]
+    CHECKPATH -->|Valid| RECHECK{"Current approval, quiet interval since live activity and lock available?"}
     RECHECK -->|No| WAIT
     RECHECK -->|Yes| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
     PROVIDER -->|Conflict, unknown provider during a hold or temporary journal read failure| HOLD["Keep the queue and first deferral time without spending an attempt"]

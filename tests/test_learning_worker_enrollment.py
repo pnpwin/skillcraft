@@ -1478,7 +1478,7 @@ class WorkerEnrollmentTest(unittest.TestCase):
             recover.assert_called_once()
         self.batch.assert_not_called()
 
-    def test_connected_profile_needs_both_markers_before_schema_setup(self):
+    def connected_profile(self):
         project = self.enroll()
         profile = self.base / 'hermes'
         profile.mkdir(mode=0o700)
@@ -1488,6 +1488,111 @@ class WorkerEnrollmentTest(unittest.TestCase):
         config = learning_profile.profile_policy(learning_profile.profile_context(project['root'], profile))
         with learning.connection(config):
             pass
+        return project, config
+
+    def test_state_loop_during_policy_lookup_is_not_a_revocation(self):
+        project, profile = self.connected_profile()
+        for config in (project, profile):
+            state = config['state']
+            key = scheduler.registry.key(scheduler.registry.scope(config))
+            with self.subTest(kind=config.get('hermes')):
+                saved = state.with_name('offline')
+                state.rename(saved)
+                try:
+                    state.symlink_to(state.name, target_is_directory=True)
+                    for dry in (True, False):
+                        before = scheduler.registry.read()
+                        row, = scheduler._tick({key: before[key]}, dry_run=dry)
+                        self.assertEqual('scope_or_journal_invalid', row['reason'])
+                        self.assertIsNone(row['retry_at'])
+                        if dry:
+                            self.assertEqual(scheduler.registry.read(), before)
+                finally:
+                    state.unlink(missing_ok=True)
+                    saved.rename(state)
+                self.assertTrue(scheduler.launch_approved(config, scheduled=True))
+        self.wake.assert_not_called()
+
+    def test_missing_state_parent_directory_keeps_existing_retry(self):
+        project, profile = self.connected_profile()
+        for config in (project, profile):
+            parent = config['state'].parent
+            key = scheduler.registry.key(scheduler.registry.scope(config))
+            with self.subTest(kind=config.get('hermes')):
+                with scheduler.registry.edit() as entries:
+                    entries[key].update(retry_at=1800000017, consecutive_failures=2)
+                saved = parent.with_name('offline')
+                parent.rename(saved)
+                try:
+                    parent.touch()
+                    row, = scheduler._tick({key: scheduler.registry.read()[key]}, dry_run=False)
+                    self.assertEqual('policy_unavailable_or_disabled', row['reason'])
+                    record = scheduler.registry.read()[key]
+                    self.assertEqual((1800000017, 2), (record['retry_at'], record['consecutive_failures']))
+                finally:
+                    parent.unlink(missing_ok=True)
+                    saved.rename(parent)
+        self.wake.assert_not_called()
+
+    def test_timer_releases_lock_if_project_loops_before_policy_reload(self):
+        config = self.enroll()
+        root = config['root']
+        saved = self.base / 'offline'
+
+        def move(*_):
+            root.rename(saved)
+            root.symlink_to(root.name, target_is_directory=True)
+            return True
+
+        before = scheduler.registry.read()
+        for at_start in (False, True):
+            with (self.subTest(at_start=at_start),
+                  learning.private_worker_file(config['state'] / 'timer.lock') as lock,
+                  patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, False]),
+                  patch.object(scheduler, '_wait_for_idle', side_effect=move)):
+                fd = os.dup(lock.fileno())
+                try:
+                    if at_start:
+                        move()
+                    scheduler.serve(root, None, fd)
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+                finally:
+                    if saved.exists():
+                        root.unlink(missing_ok=True)
+                        saved.rename(root)
+                self.assertEqual(before, scheduler.registry.read())
+                self.assertTrue(scheduler.launch_approved(config, scheduled=True))
+        self.wake.assert_not_called()
+
+    def test_project_worker_continues_while_a_registered_profile_loops(self):
+        project, config = self.connected_profile()
+        with learning.connection(project) as db:
+            learning_batch.due(db, project['automation'])
+            db.execute("UPDATE learning_automation_schedule SET next_due_at='2999-01-01T00:00:00+00:00'")
+        self.batch.side_effect = self.real_batch
+        profile = config['task_profile']
+        key = scheduler.registry.key(scheduler.registry.scope(config))
+        self.assertIn(key, scheduler.registry.read())
+        saved = profile.with_name('offline')
+        profile.rename(saved)
+        profile.symlink_to(profile.name, target_is_directory=True)
+        with patch.object(scheduler, '_journal', wraps=scheduler._journal) as journal:
+            for _ in range(2):
+                self.invoke(project)
+            self.assertNotIn(config['state'], [call.args[0] for call in journal.call_args_list])
+        self.assertEqual(self.batch.call_count, 2)
+        profile.unlink()
+        saved.rename(profile)
+        with patch.object(scheduler, '_journal', wraps=scheduler._journal) as journal:
+            for _ in range(2):
+                self.invoke(project)
+            self.assertIn(config['state'], [call.args[0] for call in journal.call_args_list])
+        self.assertEqual(self.batch.call_count, 4)
+        self.wake.assert_not_called()
+
+    def test_connected_profile_needs_both_markers_before_schema_setup(self):
+        project, config = self.connected_profile()
         for scope in (project, config):
             self.batch.reset_mock()
             with self.subTest(marker=scope['state'].name):

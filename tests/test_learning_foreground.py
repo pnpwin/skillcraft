@@ -799,8 +799,12 @@ class ForegroundTests(TestCase):
             with patch.object(Path, 'lstat', unlinked):
                 return reader()
 
-        project = lambda: scheduler._journal(cfg['state'])
-        profile = lambda: profile_context(cfg['root'], cfg['task_profile'])
+        def project():
+            return scheduler._journal(cfg['state'])
+
+        def profile():
+            return profile_context(cfg['root'], cfg['task_profile'])
+
         self.assertEqual(verify(project), cfg['state'] / 'journal.sqlite')
         self.assertEqual(verify(profile)['state'], cfg['state'])
         sidecar.symlink_to(cfg['state'] / 'journal.sqlite')
@@ -862,19 +866,19 @@ class ForegroundTests(TestCase):
         self.f.wake.assert_called_once_with(self.target, scheduler=True)
 
     def test_registered_peer_temporarily_unreachable_during_path_validation(self):
-        from pathlib import Path
         import errno
+        import os
 
         self.start(self.source)
-        resolve = Path.resolve
+        realpath = os.path.realpath
 
         def fail(path, *args, **kwargs):
-            if path == self.source['root'] and kwargs.get('strict'):
+            if kwargs.get('strict') and os.fspath(path) == str(self.source['root']):
                 raise OSError(code, 'path lookup', str(path))
-            return resolve(path, *args, **kwargs)
+            return realpath(path, *args, **kwargs)
 
         for code in (errno.EIO, errno.EACCES, errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-            with self.subTest(code=code), patch.object(Path, 'resolve', fail):
+            with self.subTest(code=code), patch.object(os.path, 'realpath', fail):
                 reason = 'foreground_unavailable' if code in (errno.EIO, errno.EACCES) else 'would_start'
                 self.tick(reason, dry=True)
         self.tick('foreground_active')

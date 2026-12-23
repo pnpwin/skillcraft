@@ -1,6 +1,7 @@
 """Resume explicitly enrolled Learning work after an idle period."""
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import json
 import os
@@ -414,13 +415,24 @@ def _wait_for_idle(seconds):
     return _standard_timer_allowed()
 
 
+def _timer_policy(root, home):
+    # A timer can outlive either directory. Check before policy lookup,
+    # which may resolve the root or follow it to an enrollment marker.
+    if not _unchanged_path(root) or (home is not None and not _unchanged_path(home)):
+        raise _TickLocationChanged('Idle timer directory changed')
+    return _load(root, home)
+
+
 def serve(root, home, descriptor):
-    config = _load(root, home)
-    if not config:
-        return
-    identity = registry.scope(config)
-    path = config['state'] / 'timer.lock'
     with os.fdopen(descriptor, 'a') as lock:
+        try:
+            config = _timer_policy(root, home)
+        except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
+            return
+        if not config:
+            return
+        identity = registry.scope(config)
+        path = config['state'] / 'timer.lock'
         if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -430,7 +442,7 @@ def serve(root, home, descriptor):
             if not _wait_for_idle(delay):
                 return
             try:
-                current = _load(root, home)
+                current = _timer_policy(root, home)
                 if (not Path(__file__).is_file() or not path.exists()
                         or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
                     return
@@ -447,13 +459,13 @@ def serve(root, home, descriptor):
                 try:
                     journal = _journal(Path(identity['state']))
                     update = _run_scope(record, config, journal, now=now)
-                except (OSError, sqlite3.OperationalError):
-                    update = _retry(record, now, 'temporarily_unavailable')
+                except (OSError, sqlite3.OperationalError) as error:
+                    update = _inspection_failure(record, now, error)
                 resume = max(1, update['next_due_at'] - now) if update['reason'] in _RESUME else None
                 for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
                     update.setdefault(field, None)
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
-            except (FileNotFoundError, _TickLocationChanged):
+            except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
                 # The registry or timer can disappear while local Learning is disabled.
                 return
 
@@ -474,9 +486,22 @@ def register(config):
     return True
 
 
+class _DirectoryLoop(OSError):
+    """Only strict resolution of a registered directory encountered a link loop."""
+
+
+def _unchanged_path(path):
+    try:
+        return os.path.realpath(path, strict=True) == str(path)
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        raise _DirectoryLoop(error.errno, error.strerror, path) from error
+
+
 def _journal(state):
     path = state / 'journal.sqlite'
-    if state.resolve(strict=True) != state:
+    if not _unchanged_path(state):
         raise ValueError('Learning scheduler journal directory changed')
     directory = state.lstat()
     if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
@@ -614,7 +639,7 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None):
 
 def _canonical_path(value):
     path = Path(value)
-    if not path.is_absolute() or path.resolve(strict=True) != path or not stat.S_ISDIR(path.lstat().st_mode):
+    if not path.is_absolute() or not _unchanged_path(path) or not stat.S_ISDIR(path.lstat().st_mode):
         raise ValueError('Registered Learning path changed')
     return path
 
@@ -691,7 +716,14 @@ def _recovery_scope(record, *, config=None, dry_run=False):
     revisions = state / 'revisions'
     if _publication_enabled(config) and not revisions.is_dir() and not (state / 'linked-pending.json').is_file():
         return None
-    if not state.is_dir():
+    if config is None:
+        # A loop can hide the enrollment marker before the journal check.
+        # Keep a missing directory on the normal disabled-policy path.
+        try:
+            _canonical_path(record['state'])
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    elif not state.is_dir():
         return None
     root = _canonical_path(record['root'])
     profile = _canonical_path(record['profile']) if record['profile'] else None
@@ -1177,6 +1209,14 @@ def _held(path):
     return False
 
 
+def _inspection_failure(record, now, error):
+    # A loop makes the path invalid. Leave existing deadlines and failure
+    # counts untouched so restoring the directory cannot postpone due work.
+    if isinstance(error, _DirectoryLoop):
+        return {'reason': 'scope_or_journal_invalid'}
+    return _retry(record, now, 'temporarily_unavailable')
+
+
 def _retry(record, now, reason):
     count = min((record.get('consecutive_failures') or 0) + 1, len(RETRY_DELAYS))
     return {'consecutive_failures': count, 'retry_at': now + RETRY_DELAYS[count - 1], 'reason': reason}
@@ -1397,8 +1437,8 @@ def _tick(records, *, dry_run, retry_only=False):
             update = {'reason': 'live_wal_read_only_snapshot_unavailable'}
         except JournalSnapshotUnavailable:
             update = {'reason': 'live_journal_read_only_snapshot_unavailable'}
-        except (OSError, sqlite3.OperationalError):
-            update = _retry(record, now, 'temporarily_unavailable')
+        except (OSError, sqlite3.OperationalError) as error:
+            update = _inspection_failure(record, now, error)
         except (ValueError, sqlite3.DatabaseError):
             update = {'reason': 'scope_or_journal_invalid'}
         if update['reason'] in {'started', 'would_start'}:

@@ -1667,6 +1667,16 @@ hold, check the registered scopes and restore read access to their journals.
 Removed, unsafe, incompatible and withdrawn peers do not supply timing data
 or keep other workers waiting.
 
+If a registered project, profile or journal directory contains a symbolic
+link loop, `scheduler-tick` reports `scope_or_journal_invalid` when it
+detects the loop during path validation. It skips that scope and keeps
+the registration. Restore the original directory and use
+`scheduler-tick --dry-run` to check eligibility. The loop adds no retry
+delay. Existing retry deadlines, idle time and active turns still apply.
+A standard idle timer exits if it loses the original project, profile
+or timer lock before it can check the journal. A later tick can inspect
+the restored scope. Worker launch failures still use the normal retry delay.
+
 The attempt budget is checked again at admission. If the last slot went
 to another task, the item stays pending until budget returns. An eligible
 worker can restart an unsubmitted client and continue a pending retry
