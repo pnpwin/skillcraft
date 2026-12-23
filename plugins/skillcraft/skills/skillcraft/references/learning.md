@@ -456,9 +456,21 @@ The worker checks the same selection again before saving an idle delay
 or a result and before looking for more work. A stale handoff at startup
 leaves the original queue pending without adding a retry delay.
 Restore the original location and approvals for the next eligible wake.
-With the timer off, another completion can provide that wake. After withdrawal,
-the original private profile can still resume an interrupted restoration.
-The native wake defers that decision if it cannot read an approval.
+With the timer off, another completion can provide that wake.
+
+The private `work --hermes-wake` argument carries the parent's decision.
+An `approved` wake can resume a running batch after checking the current
+approvals. A `revoked` wake can only recover interrupted tasks locally in
+the original profile. The worker checks both approvals under the inherited
+lock and before each recovery, including after waits for publication or
+journal access. A temporary read error on either approval or incomplete
+settings pause recovery even if the other approval is missing. The worker
+holds the enrollment lock through each item's commit. Before a configuration
+directory exists, recovery and initial enrollment coordinate through the
+project directory. A rollback that already restored files keeps its receipt.
+If approval returns, a fresh wake can resume the remaining tasks. Repeating
+the old command cannot start ordinary work. A worker discards older commands
+that omit the argument.
 
 After an interrupted automatic sync, reopening or continuing the same session
 lets the adapter check its last completed pair against the shared journal.

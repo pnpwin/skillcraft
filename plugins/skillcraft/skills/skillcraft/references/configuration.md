@@ -380,6 +380,11 @@ inherits periodic Improve when `periodic_review` is omitted.
   in place and complete a new turn there. At its next check the timer can
   transfer the lock to a new process for that journal.
   Enrollment can precede the first capture, which can create the journal.
+  A Hermes worker started for local task recovery after withdrawal cannot
+  run an ordinary batch. Recovery waits when either approval cannot be
+  read or a settings file is incomplete. If approval returns, a fresh
+  approved wake can resume remaining work. The same rule applies with
+  the timer disabled.
   Withdrawing either approval excludes the profile's prompts from competing workers'
   decisions. An approved peer can still delay a worker on the same provider.
   Automatic workers check live interactive demand again before each model

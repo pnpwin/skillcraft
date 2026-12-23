@@ -1186,17 +1186,17 @@ def worker_policy(config, *, scheduled):
 
 def _profile_launch_approved(config, *, scheduled):
     """Keep the caller's literal paths. Resolving a stale scope can select a different profile."""
-    from scripts.learning_profile import profile_context, profile_policy, same_profile, saved_profile_scope
+    from scripts.learning_profile import (
+        profile_context, profile_policy, same_profile, saved_profile_scope, withdrawal_current, worker_purpose,
+    )
 
+    if worker_purpose(config) == 'revoked':
+        return not scheduled and withdrawal_current(config)
     scope = saved_profile_scope(config)
     root, profile = scope['root'], scope['task_profile']
     try:
         with registry.checking_enrollment():
             fresh = profile_policy(scope, clock_only=True)
-            if 'fingerprint' not in config:
-                # Only a confirmed withdrawal can still need local restoration.
-                # An unreadable grant or a restored policy needs a fresh wake.
-                return not scheduled and fresh is None and same_profile(config, profile_context(root, profile))
             return bool(fresh and not fresh.get('automation_needs_approval')
                         and fresh['fingerprint'] == config['fingerprint']
                         and (policy(fresh) or (not scheduled and not policy(config)))

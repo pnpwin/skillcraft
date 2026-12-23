@@ -435,6 +435,380 @@ class HermesWakeTests(unittest.TestCase):
         self.start(mode)
         self.spawn.assert_called_once()
 
+    def interrupt_task(self, *, count=1):
+        from scripts import learning_batch, learning_reflection
+
+        with learning.connection(self.config) as db:
+            db.executescript(learning_reflection.SCHEMA)
+            learning_batch.due(db, self.config['automation'])
+            db.execute("UPDATE learning_automation_schedule SET next_due_at='2999-01-01T00:00:00+00:00'")
+            batch = db.execute("INSERT INTO learning_batches(status,created_at,updated_at,report) "
+                               "VALUES('running','2026','2026','{}')").lastrowid
+            for ordinal in range(count):
+                db.execute("INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,"
+                           "row_ids,scope_hash,status,updated_at) VALUES(?,?,'reflect','example',?,"
+                           "'observations','[]',?,'running','2026')",
+                           (batch, ordinal, f'topic-{ordinal}', learning_batch._scope_hash(self.config)))
+            return batch
+
+    def task_states(self):
+        with learning.connection(self.config) as db:
+            return [(batch, item, result and json.loads(result)['status']) for batch, item, result in db.execute(
+                "SELECT b.status,i.status,i.result FROM learning_batches b "
+                "JOIN learning_batch_items i ON i.batch_id=b.id ORDER BY i.id")]
+
+    @contextmanager
+    def retain_wake(self, *, inventory=True):
+        with ExitStack() as cleanup:
+            saved = []
+
+            def inherit(command, *, pass_fds, **kwargs):
+                lock, = pass_fds
+                fd = os.dup(lock)
+                cleanup.callback(os.close, fd)
+                saved.extend([*command[command.index('--hermes-home'):-1], str(fd)])
+
+            with patch.object(learning.subprocess, 'Popen', side_effect=inherit) as spawn:
+                learning_profile.wake_profile(self.project, self.profile, recovery_only=inventory)
+                spawn.assert_called_once()
+            yield saved
+
+    def deliver(self, args):
+        fd = os.dup(int(args[-1]))
+        self.assertEqual(0, learning.main([*args[:-1], str(fd)]))
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def trace_delivery(self, args, trace):
+        connect = sqlite3.connect
+        errors = []
+
+        def checked(sql):
+            try:
+                trace(sql)
+            except Exception as error:
+                errors.append(error)  # SQLite suppresses exceptions in trace callbacks.
+
+        def opened(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(checked)
+            return db
+
+        with patch.object(sqlite3, 'connect', opened):
+            self.deliver(args)
+        if errors:
+            raise errors[0]
+
+    def test_restored_approval_requires_a_new_wake_even_for_an_interrupted_batch(self):
+        completed = []
+        for timer in (True, False):
+            self.enroll(timer=timer)
+            self.interrupt_task()
+            for marker in self.markers:
+                for inventory in (True, False):
+                    with (self.subTest(timer=timer, marker=marker.parent, inventory=inventory),
+                          ExitStack() as cleanup):
+                        with self.moved(marker, link=False):
+                            args = cleanup.enter_context(self.retain_wake(inventory=inventory))
+                        before = scheduler.registry.read()
+                        with (patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening,
+                              patch('scripts.learning_batch.run_batch', return_value={'status': 'not_due'}) as run):
+                            self.deliver(args)
+                            self.deliver(args)
+                        run.assert_not_called()
+                        opening.assert_not_called()
+                        self.assertEqual(before, scheduler.registry.read())
+                        self.assertEqual([*completed, ('running', 'running', None)], self.task_states())
+            with self.retain_wake() as fresh:
+                self.deliver(fresh)
+            completed.append(('done', 'done', 'no_evidence'))
+            self.assertEqual(completed, self.task_states())
+
+    def test_unreadable_grant_cannot_authorize_local_recovery_or_scheduled_work(self):
+        self.interrupt_task()
+        read = learning.read_regular
+        denied = []
+
+        def unavailable(path, *args, **kwargs):
+            if path == self.markers[0]:
+                denied.append(path)
+                raise PermissionError
+            return read(path, *args, **kwargs)
+
+        with ExitStack() as cleanup:
+            with self.moved(self.markers[0], link=False):
+                args = cleanup.enter_context(self.retain_wake())
+            with (patch.object(learning, 'read_regular', side_effect=unavailable),
+                  patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening):
+                self.deliver(args)
+                self.assertTrue(denied)
+                opening.assert_not_called()
+            with patch.object(scheduler, 'defer_worker', return_value=True) as preflight:
+                self.deliver([*args[:-2], '--scheduler', *args[-2:]])
+                preflight.assert_not_called()
+        self.assertEqual([('running', 'running', None)], self.task_states())
+
+    def test_withdrawal_cannot_hide_a_temporary_failure_reading_the_other_grant(self):
+        read = learning.read_regular
+
+        def unavailable(path, *args, **kwargs):
+            if path == peer:
+                raise PermissionError
+            return read(path, *args, **kwargs)
+
+        for marker, peer in (self.markers, self.markers[::-1]):
+            self.interrupt_task()
+            with self.subTest(marker=marker.parent), self.moved(marker, link=False), self.retain_wake() as args:
+                with patch.object(learning, 'read_regular', side_effect=unavailable):
+                    self.deliver(args)
+                self.assertEqual(('running', 'running', None), self.task_states()[-1])
+                self.deliver(args)
+                self.assertEqual(('interrupted', 'done', 'approval_changed'), self.task_states()[-1])
+
+    def test_revoked_recovery_finishes_once_and_cannot_take_a_later_task(self):
+        self.interrupt_task()
+        with ExitStack() as cleanup:
+            with self.moved(self.markers[0], link=False):
+                args = cleanup.enter_context(self.retain_wake())
+                self.deliver(args)
+                self.deliver(args)
+            local = ('interrupted', 'done', 'approval_changed')
+            self.assertEqual([local], self.task_states())
+            self.interrupt_task()
+            self.deliver(args)
+            self.assertEqual([local, ('running', 'running', None)], self.task_states())
+        with self.retain_wake() as fresh:
+            self.deliver(fresh)
+        self.assertEqual([local, ('done', 'done', 'no_evidence')], self.task_states())
+
+    def test_approval_returning_during_the_local_scan_preserves_the_task(self):
+        self.interrupt_task()
+        find = learning_profile._unfinished_task_items
+        with ExitStack() as cleanup, ExitStack() as withdrawal:
+            withdrawal.enter_context(self.moved(self.markers[1], link=False))
+            args = cleanup.enter_context(self.retain_wake())
+
+            def restored(db):
+                items = find(db)
+                withdrawal.close()
+                return items
+
+            with patch.object(learning_profile, '_unfinished_task_items', side_effect=restored) as scan:
+                self.deliver(args)
+            scan.assert_called_once()
+        self.assertEqual([('running', 'running', None)], self.task_states())
+
+    def test_recovery_rechecks_after_the_writer_and_between_items_of_one_batch(self):
+        self.interrupt_task(count=2)
+        pending = ('running', 'running', None)
+        for boundary in ('BEGIN', 'UPDATE learning_batch_items', 'COMMIT'):
+            with ExitStack() as withdrawal, ExitStack() as cleanup:
+                withdrawal.enter_context(self.moved(self.markers[0], link=False))
+                args = cleanup.enter_context(self.retain_wake())
+                seen = []
+
+                def trace(sql):
+                    if not seen and sql.startswith(boundary):
+                        withdrawal.close()
+                        seen.append(sql)
+
+                self.trace_delivery(args, trace)
+                self.assertTrue(seen)
+                states = self.task_states()
+                self.assertIn(pending, states)
+                self.assertEqual(1 if boundary == 'COMMIT' else 2, states.count(pending))
+        with self.retain_wake() as fresh:
+            self.deliver(fresh)
+        self.assertCountEqual([('done', 'done', status) for status in ('approval_changed', 'no_evidence')],
+                              self.task_states())
+
+    def test_existing_enrollment_lock_covers_recovery_through_commit(self):
+        from scripts import learning_defaults
+
+        for managed in (False, True):
+            marker = self.markers[0]
+            lock = self.project / learning.CONFIG.parent
+            if managed:
+                self.project = self.home / 'managed'
+                self.project.mkdir()
+                learning.native_inventory(self.project, 'hermes', 'test:model', hermes_home=self.profile)
+                self.assertTrue(learning.observe(self.project, 'hermes', 'session', 'turn', 'user', 'test', [],
+                                                 hermes_home=self.profile, artifact_snapshot=False))
+                self.config = scheduler._load(self.project, self.profile)
+                self.assertTrue(self.config['managed_defaults'])
+                marker = learning.learning_state(self.project) / learning_defaults.RECORD
+                lock = marker.parent / 'defaults.lock'
+            self.interrupt_task()
+            with (self.subTest(managed=managed), self.moved(marker, link=False),
+                  self.retain_wake() as args, ExitStack() as cleanup):
+                fd = os.open(lock, os.O_RDONLY)
+                cleanup.callback(os.close, fd)
+                held = []
+
+                def trace(sql):
+                    if sql.startswith(('UPDATE learning_batch_items', 'COMMIT')):
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            held.append(True)
+                        else:
+                            held.append(False)
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+
+                self.trace_delivery(args, trace)
+                self.assertEqual([True, True], held)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_partial_settings_cannot_turn_a_pending_recovery_into_a_write(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        self.interrupt_task()
+        options = self.home / PREFERENCES
+        write_json(options, {'enabled': False})
+        with self.retain_wake() as args:
+            options.write_text('{')
+            self.deliver(args)
+            self.assertEqual([('running', 'running', None)], self.task_states())
+            options.unlink()
+            for marker in self.markers:
+                with self.moved(marker, link=False):
+                    try:
+                        marker.write_bytes(b'{"config_sha256":')
+                        self.deliver(args)
+                        self.assertEqual([('running', 'running', None)], self.task_states())
+                    finally:
+                        marker.unlink()
+
+    def test_first_enrollment_waits_when_recovery_found_no_enrollment_files(self):
+        from scripts import learning_defaults
+
+        self.interrupt_task()
+        (self.project / learning.CONFIG.parent).rename(self.home / 'old-config')
+        learning.learning_state(self.project).rename(self.home / 'old-shared')
+        self.markers[0].unlink()
+        flock = fcntl.flock
+        blocked = []
+
+        def nonblocking(fd, flags):
+            return flock(fd, flags | fcntl.LOCK_NB)
+
+        def trace(sql):
+            if not sql.startswith('UPDATE learning_batch_items'):
+                return
+            with patch.object(fcntl, 'flock', nonblocking), patch.dict(os.environ, {learning.INTERNAL: '0'}):
+                for enroll in (learning_defaults.enroll_native_scope, learning.enroll_automatic_policy):
+                    try:
+                        enroll(self.project, 'hermes', 'test:model', hermes_home=self.profile)
+                    except BlockingIOError:
+                        blocked.append(enroll)
+
+        with self.retain_wake() as args:
+            self.trace_delivery(args, trace)
+        self.assertEqual([learning_defaults.enroll_native_scope, learning.enroll_automatic_policy], blocked)
+        self.assertEqual([('interrupted', 'done', 'approval_changed')], self.task_states())
+        learning.enroll_automatic_policy(self.project, 'hermes', 'test:model', hermes_home=self.profile)
+        self.assertIsNotNone(learning_profile.profile_policy(learning_profile.profile_context(self.project, self.profile)))
+
+    def interrupt_publication(self):
+        from scripts import learning_candidates
+
+        batch = self.interrupt_task()
+        draft = self.home / 'draft'
+        draft.mkdir()
+        (draft / 'SKILL.md').write_text('---\nname: example\ndescription: Check synthetic records.\n---\nCheck rows.\n')
+        candidate = learning_candidates.stage_candidate(
+            project_root=self.project, state_dir=self.state, content_path=draft, name='example',
+            candidate_id='example', lesson={'lesson_id': 'lesson', 'task_evidence': True})
+        with learning.connection(self.config) as db:
+            source = db.execute("INSERT INTO observations(witness,harness,session,turn,kind,topic,independent,excerpt) "
+                                "VALUES('example','hermes','s','t','success','topic-0','example','Checked')").lastrowid
+            lesson = dict(task_evidence=True, reflection_batch=batch, considered_task_ids=[source],
+                          candidate_version=candidate['candidate_hash'], before_version=candidate['source_hash'])
+            db.execute("UPDATE learning_batch_items SET row_ids=? WHERE batch_id=?", (json.dumps([source]), batch))
+            db.execute("INSERT INTO learning_lessons VALUES('lesson',1,'topic-0','[]',?,?,'example')",
+                       (json.dumps([source]), json.dumps(lesson)))
+        with (patch.object(learning_candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            learning_candidates.apply_candidate(
+                project_root=self.project, state_dir=self.state, candidate_id='example',
+                publication_state=learning.learning_state(self.project), harness='codex', catalog_probe=self.fail,
+                basic_review=lambda record, snapshot: {'status': 'passed'})
+        return Path(candidate['target_path'])
+
+    def test_approval_returning_at_the_publication_slot_cancels_the_rollback(self):
+        from scripts import learning_candidates
+
+        target = self.interrupt_publication()
+        before = (target / 'SKILL.md').read_bytes()
+        slot = learning_profile.publication_slot
+
+        @contextmanager
+        def restored(*args):
+            with slot(*args) as held:
+                withdrawal.close()
+                yield held
+
+        def candidate_status():
+            return learning_candidates.load_candidate(candidate_id='example', state_dir=self.state)[0]['status']
+
+        with ExitStack() as withdrawal, ExitStack() as cleanup:
+            withdrawal.enter_context(self.moved(self.markers[0], link=False))
+            args = cleanup.enter_context(self.retain_wake())
+            with patch.object(learning_profile, 'publication_slot', restored):
+                self.deliver(args)
+            self.assertTrue(self.markers[0].is_file())
+            self.assertEqual('applying', candidate_status())
+            self.assertEqual(before, (target / 'SKILL.md').read_bytes())
+            self.assertEqual([('running', 'running', None)], self.task_states())
+            with self.moved(self.markers[0], link=False):
+                self.deliver(args)
+                self.deliver(args)
+            self.assertEqual('rolled_back', candidate_status())
+            self.assertFalse(target.exists())
+            self.assertEqual([('interrupted', 'done', 'approval_changed')], self.task_states())
+
+    def test_return_during_update_keeps_only_the_receipt_of_a_completed_rollback(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        target = self.interrupt_publication() / 'SKILL.md'
+        original = target.read_bytes()
+        options = self.home / PREFERENCES
+
+        def resume(sql):
+            if sql.startswith('UPDATE learning_batch_items'):
+                options.unlink()
+
+        for edited in (True, False):
+            target.write_bytes(original + b'Owner note.\n' if edited else original)
+            write_json(options, {'enabled': False})
+            with self.retain_wake() as args:
+                self.trace_delivery(args, resume)
+            self.assertFalse(options.exists())
+            if edited:
+                self.assertEqual(original + b'Owner note.\n', target.read_bytes())
+                self.assertEqual([('running', 'running', None)], self.task_states())
+            else:
+                self.assertFalse(target.exists())
+                self.assertEqual([('interrupted', 'done', 'approval_changed')], self.task_states())
+
+    def test_older_profile_command_without_a_purpose_defers_before_preflight(self):
+        with learning.connection(self.config):
+            pass
+
+        def without_purpose(args):
+            if '--hermes-wake' in args:
+                index = args.index('--hermes-wake')
+                del args[index:index + 2]
+            with (patch.object(scheduler, 'defer_worker', return_value=True) as preflight,
+                  patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening):
+                self.assertEqual(0, learning.main(args))
+                preflight.assert_not_called()
+                opening.assert_not_called()
+
+        for mode in ('scheduled', 'native'):
+            with self.subTest(mode=mode):
+                self.replay_child(mode, without_purpose)
+
     def test_child_requires_original_directories_even_with_the_same_files(self):
         with learning.connection(self.config):
             pass

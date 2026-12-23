@@ -2166,11 +2166,13 @@ def _follow_up(config, db, reader, **options):
     return run_batch(config, db, **options)
 
 
-def work_profile(project, profile, lock_fd, *, selected=None):
+def work_profile(project, profile, lock_fd, *, selected=None, revoked_only=False):
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_retries import WAITING_STATUSES
-    from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, wake_profile
+    from scripts.learning_profile import (
+        profile_context, profile_policy, recover_revoked_tasks, wake_profile, withdrawal_current,
+    )
     from scripts.learning_scheduler import preflight_deferred, service_queue_allowed, worker_reader
 
     try:
@@ -2187,6 +2189,12 @@ def work_profile(project, profile, lock_fd, *, selected=None):
     os.environ[INTERNAL] = '1'
     try:
         with project_lock(scope, lock_fd):
+            if revoked_only:
+                # Only a fresh approved wake can enter the ordinary batch path.
+                if withdrawal_current(scope):
+                    recover_revoked_tasks(scope)
+                return
+
             def reload_config():
                 return profile_policy(scope)
 
