@@ -62,7 +62,11 @@ Check the [selected Python](configuration.md#python-runtime) before collecting a
 
 ```mermaid
 flowchart TD
-    HOST["Native collector"] --> PY{"Selected Python 3.14.0 or newer?"}
+    HOST["Native collector"] --> LOCAL{"Codex request ID or tool result without a possible skill read?"}
+    LOCAL -->|Yes| SAME{"Valid package and same checked CPython in this pending turn?"}
+    SAME -->|Yes| RECORD["Record local evidence without starting Python again"]
+    SAME -->|No| PY{"Selected Python 3.14.0 or newer and package valid?"}
+    LOCAL -->|No| PY
     PY -->|Yes| OK["Clear the notice on a new prompt and check Learning eligibility"]
     PY -->|No or unknown| SKIP["Skip Learning and let the task continue"]
     SKIP --> USER{"New failure on a primary prompt with a model context hook?"}

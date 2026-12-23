@@ -110,46 +110,168 @@ class PythonUnavailable(Exception):
         self.package_error = package_error
 
 
-def _interpreter_version(path):
+class _TurnPython:
+    """A positive prompt check can cover local bookkeeping in that turn only."""
+
+    def __init__(self, session, turn, previous=None):
+        self.scope = (session, turn, python_runtime.REQUIRED, 'SKILLCRAFT_VENV' in os.environ)
+        self.previous = previous
+        self.verified = None
+
+    def stamp(self, files):
+        return hashlib.sha256(os.fsencode(repr((self.scope, files)))).hexdigest()
+
+
+def _python_files(path):
+    """Return a reusable CPython prefix, if known, and the identity of the installation."""
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    def optional(file):
+        try:
+            return identity(file.stat())
+        except FileNotFoundError:
+            return None
+
+    try:
+        if not path.is_absolute() or not os.access(path, os.X_OK):
+            return None
+        target = path.resolve(strict=True)
+        info = target.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        directory = path.parent.resolve(strict=True)
+        config_dirs = dict.fromkeys((path.parent, path.parent.parent, directory.parent))
+        configs = tuple(optional(folder / 'pyvenv.cfg') for folder in config_dirs)
+        files = (str(path), str(directory), str(target), identity(path.lstat()), identity(info), configs)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    # A launcher can stay in place during a framework or shared library
+    # update. Unknown layouts must still get the normal version probe.
+    try:
+        if target.parent.name == 'bin' and re.fullmatch(r'python3\.\d+t?', target.name):
+            prefix = target.parent.parent
+            lib = prefix / 'lib'
+            libraries = (optional(prefix / 'Python'), optional(lib / f'lib{target.name}.dylib'),
+                         optional(lib / f'lib{target.name}.so.1.0'))
+            stdlib = lib / target.name
+            codecs = tuple(optional(stdlib / 'encodings' / name)
+                           for name in ('__init__.py', 'aliases.py', 'utf_8.py'))
+            if any(libraries) and all(codecs):
+                # macOS framework builds launch a second executable in Python.app.
+                app = optional(prefix / 'Resources/Python.app/Contents/MacOS/Python')
+                return str(prefix), (*files, libraries, app, codecs, optional(stdlib / 'linecache.py'))
+    except OSError:
+        pass
+    return None, files
+
+
+# Run this optional check inside the isolated version probe. Keep the loaded
+# library names in that process. A separate dependency outside the tracked
+# runtime (e.g. a package manager's libintl) means we must probe each time.
+_DIRECT_CHECK = """
+def direct(path, prefix):
+    if sys.implementation.name != 'cpython':
+        return False
+    import os
+    # macOS can canonicalize the venv directory. Preserve the final name
+    # and directory identity so a delegation to another bin does not match.
+    if sys.executable != path and (
+        os.path.basename(sys.executable) != os.path.basename(path) or
+        os.path.realpath(os.path.dirname(sys.executable)) != os.path.realpath(os.path.dirname(path))
+    ):
+        return False
+    if os.path.realpath(sys.base_prefix) != prefix:
+        return False
+    from ctypes.util import dllist
+    binary = os.path.realpath(path)
+    name = os.path.basename(binary)
+    known = {binary, prefix + '/Python', prefix + '/Resources/Python.app/Contents/MacOS/Python',
+             prefix + '/lib/lib' + name + '.dylib', prefix + '/lib/lib' + name + '.so.1.0'}
+    images = dllist()
+    system = ('/System/Library/', '/usr/lib/') if sys.platform == 'darwin' else ('/lib/', '/lib64/', '/usr/lib/')
+    for image in images:
+        if not image or image.startswith(system) or image.startswith('linux-vdso.'):
+            continue
+        if image not in known and not image.startswith(prefix + '/lib/' + name + '/lib-dynload/'):
+            return False
+    return bool(images)
+
+try:
+    if direct(sys.argv[1], sys.argv[2]):
+        print(sys.argv[3])
+except Exception:
+    pass
+"""
+
+
+def _interpreter_version(path, *, prefix=None):
     """Only ask for the version. Do not send project input to an unchecked runtime."""
     try:
-        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-            return None
+        command = 'import sys; print(*sys.version_info)'
+        args = []
+        if prefix:
+            # A launcher may delegate to a different Python on every invocation.
+            marker = os.urandom(16).hex()
+            args = [str(path), prefix, marker]
+            command += _DIRECT_CHECK
         result = subprocess.run(
-            [str(path), '-I', '-S', '-B', '-c', 'import sys; print(*sys.version_info)'],
+            [str(path), '-I', '-S', '-B', '-c', command, *args],
             cwd='/', env={'PATH': os.defpath}, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=1,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.SubprocessError:
+        # Optional inspection must not disqualify an otherwise usable Python.
+        if prefix:
+            return _interpreter_version(path)
+        return None, False
+    except OSError:
+        return None, False
+    output = result.stdout
+    direct = bool(prefix) and output.endswith(b'\n' + marker.encode('ascii') + b'\n')
+    if direct:
+        output = output[:-len(marker) - 1]
     version = re.fullmatch(rb'(\d{1,3}) (\d{1,3}) (\d{1,3}) (alpha|beta|candidate|final) (\d{1,3})\n',
-                           result.stdout)
+                           output)
     if version:
         major, minor, micro, level, serial = version.groups()
-        return int(major), int(minor), int(micro), level.decode('ascii'), int(serial)
-    return None
+        return (int(major), int(minor), int(micro), level.decode('ascii'), int(serial)), direct
+    return None, False
 
 
-def python_executable(plugin_root):
+def python_executable(plugin_root, *, check=None):
     configured = os.environ.get('SKILLCRAFT_VENV')
     if configured is not None:
-        candidate = Path(configured) / 'bin/python'
-        version = _interpreter_version(candidate)
-        if version and python_runtime.supported(version):
-            return str(candidate)
-        raise PythonUnavailable(version)
-    xdg_data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
-    candidates = [
-        plugin_root / 'skills/skillcraft/.venv/bin/python',
-        xdg_data / 'skillcraft/venv/bin/python',
-        Path.home() / '.local/share/skillcraft/venv/bin/python',
-    ]
+        candidates = [Path(configured) / 'bin/python']
+    else:
+        xdg_data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
+        candidates = [
+            plugin_root / 'skills/skillcraft/.venv/bin/python',
+            xdg_data / 'skillcraft/venv/bin/python',
+            Path.home() / '.local/share/skillcraft/venv/bin/python',
+        ]
     detected = None
     for candidate in dict.fromkeys(candidates):
-        version = _interpreter_version(candidate)
+        before = _python_files(candidate)
+        if before is None:
+            continue
+        prefix, files = before
+        stamp = check.stamp(files) if check and prefix else None
+        if stamp and stamp == check.previous:
+            # A receipt is never authority to launch an interpreter.
+            return None
+        version, direct = _interpreter_version(candidate, prefix=prefix if stamp and not check.previous else None)
         if version and python_runtime.supported(version):
+            if before != _python_files(candidate):
+                raise PythonUnavailable()
+            if direct:
+                check.verified = stamp
             return str(candidate)
         detected = detected or version
+    if configured is not None:
+        raise PythonUnavailable(detected)
     # Desktop can run the hook with Apple's Python 3.9, even when a newer
     # Python comes first in the user's interactive shell.
     if sys.executable and python_runtime.supported(sys.version_info):
@@ -573,16 +695,26 @@ def merge_tool_event(previous, incoming):
     return merged
 
 
+def _tool_command(event):
+    inputs = event.get('tool_input')
+    command = inputs.get('command') if isinstance(inputs, dict) else None
+    return command if isinstance(command, str) else None
+
+
+def _may_read_skill(event):
+    tool = event.get('tool_name')
+    if not isinstance(tool, str) or tool.lower() not in COMMAND_TOOLS:
+        return False
+    command = _tool_command(event)
+    return command is None or 'SKILL.md' in command
+
+
 def read_checkpoint(event, identity, state, python, script, project, automatic):
     """Record a fresh inventory only for a candidate read in the pending turn."""
     versions = state.get('versions')
     if not isinstance(versions, list) or not versions or (automatic and not state.get('automation')):
         return []
-    tool_input = event.get('tool_input')
-    command = tool_input.get('command') if isinstance(tool_input, dict) else None
-    names_skill = isinstance(command, str) and 'SKILL.md' in command
-    if isinstance(command, str) and not names_skill:
-        return []
+    names_skill = _tool_command(event) is not None  # The caller filtered out unrelated commands.
     # Older hooks can omit the command. The matching native completion can
     # also resolve relative paths before inventory is taken.
     matches = versioned_reads(event.get('transcript_path'), event['session_id'],
@@ -620,7 +752,7 @@ def post_tool_use(event, state_path, turn, state, *, python, script, project, au
             elif tool == 'Bash':
                 status = 'ok'
     checkpoint = (read_checkpoint(event, identity, state, python, script, project, automatic)
-                  if status != 'error' and tool.lower() in COMMAND_TOOLS else [])
+                  if python is not None and status != 'error' and _may_read_skill(event) else [])
     path = tool_state_path(state_path, turn)
     lock_path = path.with_suffix('.lock')
     try:
@@ -1258,7 +1390,14 @@ def capture(event):
     try:
         if not python_runtime.valid_package(Path(__file__).resolve().parents[2]):
             raise PythonUnavailable(package_error=True)
-        python = python_executable(plugin_root)
+        check = None
+        if prompt and state_path:
+            check = _TurnPython(session_key, turn)
+        elif event_name == 'PostModelRequest' or (event_name == 'PostToolUse' and not _may_read_skill(event)):
+            previous = state.get('turn_python')
+            if isinstance(previous, str) and previous:
+                check = _TurnPython(session_key, turn, previous)
+        python = python_executable(plugin_root, check=check)
     except PythonUnavailable as error:
         if active:
             reason = 'python_3_14_required' if error.version else 'python_unavailable'
@@ -1360,8 +1499,10 @@ def capture(event):
         if accepted and state_path:
             discard_tool_state(state_path, state.get('pending_turn'))
             recent_turns = [item for item in prompt_turns if isinstance(item, str)] + [turn]
+            state.pop('turn_python', None)
             write_state(state_path, {
                 **state,
+                **({'turn_python': check.verified} if check and check.verified else {}),
                 **({'learning_root': project} if automatic else {}),
                 'pending_turn': turn,
                 'completed_model_requests': {},
