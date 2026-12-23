@@ -822,9 +822,15 @@ def connection(config, *, worker=False, route_grants=None):
 
     check()
     state = config['state']
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # The Home handoff attaches the existing project journal in mode=rw.
-    with closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True)) as db:
+    if config.get('task_profile') and (worker or '_profile_directories' in config):
+        from scripts.learning_profile import profile_database
+
+        database = profile_database(config, initialize=not worker)
+    else:
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # The Home handoff attaches the existing project journal in mode=rw.
+        database = closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True))
+    with database as db:
         # Opening SQLite can wait behind a change in owner or profile policy.
         check()
         db.row_factory = sqlite3.Row
@@ -1052,6 +1058,16 @@ def launch_files(config, *, scheduled, timer=False, wait=False):
             yield lock, log
 
 
+def profile_arguments(config):
+    """Carry the selected file across exec, without changing the on-disk registration."""
+    if not (profile := config.get('task_profile')):
+        return []
+    args = ['--hermes-home', str(profile)]
+    if journal := config.get('_profile_journal'):
+        args.extend(('--hermes-journal', str(journal[0]), str(journal[1])))
+    return args
+
+
 def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler=False):
     from scripts.learning_automation import permits
     if config.get('automation_needs_approval') or not permits(config, 'background'):
@@ -1060,8 +1076,7 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
     # worker is active cannot create a backlog of redundant processes.
     isolation = ['-I', '-S'] if sys.flags.isolated and sys.flags.no_site else []
     command = [sys.executable, *isolation, '-B', str(Path(__file__).resolve())]
-    if profile := config.get('task_profile'):
-        command.extend(('--hermes-home', str(profile)))
+    command.extend(profile_arguments(config))
     args = ['work', str(config['root'])]
     if scheduler:
         args.append('--scheduler')
@@ -2737,6 +2752,10 @@ def _run_worker(args, home, function, *positional, worker_config=None, **options
         # though it already owns worker.lock. Only a dispatched worker waits.
         try:
             worker_config = learning_scheduler._load(args.project.resolve(), home)
+            if home is not None and options.get('journal_id') is not None and (
+                    not worker_config or worker_config.get('_profile_journal') != options['journal_id']):
+                os.close(args.lock_fd)
+                return _SCHEDULED_DEFERRED
             if not worker_config:
                 raise ValueError('Scheduled Learning is no longer authorized')
             deferred = learning_scheduler.defer_worker(worker_config)
@@ -2775,6 +2794,7 @@ def main(argv=None):
 
     cli = CommandParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
+    cli.add_argument('--hermes-journal', type=int, nargs=2, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
     tick = sub.add_parser('scheduler-tick', help='Check registered journals once and wake due workers')
@@ -2907,6 +2927,9 @@ def main(argv=None):
     args = cli.parse_args(argv)
     try:
         home = args.hermes_home
+        journal_id = tuple(args.hermes_journal) if args.hermes_journal else None
+        if journal_id and (home is None or args.command not in ('work', 'idle-timer')):
+            raise ValueError('A journal identity requires a Hermes worker or timer handoff')
         if home is not None:
             journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
                                 'recover-hermes', 'periodic-turn', 'work', 'idle-timer'}
@@ -2931,7 +2954,7 @@ def main(argv=None):
             return 0
         if args.command == 'idle-timer':
             from scripts.learning_scheduler import serve
-            serve(args.project, home, args.descriptor)
+            serve(args.project, home, args.descriptor, journal_id=journal_id)
             return 0
         if args.command == 'work' and home is not None:
             if (args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None
@@ -2939,7 +2962,7 @@ def main(argv=None):
                 raise ValueError('Profile task work requires the inherited Hermes hook lock')
             from scripts.learning_worker import work_profile
 
-            _run_worker(args, home, work_profile, args.project, home, args.lock_fd)
+            _run_worker(args, home, work_profile, args.project, home, args.lock_fd, journal_id=journal_id)
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)

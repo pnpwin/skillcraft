@@ -2132,13 +2132,13 @@ def _worker_journal(config, *, background, handoff=False):
             yield db
     except InspectionStopped:
         if profile := config.get('task_profile'):
-            from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks
+            from scripts.learning_profile import profile_context, profile_policy, recover_revoked_tasks, same_profile
 
             # A temporary read error alone is not evidence of revocation.
             revoked = False
             with suppress(OSError, EnrollmentUnavailable), checking_enrollment():
                 scope = profile_context(config['root'], profile)
-                revoked = scope and scope['state'] == config['state'] and not profile_policy(scope, clock_only=True)
+                revoked = same_profile(config, scope) and not profile_policy(scope, clock_only=True)
             if revoked:
                 recover_revoked_tasks(scope)
         else:
@@ -2158,7 +2158,7 @@ def _follow_up(config, db, reader, **options):
     return run_batch(config, db, **options)
 
 
-def work_profile(project, profile, lock_fd):
+def work_profile(project, profile, lock_fd, *, journal_id=None):
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_retries import WAITING_STATUSES
@@ -2171,7 +2171,8 @@ def work_profile(project, profile, lock_fd):
     except (OSError, EnrollmentUnavailable):
         os.close(lock_fd)
         return Deferred('policy_unavailable_or_disabled').report()
-    if scope is None:
+    if not scope or '_profile_journal' not in scope or (
+            journal_id is not None and scope['_profile_journal'] != journal_id):
         os.close(lock_fd)
         return
     report = None
@@ -2220,7 +2221,8 @@ def work_profile(project, profile, lock_fd):
     # A completion delivered while this worker held the lock can be due now.
     if allow_queue and report.get('status') not in WAITING_STATUSES:
         with suppress(InspectionStopped), _check_busy_worker(config, background=True):
-            wake_profile(scope['root'], scope['task_profile'], after_message=latest_message)
+            wake_profile(scope['root'], scope['task_profile'], after_message=latest_message,
+                         journal_id=scope['_profile_journal'])
     return report
 
 

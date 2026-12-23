@@ -423,8 +423,19 @@ verifies the published skill in the profile's native catalog. Existing
 connected profiles use their current approval.
 
 An automatic wake stays bound to its original project, profile and state
-directories. The worker and idle timer recheck them and both approvals before
-opening the lock, after acquiring it and before passing it to the child.
+directories and to the selected profile journal. The worker and idle timer
+recheck them and both approvals before opening the lock, after acquiring it
+and before passing it to the child. The private handoff option
+`--hermes-journal` carries the device and file numbers for that operation.
+The child checks the selection at startup. Task work and recovery open an
+existing database and check the file again before using it. If the file
+disappears or changes identity, restore the original journal before retrying.
+The initial capture in a newly enrolled profile can still create a journal.
+If only the selected journal is missing or replaced, an approved standard
+timer waits for that file to return and checks on its usual idle interval.
+If approval ends while the file is absent, only possible local publication
+recovery can keep the timer waiting. It rechecks approval before acting.
+If the handoff itself was cancelled, the next eligible wake can retry.
 If you move a profile, a link or directory copy at the previous path cannot
 redirect an in-flight wake. The directory check lasts for that operation.
 Restore the original location and approvals for the next eligible wake.

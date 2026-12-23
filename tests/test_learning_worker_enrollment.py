@@ -56,19 +56,24 @@ class WorkerEnrollmentTest(unittest.TestCase):
         def withdraw(path, *args, **kwargs):
             nonlocal calls
             db = connect(path, *args, **kwargs)
-            if path == config['state'] / 'journal.sqlite':
+            journal = config['state'] / 'journal.sqlite'
+            if path == journal or path == journal.as_uri() + '?mode=rw':
                 calls += 1
                 if calls == opening:
                     marker.rename(saved)
                 if calls >= opening:
-                    db.set_trace_callback(lambda sql: reads.append(sql.split()[0]))
+                    number = calls
+                    db.set_trace_callback(lambda sql: reads.append((number, sql)))
             return db
 
         try:
             with patch.object(sqlite3, 'connect', side_effect=withdraw):
                 yield
             self.assertTrue(saved.exists())
-            self.assertEqual([], reads)
+            # The normal connection cannot run any SQL. A separate recovery
+            # connection can check for interrupted tasks after withdrawal.
+            expected = [(opening + 1, "SELECT name FROM sqlite_master WHERE type='table'")]
+            self.assertEqual(expected if config.get('task_profile') else [], reads)
         finally:
             if saved.exists():
                 saved.rename(marker)
@@ -1308,7 +1313,8 @@ class WorkerEnrollmentTest(unittest.TestCase):
 
                 def watching(path, *args, **kwargs):
                     db = connect(path, *args, **kwargs)
-                    if path == config['state'] / 'journal.sqlite':
+                    journal = config['state'] / 'journal.sqlite'
+                    if path == journal or path == journal.as_uri() + '?mode=rw':
                         db.set_trace_callback(trace)
                     return db
 

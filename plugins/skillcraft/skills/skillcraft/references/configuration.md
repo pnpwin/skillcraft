@@ -368,8 +368,12 @@ inherits periodic Improve when `periodic_review` is omitted.
   A connected Hermes profile needs both the shared and profile approvals.
   The worker and idle timer check the original project, profile and state
   directories before opening their lock and log and before starting the process.
-  A link to a relocated profile cannot redirect an existing wake.
-  Withdrawing either excludes the profile's prompts from competing workers'
+  A link to a relocated profile cannot redirect an existing wake. Once the
+  worker or timer selects a profile journal, the handoff also checks that
+  file. If it disappears or another file takes its place, work pauses.
+  An active standard timer checks again on its usual idle interval.
+  Enrollment can precede the first capture, which can create the journal.
+  Withdrawing either approval excludes the profile's prompts from competing workers'
   decisions. An approved peer can still delay a worker on the same provider.
   Automatic workers check live interactive demand again before each model
   submission, including the next item, a nested check and a retry. A competing

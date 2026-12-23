@@ -98,7 +98,7 @@ def start(config, *, profile_approved=None):
 
 
 def _start_idle_timer(config, *, environment=None):
-    from scripts.learning import launch_files
+    from scripts.learning import launch_files, profile_arguments
 
     script = Path(__file__).with_name('learning.py').resolve()
     with launch_files(config, scheduled=True, timer=True) as files:
@@ -107,8 +107,7 @@ def _start_idle_timer(config, *, environment=None):
         lock, log = files
         isolated = environment is not None or (sys.flags.isolated and sys.flags.no_site)
         command = [sys.executable, *(['-I', '-S'] if isolated else []), '-B', str(script)]
-        if config.get('task_profile'):
-            command.extend(('--hermes-home', str(config['task_profile'])))
+        command.extend(profile_arguments(config))
         command.extend(('idle-timer', str(config['root']), str(lock.fileno())))
         subprocess.Popen(command, cwd=config['root'], env=environment, stdin=subprocess.DEVNULL, stdout=log,
                          stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
@@ -123,7 +122,7 @@ def _live_scopes(*, recover=False):
                 yield record, config
             elif recover and _recovery_scope(record) is not None:
                 yield record, None
-        except (OSError, ValueError, sqlite3.Error):
+        except (OSError, ValueError, sqlite3.Error, registry.InspectionStopped):
             continue
 
 
@@ -360,8 +359,10 @@ def _approved_automation(root, home, *, clock_only):
         from scripts.learning import config_for
         config = config_for(root, trusted_internal=True, _clock_only=clock_only)
     else:
-        from scripts.learning_profile import profile_context, profile_location, profile_policy
-        context = (profile_location if clock_only else profile_context)(root, home)
+        from scripts.learning_profile import profile_location, profile_policy
+        # Select the journal once, inside profile_policy. Two independent
+        # selections can misreport a transient rename as a revoked policy.
+        context = profile_location(root, home)
         config = context and profile_policy(context, clock_only=clock_only)
     if (config and config['root'] == root and config.get('automation')
             and not config.get('automation_needs_approval')
@@ -381,9 +382,11 @@ def arm(project, home):
     if home is not None:
         # A newly inserted native completion arms the two scopes *before*
         # sync-hermes copies any pairs. A later sync can also replay a backlog.
-        from scripts.learning_profile import connected_policies, profile_context
+        from scripts.learning_profile import connected_policies, profile_context, same_profile
 
         scope = profile_context(root, home)
+        if not scope or (config and not same_profile(config, scope)):
+            return
         connected = scope and connected_policies(scope, clock_only=bool(config))
         if connected and policy(connected[0]):
             shared, _ = connected
@@ -401,6 +404,8 @@ def arm(project, home):
                 _note_activity(shared, profile_approved=approved)
         # A shared writer may have blocked while this profile was disabled.
         config = _load(root, home, clock_only=True)
+        if not same_profile(scope, config):
+            return
     if config:
         start(config)
 
@@ -423,7 +428,7 @@ def _timer_policy(root, home):
     return _load(root, home)
 
 
-def serve(root, home, descriptor):
+def serve(root, home, descriptor, *, journal_id=None):
     with os.fdopen(descriptor, 'a') as lock:
         try:
             config = _timer_policy(root, home)
@@ -431,6 +436,10 @@ def serve(root, home, descriptor):
             return
         if not config:
             return
+        if journal_id is not None:
+            # Keep waiting for the parent's journal even if it is temporarily
+            # absent during child startup. This never approves a different file.
+            config = {**config, '_profile_journal': journal_id}
         identity = registry.scope(config)
         path = config['state'] / 'timer.lock'
         if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
@@ -441,6 +450,7 @@ def serve(root, home, descriptor):
             delay = resume if resume is not None else 60 * policy(config)['idle_minutes']
             if not _wait_for_idle(delay):
                 return
+            current = None
             try:
                 current = _timer_policy(root, home)
                 if (not Path(__file__).is_file() or not path.exists()
@@ -465,9 +475,33 @@ def serve(root, home, descriptor):
                 for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
                     update.setdefault(field, None)
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
-            except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
+            except (_TickJournalChanged, registry.InspectionStopped, FileNotFoundError) as error:
+                if not _retry_journal(config, current, error):
+                    return
+                # The standard timer may be the only remaining wake source.
+                # Retry on the next regular idle interval with the same identity.
+                resume = None
+            except (NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
                 # The registry or timer can disappear while local Learning is disabled.
                 return
+
+
+def _retry_journal(config, current, error):
+    """Wait only for the selected journal in the original profile directories."""
+    from scripts.learning_profile import profile_location, saved_profile_scope
+
+    if not config.get('_profile_journal'):
+        return False
+    state = config['state']
+    if isinstance(error, FileNotFoundError) and error.filename != str(state / 'journal.sqlite'):
+        return False
+    if profile_location(config['root'], config['task_profile']) != saved_profile_scope(config, directories_only=True):
+        return False
+    if current is not None:
+        return current.get('fingerprint') == config.get('fingerprint')
+    # A withdrawn profile can only need local restoration. Revision recovery
+    # requires the original database to match swaps to unfinished checkpoints.
+    return bool(_pending_candidate(config) or (state / 'revisions').is_dir())
 
 
 def register(config):
@@ -516,6 +550,17 @@ def _journal(state):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError('Learning scheduler journal file is unsafe')
     return path
+
+
+def _existing_journal(path, config, *, read_only=False, immutable=False):
+    if config and config.get('task_profile') and '_profile_directories' in config:
+        from scripts.learning_profile import profile_database
+
+        if path != config['state'] / 'journal.sqlite':
+            raise registry.InspectionStopped
+        return profile_database(config, scan_only=read_only, immutable=immutable, timeout=1)
+    mode = 'ro&immutable=1' if immutable else 'ro' if read_only else 'rw'
+    return closing(sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=1))
 
 
 def _table(db, table):
@@ -578,12 +623,14 @@ def _note_activity(config, *, profile_approved=None):
             return profile_approved()
         current = _load(config['root'], config.get('task_profile'), clock_only=True)
         return (current and registry.scope(current) == identity
+                and current.get('_profile_directories') == config.get('_profile_directories')
+                and current.get('_profile_journal') == config.get('_profile_journal')
                 and current.get('fingerprint') == config.get('fingerprint'))
 
     record = _registered_scope(config) or {}
     try:
         path = _journal(Path(identity['state']))
-        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+        with _existing_journal(path, config) as db, db:
             # In rollback mode a reader can delay COMMIT. Wait for it before
             # validating consent. WAL readers can continue during this write.
             db.execute('BEGIN EXCLUSIVE')
@@ -605,7 +652,7 @@ def _note_activity(config, *, profile_approved=None):
         if not still_approved():
             return False
         return
-    except OSError:
+    except (OSError, registry.InspectionStopped):
         return False
     if record:
         return _update(identity, {'last_message_seq': seq, 'last_activity_at': now},
@@ -648,11 +695,16 @@ class _TickLocationChanged(ValueError):
     """The selected profile or project directory has been replaced."""
 
 
+class _TickJournalChanged(_TickLocationChanged):
+    """Only the main profile database changed within the original directories."""
+
+
 def _tick_record(record, selected):
     # Pass a local copy to the lock and subsequent policy reloads. The
     # durable registration keeps its path key.
     if '_profile_directories' in selected:
-        return {**record, '_profile_directories': selected['_profile_directories']}
+        return {**record, '_profile_directories': selected['_profile_directories'],
+                '_profile_journal': selected.get('_profile_journal')}
     return record
 
 
@@ -661,12 +713,14 @@ def _check_tick_location(record, scope=None):
     if '_profile_directories' not in record:
         return
     if scope is None:
-        from scripts.learning_profile import profile_location
+        from scripts.learning_profile import profile_context
 
-        scope = profile_location(record['root'], record['profile'])
+        scope = profile_context(record['root'], record['profile'])
     if (not scope or str(scope['root']) != record['root'] or str(scope['state']) != record['state']
             or record['_profile_directories'] != scope.get('_profile_directories')):
         raise _TickLocationChanged('Hermes directories changed during the Learning tick')
+    if record.get('_profile_journal') != scope.get('_profile_journal'):
+        raise _TickJournalChanged('Hermes journal changed during the Learning tick')
 
 
 def _current(record, *, clock_only=False, local_worker=False):
@@ -706,11 +760,21 @@ def _revoked_revisions(state, db, config):
     return revoked
 
 
+def _pending_candidate(scope):
+    from scripts.learning import staged_candidates
+    from scripts.learning_scheduler_creation import pending_creations
+
+    return pending_creations(scope) or any(
+        item['status'] in {'applying', 'rolling_back'}
+        and any((item.get('lesson') or {}).get(flag) for flag in ('task_evidence', 'home_inference'))
+        for item in staged_candidates(scope['state'], limit=None)
+    )
+
+
 def _recovery_scope(record, *, config=None, dry_run=False):
     """Find an unfinished publication only in the exact registered journal."""
-    from scripts.learning import learning_state, staged_candidates
+    from scripts.learning import learning_state
     from scripts.learning_experience_publish import pending_recovery
-    from scripts.learning_scheduler_creation import pending_creations
 
     state = Path(record['state'])
     revisions = state / 'revisions'
@@ -747,8 +811,8 @@ def _recovery_scope(record, *, config=None, dry_run=False):
     if revisions.is_dir() or revisions.is_symlink():
         # A real recovery needs committed WAL frames even before a checkpoint.
         # Only dry-run promises not to touch SQLite shared-memory read marks.
-        reader = (_snapshot(journal) if dry_run else
-                  closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True, timeout=1)))
+        reader = (_snapshot(journal, config=scope) if dry_run else
+                  _existing_journal(journal, scope, read_only=True))
         with reader as db:
             if _revoked_revisions(state, db, config):
                 return scope
@@ -763,11 +827,7 @@ def _recovery_scope(record, *, config=None, dry_run=False):
                 # let one unreadable marker stop checks of other journals.
                 return scope
         return None
-    if marker.is_symlink() or (profile is None and pending_recovery(scope)) or pending_creations(scope):
-        return scope
-    if any(item['status'] in {'applying', 'rolling_back'}
-           and any((item.get('lesson') or {}).get(flag) for flag in ('task_evidence', 'home_inference'))
-           for item in staged_candidates(state, limit=None)):
+    if marker.is_symlink() or (profile is None and pending_recovery(scope)) or _pending_candidate(scope):
         return scope
     return None
 
@@ -813,7 +873,8 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
         linked_pending = marker.is_file()
         try:
             restored = not enabled and record['profile'] is None and bool(recover_interrupted(scope, approved=False))
-            with closing(sqlite3.connect(journal.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+            with _existing_journal(journal, scope) as db, db:
+                _check_tick_location(record)
                 db.row_factory = sqlite3.Row
                 results = set()
                 deferred_link = None
@@ -867,9 +928,8 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
 
 
 @contextmanager
-def _snapshot(path, *, read_only=False, approved=None):
+def _snapshot(path, *, read_only=False, approved=None, config=None):
     """Use immutable input even if SQLite switches to WAL during a preview."""
-    uri = path.as_uri() + '?mode=ro&immutable=1'
 
     def signature(candidate):
         try:
@@ -897,7 +957,7 @@ def _snapshot(path, *, read_only=False, approved=None):
                 raise WalSnapshotUnavailable
             raise JournalSnapshotUnavailable
 
-    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as source:
+    with _existing_journal(path, config, immutable=True) as source:
         source.execute('PRAGMA trusted_schema=OFF')
         check()
         if read_only:
@@ -977,7 +1037,8 @@ def _wake_policy(config, record, *, local_worker=False):
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return None
     if (fresh is None or config is None or fresh.get('fingerprint') != config.get('fingerprint')
-            or fresh.get('_profile_directories') != config.get('_profile_directories')):
+            or fresh.get('_profile_directories') != config.get('_profile_directories')
+            or ('_profile_journal' in config and fresh.get('_profile_journal') != config['_profile_journal'])):
         return None
     return fresh
 
@@ -996,7 +1057,7 @@ def worker_policy(config, *, scheduled):
 
 def _profile_launch_approved(config, *, scheduled):
     """Keep the caller's literal paths. Resolving a stale scope can select a different profile."""
-    from scripts.learning_profile import profile_context, profile_location, profile_policy, saved_profile_scope
+    from scripts.learning_profile import profile_context, profile_policy, same_profile, saved_profile_scope
 
     scope = saved_profile_scope(config)
     root, profile = scope['root'], scope['task_profile']
@@ -1006,11 +1067,11 @@ def _profile_launch_approved(config, *, scheduled):
             if 'fingerprint' not in config:
                 # Only a confirmed withdrawal can still need local restoration.
                 # An unreadable grant or a restored policy needs a fresh wake.
-                return not scheduled and fresh is None and profile_context(root, profile) == scope
+                return not scheduled and fresh is None and same_profile(scope, profile_context(root, profile))
             return bool(fresh and not fresh.get('automation_needs_approval')
                         and fresh['fingerprint'] == config['fingerprint']
                         and (policy(fresh) or (not scheduled and not policy(config)))
-                        and profile_location(root, profile) == scope)
+                        and same_profile(scope, profile_context(root, profile)))
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return False
 
@@ -1065,13 +1126,17 @@ def defer_worker(config):
         raise ValueError('Scheduled Learning registration changed')
     if not _wake_approved(config, record):
         return True
-    path = _journal(Path(config['state']))
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
-        now = time.time()
-        try:
+    try:
+        path = _journal(Path(config['state']))
+        with _existing_journal(path, config, read_only=True) as db:
+            now = time.time()
             seq, activity, idle_until, retry_at = _wake_times(_inspection(db, config, record), config, record, now)
-        except registry.InspectionStopped:
+    except registry.InspectionStopped:
+        return True
+    except FileNotFoundError:
+        if config.get('_profile_journal'):
             return True
+        raise
     deadline = max(idle_until, retry_at)
     wait = (_foreground_wait(config, now) if now >= deadline else
             {'reason': 'retry_wait' if retry_at > now else 'idle_wait', 'next_due_at': deadline})
@@ -1297,7 +1362,7 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
                 return recovery
         review = recovery['reason']
     try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)) as db, db:
+        with _existing_journal(path, config) as db, db:
             db.row_factory = sqlite3.Row
             report = _inspect(db, config, record, now, check_linked=not review)
     except registry.InspectionStopped:
@@ -1331,7 +1396,7 @@ def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
         recovery = _recover_revoked_publication(record, dry_run=True, config=config)
         if recovery is not None:
             return recovery
-        with _snapshot(path, approved=lambda: _wake_approved(config, record)) as db:
+        with _snapshot(path, approved=lambda: _wake_approved(config, record), config=config) as db:
             if db is None:
                 return {'reason': 'policy_unavailable_or_disabled'}
             report = _inspect(db, config, record, now)

@@ -1,6 +1,6 @@
 """Roll back an exact, unfinished scheduled creation after policy revocation."""
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import fcntl
 from hashlib import sha256
 import json
@@ -139,12 +139,14 @@ def _recover_one(scope, db, candidate_id, policy_restored):
 
 def recover_creations(scope, journal, *, policy_restored):
     """Use durable state only while holding the existing batch and target locks."""
+    from scripts.learning_scheduler import _existing_journal
+
     found = pending_creations(scope)
     if not found:
         return set()
     try:
-        with _existing_lock(scope['state'] / 'batch.lock'), closing(sqlite3.connect(
-                journal.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+        with (_existing_lock(scope['state'] / 'batch.lock'),
+              _existing_journal(journal, scope, read_only=True) as db):
             db.execute('BEGIN')
             results = set()
             for candidate_id in found:
