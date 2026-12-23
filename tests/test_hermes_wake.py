@@ -400,6 +400,254 @@ class HermesWakeTests(unittest.TestCase):
                     run.assert_not_called()
                     recover.assert_not_called()
 
+    @contextmanager
+    def replaced_directory(self, path):
+        # Keep every child, including the original journal and held lock.
+        with self.moved(path, link=False) as saved:
+            path.mkdir(mode=0o700)
+            for item in list(saved.iterdir()):
+                item.rename(path / item.name)
+            try:
+                yield
+            finally:
+                for item in list(path.iterdir()):
+                    item.rename(saved / item.name)
+                path.rmdir()
+
+    def replay_child(self, mode, check):
+        def inherit(command, *, pass_fds, **kwargs):
+            lock, = pass_fds
+            args = command[command.index('--hermes-home'):]
+            self.assertEqual(str(lock), args[-1])
+            fd = os.dup(lock)
+            args[-1] = str(fd)
+            before = scheduler.registry.read()
+            with (patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, False]),
+                  patch.object(scheduler, '_wait_for_idle', return_value=True),
+                  patch('scripts.learning_batch.run_batch', return_value={'status': 'not_due'}) as run):
+                check(args)
+                run.assert_not_called()
+            self.assertEqual(before, scheduler.registry.read())
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+        self.spawn.side_effect = inherit
+        self.start(mode)
+        self.spawn.assert_called_once()
+
+    def test_child_requires_original_directories_even_with_the_same_files(self):
+        with learning.connection(self.config):
+            pass
+        self.scope = learning_profile.profile_context(self.project, self.profile)
+        for mode in ('scheduled', 'native', 'idle', 'recovery'):
+            if mode == 'recovery':
+                self.markers[0].unlink()
+            for path in (self.project, self.profile, self.profile / 'skillcraft', self.state.parent, self.state):
+                def change(args):
+                    with (self.replaced_directory(path),
+                          patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening):
+                        self.assertEqual(0, learning.main(args))
+                        opening.assert_not_called()
+
+                with self.subTest(mode=mode, path=path.name):
+                    self.replay_child(mode, change)
+
+    def test_scheduled_child_does_not_select_another_enrolled_project(self):
+        with learning.connection(self.config):
+            pass
+        first = self.project
+        self.project = self.home / 'second'
+        self.enroll(timer=True)
+        with learning.connection(self.config):
+            pass
+        second = self.project
+        self.project = first
+        self.enroll(timer=True)
+
+        def redirect(args):
+            with self.moved(first, link=False), ExitStack() as cleanup:
+                first.symlink_to(second, target_is_directory=True)
+                cleanup.callback(first.unlink)
+                with (patch.object(scheduler, '_load', wraps=scheduler._load) as load,
+                      patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening):
+                    self.assertEqual(0, learning.main(args))
+                    opening.assert_not_called()
+                    load.assert_not_called()
+
+        self.replay_child('scheduled', redirect)
+
+    def test_child_requires_the_original_lock_before_any_scan(self):
+        with learning.connection(self.config):
+            pass
+        path = self.state / 'worker.lock'
+        for mode in ('scheduled', 'native'):
+            for replacement in ('missing', 'new', 'link'):
+                def change(args):
+                    with self.moved(path, link=replacement == 'link'), ExitStack() as cleanup:
+                        if replacement == 'new':
+                            path.touch(mode=0o600)
+                            cleanup.callback(path.unlink)
+                        with patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening:
+                            self.assertEqual(0, learning.main(args))
+                            opening.assert_not_called()
+
+                with self.subTest(mode=mode, replacement=replacement):
+                    self.replay_child(mode, change)
+
+    def check_idle_boundary(self, args, stage, path):
+        with ExitStack() as cleanup:
+            opening = None
+            preflight = scheduler.defer_worker
+            scan = scheduler._wake_times
+
+            def displace():
+                nonlocal opening
+                self.assertIsNone(opening)
+                change = self.replaced_directory(path) if path == self.project else self.moved(path, link=False)
+                cleanup.enter_context(change)
+                opening = cleanup.enter_context(patch.object(sqlite3, 'connect', wraps=sqlite3.connect))
+
+            def after_scan(reader, config, record, now):
+                seq, last, idle, retry = scan(reader, config, record, now)
+                displace()
+                return seq, last, max(idle, now + 30), retry
+
+            def defer(config):
+                displace()
+                return preflight(config) if stage == 'before_scan' else False
+
+            def finish(project, profile, lock_fd, **kwargs):
+                os.close(lock_fd)
+                displace()
+                return {'status': 'not_due'}
+
+            if stage == 'after_scan':
+                cleanup.enter_context(patch.object(scheduler, '_wake_times', after_scan))
+            elif stage == 'before_record':
+                cleanup.enter_context(patch.object(scheduler, 'defer_worker', return_value=False))
+                cleanup.enter_context(patch('scripts.learning_worker.work_profile', finish))
+            else:
+                cleanup.enter_context(patch.object(scheduler, 'defer_worker', defer))
+            self.assertEqual(0, learning.main(args))
+            self.assertIsNotNone(opening)
+            opening.assert_not_called()
+
+    def test_scheduled_child_keeps_its_selection_across_idle_checks(self):
+        with learning.connection(self.config):
+            pass
+        for stage in ('before_scan', 'after_scan', 'after_defer', 'before_record'):
+            for path in (self.project, self.state / 'worker.lock'):
+                with self.subTest(stage=stage, path=path.name):
+                    self.replay_child('scheduled', lambda args: self.check_idle_boundary(args, stage, path))
+
+    def test_stale_private_commands_need_a_fresh_handoff(self):
+        with learning.connection(self.config):
+            pass
+
+        def without_origin(args):
+            if '--hermes-origin' in args:
+                index = args.index('--hermes-origin')
+                del args[index:index + 2]
+            with patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opening:
+                self.assertEqual(0, learning.main(args))
+                opening.assert_not_called()
+
+        for mode in ('scheduled', 'native', 'idle'):
+            with self.subTest(mode=mode):
+                self.replay_child(mode, without_origin)
+
+    def test_restored_selection_can_report_idle_time_under_the_original_lock(self):
+        with learning.connection(self.config):
+            pass
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        with scheduler.registry.edit() as records:
+            records[key].update(last_message_seq=0, last_activity_at=1)
+
+        def restored(command, *, pass_fds, **kwargs):
+            lock, = pass_fds
+            fd = os.dup(lock)
+            args = [*command[command.index('--hermes-home'):-1], str(fd)]
+            with self.replaced_directory(self.project):
+                pass
+            with learning.connection(self.config) as db:
+                db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                           "VALUES('hermes','s','t','assistant','{}')")
+            with patch('scripts.learning_batch.run_batch') as run:
+                self.assertEqual(0, learning.main(args))
+                run.assert_not_called()
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+        self.spawn.side_effect = restored
+        self.start('scheduled')
+        self.spawn.assert_called_once()
+        row = scheduler.registry.read()[key]
+        self.assertEqual(('idle_wait', 1), (row['reason'], row['last_message_seq']))
+        self.assertNotIn('_profile_worker_lock', row)
+
+    def test_one_scheduled_completion_after_a_stale_wake_and_two_fresh_ones(self):
+        from scripts import learning_activity, learning_after_turn, learning_batch
+
+        with learning.connection(self.config) as db:
+            learning_after_turn.ensure_schema(db)
+            db.execute("INSERT INTO after_turn_queue(witness,topic,row_ids,source_harness,source_session,"
+                       "source_turn,created_at,updated_at) VALUES(?,'test','[1]','hermes','s','t','2026','2026')",
+                       (learning_activity.PREFIX + 'restore',))
+            db.execute("CREATE TABLE completions(task INTEGER)")
+            db.execute("CREATE TRIGGER finished AFTER UPDATE OF status ON after_turn_queue "
+                       "WHEN NEW.status='done' AND OLD.status!='done' "
+                       "BEGIN INSERT INTO completions VALUES(NEW.id); END")
+            learning_batch.due(db, self.config['automation'])
+            db.execute("UPDATE learning_automation_schedule SET next_due_at='2999-01-01T00:00:00+00:00'")
+        with scheduler.registry.edit() as records:
+            key = scheduler.registry.key(scheduler.registry.scope(self.config))
+            records[key].update(last_message_seq=0, last_activity_at=1)
+
+        def execute(command, *, pass_fds, **kwargs):
+            lock, = pass_fds
+            args = [*command[command.index('--hermes-home'):-1], str(os.dup(lock))]
+            with ExitStack() as cleanup:
+                if stale:
+                    cleanup.enter_context(self.replaced_directory(self.project))
+                self.assertEqual(0, learning.main(args))
+
+        self.spawn.side_effect = execute
+        for stale in (True, False, False):
+            self.start('scheduled')
+            self.spawn.assert_called_once()
+            with learning.connection(self.config) as db:
+                row = db.execute("SELECT status,(SELECT COUNT(*) FROM completions) FROM after_turn_queue").fetchone()
+                self.assertEqual(('pending', 0) if stale else ('done', 1), tuple(row))
+                self.assertEqual(0, db.execute("SELECT COUNT(*) FROM after_turn_attempts").fetchone()[0])
+
+    def test_follow_up_recovery_cannot_switch_locks_after_its_scan(self):
+        with learning.connection(self.config):
+            pass
+
+        def execute(command, *, pass_fds, **kwargs):
+            if self.spawn.call_count == 1:
+                lock, = pass_fds
+                args = [*command[command.index('--hermes-home'):-1], str(os.dup(lock))]
+                self.assertEqual(0, learning.main(args))
+
+        def finish(*args, **kwargs):
+            self.markers[0].unlink()
+            return {'status': 'done', 'items': []}
+
+        def scan(scope, *, scan_only):
+            self.assertTrue(scan_only)
+            path = self.state / 'worker.lock'
+            path.rename(self.home / 'old-lock')
+            path.touch(mode=0o600)
+            return True
+
+        self.spawn.side_effect = execute
+        with (patch('scripts.learning_batch.run_batch', finish),
+              patch.object(learning_profile, 'recover_revoked_tasks', side_effect=scan) as recovery):
+            self.start('native')
+            recovery.assert_called_once()
+            self.spawn.assert_called_once()
+
     def test_tick_does_not_switch_journals_while_selecting_resources(self):
         with learning.connection(self.config):
             pass

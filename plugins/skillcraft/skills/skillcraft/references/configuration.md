@@ -368,7 +368,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   A connected Hermes profile needs both the shared and profile approvals.
   The worker and idle timer check the original project, profile and state
   directories before opening their lock and log and before starting the process.
-  A link to a relocated profile cannot redirect an existing wake. Once the
+  The child checks the same directories and its inherited lock before reading
+  any journal. Replacing a directory with a copy at the same path also cancels
+  the handoff. A worker that loses the selection during its idle check leaves
+  the timing record unchanged so the next eligible wake can retry. Once the
   worker or timer selects a profile journal, the handoff also checks that
   file. If it disappears or another file takes its place, work pauses.
   An active standard timer checks again on its usual idle interval.
