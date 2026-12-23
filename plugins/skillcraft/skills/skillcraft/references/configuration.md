@@ -734,6 +734,18 @@ the collectors select Python as follows.
   the interpreter that started the hook. An older launcher can start a
   compatible environment. If the client cannot start `python3` at all,
   the hook cannot send a notice.
+  Codex checks Python on each new session and prompt, at Stop and before
+  any skill read checkpoint. Within an accepted turn it can reuse the
+  prompt's check of a direct CPython executable for local request IDs and
+  ordinary tool results when it can track the Python library and standard
+  library location. Other layouts, untracked dependencies and wrappers
+  get a full version check. If optional inspection times out, the hook
+  retries the version check alone on the same interpreter.
+  The hook still checks the packaged minimum and selection order.
+  A changed path, executable, Python library or virtual environment
+  configuration requires a fresh check. If the selected files change during
+  that check, Learning skips the event. A later prompt retries the check.
+  The saved fingerprint cannot authorize a Python process.
 - OpenCode selects the data-directory environment if its Python exists.
   Otherwise it uses `PYTHON` or `python3`. Use an absolute executable path
   or a command name found in an absolute directory on `PATH`. If the selected

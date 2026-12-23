@@ -109,6 +109,268 @@ class PythonHookTests(unittest.TestCase):
         for action in (self.inventory, self.observe, self.reconcile, self.scheduler, self.tools, self.requests):
             action.assert_not_called()
 
+    def _approve_prompt(self):
+        self.inventory.return_value = {'root': str(self.project), 'versions': [], 'automation': True}
+        self.observe.return_value = True
+        self.assertIsNone(self.invoke())
+        state = self.data / 'learning-capture' / (hashlib.sha256(b'private-session').hexdigest() + '.json')
+        self.assertEqual(json.loads(state.read_bytes())['pending_turn'], 'turn')
+        self.assertNotIn(b'private prompt', state.read_bytes())
+        self.assertNotIn(os.fsencode(self.venv), state.read_bytes())
+        return state
+
+    def _request(self, **overrides):
+        return self.invoke('PostModelRequest', status='completed', kind='sampling', request_id='request',
+                           **overrides)
+
+    def _runtime(self, *, shared=True):
+        """A consistent layout and isolated probe response on any test host."""
+        root = self.home / 'runtime'
+        binary = root / 'bin/python3.14'
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o700)
+        encodings = root / 'lib/python3.14/encodings'
+        encodings.mkdir(parents=True)
+        for module in ('__init__', 'aliases', 'utf_8'):
+            (encodings / f'{module}.py').touch()
+        if shared:
+            (root / 'lib/libpython3.14.dylib').touch()
+
+        def direct(args, **kwargs):
+            self.assertEqual(args[1:5], ['-I', '-S', '-B', '-c'])
+            self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+            self.assertEqual(Path(args[0]).resolve(), binary)
+            output = b'3 14 0 final 0\n'
+            if len(args) > 6:
+                self.assertEqual(args[6:8], [args[0], str(root)])
+                output += args[8].encode('ascii') + b'\n'
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        self.enterContext(patch.object(subprocess, 'run', side_effect=direct))
+        return binary
+
+    def test_local_callbacks_reuse_only_the_accepted_turn_check(self):
+        self.exe.symlink_to(self._runtime())
+        with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            self._approve_prompt()
+            self.assertEqual(probe.call_count, 1)
+            self._request()
+            self.invoke('PostToolUse', tool_name='update_plan', tool_use_id='p')
+            self.invoke('PostToolUse', tool_name='Bash', tool_use_id='b', tool_input={'command': 'pwd'})
+            self.assertEqual(self.requests.call_count, 1)
+            self.assertEqual(self.tools.call_count, 2)
+            self.assertEqual(probe.call_count, 1)
+            # Older commands can omit the tool input. A checkpoint may still launch inventory.
+            self.invoke('PostToolUse', tool_name='exec_command', tool_use_id='read',
+                        tool_input={'command': 'cat .agents/skills/report/SKILL.md'})
+            self.invoke('PostToolUse', tool_name='exec_command', tool_use_id='unknown')
+            self.invoke('Stop', last_assistant_message='ok')
+            self.invoke('SessionStart', source='resume')
+            self.invoke(turn_id='new')
+            self.assertEqual(probe.call_count, 6)
+
+    def test_automatic_selection_checks_a_new_higher_priority_environment(self):
+        del os.environ['SKILLCRAFT_VENV']
+        preferred = self.home / 'xdg/skillcraft/venv/bin/python'
+        preferred.parent.mkdir(parents=True)
+        other = self.home / '.local/share/skillcraft/venv/bin/python'
+        other.parent.mkdir(parents=True)
+        runtime = self._runtime()
+        other.symlink_to(runtime)
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.home / 'xdg')), \
+                patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            self._approve_prompt()
+            self._request()
+            self.assertEqual(probe.call_count, 1)
+            preferred.symlink_to(runtime)
+            self._request()
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(probe.call_args.args[0][0], str(preferred))
+            self.assertEqual(self.requests.call_count, 2)
+
+    def test_missing_or_changed_explicit_python_never_inherits_a_turn_check(self):
+        self.exe.symlink_to(sys.executable)
+        state = self._approve_prompt()
+        before = state.read_bytes()
+        self.exe.unlink()
+        self._request()
+        self.version('3 13 1 final 0')
+        self.invoke('PostToolUse', tool_name='update_plan', tool_use_id='p')
+        self._request()
+        self.invoke('Stop', last_assistant_message='end')
+        self.assertEqual(state.read_bytes(), before)
+        self.requests.assert_not_called()
+        self.tools.assert_not_called()
+        self.assertEqual(self.observe.call_count, 1)
+        self.assertIn('3.13.1', self.invoke(turn_id='next'))
+        self.assertIsNone(self.invoke(turn_id='retry'))
+        self.exe.unlink()
+        self.exe.symlink_to(sys.executable)
+        self._request()
+        self.requests.assert_called_once()
+
+    def test_callback_checks_do_not_cross_sessions_turns_or_python_settings(self):
+        self.exe.symlink_to(self._runtime())
+        path = self._approve_prompt()
+        saved = json.loads(path.read_bytes())
+        new = path.with_name(hashlib.sha256(b'other').hexdigest() + '.json')
+        new.write_bytes(path.read_bytes())
+        with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            self._request(session_id='other')
+            path.write_text(json.dumps({**saved, 'pending_turn': 'different'}))
+            self._request(turn_id='different')
+            path.write_text(json.dumps({'pending_turn': 'turn'}))
+            self._request()
+            path.write_text(json.dumps(saved))
+            alias = self.home / 'other environment'
+            alias.symlink_to(self.venv, target_is_directory=True)
+            with patch.dict(os.environ, SKILLCRAFT_VENV=str(alias)):
+                self._request()
+            self.assertEqual(probe.call_count, 4)
+            self.assertEqual(self.requests.call_count, 4)
+            with patch.object(capture.python_runtime, 'valid_package', return_value=False):
+                self._request()
+            self.assertEqual(self.requests.call_count, 4)
+
+    def test_delegate_can_switch_interpreters_without_changing_the_launcher(self):
+        delegated = self.home / 'selected'
+        delegated.symlink_to(sys.executable)
+        self.exe.write_text('#!/bin/sh\nexec "' + str(delegated) + '" "$@"\n')
+        self.exe.chmod(0o700)
+        self._approve_prompt()
+        delegated.unlink()
+        with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            self._request()
+            probe.assert_called_once()
+            self.requests.assert_not_called()
+
+    def test_modified_environment_and_invalid_turn_state_require_a_probe(self):
+        self.exe.symlink_to(self._runtime())
+        path = self._approve_prompt()
+        original = json.loads(path.read_bytes())
+        with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            path.write_text(json.dumps({**original, 'turn_python': {'invalid': True}}))
+            self._request()
+            path.write_text(json.dumps(original))
+            (self.venv / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
+            self._request()
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(self.requests.call_count, 2)
+
+    def test_replacement_during_prompt_probe_cannot_launch_learning(self):
+        self.exe.symlink_to(sys.executable)
+        run = subprocess.run
+
+        def replace_python(*args, **kwargs):
+            result = run(*args, **kwargs)
+            self.exe.unlink()
+            self.version('3 13 1 final 0')
+            return result
+
+        with patch.object(subprocess, 'run', side_effect=replace_python):
+            self.assertIn('Could not verify', self.invoke() or '')
+        self.assert_no_learning()
+        self.assertIn('3.13.1', self.invoke(turn_id='later'))
+
+    def test_additional_version_output_cannot_confirm_a_direct_interpreter(self):
+        self.version('3 14 0 final 0\ndirect')
+        self.assertIn('Could not verify', self.invoke())
+        self.assert_no_learning()
+
+    def test_external_or_unknown_libraries_keep_the_version_but_prevent_reuse(self):
+        run = subprocess.run
+        path = Path(sys.executable)
+        prefix = str(Path(sys.base_prefix).resolve())
+        binary = str(path.resolve())
+        for images, expected in (([binary], True), ([], False), ([binary, '/other/libextra.dylib'], False)):
+            def images_probe(args, **kwargs):
+                args = list(args)
+                args[5] = ("import sys, types\nsys.modules['ctypes.util'] = "
+                           f"types.SimpleNamespace(dllist=lambda: {images!r})\n" + args[5])
+                return run(args, **kwargs)
+
+            with self.subTest(images=images), patch.object(subprocess, 'run', side_effect=images_probe):
+                version, direct = capture._interpreter_version(path, prefix=prefix)
+                self.assertEqual(version, tuple(sys.version_info))
+                self.assertEqual(direct, expected)
+
+    def test_unreadable_environment_metadata_is_not_a_stable_identity(self):
+        self.exe.symlink_to(sys.executable)
+        original = Path.stat
+
+        def unavailable(path, **kwargs):
+            if path == self.venv / 'pyvenv.cfg':
+                raise PermissionError
+            return original(path, **kwargs)
+
+        with patch.object(Path, 'stat', unavailable):
+            self.assertIn('Could not verify', self.invoke() or '')
+        self.assert_no_learning()
+        self._approve_prompt()
+
+    def test_replaced_python_library_requires_a_fresh_check(self):
+        runtime = self._runtime()
+        self.exe.symlink_to(runtime)
+        self._approve_prompt()
+        (runtime.parent.parent / 'lib/libpython3.14.dylib').write_bytes(b'changed')
+        with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('fixture', 1)) as probe:
+            self._request()
+            probe.assert_called_once()
+            self.requests.assert_not_called()
+        self._request()
+        self.requests.assert_called_once()
+
+    def test_unknown_installation_layout_keeps_full_probes(self):
+        self.exe.symlink_to(self._runtime(shared=False))
+        with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            self.assertNotIn('turn_python', json.loads(self._approve_prompt().read_bytes()))
+            self._request()
+            self.invoke('PostToolUse', tool_name='update_plan', tool_use_id='p')
+            self.assertEqual(probe.call_count, 3)
+            self.requests.assert_called_once()
+            self.tools.assert_called_once()
+
+    def test_removed_startup_module_invalidates_the_prompt_check(self):
+        runtime = self._runtime()
+        self.exe.symlink_to(runtime)
+        self._approve_prompt()
+        (runtime.parent.parent / 'lib/python3.14/encodings/aliases.py').unlink()
+        with patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'fixture')) as probe:
+            self._request()
+            probe.assert_called_once()
+            self.requests.assert_not_called()
+
+    def test_optional_probe_timeout_retries_the_same_executable_without_reuse(self):
+        self.exe.symlink_to(self._runtime())
+        normal = subprocess.run
+
+        def delayed(args, **kwargs):
+            if len(args) > 6:
+                raise subprocess.TimeoutExpired('fixture', 1)
+            return normal(args, **kwargs)
+
+        with patch.object(subprocess, 'run', side_effect=delayed) as probe:
+            self.assertNotIn('turn_python', json.loads(self._approve_prompt().read_bytes()))
+            self._request()
+            self.requests.assert_called_once()
+            self.assertEqual([call.args[0][0] for call in probe.call_args_list], [str(self.exe)] * 3)
+
+    def test_unavailable_optional_library_metadata_preserves_selection(self):
+        runtime = self._runtime()
+        self.exe.symlink_to(runtime)
+        original = Path.stat
+
+        def unavailable(path, **kwargs):
+            if path == runtime.parent.parent / 'Python':
+                raise OSError
+            return original(path, **kwargs)
+
+        with patch.object(Path, 'stat', unavailable):
+            self.assertNotIn('turn_python', json.loads(self._approve_prompt().read_bytes()))
+            self.assertEqual(self.inventory.call_args.args[0], str(self.exe))
+            self._request()
+            self.requests.assert_called_once()
+
     def test_mismatched_packaged_requirement_cannot_use_project_env(self):
         self.exe.symlink_to(sys.executable)
         (self.project / '.env').write_text('SKILLCRAFT_MIN_PYTHON=3.14.0\n')

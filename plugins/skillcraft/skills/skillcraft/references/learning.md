@@ -712,7 +712,11 @@ skill requires its verified version. Repeats of the same case and input count
 once.
 
 Codex uses `UserPromptSubmit` and `Stop` for turns and `PostModelRequest` for
-completed model requests. A supported local rollout can bind
+completed model requests. The pending turn can hold a fingerprint of the
+[Python check](configuration.md#python-runtime) for local request and tool
+events. It contains neither the prompt nor the interpreter path. A new
+accepted prompt replaces it and a successful Stop clears it.
+A supported local rollout can bind
 a successful command in that turn when it identifies the enrolled `SKILL.md`
 and returns its exact bytes. This also covers command wrappers that preserve
 the path and complete output. The package fingerprint must match the source
