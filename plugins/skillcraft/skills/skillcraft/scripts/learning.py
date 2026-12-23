@@ -385,7 +385,7 @@ def learning_state(root, hermes_home=None):
     return state_root / sha256(str(root).encode()).hexdigest()
 
 
-def matching_marker(contents, fingerprint):
+def matching_marker(contents, fingerprint, *, for_recovery=False):
     if contents is None:
         return None
     raw = contents[0].decode('utf-8')
@@ -398,6 +398,11 @@ def matching_marker(contents, fingerprint):
     # Legacy markers authorize collection without model approval.
     if isinstance(value, str) and value.strip() == fingerprint:
         return {'config_sha256': fingerprint}
+    if for_recovery:
+        # A different valid fingerprint is a withdrawal. A partial write is inconclusive.
+        saved = value.get('config_sha256') if isinstance(value, dict) else value
+        if not isinstance(saved, str) or not re.fullmatch(r'[0-9a-f]{64}', saved.strip()):
+            raise ValueError('The Learning approval marker is incomplete')
     return None
 
 
@@ -438,7 +443,7 @@ def learning_policy_source(path, *, allow_defaults, hermes_home=None):
 
 
 def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=None, _clock_only=False,
-               _recheck=None):
+               _recheck=None, _for_recovery=False):
     if os.environ.get(INTERNAL) == '1' and not trusted_internal:
         return None
     path = Path(project).resolve()
@@ -507,13 +512,15 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
             auto_import = hermes_home is not None
         elif not enrolling:
             try:
-                marker = matching_marker(read_regular(state / 'enabled'), authored_hash)
+                marker = matching_marker(read_regular(state / 'enabled'), authored_hash, for_recovery=_for_recovery)
             except OSError as error:
                 from scripts.learning_scheduler_registry import enrollment_error
 
                 enrollment_error(error)
                 return None
             except (ValueError, TypeError):
+                if _for_recovery:
+                    raise
                 return None
             if marker is None:
                 return None
@@ -1083,6 +1090,9 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
     command = [sys.executable, *isolation, '-B', str(Path(__file__).resolve())]
     command.extend(profile_arguments(config))
     args = ['work', str(config['root'])]
+    if config.get('task_profile') is not None:
+        from scripts.learning_profile import worker_purpose
+        args.extend(('--hermes-wake', worker_purpose(config)))
     if scheduler:
         args.append('--scheduler')
     if home_lesson_origin is not None:
@@ -2169,11 +2179,13 @@ def prompt_linked_roots(entries):
 
 
 @contextmanager
-def enrollment_lock(root):
+def enrollment_lock(root, *, initial=False):
     import fcntl
 
-    fd = os.open(root / CONFIG.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) |
-                 getattr(os, 'O_NOFOLLOW', 0))
+    # The first enrollment must coordinate with recovery even before the
+    # configuration directory or managed enrollment record exists.
+    directory = root if initial else root / CONFIG.parent
+    fd = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -2275,7 +2287,8 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None, regist
         if read_learning_config(root) is not None:
             raise ValueError('An existing Learning policy must be edited explicitly, then re-enabled')
 
-    (root / CONFIG.parent).mkdir(mode=0o700, exist_ok=True)
+    with enrollment_lock(root, initial=True):
+        (root / CONFIG.parent).mkdir(mode=0o700, exist_ok=True)
     with enrollment_lock(root):
         verify()
         marker = state / 'enabled'
@@ -2908,6 +2921,7 @@ def main(argv=None):
             mode.add_argument('--periodic-review-now', action='store_true',
                               help='Run one periodic review now without changing its deadline')
             mode.add_argument('--home-lesson-origin', type=Path, help=argparse.SUPPRESS)
+            mode.add_argument('--hermes-wake', choices=('approved', 'revoked'), help=argparse.SUPPRESS)
             parser.add_argument('--home-lesson-witness', help=argparse.SUPPRESS)
     for verb in ('curate', 'pin', 'unpin', 'archive', 'restore'):
         parser = sub.add_parser(verb, help='Review or explicitly maintain local SkillCraft skills')
@@ -2973,6 +2987,8 @@ def main(argv=None):
     args = cli.parse_args(argv)
     try:
         home = args.hermes_home
+        if args.command == 'work' and args.hermes_wake and home is None:
+            raise ValueError('A Hermes wake requires a profile worker')
         journal_id = tuple(args.hermes_journal) if args.hermes_journal else None
         if (journal_id or args.hermes_origin) and (home is None or args.command not in ('work', 'idle-timer')):
             raise ValueError('A journal identity requires a Hermes worker or timer handoff')
@@ -3017,10 +3033,14 @@ def main(argv=None):
             from scripts.learning_worker import work_profile
 
             selected = inherited_worker(args.project, home, args.lock_fd, args.hermes_origin, journal_id)
-            if not selected:
+            # Older commands cannot distinguish withdrawal from an approved resume.
+            if not selected or not args.hermes_wake or (args.scheduler and args.hermes_wake == 'revoked'):
                 os.close(args.lock_fd)
                 return 0
-            _run_worker(args, home, work_profile, args.project, home, args.lock_fd, selected=selected)
+            if args.hermes_wake == 'revoked':
+                work_profile(args.project, home, args.lock_fd, selected=selected, revoked_only=True)
+            else:
+                _run_worker(args, home, work_profile, args.project, home, args.lock_fd, selected=selected)
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)

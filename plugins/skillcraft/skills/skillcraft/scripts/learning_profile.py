@@ -1,5 +1,5 @@
 """Profile-local task Reflect shares only policy and publication identities."""
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 import fcntl
 from hashlib import sha256
 import json
@@ -168,14 +168,14 @@ def connected_policies(scope, *, clock_only=False):
     return connected and connected[:2]
 
 
-def _connected(scope, *, clock_only, directories_only=False):
+def _connected(scope, *, clock_only, directories_only=False, for_recovery=False):
     from scripts.learning import config_for
     from scripts.learning_automation import permits
 
     root, profile = scope['root'], scope['task_profile']
     # A clock lookup reads the approvals before inspecting the journal.
-    # Losing either approval excludes the profile, even if the other marker
-    # or the journal is temporarily inaccessible.
+    # Losing either approval excludes the profile from foreground decisions.
+    # To authorize a local write, check both even if one is already absent.
     current = (profile_location if clock_only else profile_context)(root, profile)
     expected = saved_profile_scope(scope, directories_only=True) if clock_only else scope
     if not same_profile(expected, current):
@@ -183,7 +183,8 @@ def _connected(scope, *, clock_only, directories_only=False):
 
     def lookup(home):
         try:
-            return config_for(root, hermes_home=home, trusted_internal=True, _clock_only=clock_only)
+            return config_for(root, hermes_home=home, trusted_internal=True, _clock_only=clock_only,
+                              _for_recovery=for_recovery)
         except OSError as error:
             enrollment_error(error)
             return None
@@ -194,14 +195,19 @@ def _connected(scope, *, clock_only, directories_only=False):
             try:
                 grant = lookup(home)
             except EnrollmentUnavailable:
+                if for_recovery:
+                    raise
                 continue
             if (not grant or grant['root'] != root or not permits(grant, 'background')
-                    or 'sessions' not in grant['sources']):
-                return None
-            if home is not None and (grant['state'] != scope['state'] or not grant['auto_import']):
+                    or 'sessions' not in grant['sources']
+                    or (home is not None and (grant['state'] != scope['state'] or not grant['auto_import']))):
+                if for_recovery:
+                    continue
                 return None
             grants.append(grant)
         if len(grants) != 2:
+            if for_recovery:
+                return None
             raise EnrollmentUnavailable
         local, shared = grants
         if local['fingerprint'] != shared['fingerprint']:
@@ -213,13 +219,30 @@ def _connected(scope, *, clock_only, directories_only=False):
         if '_profile_worker_lock' in scope:
             current['_profile_worker_lock'] = scope['_profile_worker_lock']
         return shared, local, current
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError) as error:
+        if for_recovery:
+            raise EnrollmentUnavailable from error
         return None
 
 
-def profile_policy(scope, *, clock_only=False):
+def profile_policy(scope, *, clock_only=False, for_recovery=False):
     """Authorize profile-local task Reflect only for a connected project."""
-    return _task_policy(_connected(scope, clock_only=clock_only))
+    connected = _connected(scope, clock_only=clock_only, for_recovery=for_recovery)
+    return _task_policy(connected, for_recovery=for_recovery)
+
+
+def worker_purpose(config):
+    """An approved policy carries a fingerprint even when resuming an interrupted batch."""
+    return 'approved' if 'fingerprint' in config else 'revoked'
+
+
+def withdrawal_current(scope):
+    """An unreadable grant or a restored approval cannot authorize local recovery."""
+    try:
+        with checking_enrollment():
+            return profile_policy(scope, clock_only=True, for_recovery=True) is None and worker_current(scope)
+    except (OSError, ValueError, EnrollmentUnavailable):
+        return False
 
 
 def timer_wait_policy(location):
@@ -227,7 +250,7 @@ def timer_wait_policy(location):
     return _task_policy(_connected(location, clock_only=True, directories_only=True))
 
 
-def _task_policy(connected):
+def _task_policy(connected, *, for_recovery=False):
     if not connected:
         return None
     shared, local, scope = connected
@@ -245,7 +268,9 @@ def _task_policy(connected):
     except OSError as error:
         enrollment_error(error)
         return None
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError) as error:
+        if for_recovery:
+            raise EnrollmentUnavailable from error
         return None
     # Preserve the shared target selection and approval hashes. Only the journal,
     # artifacts, runner profile and discovery of read-only skills are local.
@@ -391,15 +416,13 @@ def _unfinished_task_items(db):
 def recover_revoked_tasks(scope, *, scan_only=False):
     """Only still-pending task transactions can require restoration after revocation."""
     try:
-        with profile_database(scope, scan_only=scan_only) as db, db:
+        with profile_database(scope, scan_only=scan_only) as db:
             return _recover_tasks(scope, db, scan_only=scan_only)
     except InspectionStopped:
         return False
 
 
 def _recover_tasks(scope, db, *, scan_only):
-    from scripts.learning_task_review import recover_revoked_item
-
     db.row_factory = sqlite3.Row
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {'learning_batches', 'learning_batch_items'} <= tables:
@@ -407,15 +430,69 @@ def _recover_tasks(scope, db, *, scan_only):
     items = _unfinished_task_items(db)
     if scan_only:
         return bool(items)
+    last = {item['batch_id']: item['id'] for item in items}
     for item in items:
-        recovery = recover_revoked_item(scope, db, item) if 'learning_lessons' in tables else None
+        if not withdrawal_current(scope):
+            raise InspectionStopped
+        _recover_task(scope, db, item, lessons='learning_lessons' in tables,
+                      last=last[item['batch_id']] == item['id'])
+    return bool(items)
+
+
+def _lock_recovery_enrollment(root, locks):
+    from scripts.learning import enrollment_lock, read_learning_config
+    from scripts.learning_defaults import RECORD, _enrollment_lock, _owner_file
+
+    # A missing marker can be the reason we are here. Lock the existing
+    # enrollment locations even if their corresponding record is absent.
+    try:
+        if read_learning_config(root) is not None:
+            locks.enter_context(enrollment_lock(root))
+            return
+        locks.enter_context(enrollment_lock(root, initial=True))
+        with suppress(FileNotFoundError):
+            locks.enter_context(enrollment_lock(root))
+        state = learning_state(root)
+        if _owner_file(state / 'defaults.lock') is not None or _owner_file(state / RECORD) is not None:
+            locks.enter_context(_enrollment_lock(state))
+    except (OSError, ValueError) as error:
+        raise InspectionStopped from error
+
+
+def _recover_task(scope, db, item, *, lessons, last):
+    from scripts.learning_task_review import recover_revoked_item
+
+    # One commit per item. A restored approval can still resume the rest of
+    # this batch. Never wait for a publication slot while holding enrollment.
+    with ExitStack() as locks, db:
+        claimed = False
+
+        def claim():
+            nonlocal claimed
+            db.execute('BEGIN IMMEDIATE')
+            _lock_recovery_enrollment(scope['root'], locks)
+            if not withdrawal_current(scope):
+                raise InspectionStopped
+            current = db.execute("SELECT i.* FROM learning_batch_items i JOIN learning_batches b ON i.batch_id=b.id "
+                                 "WHERE i.id=? AND b.status='running'", (item['id'],)).fetchone()
+            if current != item:
+                raise InspectionStopped
+            claimed = True
+
+        recovery = recover_revoked_item(scope, db, item, before_rollback=claim) if lessons else None
+        if not claimed:
+            claim()
         result = {'status': 'approval_changed'}
         if recovery:
             result['recovery'] = recovery
         db.execute("UPDATE learning_batch_items SET status='done',result=? WHERE id=?",
                    (json.dumps(result), item['id']))
-        db.execute("UPDATE learning_batches SET status='interrupted' WHERE id=?", (item['batch_id'],))
-    return bool(items)
+        if last:
+            db.execute("UPDATE learning_batches SET status='interrupted' WHERE id=?", (item['batch_id'],))
+        # Owner preference files can also change outside the enrollment CLI.
+        # If a swap already ran, retain its receipt with the restored files.
+        if recovery != 'rolled_back' and not withdrawal_current(scope):
+            raise InspectionStopped
 
 
 def wake_profile(project, profile, *, after_message=None, recovery_only=False, selected=None):
@@ -435,7 +512,7 @@ def _wake_profile(project, profile, after_message, recovery_only, selected):
             scope = selected or profile_context(project, profile)
             if not scope or '_profile_journal' not in scope or (selected and not worker_current(selected)):
                 return
-            config = profile_policy(scope)
+            config = profile_policy(scope, for_recovery=True)
     except (OSError, EnrollmentUnavailable):
         return
     if config is None:

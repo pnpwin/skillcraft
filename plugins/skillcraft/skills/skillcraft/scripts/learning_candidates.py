@@ -1487,18 +1487,25 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 
 
 def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
-                       expected_revision: int | None = None, require_directory_identity: bool = False) -> dict:
+                       expected_revision: int | None = None, require_directory_identity: bool = False,
+                       before_rollback: Callable | None = None) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     parameters = dict(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source,
                       expected_revision=expected_revision, require_directory_identity=require_directory_identity)
-    if not (record.get('lesson') or {}).get('task_evidence'):
+
+    def restore():
+        if before_rollback is not None:
+            before_rollback()
         return _rollback_candidate(**parameters)
+
+    if not (record.get('lesson') or {}).get('task_evidence'):
+        return restore()
     from scripts.learning import learning_state
     from scripts.learning_profile import publication_slot
 
     with publication_slot(learning_state(Path(record['project_root'])), Path(record['target_path'])):
-        return _rollback_candidate(**parameters)
+        return restore()
 
 
 def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,

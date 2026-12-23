@@ -162,7 +162,9 @@ flowchart TD
     PROFILE_TASKS -->|Yes| PROFILE_WAKE{"Original locations, selected journal and approvals current before lock, after lock and at handoff?"}
     PROFILE_WAKE -->|Yes| PROFILE_ORIGIN{"Same directories and inherited lock at child startup?"}
     PROFILE_ORIGIN -->|No| PROFILE_DEFER
-    PROFILE_ORIGIN -->|Yes| PROFILE_FILE{"Same journal before and after opening SQLite?"}
+    PROFILE_ORIGIN -->|Yes| PROFILE_INTENT{"Purpose of the inherited Hermes wake?"}
+    PROFILE_INTENT -->|Missing| PROFILE_DEFER
+    PROFILE_INTENT -->|Approved work| PROFILE_FILE{"Same journal before and after opening SQLite?"}
     PROFILE_FILE -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
     PROFILE_FILE -->|No| PROFILE_DEFER
     PROFILE_WAKE -->|No| PROFILE_DEFER["Leave work pending for a fresh wake"]
@@ -171,8 +173,12 @@ flowchart TD
     PROFILE_RENEW -->|Yes| PROFILE_TRANSFER["Pass the held lock to a fresh timer and check remaining delays"]
     PROFILE_TRANSFER --> PROFILE_WAKE
     PROFILE_TASKS -->|Interrupted task after withdrawal| PROFILE_RESTORE{"Original private journal and withdrawal confirmed?"}
-    PROFILE_RESTORE -->|Yes| PROFILE_RECOVER["Open the same existing journal and recover the interrupted task locally"]
+    PROFILE_RESTORE -->|Yes| PROFILE_ORIGIN
     PROFILE_RESTORE -->|No| PROFILE_DEFER
+    PROFILE_INTENT -->|Local recovery| PROFILE_WITHDRAWN{"Withdrawal confirmed under lock and after waits for the selected item?"}
+    PROFILE_WITHDRAWN -->|Yes| PROFILE_RECOVER["Recover one item in the same journal and commit under the enrollment lock"]
+    PROFILE_RECOVER -->|More items| PROFILE_WITHDRAWN
+    PROFILE_WITHDRAWN -->|Restored or unreadable| PROFILE_DEFER
     PROFILE_BATCH --> REFLECT
     J -->|No| K["Keep evidence in the Hermes profile journal"]
     J -->|Yes, with shared enrollment| PROFILE_ID{"Copy of a journal already bound to another location?"}

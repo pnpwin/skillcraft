@@ -285,7 +285,7 @@ def validate_native(rows, lesson, candidate):
         raise ValueError('The cited native checks no longer support this task lesson')
 
 
-def recover_revoked_item(config, db, item):
+def recover_revoked_item(config, db, item, *, before_rollback=None):
     """Undo an unverified swap even when the expired batch may no longer run."""
     from scripts.learning_candidates import load_candidate, rollback_candidate
     from scripts.learning_reflection import _candidate_already_written
@@ -317,7 +317,7 @@ def recover_revoked_item(config, db, item):
             source = Path(candidate['source_path']) if candidate['kind'] == 'revision' else None
             restored = rollback_candidate(candidate_id=row['candidate_id'], state_dir=config['state'],
                                           enrolled_source=source, expected_revision=candidate['record_revision'],
-                                          require_directory_identity=True)
+                                          require_directory_identity=True, before_rollback=before_rollback)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             return 'needs_review'
         lesson.update(verification_status=restored['status'], verification_batch=item['batch_id'],

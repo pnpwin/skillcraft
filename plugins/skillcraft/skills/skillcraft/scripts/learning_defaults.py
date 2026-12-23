@@ -4,7 +4,7 @@ Native adapters enroll a scope. Readers and workers only load an existing
 record. An authored policy continues to use its explicit approval path.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -214,7 +214,7 @@ def _enrollment_lock(state):
 
 
 def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes_home=None):
-    from scripts.learning import INTERNAL, learning_state, write_enrollment
+    from scripts.learning import INTERNAL, enrollment_lock, learning_state, write_enrollment
 
     path = Path(project).resolve(strict=True)
     if os.environ.get(INTERNAL) == '1':
@@ -246,12 +246,13 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
         model = _native_model(harness, model)
     state = learning_state(root)
     marker = state / RECORD
-    _owner_file(marker)  # Validate the state path before creating directories.
+    previous = _owner_file(marker)  # Validate the state path before creating directories.
     owner_options = preferences()
     if owner_options.get('enabled') is False:
         return root
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
-    with _enrollment_lock(state):
+    initial = enrollment_lock(root, initial=True) if previous is None else nullcontext()
+    with initial, _enrollment_lock(state):
         authored = _authored_root(path)
         if authored is not None:
             return authored
