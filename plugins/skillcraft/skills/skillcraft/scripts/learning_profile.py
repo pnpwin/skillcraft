@@ -125,7 +125,7 @@ def connected_policies(scope, *, clock_only=False):
     return connected and connected[:2]
 
 
-def _connected(scope, *, clock_only):
+def _connected(scope, *, clock_only, directories_only=False):
     from scripts.learning import config_for
     from scripts.learning_automation import permits
 
@@ -163,7 +163,7 @@ def _connected(scope, *, clock_only):
         if local['fingerprint'] != shared['fingerprint']:
             return None
         if clock_only:
-            current = profile_context(root, profile)
+            current = (profile_location if directories_only else profile_context)(root, profile)
             if not same_profile(scope, current):
                 return None
         return shared, local, current
@@ -173,7 +173,15 @@ def _connected(scope, *, clock_only):
 
 def profile_policy(scope, *, clock_only=False):
     """Authorize profile-local task Reflect only for a connected project."""
-    connected = _connected(scope, clock_only=clock_only)
+    return _task_policy(_connected(scope, clock_only=clock_only))
+
+
+def timer_wait_policy(location):
+    """Keep waiting while file checks fail. This scope cannot match a selected file."""
+    return _task_policy(_connected(location, clock_only=True, directories_only=True))
+
+
+def _task_policy(connected):
     if not connected:
         return None
     shared, local, scope = connected

@@ -522,7 +522,7 @@ class HermesWakeTests(unittest.TestCase):
         with learning.connection(self.config):
             pass
         for moment in ('startup', 'startup_policy', 'waiting', 'next_policy', 'recovery'):
-            for replace in (False, True):
+            for replace in (False, True, 'link'):
                 with self.subTest(moment=moment, replace=replace):
                     self.check_timer_restore(moment, replace)
 
@@ -538,7 +538,10 @@ class HermesWakeTests(unittest.TestCase):
             calls = []
 
             def change():
-                cleanup.enter_context(self.displaced_journal(replace=replace))
+                if replace == 'link':
+                    cleanup.enter_context(self.moved(journal))
+                else:
+                    cleanup.enter_context(self.displaced_journal(replace=replace))
 
             def handoff(command, *, pass_fds, **kwargs):
                 lock, = pass_fds
@@ -709,3 +712,214 @@ class HermesWakeTests(unittest.TestCase):
         with (patch.object(scheduler.registry, 'read', return_value=ordered),
               patch.object(sqlite3, 'connect', exchange)):
             self.assertEqual([records[1]], [row for row, _ in scheduler._live_scopes(recover=True)])
+
+    def test_native_managed_profile_arms_both_timers_without_authored_markers(self):
+        project = self.home / 'managed'
+        project.mkdir()
+        profile = self.home / 'managed-hermes'
+        profile.mkdir(mode=0o700)
+        inventory = learning.native_inventory(project, 'hermes', 'test:model', hermes_home=profile)
+        self.assertTrue(inventory['auto_import'])
+        shared = learning.config_for(project)
+        self.assertTrue(shared['managed_defaults'])
+        with learning.connection(shared):
+            pass
+        for role in ('user', 'assistant'):
+            self.assertTrue(learning.observe(project, 'hermes', 'session', 'turn', role, 'test', [],
+                                             hermes_home=profile, arm_on_completion=True, artifact_snapshot=False))
+        local = scheduler._load(project, profile)
+        self.assertIsNotNone(local)
+        records = scheduler.registry.read()
+        for config in (shared, local):
+            self.assertFalse((config['state'] / 'enabled').exists())
+            key = scheduler.registry.key(scheduler.registry.scope(config))
+            self.assertGreater(records[key].get('last_activity_at', 0), 0)
+            self.assertNotIn('profile_timer', records[key])
+
+        # A first authored policy can replace defaults under a live timer.
+        with (learning.private_worker_file(local['state'] / 'timer.lock') as lock,
+              self.moved_copy(local['state'] / 'journal.sqlite')):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with redirect_stdout(StringIO()):
+                self.assertEqual(0, learning.main(['--hermes-home', str(profile), 'enable', str(project),
+                                                   '--harness', 'hermes', '--model', 'test:model']))
+            for role in ('user', 'assistant'):
+                self.assertTrue(learning.observe(project, 'hermes', 'session', 'next', role, 'test', [],
+                                                 hermes_home=profile, arm_on_completion=True, artifact_snapshot=False))
+            fresh = scheduler._load(project, profile)
+            self.assertIsNotNone(fresh)
+            self.assertFalse(fresh['managed_defaults'])
+            self.assertTrue(scheduler._timer_requested(fresh, scheduler._registered_scope(fresh)))
+
+    def test_completion_must_match_the_journal_and_enrollment_that_armed_it(self):
+        journal = self.state / 'journal.sqlite'
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        arm = scheduler.arm
+
+        def observe(turn, role):
+            self.assertTrue(learning.observe(self.project, 'hermes', 'session', turn, role,
+                                             'sample', [], hermes_home=self.profile,
+                                             arm_on_completion=True, artifact_snapshot=False))
+
+        def enable():
+            with redirect_stdout(StringIO()):
+                self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
+                                                   str(self.project), '--auto-import']))
+
+        for case in ('other_file', 'new_approval', 'same_sequence', 'busy'):
+            with (self.subTest(case=case), ExitStack() as cleanup,
+                  learning.private_worker_file(self.state / 'timer.lock') as lock):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                observe(case, 'user')
+                if case in ('same_sequence', 'busy'):
+                    enable()
+                    with learning.connection(self.config) as db:
+                        seq = scheduler._message_seq(db) + 1
+                    with scheduler.registry.edit() as records:
+                        records[key].update(last_message_seq=0 if case == 'busy' else seq, last_activity_at=1)
+
+                def after_commit(*args, **kwargs):
+                    if case == 'other_file':
+                        cleanup.enter_context(self.moved_copy(journal))
+                    if case in ('other_file', 'new_approval'):
+                        enable()
+                    if case == 'busy':
+                        error = sqlite3.OperationalError('database is locked')
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        with patch.object(scheduler, '_existing_journal', side_effect=error):
+                            return arm(*args, **kwargs)
+                    arm(*args, **kwargs)
+
+                with patch.object(scheduler, 'arm', side_effect=after_commit) as invoked:
+                    observe(case, 'assistant')
+                invoked.assert_called_once()
+                row = scheduler.registry.read()[key]
+                self.assertEqual(case in ('same_sequence', 'busy'), row['profile_timer']['armed'])
+                if case in ('same_sequence', 'busy'):
+                    self.assertEqual(seq, row['last_message_seq'])
+                    self.assertGreater(row['last_activity_at'], 1)
+
+    def test_idle_timer_handoff_needs_explicit_renewal_and_new_activity_for_that_file(self):
+        with learning.connection(self.config):
+            pass
+        for case in ('arm_only', 'renew_only', 'before_register', 'third_file', 'after_activity', 'shared', 'shared_turn',
+                     'revoked', 'renew', 'retry', 'busy', 'startup', 'rebuild', 'new_grant', 'new_turn'):
+            with self.subTest(case=case):
+                self.check_timer_handoff(case)
+
+    def check_timer_handoff(self, case):
+        journal = self.state / 'journal.sqlite'
+        original = journal.stat()
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        transfers = []
+        attempts = []
+        delays = []
+        inspected = []
+        register = learning.register_enrollment
+
+        def finish(*args, **kwargs):
+            if case == 'before_register':
+                cleanup.enter_context(self.moved_copy(journal))
+            return register(*args, **kwargs)
+
+        def renew():
+            saved = cleanup.enter_context(self.moved(journal, link=False))
+            shutil.copy2(saved, journal)
+            if case == 'rebuild':
+                (scheduler.registry.directory() / 'registry.json').rename(self.home / 'old-registry')
+            if case != 'arm_only':
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
+                                                      str(self.project), '--auto-import']))
+            if case == 'third_file':
+                cleanup.enter_context(self.moved_copy(journal))
+            if case != 'renew_only':
+                with ExitStack() as during_arm:
+                    if case == 'busy':
+                        error = sqlite3.OperationalError('database is locked')
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        during_arm.enter_context(patch.object(scheduler, '_existing_journal', side_effect=error))
+                    for _ in range(2):
+                        current = scheduler._load(self.project, self.profile)
+                        self.assertTrue(scheduler.start(current))
+            if case == 'after_activity':
+                cleanup.enter_context(self.moved_copy(journal))
+            if case == 'revoked':
+                cleanup.enter_context(self.moved(self.markers[0], link=False))
+            if case in ('shared', 'shared_turn'):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, learning.main(['enable', str(self.project)]))
+                if case == 'shared_turn':
+                    self.assertTrue(scheduler.start(scheduler._load(self.project, self.profile)))
+
+        def receive(command, *, pass_fds, **kwargs):
+            self.assertIn('idle-timer', command)
+            self.assertTrue(scheduler._held(self.state / 'timer.lock'))
+            attempts.append(True)
+            if case == 'retry' and len(attempts) == 1:
+                raise OSError('synthetic spawn error')
+            args = command[command.index('--hermes-home'):]
+            args[-1] = str(os.dup(pass_fds[0]))
+            transfers.append(args)
+
+        def wait(seconds):
+            delays.append(seconds)
+            if len(delays) == 1:
+                renew()
+            return len(delays) <= 2
+
+        def inspect(db, config, record, now, **kwargs):
+            inspected.append(config['_profile_journal'])
+            if case == 'renew':
+                return {'reason': 'idle_wait', 'next_due_at': now + 8}
+            return {'reason': 'not_due'}
+
+        with (ExitStack() as cleanup, patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+              patch.object(scheduler, '_launchagent_active', return_value=False),
+              patch('scripts.learning_agent_lifecycle.scheduler_mode', return_value='standard'),
+              patch.object(learning, 'register_enrollment', finish),
+              patch.object(scheduler, '_inspect', inspect),
+              patch.object(scheduler, '_admit', return_value=False)):
+            self.spawn.side_effect = receive
+            with (learning.private_worker_file(self.state / 'timer.lock') as lock,
+                  patch.object(scheduler, '_wait_for_idle', wait)):
+                scheduler.serve(self.project, self.profile, os.dup(lock.fileno()))
+            self.assertEqual([], inspected)
+            renewed = case in ('renew', 'retry', 'busy', 'startup', 'rebuild', 'new_grant', 'new_turn', 'shared_turn')
+            self.assertEqual(2 if case == 'retry' else int(renewed), len(attempts))
+            self.assertEqual(int(renewed), len(transfers))
+            if renewed:
+                self.assertTrue(scheduler._held(self.state / 'timer.lock'))
+                fresh = journal.stat()
+                self.assertFalse(os.path.samestat(original, fresh))
+                if case == 'startup':
+                    cleanup.enter_context(self.moved_copy(journal))
+                if case in ('new_grant', 'new_turn'):
+                    with redirect_stdout(StringIO()):
+                        self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
+                                                          str(self.project), '--auto-import']))
+                    if case == 'new_turn':
+                        self.assertTrue(scheduler.start(scheduler._load(self.project, self.profile)))
+                with patch.object(scheduler, '_wait_for_idle', side_effect=[True, False]) as idle:
+                    self.assertEqual(0, learning.main(transfers[0]))
+                if case in ('startup', 'new_grant'):
+                    self.assertEqual([], inspected)
+                    self.assertEqual(case == 'startup', scheduler.registry.read()[key]['profile_timer']['armed'])
+                else:
+                    self.assertEqual(0, idle.call_args_list[0].args[0])
+                    if case == 'renew':
+                        self.assertEqual(8, idle.call_args_list[1].args[0])
+                    self.assertEqual([(fresh.st_dev, fresh.st_ino)], inspected)
+                    self.assertNotIn('profile_timer', scheduler.registry.read()[key])
+            self.assertFalse(scheduler._held(self.state / 'timer.lock'))
+        self.assertTrue(os.path.samestat(original, journal.stat()))
+
+    @contextmanager
+    def moved_copy(self, path):
+        other = self.home / 'reapproved-copy'
+        path.rename(other)
+        try:
+            shutil.copy2(other, path)
+            yield
+        finally:
+            other.rename(path)

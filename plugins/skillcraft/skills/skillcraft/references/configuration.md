@@ -372,6 +372,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   worker or timer selects a profile journal, the handoff also checks that
   file. If it disappears or another file takes its place, work pauses.
   An active standard timer checks again on its usual idle interval.
+  To switch that timer to another existing journal in the same profile,
+  repeat `hermes skillcraft enable PATH --auto-import` with that journal
+  in place and complete a new turn there. At its next check the timer can
+  transfer the lock to a new process for that journal.
   Enrollment can precede the first capture, which can create the journal.
   Withdrawing either approval excludes the profile's prompts from competing workers'
   decisions. An approved peer can still delay a worker on the same provider.

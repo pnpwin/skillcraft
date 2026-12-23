@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 from scripts import learning_capacity, learning_capacity_signals
 from scripts import learning_priority as priority, learning_scheduler_registry as registry
@@ -74,14 +76,14 @@ def _standard_timer_allowed():
     return scheduler_mode() in ('new', 'standard') and not _launchagent_active()
 
 
-def start(config, *, profile_approved=None):
+def start(config, *, profile_approved=None, observed=None):
     """Register an approved journal and ensure its normal wake mechanism."""
     if not register(config):
         return False
     state = config['state']
     if not (state / 'journal.sqlite').is_file():
         return False
-    if _note_activity(config, profile_approved=profile_approved) is False:
+    if _note_activity(config, profile_approved=profile_approved, observed=observed) is False:
         return False
     if ensure_fallback() or _launchagent_active():
         return True
@@ -97,20 +99,29 @@ def start(config, *, profile_approved=None):
     return False
 
 
-def _start_idle_timer(config, *, environment=None):
+def _start_idle_timer(config, *, environment=None, inherited=None):
     from scripts.learning import launch_files, profile_arguments
 
     script = Path(__file__).with_name('learning.py').resolve()
-    with launch_files(config, scheduled=True, timer=True) as files:
+    with launch_files(config, scheduled=True, timer=True, inherited_timer=inherited) as files:
         if files is None:
-            return
+            return False
         lock, log = files
         isolated = environment is not None or (sys.flags.isolated and sys.flags.no_site)
         command = [sys.executable, *(['-I', '-S'] if isolated else []), '-B', str(script)]
         command.extend(profile_arguments(config))
-        command.extend(('idle-timer', str(config['root']), str(lock.fileno())))
+        command.append('idle-timer')
+        if inherited is not None:
+            renewal = timer_target(config)
+            if not (renewal and _standard_timer_allowed()
+                    and _timer_requested(config, _registered_scope(config), renewal)
+                    and launch_approved(config, scheduled=True)):
+                return False
+            command.append('--renewal')
+        command.extend((str(config['root']), str(lock.fileno())))
         subprocess.Popen(command, cwd=config['root'], env=environment, stdin=subprocess.DEVNULL, stdout=log,
                          stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
+        return True
 
 
 def _live_scopes(*, recover=False):
@@ -376,7 +387,12 @@ def _load(root, home, *, clock_only=False):
     return config if policy(config) else None
 
 
-def arm(project, home):
+class ProfileCompletion(NamedTuple):
+    target: str
+    seq: int
+
+
+def arm(project, home, *, observed=None):
     root = Path(project).resolve()
     config = _load(root, home)
     if home is not None:
@@ -388,13 +404,16 @@ def arm(project, home):
         if not scope or (config and not same_profile(config, scope)):
             return
         connected = scope and connected_policies(scope, clock_only=bool(config))
+        if observed and (not connected or timer_target({**connected[1], **scope}) != observed.target):
+            return
         if connected and policy(connected[0]):
             shared, _ = connected
 
             def approved():
                 current = connected_policies(scope, clock_only=True)
                 return (current and policy(current[0]) and current[0]['state'] == shared['state']
-                        and current[0]['fingerprint'] == shared['fingerprint'])
+                        and current[0]['fingerprint'] == shared['fingerprint']
+                        and (not observed or timer_target({**current[1], **scope}) == observed.target))
 
             if config:
                 start(shared, profile_approved=approved)
@@ -404,10 +423,10 @@ def arm(project, home):
                 _note_activity(shared, profile_approved=approved)
         # A shared writer may have blocked while this profile was disabled.
         config = _load(root, home, clock_only=True)
-        if not same_profile(scope, config):
+        if not same_profile(scope, config) or (observed and timer_target(config) != observed.target):
             return
     if config:
-        start(config)
+        start(config, observed=observed)
 
 
 def _wait_for_idle(seconds):
@@ -420,22 +439,76 @@ def _wait_for_idle(seconds):
     return _standard_timer_allowed()
 
 
-def _timer_policy(root, home):
+def _timer_policy(root, home, *, journal_id=None):
     # A timer can outlive either directory. Check before policy lookup,
     # which may resolve the root or follow it to an enrollment marker.
     if not _unchanged_path(root) or (home is not None and not _unchanged_path(home)):
         raise _TickLocationChanged('Idle timer directory changed')
-    return _load(root, home)
+    config = _load(root, home)
+    if not config and home is not None and journal_id:
+        from scripts.learning_profile import profile_context, profile_location, timer_wait_policy
+
+        location = profile_location(root, home)
+        if location and not profile_context(root, home):
+            waiting = timer_wait_policy(location)
+            if policy(waiting):
+                return waiting
+    return config
 
 
-def serve(root, home, descriptor, *, journal_id=None):
+def timer_target(config, *, profile_only=False):
+    """Match the file and either its explicit selection or the current approvals."""
+    if not config.get('_profile_journal') or not config.get('_profile_directories'):
+        return None
+    from scripts.learning import learning_state
+    from scripts.learning_defaults import RECORD
+
+    if config.get('managed_defaults'):
+        markers = [learning_state(config['root']) / RECORD]
+    else:
+        markers = [config['state'] / 'enabled']
+        if not profile_only:
+            markers.append(learning_state(config['root']) / 'enabled')
+    try:
+        approvals = [(m.st_dev, m.st_ino, m.st_ctime_ns) for m in (path.lstat() for path in markers)]
+    except OSError:
+        return None
+    authored = config.get('authored_fingerprint') or config['fingerprint']
+    selection = (config['_profile_directories'], config['_profile_journal'],
+                 authored if profile_only else config['fingerprint'], approvals)
+    return sha256(json.dumps(selection).encode()).hexdigest()
+
+
+def _timer_requested(config, record, renewal=None):
+    request = (record or {}).get('profile_timer')
+    return (isinstance(request, dict) and request.get('armed') is True
+            and (renewal is None or request.get('approval') == renewal)
+            and bool(request.get('approval')) and request['approval'] == timer_target(config)
+            and request.get('target') == timer_target(config, profile_only=True))
+
+
+def _accept_timer(config, identity, record):
+    """Only the live owner of the requested journal can acknowledge the handoff."""
+    if not _timer_requested(config, record):
+        return False
+    target = record['profile_timer']['approval']
+    with registry.edit() as scopes:
+        saved = scopes.get(registry.key(identity))
+        if launch_approved(config, scheduled=True) and _timer_requested(config, saved, target):
+            del saved['profile_timer']
+            return True
+    return False
+
+
+def serve(root, home, descriptor, *, journal_id=None, renewal=False):
     with os.fdopen(descriptor, 'a') as lock:
         try:
-            config = _timer_policy(root, home)
+            config = _timer_policy(root, home, journal_id=journal_id)
         except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
             return
         if not config:
             return
+        selected = config.get('_profile_journal')
         if journal_id is not None:
             # Keep waiting for the parent's journal even if it is temporarily
             # absent during child startup. This never approves a different file.
@@ -446,18 +519,39 @@ def serve(root, home, descriptor, *, journal_id=None):
             raise ValueError('Idle timer requires its private journal lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         resume = None
+        if renewal and journal_id == selected:
+            # A second enable may have completed during exec. Only an armed
+            # request under the current approval for this exact file counts.
+            if not _accept_timer(config, identity, _registered_scope(config)):
+                return
+            renewal = False
+            # Inspect immediately. The normal quiet period and backoff still apply.
+            resume = 0
         while _standard_timer_allowed():
             delay = resume if resume is not None else 60 * policy(config)['idle_minutes']
             if not _wait_for_idle(delay):
                 return
             current = None
             try:
-                current = _timer_policy(root, home)
+                current = _timer_policy(root, home, journal_id=config.get('_profile_journal'))
                 if (not Path(__file__).is_file() or not path.exists()
                         or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
                     return
                 record = _tick_record(registry.read().get(registry.key(identity), identity), config)
-                _check_tick_location(record, current)
+                try:
+                    _check_tick_location(record, current)
+                except _TickJournalChanged:
+                    # The old timer must never open the replacement. Transfer
+                    # the same held lock to a new process after explicit renewal.
+                    if not current or not _timer_requested(current, record):
+                        raise
+                    try:
+                        if _start_idle_timer(current, inherited=lock):
+                            return
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+                    resume = None
+                    continue
                 now = time.time()
                 if not current:
                     update = _recover_revoked_publication(record, dry_run=False)
@@ -466,12 +560,19 @@ def serve(root, home, descriptor, *, journal_id=None):
                 if current['state'] != config['state']:
                     return
                 config = current
+                if not _accept_timer(config, identity, record) and renewal:
+                    return
+                renewal = False
                 try:
                     journal = _journal(Path(identity['state']))
                     update = _run_scope(record, config, journal, now=now)
                 except (OSError, sqlite3.OperationalError) as error:
                     update = _inspection_failure(record, now, error)
                 resume = max(1, update['next_due_at'] - now) if update['reason'] in _RESUME else None
+                if (delay == 0 and update['reason'] in ('idle_wait', 'retry_wait', 'budget_wait')
+                        and update.get('next_due_at') is not None):
+                    # The predecessor already waited part of this interval.
+                    resume = min(60 * policy(config)['idle_minutes'], max(1, update['next_due_at'] - now))
                 for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
                     update.setdefault(field, None)
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
@@ -504,7 +605,7 @@ def _retry_journal(config, current, error):
     return bool(_pending_candidate(config) or (state / 'revisions').is_dir())
 
 
-def register(config):
+def register(config, *, renewal=None):
     """Record a policy selected by enable or a native event, without opening a journal."""
     identity = registry.scope(config) if policy(config) else None
     if identity is None:
@@ -514,9 +615,10 @@ def register(config):
     with registry.edit(create=True) as scopes:
         item = registry.key(identity)
         previous = scopes.get(item, {})
-        if all(previous.get(field) == value for field, value in identity.items()):
-            return True
-        scopes[item] = {**identity, 'registered_at': time.time()}
+        if any(previous.get(field) != value for field, value in identity.items()):
+            scopes[item] = {**identity, 'registered_at': time.time()}
+        if renewal and renewal == timer_target(config, profile_only=True) and _held(config['state'] / 'timer.lock'):
+            scopes[item]['profile_timer'] = {'target': renewal, 'armed': False}
     return True
 
 
@@ -612,7 +714,7 @@ def record_live_stop(db):
     _save_clock(db, _message_seq(db), time.time())
 
 
-def _note_activity(config, *, profile_approved=None):
+def _note_activity(config, *, profile_approved=None, observed=None):
     """Record the time of a new message when a native completion arms the timer."""
     identity = registry.scope(config)
     if not identity or Path(config['state']).absolute() != Path(identity['state']):
@@ -625,9 +727,17 @@ def _note_activity(config, *, profile_approved=None):
         return (current and registry.scope(current) == identity
                 and current.get('_profile_directories') == config.get('_profile_directories')
                 and current.get('_profile_journal') == config.get('_profile_journal')
+                and (not observed or timer_target(current) == observed.target)
                 and current.get('fingerprint') == config.get('fingerprint'))
 
     record = _registered_scope(config) or {}
+    request = record.get('profile_timer')
+    renewal = None
+    if (isinstance(request, dict) and request.get('target')
+            and request['target'] == timer_target(config, profile_only=True)):
+        approval = timer_target(config)
+        if approval and request.get('approval') != approval:
+            renewal = (request['target'], approval)
     try:
         path = _journal(Path(identity['state']))
         with _existing_journal(path, config) as db, db:
@@ -638,17 +748,22 @@ def _note_activity(config, *, profile_approved=None):
                 return False
             now = time.time()
             seq = _message_seq(db)
-            if not profile_approved:
+            if not profile_approved and not renewal:
                 # The durable tick can observe a prompt before its native timer.
+                # Across enrollments, equal sequence numbers can refer to
+                # different turns. Start a fresh quiet period for the first arm.
                 now = _activity_time(db, record, seq, now)
             _save_clock(db, seq, now)
     except sqlite3.OperationalError as error:
         if (getattr(error, 'sqlite_errorcode', 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return False
-        # A busy project journal has no live row for a profile completion.
-        # Keep its time in the existing registration, preserving the sequence.
-        if profile_approved and record:
-            return _update(identity, {'last_activity_at': time.time()}, activity=True, approved=still_approved)
+        # A busy journal cannot record the completion. Keep the time for a
+        # connected project or a renewed timer. Only carry a confirmed sequence.
+        if (profile_approved or renewal) and record:
+            fields = {'last_activity_at': time.time()}
+            if renewal and observed:
+                fields['last_message_seq'] = observed.seq
+            return _update(identity, fields, activity=True, approved=still_approved, renewal=renewal)
         if not still_approved():
             return False
         return
@@ -656,16 +771,19 @@ def _note_activity(config, *, profile_approved=None):
         return False
     if record:
         return _update(identity, {'last_message_seq': seq, 'last_activity_at': now},
-                       activity=True, approved=still_approved)
+                       activity=True, approved=still_approved, renewal=renewal)
 
 
-def _update(identity, fields, *, activity=False, snapshot=None, approved=None):
+def _update(identity, fields, *, activity=False, snapshot=None, approved=None, renewal=None):
     with registry.edit() as scopes:
         if approved and not approved():
             return False
         record = scopes.get(registry.key(identity))
         if record is None or any(record.get(field) != value for field, value in identity.items()):
             return
+        request = record.get('profile_timer')
+        if renewal and isinstance(request, dict) and request.get('target') == renewal[0]:
+            request.update(armed=True, approval=renewal[1])
         if activity and (record.get('last_activity_at') or 0) > fields.get('last_activity_at', 0):
             return
         if snapshot is not None:
@@ -800,6 +918,8 @@ def _recovery_scope(record, *, config=None, dry_run=False):
         from scripts.learning_profile import profile_context
 
         scope = profile_context(root, profile)
+        if not scope and record.get('_profile_journal'):
+            raise _TickJournalChanged('Hermes journal unavailable during local recovery')
         if not scope or scope['root'] != root or scope['state'] != state:
             raise ValueError('Unsafe Hermes profile for publication recovery')
         _check_tick_location(record, scope)

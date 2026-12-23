@@ -164,6 +164,10 @@ flowchart TD
     PROFILE_FILE -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
     PROFILE_FILE -->|No| PROFILE_DEFER
     PROFILE_WAKE -->|No| PROFILE_DEFER["Leave work pending for a fresh wake"]
+    PROFILE_DEFER -->|Standard timer and different file| PROFILE_RENEW{"Explicit renewal and new activity for this journal?"}
+    PROFILE_RENEW -->|No| PROFILE_WAIT["Wait for the selected journal"]
+    PROFILE_RENEW -->|Yes| PROFILE_TRANSFER["Pass the held lock to a fresh timer and check remaining delays"]
+    PROFILE_TRANSFER --> PROFILE_WAKE
     PROFILE_TASKS -->|Interrupted task after withdrawal| PROFILE_RESTORE{"Original private journal and withdrawal confirmed?"}
     PROFILE_RESTORE -->|Yes| PROFILE_RECOVER["Open the same existing journal and recover the interrupted task locally"]
     PROFILE_RESTORE -->|No| PROFILE_DEFER
