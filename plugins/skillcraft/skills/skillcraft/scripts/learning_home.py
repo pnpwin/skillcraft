@@ -1,7 +1,8 @@
 """Route attributable, portable project corrections to an enrolled home skill."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -90,13 +91,17 @@ def _require_background(config, role):
         raise ValueError(f'Background Learning is disabled for the {role}')
 
 
+def _recorded_identity(config):
+    return _identity([config['fingerprint'], config.get('approval'), config.get('automation_inputs')])
+
+
 def _policy_identity(config, *, check=None):
     from scripts.learning_automation import automation_approval
 
     approved = config.get('automation_inputs')
     if automation_approval(config, recheck=check) != approved:
         raise ValueError('Learning inputs changed since approval')
-    return _identity([config['fingerprint'], config.get('approval'), approved])
+    return _recorded_identity(config)
 
 
 def home_configuration(config):
@@ -363,9 +368,9 @@ def _check_task_origin(origin, route):
 
 def _task_grants(home, project):
     """Keep an interrupted handoff distinct from a decision about the rule."""
-    def check():
+    def check(*, destination=None):
         try:
-            current = _recheck_grant(home, 'destination')
+            current = _recheck_grant(home, 'destination', current=destination)
             _recheck_grant(project, 'originating project')
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise InspectionStopped from error
@@ -843,13 +848,14 @@ def _require_profile_location(profile):
         raise _CorrectionPaused('The originating Hermes profile moved')
 
 
-def _recheck_grant(approved, role, *, profile=None):
+def _recheck_grant(approved, role, *, profile=None, current=None):
     """Re-read consent after the slower source and version checks, without another inventory."""
     from scripts.learning import config_for
 
     if profile is not None:
         _require_profile_location(profile)
-    current = config_for(approved['root'], trusted_internal=True, hermes_home=profile, _clock_only=True)
+    if current is None:
+        current = config_for(approved['root'], trusted_internal=True, hermes_home=profile, _clock_only=True)
     fields = ('root', 'scope', 'state', 'fingerprint', 'approval', 'automation_inputs', 'auto_import')
     if not _enabled(current) or any(current.get(key) != approved.get(key) for key in fields):
         raise ValueError(f'Learning approval changed for the {role}')
@@ -857,18 +863,18 @@ def _recheck_grant(approved, role, *, profile=None):
     return current
 
 
-def _correction_config(root, *, profile=None):
+def _correction_config(root, *, profile=None, clock_only=False):
     from scripts.learning import config_for
 
     try:
-        return config_for(root, trusted_internal=True, hermes_home=profile)
+        return config_for(root, trusted_internal=True, hermes_home=profile, _clock_only=clock_only)
     except (EnrollmentUnavailable, OSError, KeyError, TypeError, ValueError) as error:
         raise _CorrectionPaused('Cannot confirm Learning approval for the correction') from error
 
 
-def _matches_policy(config, identity):
+def _matches_policy(config, identity, *, clock_only=False):
     try:
-        return _policy_identity(config) == identity
+        return (_recorded_identity(config) if clock_only else _policy_identity(config)) == identity
     except (OSError, KeyError, TypeError, ValueError):
         # An approved case, fixture or runner may be temporarily unavailable.
         return False
@@ -943,17 +949,59 @@ def _grant_versions(scopes, *, inputs):
     return versions
 
 
-def _check_target(home, route, *, check_version, harness, after_receipts=None, before_wake=False):
+def _missing_profile_marker(project, location):
+    """Only absence can pause a route here. Never read a marker or follow a link."""
+    from scripts.learning import learning_state
+    from scripts.learning_observations import _open_artifact_directories
+
+    # Only probe below the trusted Home. An external profile or a managed
+    # enrollment (which normally has no enabled file) needs the full check.
+    home = Path.home().resolve()
+    if (project.get('managed_defaults') or home == home.parent or not location.is_relative_to(home)
+            or '..' in location.parts
+            or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks
+            or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')):
+        return False
+    state = learning_state(project['root'], location)
+    with ExitStack() as descriptors:
+        try:
+            fd = _open_artifact_directories((home, *state.relative_to(home).parts), descriptors)
+            os.stat('enabled', dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            # Inconclusive. Use the original checks in their full order.
+            pass
+    return False
+
+
+def _correction_owner(home, owner_path, target, *, clock_only=False):
+    current_home = _correction_config(owner_path, clock_only=clock_only)
+    if (not _enabled(current_home) or (home is not None and current_home['root'] != home['root'])
+            or current_home['root'] != owner_path or current_home['scope'] != ('project' if 'owner_root' in target else 'home')
+            or not _matches_policy(current_home, target['home_policy'], clock_only=clock_only)):
+        raise _CorrectionPaused('Destination Learning approval changed before the lesson could be used')
+    return current_home
+
+
+def _check_target(home, route, *, check_version, harness, after_receipts=None, before_wake=False, origin=None):
     from scripts.learning import skill_source
     from scripts.utils import tree_hash
 
     target = route['target']
     owner_path = Path(target['owner_root']) if 'owner_root' in target else Path.home().resolve()
-    current_home = _correction_config(owner_path)
-    if (not _enabled(current_home) or current_home['root'] != home['root']
-            or current_home['root'] != owner_path or current_home['scope'] != ('project' if 'owner_root' in target else 'home')
-            or not _matches_policy(current_home, target['home_policy'])):
-        raise _CorrectionPaused('Destination Learning approval changed before the lesson could be used')
+    if (origin is not None and harness == 'hermes' and isinstance(target.get('profile'), str)
+            and _enabled(origin) and not origin.get('managed_defaults')
+            and _recorded_identity(origin) == target['project_policy']
+            and ('owner_root' not in target or (owner_path != origin['root'] and 'project_link' in target))):
+        # Use the dispatching project's existing grant only to rule out work.
+        # Do not open its policy or the profile marker before checking owner inputs.
+        owner = _correction_owner(home, owner_path, target, clock_only=True)
+        if (permits(owner, 'capture') and permits(owner, 'background')
+                and _missing_profile_marker(origin, Path(target['profile']))):
+            raise _CorrectionPaused('The originating Hermes profile is no longer approved')
+    current_home = _correction_owner(home, owner_path, target)
     path = Path(target['project_root'])
     project = _correction_config(path)
     if (not _enabled(project) or project['scope'] != 'project' or project['root'] != path
@@ -986,11 +1034,11 @@ def _check_target(home, route, *, check_version, harness, after_receipts=None, b
                     or skill_source(project, settings) != source):
                 raise ValueError('The original project link to the home skill changed')
 
-    def recheck(*, stable=False, inputs=False):
+    def recheck(*, stable=False, inputs=False, destination=None):
         if stable:
             scopes = (current_home, project, profile) if 'profile' in target else (current_home, project)
             before = _grant_versions(scopes, inputs=inputs)
-        _recheck_grant(current_home, 'destination')
+        _recheck_grant(current_home, 'destination', current=destination)
         _recheck_grant(project, 'originating project')
         if 'profile' in target:
             _recheck_grant(profile, 'originating Hermes profile', profile=location)
@@ -1008,7 +1056,7 @@ def _check_target(home, route, *, check_version, harness, after_receipts=None, b
             raise _CorrectionPaused('Learning approval changed during the source check') from error
     else:
         after_receipts.append((check_source, recheck))
-    return project, recheck
+    return current_home, project, recheck
 
 
 @contextmanager
@@ -1134,10 +1182,9 @@ def dispatch(project, *, worker=False):
                 remaining += 1
                 continue
             route = {'id': entry['witness'], 'target': target, 'rule': entry['rule']}
-            home = _correction_config(Path(owner_root)) if owner_root else home_configuration(project)
-            if home is None:
+            if not owner_root and not _enabled(project):
                 raise _CorrectionPaused('Destination Learning is no longer approved')
-            _, recheck = _check_target(home, route, check_version=True, harness=entry['harness'])
+            home, _, recheck = _check_target(None, route, check_version=True, harness=entry['harness'], origin=project)
             should_wake = _forward(home, entry, route, project, grants=recheck)
         except (InspectionStopped, _CorrectionPaused):
             # A stalled destination must not suppress independent local work.
@@ -1194,8 +1241,8 @@ def validate_routes(home, rows, *, check_version=True):
         target = meta['target']
         if row['skill'] != target['name'] or row['version'] != target['version']:
             raise ValueError('The home lesson no longer matches the loaded skill')
-        origin, _ = _check_target(home, meta, check_version=check_version, harness=row['harness'],
-                                  after_receipts=after_receipts)
+        _, origin, _ = _check_target(home, meta, check_version=check_version, harness=row['harness'],
+                                     after_receipts=after_receipts)
         journal = origin['state'] / 'journal.sqlite'
         if journal.resolve(strict=True) != journal:
             raise ValueError('The origin journal no longer matches its enrolled scope')

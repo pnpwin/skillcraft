@@ -794,17 +794,22 @@ def approval_still_current(config, approval, *, name=None):
 
 def require_worker_enrollment(config, *, route_grants=None):
     """Only automatic workers need this gate. Capture and recovery have their own rules."""
-    from scripts.learning_scheduler import launch_approved
+    from scripts.learning_scheduler import launch_approved, worker_policy
     from scripts.learning_scheduler_registry import InspectionStopped
 
-    if not launch_approved(config, scheduled=False):
+    if route_grants is None:
+        if not launch_approved(config, scheduled=False):
+            raise InspectionStopped
+        return
+    # The route and the scheduler check the same destination at this boundary.
+    # Always reload it at the next check, including after opening the journal.
+    destination = worker_policy(config, scheduled=False)
+    if destination is None:
         raise InspectionStopped
-    if route_grants is not None:
-        # A destination can still be enabled after its source was withdrawn.
-        try:
-            route_grants()
-        except (OSError, ValueError) as error:
-            raise InspectionStopped from error
+    try:
+        route_grants(destination=destination)
+    except (OSError, ValueError) as error:
+        raise InspectionStopped from error
 
 
 @contextmanager

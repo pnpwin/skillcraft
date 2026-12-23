@@ -664,6 +664,127 @@ class HomeConsentTest(unittest.TestCase):
         moved.rename(self.profile)
         self.assert_recoverable_transfer()
 
+    def test_delivery_loads_one_owner_inventory_per_version_check(self):
+        from scripts import utils
+
+        with patch.object(learning_home, 'dispatch'):
+            self.send('codex')
+        with (patch.object(learning, 'config_for', wraps=learning.config_for) as read,
+              patch.object(utils, 'tree_hash', wraps=utils.tree_hash) as version):
+            learning_home.dispatch(self.shared)
+        owner_reads = [call for call in read.call_args_list
+                       if call.args[0] == self.home and not call.kwargs.get('_clock_only')]
+        self.assertEqual(3, version.call_count)  # Initial, after BEGIN, before wake.
+        self.assertEqual(version.call_count, len(owner_reads))
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+
+    def test_each_destination_setup_check_reads_the_three_current_grants_once(self):
+        self.send()
+        with patch.object(learning_home, 'dispatch'):
+            self.sync()
+        require = learning.require_worker_enrollment
+        checks = []
+
+        def observe(config, **kwargs):
+            if kwargs.get('route_grants') is None:
+                return require(config, **kwargs)
+            with patch.object(learning, 'config_for', wraps=learning.config_for) as read:
+                require(config, **kwargs)
+            checks.append([(call.args[0], call.kwargs.get('hermes_home')) for call in read.call_args_list])
+
+        with patch.object(learning, 'require_worker_enrollment', observe):
+            learning_home.dispatch(self.shared)
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+        self.assertGreaterEqual(len(checks), 7)  # Include both sides of opening the owner journal.
+        for check in checks:
+            self.assertCountEqual([(self.home, None), (self.project, None), (self.project, self.profile)], check)
+
+    def test_reapproval_with_unchanged_policy_during_open_stops_before_owner_sql(self):
+        self.owner_cases()
+        marker = self.owner['state'] / 'enabled'
+        original = marker.read_bytes()
+        new = json.loads(original)
+        new['automation']['cases']['report-labels']['train']['sha256'] = '0' * 64
+        statements = []
+        connect = sqlite3.connect
+
+        def reopen(file, *args, **kwargs):
+            db = connect(file, *args, **kwargs)
+            if file == self.owner['state'] / 'journal.sqlite':
+                write_json(marker, new)
+                db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(sqlite3, 'connect', reopen):
+            learning_home.dispatch(self.shared)
+        self.assertNotEqual(original, marker.read_bytes())
+        self.assertEqual(self.owner['fingerprint'], learning.config_for(self.home)['fingerprint'])
+        self.assertEqual([], statements)
+        marker.write_bytes(original)
+        self.assert_recoverable_transfer()
+
+    def test_stale_owner_inputs_stop_before_loading_the_origin_or_profile(self):
+        path = self.owner_cases()
+        path.write_bytes(path.read_bytes() + b' ')
+        for alias in (False, True):
+            with self.subTest(alias=alias):
+                if alias:
+                    relocated = self.home / 'relocated-profile'
+                    self.profile.rename(relocated)
+                    self.profile.symlink_to(relocated, target_is_directory=True)
+                with (patch.object(learning_home, '_correction_config', wraps=learning_home._correction_config) as read,
+                      patch.object(learning_home, '_require_profile_location',
+                                   wraps=learning_home._require_profile_location) as resolve):
+                    learning_home.dispatch(self.shared)
+                self.assertEqual('pending', self.routes()[0]['status'])
+                self.assertEqual((0, 0, 0, 0, 0), self.home_counts())
+                self.assertTrue(read.called)
+                self.assertEqual({self.home}, {call.args[0] for call in read.call_args_list})
+                resolve.assert_not_called()
+
+    def test_missing_profile_outside_home_does_not_trigger_directory_probe(self):
+        from scripts import learning_observations
+
+        self.owner_cases()
+        with TemporaryDirectory() as external:
+            with learning.connection(self.shared) as db:
+                target = json.loads(db.execute('SELECT target FROM home_lesson_routes').fetchone()[0])
+                target['profile'] = str(Path(external).resolve())
+                db.execute('UPDATE home_lesson_routes SET target=?', (json.dumps(target),))
+            with patch.object(learning_observations, '_open_artifact_directories',
+                              wraps=learning_observations._open_artifact_directories) as probe:
+                learning_home.dispatch(self.shared)
+            probe.assert_not_called()
+            self.assertEqual('pending', self.routes()[0]['status'])
+            self.assertEqual((0, 0, 0, 0, 0), self.home_counts())
+
+    def test_paused_profiles_do_not_scan_skills_or_owner_inputs(self):
+        from scripts import learning_automation
+
+        self.owner_cases()
+        marker = self.local['state'] / 'enabled'
+        saved = marker.with_name('withheld')
+        marker.rename(saved)
+        with learning.connection(self.shared) as db:
+            target = json.loads(db.execute('SELECT target FROM home_lesson_routes').fetchone()[0])
+            other = self.home / 'different-profile'
+            other.mkdir(mode=0o700)
+            target['profile'] = str(other)
+            db.execute("""INSERT INTO home_lesson_routes
+                          SELECT ?,harness,session,turn,source_turn,?,rule,status,reason
+                          FROM home_lesson_routes LIMIT 1""", ('other', json.dumps(target)))
+        with (patch.object(learning, 'selected_skills', wraps=learning.selected_skills) as inventory,
+              patch.object(learning_automation, 'automation_approval',
+                           wraps=learning_automation.automation_approval) as inputs):
+            learning_home.dispatch(self.shared, worker=True)
+        self.assertEqual(['pending', 'pending'], [r['status'] for r in self.routes()])
+        self.assertEqual((0, 0, 0, 0, 0), self.home_counts())
+        self.assertEqual((0, 0), (inventory.call_count, inputs.call_count))
+        saved.rename(marker)
+        learning_home.dispatch(self.shared)
+        self.assertCountEqual(['pending', 'forwarded'], [r['status'] for r in self.routes()])
+        self.assertEqual((1, 1, 1, 0, 0), self.home_counts())
+
     def test_paused_profile_cannot_hide_a_later_approved_correction(self):
         self.send()
         with patch.object(learning_home, 'dispatch'):
