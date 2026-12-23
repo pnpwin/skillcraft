@@ -282,7 +282,10 @@ class PythonHookTests(unittest.TestCase):
         path = Path(sys.executable)
         prefix = str(Path(sys.base_prefix).resolve())
         binary = str(path.resolve())
-        for images, expected in (([binary], True), ([], False), ([binary, '/other/libextra.dylib'], False)):
+        framework_app = prefix + '/Resources/Python.app/Contents/MacOS/Python'
+        for images, expected in (([binary], True), ([], False), ([binary, '/other/libextra.dylib'], False),
+                                 ([framework_app, prefix + '/Python'], True),
+                                 (['/other/Resources/Python.app/Contents/MacOS/Python'], False)):
             def images_probe(args, **kwargs):
                 args = list(args)
                 args[5] = ("import sys, types\nsys.modules['ctypes.util'] = "
@@ -308,6 +311,42 @@ class PythonHookTests(unittest.TestCase):
         self.assert_no_learning()
         self._approve_prompt()
 
+    def test_linked_bin_tracks_the_physical_virtual_environment(self):
+        self.exe.symlink_to(self._runtime())
+        alias = self.home / 'linked environment'
+        alias.mkdir()
+        (alias / 'bin').symlink_to(self.exe.parent, target_is_directory=True)
+        with patch.dict(os.environ, SKILLCRAFT_VENV=str(alias)):
+            self._approve_prompt()
+            with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+                self._request()
+                probe.assert_not_called()
+                (self.venv / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
+                self._request()
+                probe.assert_called_once()
+
+    def test_direct_check_accepts_a_resolved_directory_but_not_a_delegated_binary(self):
+        run = subprocess.run
+        path = Path(sys.executable)
+        prefix = str(Path(sys.base_prefix).resolve())
+        alias = self.home / 'linked bin'
+        alias.symlink_to(path.parent, target_is_directory=True)
+        other = self.home / 'other bin'
+        other.mkdir()
+        (other / path.name).symlink_to(path)
+        for directory, expected in ((alias, True), (other, False)):
+            def reported_name(args, **kwargs):
+                args = list(args)
+                args[6] = str(directory / path.name)
+                args[5] = ("import sys, types\nsys.modules['ctypes.util'] = "
+                           f"types.SimpleNamespace(dllist=lambda: {[str(path.resolve())]!r})\n" + args[5])
+                return run(args, **kwargs)
+
+            with self.subTest(directory=directory.name), patch.object(subprocess, 'run', side_effect=reported_name):
+                version, direct = capture._interpreter_version(path, prefix=prefix)
+                self.assertEqual(version, tuple(sys.version_info))
+                self.assertEqual(direct, expected)
+
     def test_replaced_python_library_requires_a_fresh_check(self):
         runtime = self._runtime()
         self.exe.symlink_to(runtime)
@@ -319,6 +358,26 @@ class PythonHookTests(unittest.TestCase):
             self.requests.assert_not_called()
         self._request()
         self.requests.assert_called_once()
+
+    def test_framework_application_is_part_of_the_turn_check(self):
+        runtime = self._runtime()
+        root = runtime.parent.parent
+        (root / 'lib/libpython3.14.dylib').unlink()
+        (root / 'Python').touch()
+        app = root / 'Resources/Python.app/Contents/MacOS/Python'
+        app.parent.mkdir(parents=True)
+        app.touch(mode=0o700)
+        self.exe.symlink_to(runtime)
+        self._approve_prompt()
+        with patch.object(subprocess, 'run', wraps=subprocess.run) as probe:
+            self._request()
+            probe.assert_not_called()
+            app.write_bytes(b'changed')
+            self._request()
+            app.unlink()
+            self._request()
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(self.requests.call_count, 3)
 
     def test_unknown_installation_layout_keeps_full_probes(self):
         self.exe.symlink_to(self._runtime(shared=False))

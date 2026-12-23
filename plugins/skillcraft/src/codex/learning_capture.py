@@ -141,8 +141,10 @@ def _python_files(path):
         info = target.stat()
         if not stat.S_ISREG(info.st_mode):
             return None
-        files = (str(path), str(target), identity(path.lstat()), identity(info),
-                 optional(path.parent / 'pyvenv.cfg'), optional(path.parent.parent / 'pyvenv.cfg'))
+        directory = path.parent.resolve(strict=True)
+        config_dirs = dict.fromkeys((path.parent, path.parent.parent, directory.parent))
+        configs = tuple(optional(folder / 'pyvenv.cfg') for folder in config_dirs)
+        files = (str(path), str(directory), str(target), identity(path.lstat()), identity(info), configs)
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -158,7 +160,9 @@ def _python_files(path):
             codecs = tuple(optional(stdlib / 'encodings' / name)
                            for name in ('__init__.py', 'aliases.py', 'utf_8.py'))
             if any(libraries) and all(codecs):
-                return str(prefix), (*files, libraries, codecs, optional(stdlib / 'linecache.py'))
+                # macOS framework builds launch a second executable in Python.app.
+                app = optional(prefix / 'Resources/Python.app/Contents/MacOS/Python')
+                return str(prefix), (*files, libraries, app, codecs, optional(stdlib / 'linecache.py'))
     except OSError:
         pass
     return None, files
@@ -169,16 +173,23 @@ def _python_files(path):
 # runtime (e.g. a package manager's libintl) means we must probe each time.
 _DIRECT_CHECK = """
 def direct(path, prefix):
-    if sys.implementation.name != 'cpython' or sys.executable != path:
+    if sys.implementation.name != 'cpython':
         return False
     import os
+    # macOS can canonicalize the venv directory. Preserve the final name
+    # and directory identity so a delegation to another bin does not match.
+    if sys.executable != path and (
+        os.path.basename(sys.executable) != os.path.basename(path) or
+        os.path.realpath(os.path.dirname(sys.executable)) != os.path.realpath(os.path.dirname(path))
+    ):
+        return False
     if os.path.realpath(sys.base_prefix) != prefix:
         return False
     from ctypes.util import dllist
     binary = os.path.realpath(path)
     name = os.path.basename(binary)
-    known = {binary, prefix + '/Python', prefix + '/lib/lib' + name + '.dylib',
-             prefix + '/lib/lib' + name + '.so.1.0'}
+    known = {binary, prefix + '/Python', prefix + '/Resources/Python.app/Contents/MacOS/Python',
+             prefix + '/lib/lib' + name + '.dylib', prefix + '/lib/lib' + name + '.so.1.0'}
     images = dllist()
     system = ('/System/Library/', '/usr/lib/') if sys.platform == 'darwin' else ('/lib/', '/lib64/', '/usr/lib/')
     for image in images:

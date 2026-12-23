@@ -738,8 +738,9 @@ the collectors select Python as follows.
   any skill read checkpoint. Within an accepted turn it can reuse the
   prompt's check of a direct CPython executable for local request IDs and
   ordinary tool results when it can track the Python library and standard
-  library location. Other layouts, untracked dependencies and wrappers
-  get a full version check. If optional inspection times out, the hook
+  library location. On macOS this includes the framework's Python.app
+  executable when present. Other layouts, untracked dependencies and
+  wrappers get a full version check. If optional inspection times out, the hook
   retries the version check alone on the same interpreter.
   The hook still checks the packaged minimum and selection order.
   A changed path, executable, Python library or virtual environment
