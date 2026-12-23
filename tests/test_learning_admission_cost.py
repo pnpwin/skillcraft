@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import learning, learning_automation, learning_defaults as defaults
+from scripts import learning_profile as profiles
 from scripts import learning_scheduler as scheduler
 from scripts.utils import write_json
 
@@ -27,6 +28,72 @@ class AdmissionCostTests(unittest.TestCase):
         approved = learning.config_for(self.project, enrolling=True)
         write_json(approved['state'] / 'enabled', learning.approval_record(approved))
         self.current = learning.config_for(self.project)
+
+    def test_scope_resolves_the_existing_paths_on_every_lookup(self):
+        paths = (self.home / 'root', self.home / 'profile', self.home / 'state')
+        config = dict(zip(('root', 'task_profile', 'state'), paths))
+        for suffix in ('one', 'two'):
+            targets = [path.with_name(path.name + suffix) for path in paths]
+            for path, target in zip(paths, targets):
+                target.mkdir()
+                path.unlink(missing_ok=True)
+                path.symlink_to(target, target_is_directory=True)
+            with patch.object(os.path, 'realpath', wraps=os.path.realpath) as resolve:
+                scope = scheduler.registry.scope(config)
+            self.assertEqual(scope, dict(root=str(targets[0]), profile=str(targets[1]),
+                                         state=str(targets[2]), journal_kind='hermes'))
+            self.assertEqual(resolve.call_count, len(paths))
+            for path in paths:
+                self.assertTrue(any(call.args[0] is path for call in resolve.call_args_list))
+
+    def test_profile_reuses_plain_paths_and_rechecks_directory_identity(self):
+        profile = self.home / 'profile'
+        state = learning.learning_state(self.project, profile)
+        for path in (profile, profile / 'skillcraft', state.parent, state):
+            path.mkdir(mode=0o700)
+        with patch.object(os.path, 'realpath', wraps=os.path.realpath) as resolve:
+            scope = profiles.profile_location(self.project, profile)
+        self.assertIs(scope['task_profile'], profile)
+        for path in (self.project, profile):
+            self.assertTrue(any(call.args[0] is path for call in resolve.call_args_list))
+        moved = self.home / 'moved'
+        profile.rename(moved)
+        profile.symlink_to(moved, target_is_directory=True)
+        self.assertIsNone(profiles.profile_location(self.project, profile))
+        profile.unlink()
+        moved.rename(profile)
+        self.assertEqual(profiles.profile_location(str(self.project), str(profile)), scope)
+
+    def test_scope_normalizes_untrusted_path_inputs_before_resolving(self):
+        class CustomPath(type(self.project)):
+            def __fspath__(self):
+                raise AssertionError('custom path used for lookup')
+
+        config = {'root': CustomPath(self.project), 'state': str(self.home / 'unseen' / '..' / 'state')}
+        self.assertEqual(scheduler.registry.scope(config),
+                         dict(root=str(self.project), state=str(self.home / 'state'), profile=None,
+                              journal_kind='project'))
+        self.assertIsNone(scheduler.registry.scope({'hermes': True}))
+        with self.assertRaises(TypeError):
+            scheduler.registry.scope({**config, 'state': b'bytes'})
+        with patch.object(os.path, 'realpath') as resolve:
+            with self.assertRaises(KeyError):
+                scheduler.registry.scope({'root': self.project})
+            with self.assertRaises(TypeError):
+                scheduler.registry.scope({**config, 'task_profile': b'bytes'})
+            resolve.assert_not_called()
+
+    def test_current_rejects_an_alias_even_with_the_same_registered_state(self):
+        record = scheduler.registry.scope(self.current)
+        alias = self.home / 'alias'
+        alias.symlink_to(self.current['state'], target_is_directory=True)
+        for state in (alias, str(alias)):
+            config = {**self.current, 'state': state}
+            self.assertEqual(scheduler.registry.scope(config), record)
+            with (patch.object(scheduler, '_approved_automation', return_value=config),
+                  self.assertRaisesRegex(ValueError, 'Registered Learning scope changed')):
+                scheduler._current(record, local_worker=True)
+        self.assertEqual(scheduler._current(record, local_worker=True)['state'], self.current['state'])
 
     def test_exact_policy_does_not_consult_fallback_roots(self):
         with patch.object(Path, 'home') as fallback:
