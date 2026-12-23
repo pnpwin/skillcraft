@@ -179,6 +179,15 @@ by Hermes bundle and Hub metadata. A standalone copy with no installation
 metadata can be excluded by ID. If the same skill ID exists in several
 eligible directories, pin its `source` by adding it to the `skills` map.
 
+For example, if both `.agents/skills/report` and `.hermes/skills/report`
+exist, losing read access to one copy does not make the other a unique
+target. A failed manifest read affects that ID. A directory that cannot be
+listed can hide other IDs too, so only verified pins remain eligible in that
+scope. Restore access and check `learning.py status PATH` again. If both
+copies are still present, the conflict remains until you choose a source or
+remove one copy. Missing optional directories and recognized managed installs
+do not create a conflict.
+
 Symlinked skills require an explicit `linked_skill_roots` list of absolute
 source directories. For example, add
 `"linked_skill_roots": ["/path/to/checkout/skills/team"]` to a configuration

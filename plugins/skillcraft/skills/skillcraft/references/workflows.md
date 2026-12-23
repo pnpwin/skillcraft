@@ -124,7 +124,13 @@ flowchart TD
     HJ --> SEL
     SEL -->|explicit or legacy sources| D["Use the enrolled skill list"]
     SEL -->|all by default| E["Discover local skills and apply exclusions"]
-    E --> LINKS["Keep approved links separate from local automation"]
+    E --> SOURCE_PIN{"Source pinned for this ID?"}
+    SOURCE_PIN -->|Yes| EXACT_SOURCE["Keep only the verified path in the pin"]
+    SOURCE_PIN -->|No| UNIQUE_SOURCE{"Complete search for this ID and one eligible target?"}
+    UNIQUE_SOURCE -->|No| OMIT_SOURCE["Omit this ID and check again on the next scan"]
+    UNIQUE_SOURCE -->|Yes| LINKS["Keep approved links separate from local automation"]
+    EXACT_SOURCE --> LINKS
+    OMIT_SOURCE --> LINKS
     LINKS --> P{"Home scope with an active or configured Hermes profile?"}
     D --> P
     P -->|Yes| Q["Use that profile's Hermes skills directory"]

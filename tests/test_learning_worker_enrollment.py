@@ -776,6 +776,32 @@ class WorkerEnrollmentTest(unittest.TestCase):
         held.rename(marker)
         self.resume_review(config)
 
+    def test_periodic_worker_does_not_schedule_a_sibling_on_manifest_read_failure(self):
+        config, _, directory = self.periodic_worker()
+        root = config['root']
+        for location in ('.agents/skills/same', '.hermes/skills/same', '.codex/skills/independent'):
+            package = root / location
+            package.mkdir(parents=True)
+            (package / 'SKILL.md').write_text(f'---\nname: {package.name}\ndescription: Fixture.\n---\n')
+        hidden = root / '.hermes/skills/same/SKILL.md'
+        original = Path.open
+        denied = []
+
+        def interrupt(path, *args, **kwargs):
+            if path == hidden:
+                denied.append(path)
+                raise PermissionError('Temporarily unreadable')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', interrupt):
+            self.invoke(learning.config_for(root))
+        self.assertTrue(denied)
+        plans = read_json(directory / 'cohort.json')['plans']
+        self.assertEqual([entry['name'] for entry in plans], ['independent'])
+        self.assertEqual(set(learning.config_for(root)['skills']), {'independent'})
+        hidden.parent.rename(root / 'retired')
+        self.assertEqual(set(learning.config_for(root)['skills']), {'independent', 'same'})
+
     def test_periodic_reloading_selection_stops_between_manifests(self):
         from scripts import learning_selection
 

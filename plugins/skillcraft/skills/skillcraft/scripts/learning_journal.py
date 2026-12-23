@@ -56,6 +56,43 @@ def _path(item):
     return None
 
 
+def _excluded_location(scope, paths, names):
+    """A read can predate an interrupted scan. Its path may only deny capture."""
+    from scripts.learning_selection import _scope_roots
+
+    gaps = scope.get('discovery_gaps')
+    if not gaps:
+        return False
+    root = scope['root']
+    roots = _scope_roots(root, scope.get('scope', 'project'), scope.get('hermes_skill_home'))
+    for path in paths:
+        if not path or path.name != 'SKILL.md' or path.parent.name not in names:
+            continue
+        source = path.parent
+        if source in gaps.get('unverified', ()):
+            return True
+        if not gaps.get('paths'):
+            continue
+        name = source.name
+        pin = gaps['pins'].get(name)
+        if pin and (name in scope['skills'] or name in scope.get('excluded_sources', {})):
+            continue
+        missing = [gap for gap in gaps['paths']
+                   if gap.name in (None, name) and (not pin or (root / pin).is_relative_to(gap.path))]
+        if not missing:
+            continue
+        directory = source.parent
+        if directory.is_relative_to(root):
+            relative = directory.relative_to(root)
+            if ((relative in roots or roots.get(relative.parent)) and (not pin or source == root / pin)
+                    and any(source.is_relative_to(gap.path) for gap in missing)):
+                return True
+        if (any(gap.may_link for gap in missing)
+                and any(directory.is_relative_to(linked) for linked in scope.get('linked_skill_roots', ()))):
+            return True
+    return False
+
+
 def excluded(config, home, loaded, facts):
     """A stale or missing snapshot of an excluded source is still excluded."""
     from scripts.learning import skill_source
@@ -73,6 +110,8 @@ def excluded(config, home, loaded, facts):
     for scope in (config, home):
         if not scope:
             continue
+        if _excluded_location(scope, paths, names):
+            return True
         for name, settings in {**scope['skills'], **scope.get('excluded_sources', {})}.items():
             if name in names and skill_source(scope, settings) / 'SKILL.md' in paths:
                 return True

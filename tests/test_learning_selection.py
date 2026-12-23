@@ -1,8 +1,12 @@
+import errno
+import os
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from scripts import learning
 from scripts.learning_selection import (
     discover_local_skills,
     linked_root_candidates,
@@ -15,6 +19,27 @@ def _skill(directory: Path, *, name: str | None = None, body: str = "private bod
     title = f"name: {name}\n" if name else ""
     (directory / "SKILL.md").write_text(f"---\n{title}description: Test fixture.\n---\n{body}\n",
                                         encoding="utf-8")
+
+
+@contextmanager
+def _interrupted(path, method="open"):
+    """Fail one actual lookup, not the discovery result."""
+    owner = os if method == "stat" else Path
+    original = getattr(owner, method)
+    calls = 0
+
+    def interrupt(current, *args, **kwargs):
+        nonlocal calls
+        if current == path:
+            calls += 1
+            if calls == 1:
+                raise OSError(errno.EIO, "Temporary read failure")
+        return original(current, *args, **kwargs)
+
+    with patch.object(owner, method, interrupt):
+        yield
+    if not calls:
+        raise AssertionError(f"Missing {method} call")
 
 
 class LearningSelectionTest(unittest.TestCase):
@@ -128,6 +153,404 @@ class LearningSelectionTest(unittest.TestCase):
         self.assertEqual(discover_local_skills(self.root, scope="project"), {})
         self.assertEqual(discover_local_skills(self.root, scope="home"), {})
         self.assertEqual(discover_local_skills(self.root, scope="unknown"), {})
+
+    def selected(self, *, scope="project", pin=None, **options):
+        raw = {"skills": {"shared": {"source": pin}}} if pin else {}
+        return learning.selected_skills(self.root, raw, scope, "all", **options)
+
+    def test_interrupted_manifest_reserves_only_that_id_in_both_scopes(self):
+        first = ".agents/skills/shared"
+        second = ".hermes/skills/team/shared"
+        for path in (first, second, ".codex/skills/another"):
+            _skill(self.root / path)
+
+        for scope in ("project", "home"):
+            for failed, visible in ((first, second), (second, first)):
+                manifest = self.root / failed / "SKILL.md"
+                for pin in (None, failed, visible):
+                    with self.subTest(scope=scope, failed=failed, pin=pin):
+                        with _interrupted(manifest):
+                            result = self.selected(scope=scope, pin=pin)
+                        self.assertIn("another", result)
+                        if pin == visible:
+                            self.assertEqual(result["shared"]["source"], pin)
+                        else:
+                            self.assertNotIn("shared", result)
+                self.assertEqual(set(self.selected(scope=scope)), {"another"})
+
+    def test_unlisted_root_or_hermes_category_keeps_only_verified_pins(self):
+        visible = ".agents/skills/shared"
+        hidden = ".hermes/skills/team/shared"
+        for path in (visible, hidden, ".codex/skills/another"):
+            _skill(self.root / path)
+        category = (self.root / hidden).parent
+        for folder in (category.parent, category):
+            for pin in (None, visible, hidden):
+                with self.subTest(folder=folder, pin=pin):
+                    with _interrupted(folder, "iterdir"):
+                        result = self.selected(pin=pin)
+                    self.assertEqual(set(result), {"shared"} if pin == visible else set())
+                    if result:
+                        self.assertEqual(result["shared"]["source"], visible)
+            self.assertEqual(set(self.selected()), {"another"})
+        category.rename(self.root / "retired")
+        self.assertEqual(set(self.selected()), {"another", "shared"})
+        self.assertNotIn("shared", self.selected(pin=hidden))
+
+    def test_missing_and_managed_roots_do_not_reserve_an_id(self):
+        local = self.root / ".agents/skills/shared"
+        _skill(local)
+        self.assertIn("shared", self.selected())
+        hermes = self.root / ".hermes/skills"
+        _skill(hermes / "shared")
+        manifest = hermes / ".bundled_manifest"
+        manifest.write_text("shared:bundled\n")
+        self.assertIn("shared", self.selected())
+        manifest.unlink()
+        (hermes / ".git").mkdir()
+        self.assertIn("shared", self.selected())
+
+    def test_known_managed_packages_do_not_need_a_readable_skill_manifest(self):
+        _skill(self.root / ".agents/skills/shared")
+        _skill(self.root / ".codex/skills/another")
+        hermes = self.root / ".hermes/skills"
+        _skill(hermes / "shared")
+        _skill(hermes / "category/installed")
+        (hermes / "shared/.git").mkdir()
+        (hermes / ".hub").mkdir()
+        (hermes / ".hub/lock.json").write_text('{"installed":{"pkg":{"install_path":"category"}}}')
+        original = os.stat
+        denied = []
+
+        def interrupt(path, *args, **kwargs):
+            if isinstance(path, (str, Path)) and Path(path) in (
+                    hermes / "shared/SKILL.md", hermes / "category", hermes / "category/installed/SKILL.md"):
+                denied.append(path)
+                raise PermissionError("Managed fixture")
+            return original(path, *args, **kwargs)
+
+        with patch.object(os, "stat", interrupt):
+            self.assertEqual(set(self.selected()), {"shared", "another"})
+        self.assertEqual(denied, [])
+
+    def test_category_with_a_dangling_manifest_still_contains_skills(self):
+        _skill(self.root / ".agents/skills/shared")
+        category = self.root / ".hermes/skills/team"
+        _skill(category / "shared")
+        _skill(category / "extra")
+        (category / "SKILL.md").symlink_to("missing")
+        self.assertEqual(set(self.selected()), {"extra"})
+        (category / "missing").write_text("---\nname: team\n---\n")
+        self.assertEqual(set(self.selected()), {"shared"})
+
+    def test_bundled_leaf_and_linked_install_do_not_require_manifest_access(self):
+        hermes = self.root / ".hermes/skills"
+        checkout = self.root / "approved"
+        for name in ("shared", "top", "install", "local"):
+            _skill(self.root / ".agents/skills" / name)
+        for directory in (hermes / "group/shared", hermes / "top", checkout / "install"):
+            _skill(directory)
+        (hermes / ".bundled_manifest").write_text("shared:bundle\ntop:bundle\n")
+        (checkout / "plugin.json").write_text("{}")
+        (hermes / "install").symlink_to(checkout / "install", target_is_directory=True)
+        for directory in (hermes / "group/shared", hermes / "top", checkout.resolve() / "install"):
+            original = Path.stat
+
+            def interrupt(path, *args, **kwargs):
+                if path == directory / "SKILL.md":
+                    raise OSError(errno.EIO, "Cannot stat manifest")
+                return original(path, *args, **kwargs)
+
+            with self.subTest(directory=directory), patch.object(Path, "stat", interrupt):
+                self.assertEqual(set(self.selected(linked_roots=(checkout.resolve(),))),
+                                 {"shared", "top", "install", "local"})
+
+    def test_hermes_category_name_matching_a_bundle_is_not_a_managed_subtree(self):
+        _skill(self.root / ".agents/skills/shared")
+        hermes = self.root / ".hermes/skills"
+        _skill(hermes / "team/shared")
+        _skill(hermes / "team/another")
+        (hermes / ".bundled_manifest").write_text("team:bundle\n")
+        self.assertEqual(set(self.selected()), {"another"})
+        with _interrupted(hermes / "team/SKILL.md", "stat"):
+            self.assertNotIn("shared", self.selected())
+
+    def test_cyclic_alias_does_not_obscure_a_local_skill(self):
+        _skill(self.root / ".agents/skills/shared")
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(alias.name, target_is_directory=True)
+        self.assertIn("shared", self.selected(linked_roots=(self.root.resolve(),)))
+
+    def test_cyclic_category_manifest_does_not_hide_children(self):
+        category = self.root / ".hermes/skills/team"
+        _skill(category / "child")
+        _skill(self.root / ".agents/skills/another")
+        (category / "SKILL.md").symlink_to("SKILL.md")
+        self.assertEqual(set(self.selected()), {"another", "child"})
+
+    def test_hermes_category_lookup_failure_reserves_only_possible_skills(self):
+        hermes = self.root / ".hermes/skills"
+        category = hermes / "team"
+        _skill(category / "shared")
+        _skill(category / "managed")
+        (category / "managed/.git").mkdir()
+        (category / "LICENSE").write_text("Fixture")
+        for name in ("shared", "team", "other", "LICENSE", "managed"):
+            _skill(self.root / ".agents/skills" / name)
+        for bundled in (False, True):
+            if bundled:
+                (hermes / ".bundled_manifest").write_text("team:bundle\n")
+            for marker in ("plugin.json", "SKILL.md"):
+                with self.subTest(bundled=bundled, marker=marker), _interrupted(category / marker, "stat"):
+                    result = self.selected()
+                self.assertNotIn("shared", result)
+                self.assertTrue({"other", "LICENSE", "managed"} <= result.keys())
+                if bundled:
+                    self.assertIn("team", result)
+
+    def test_approved_link_does_not_depend_on_root_order_during_a_lookup_failure(self):
+        outer = (self.root / "approved").resolve()
+        inner = outer / "team"
+        _skill(inner / "shared")
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(inner / "shared", target_is_directory=True)
+        original = Path.stat
+
+        def interrupt(path, *args, **kwargs):
+            if path == inner / ".git":
+                raise OSError(errno.EIO, "Cannot check outer root")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", interrupt):
+            for roots in ((outer, inner), (inner, outer), (inner,), (outer,)):
+                with self.subTest(roots=roots):
+                    result = self.selected(pin=".codex/skills/shared", linked_roots=roots)
+                    self.assertEqual("shared" in result, inner in roots)
+
+    def test_confirmed_hub_alias_remains_managed_despite_unavailable_inner_provenance(self):
+        outer = (self.root / "approved").resolve()
+        inner = outer / "team"
+        _skill(inner / "shared")
+        _skill(self.root / ".agents/skills/shared")
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(inner / "shared", target_is_directory=True)
+        for path in (inner, outer):
+            (path / ".hub").mkdir()
+        (inner / ".hub/lock.json").write_text("{invalid")
+        self.assertNotIn("shared", self.selected(linked_roots=(outer,)))
+        (outer / ".hub/lock.json").write_text('{"installed":{"pkg":{"install_path":"team/shared"}}}')
+        self.assertIn("shared", self.selected(linked_roots=(outer,)))
+
+    def test_managed_marker_wins_over_independent_lookup_failure(self):
+        hermes = self.root / ".hermes/skills"
+        category = hermes / "team"
+        _skill(category / "shared")
+        _skill(self.root / ".agents/skills/shared")
+        _skill(self.root / ".agents/skills/another")
+        for directory in (category, hermes):
+            marker = directory / ".codex-plugin/plugin.json"
+            marker.parent.mkdir()
+            marker.write_text("{}")
+            for early in ("plugin.json", ".git"):
+                with self.subTest(directory=directory, early=early), _interrupted(directory / early, "stat"):
+                    result = self.selected()
+                    self.assertEqual(set(result), {"shared", "another"})
+            marker.unlink()
+
+    def test_cyclic_package_marker_does_not_hide_a_local_or_managed_source(self):
+        source = self.root / ".agents/skills/shared"
+        _skill(source)
+        (source / "plugin.json").symlink_to("plugin.json")
+        self.assertIn("shared", self.selected())
+        (source / "marketplace.json").write_text("{}")
+        _skill(self.root / ".codex/skills/shared")
+        self.assertEqual(self.selected()["shared"]["source"], ".codex/skills/shared")
+
+    def test_mismatched_alias_name_is_rejected_before_target_provenance(self):
+        _skill(self.root / ".agents/skills/shared")
+        target = (self.root / "approved/other").resolve()
+        _skill(target)
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(target, target_is_directory=True)
+        original = Path.stat
+
+        def interrupt(path, *args, **kwargs):
+            if path == target / ".git":
+                raise OSError(errno.EIO, "An unrelated checkout")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", interrupt):
+            self.assertIn("shared", self.selected(linked_roots=(target.parent,)))
+
+    def test_missing_or_managed_root_wins_over_unknown_ancestor_marker(self):
+        hermes = self.root / ".hermes"
+        hermes.mkdir()
+        _skill(self.root / ".agents/skills/shared")
+        _skill(self.root / ".codex/skills/another")
+        for state in ("missing", "managed", "unverified"):
+            if state == "managed":
+                _skill(hermes / "skills/shared")
+                (hermes / "skills/.git").mkdir()
+            if state == "unverified":
+                (hermes / "skills/.git").rmdir()
+            with self.subTest(state=state), _interrupted(hermes / "plugin.json", "stat"):
+                self.assertEqual(set(self.selected()), set() if state == "unverified" else {"shared", "another"})
+
+    def test_unreachable_manifest_link_only_affects_possible_children(self):
+        for name in ("shared", "team", "another"):
+            _skill(self.root / ".agents/skills" / name)
+        category = self.root / ".hermes/skills/team"
+        _skill(category / "shared")
+        manifest = category / "SKILL.md"
+        manifest.symlink_to("missing")
+        original = Path.stat
+
+        def interrupt(path, *args, **kwargs):
+            if path == manifest and kwargs.get("follow_symlinks", True):
+                raise PermissionError("Unreadable destination")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", interrupt):
+            self.assertEqual(set(self.selected()), {"team", "another"})
+
+    def test_inconsistent_ancestor_lookup_cannot_hide_a_checkout(self):
+        hermes = self.root / ".hermes"
+        _skill(hermes / "skills/shared")
+        (hermes / ".git").mkdir()
+        for code in (errno.ENOENT, errno.ENOTDIR):
+            original = os.stat
+            failures = []
+
+            def interrupt(path, *args, **kwargs):
+                if path == hermes and not failures:
+                    failures.append(path)
+                    raise OSError(code, "Ancestor disappeared")
+                return original(path, *args, **kwargs)
+
+            with self.subTest(code=code), patch.object(os, "stat", interrupt), patch.object(os, "lstat", interrupt):
+                self.assertEqual(self.selected(), {})
+                self.assertEqual(failures, [hermes])
+
+    def test_known_managed_alias_wins_over_uncertain_checkout_inside_approved_root(self):
+        _skill(self.root / ".agents/skills/shared")
+        checkout = (self.root / "approved").resolve()
+        target = checkout / "shared"
+        _skill(target)
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(target, target_is_directory=True)
+        roots = (checkout,)
+        original = Path.stat
+
+        def interrupt(path, *args, **kwargs):
+            if path == target / ".git":
+                raise OSError(errno.EIO, "Checkout status unknown")
+            if path == target / "SKILL.md":
+                self.fail("An incomplete checkout check cannot grant access")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", interrupt):
+            self.assertNotIn("shared", self.selected(linked_roots=roots))
+            self.assertNotIn("shared", self.selected(pin=".codex/skills/shared", linked_roots=roots))
+            (checkout / "plugin.json").write_text("{}")
+            self.assertIn("shared", self.selected(linked_roots=roots))
+            self.assertNotIn("shared", self.selected(pin=".codex/skills/shared", linked_roots=roots))
+
+    def test_confirmed_bundle_is_excluded_despite_unavailable_hub_metadata(self):
+        _skill(self.root / ".agents/skills/shared")
+        hermes = self.root / ".hermes/skills"
+        _skill(hermes / "shared")
+        (hermes / ".bundled_manifest").write_text("shared:bundled\n")
+        lock = hermes / ".hub/lock.json"
+        lock.parent.mkdir()
+        lock.write_text('{"installed":{}}')
+        with _interrupted(lock):
+            self.assertIn("shared", self.selected())
+
+    def test_unapproved_alias_and_symlinked_manifest_do_not_hide_local_source(self):
+        local = self.root / ".agents/skills/shared"
+        _skill(local)
+        outside = self.root / "outside"
+        _skill(outside / "shared")
+        (outside / ".hub").mkdir()
+        (outside / ".hub/lock.json").write_text("{invalid")
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(outside / "shared", target_is_directory=True)
+        self.assertIn("shared", self.selected(linked_roots=(local.parent.resolve(),)))
+        alias.unlink()
+        alias.mkdir()
+        manifest = alias / "SKILL.md"
+        manifest.symlink_to(outside / "shared/SKILL.md")
+        original = os.stat
+
+        def reject_follow(path, *args, **kwargs):
+            if path == manifest and kwargs.get("follow_symlinks", True):
+                raise PermissionError("Unreadable destination")
+            return original(path, *args, **kwargs)
+
+        with patch.object(os, "stat", reject_follow):
+            self.assertIn("shared", self.selected())
+
+    def test_unavailable_provenance_is_not_proof_of_a_managed_install(self):
+        _skill(self.root / ".agents/skills/shared")
+        _skill(self.root / ".codex/skills/another")
+        hermes = self.root / "profiles/work/skills"
+        _skill(hermes / "shared")
+        lock = hermes / ".hub/lock.json"
+        lock.parent.mkdir()
+        lock.write_text('{"installed":{}}')
+        manifest = hermes / ".bundled_manifest"
+        manifest.write_text("")
+        for marker in (manifest, lock):
+            with self.subTest(marker=marker):
+                with _interrupted(marker):
+                    self.assertEqual(set(self.selected(scope="home", hermes_home=hermes.parent)), {"another"})
+        self.assertIn("shared", self.selected(scope="home"))
+
+    def test_unreadable_authorized_link_cannot_resolve_a_local_duplicate(self):
+        source = self.root / "approved"
+        _skill(source / "shared")
+        local = ".agents/skills/shared"
+        _skill(self.root / local)
+        alias = self.root / ".codex/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(source / "shared", target_is_directory=True)
+        roots = (source.resolve(),)
+        self.assertIn("shared", self.selected())
+        self.assertFalse(self.selected(linked_roots=roots))
+        with _interrupted(source / "shared/SKILL.md"):
+            self.assertFalse(self.selected(linked_roots=roots))
+        self.assertEqual(self.selected(pin=local, linked_roots=roots)["shared"]["source"], local)
+        settings = self.selected(pin=".codex/skills/shared", linked_roots=roots)["shared"]
+        self.assertEqual(settings["linked_target"], str(source.resolve() / "shared"))
+        self.assertIs(settings["auto_apply"], False)
+
+    def test_retarget_between_link_lookups_invalidates_the_selection(self):
+        first = self.root / "approved/one/shared"
+        second = self.root / "approved/two/shared"
+        for path in (first, second):
+            _skill(path)
+        alias = self.root / ".agents/skills/shared"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(first, target_is_directory=True)
+        roots = (first.parent.parent.resolve(),)
+        original = Path.read_text
+
+        def move(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == first.resolve() / "SKILL.md":
+                alias.unlink()
+                alias.symlink_to(second, target_is_directory=True)
+            return result
+
+        with patch.object(Path, "read_text", move):
+            self.assertFalse(self.selected(linked_roots=roots))
+        self.assertEqual(self.selected(linked_roots=roots)["shared"]["linked_target"], str(second.resolve()))
 
     def test_linked_skill_is_admitted_only_from_explicit_source_root(self) -> None:
         approved = self.root / "checkout/skills"

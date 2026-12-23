@@ -505,6 +505,187 @@ class LearningScopeTests(unittest.TestCase):
             self.assertEqual([tuple(row) for row in db.execute('SELECT skill,kind FROM evidence')],
                              [('demo', 'success')])
 
+    def test_incomplete_discovery_still_identifies_excluded_reads(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        excluded = self.make_skill(self.project, 'skip')
+        other = self.make_skill(self.project, 'other', '.hermes/skills')
+        learning.native_inventory(self.project, 'codex', 'test-model')
+        write_json(self.home / PREFERENCES, {'exclude': ['skip']})
+        config = learning.config_for(self.project)
+        loaded = [row for row in learning.source_inventory(config) if row['path'] == str(excluded / 'SKILL.md')]
+        self.assertEqual(len(loaded), 1)
+        self.assertTrue(learning.observe(self.project, 'codex', 'session', 'turn', 'user', 'Request.', [],
+                                         defer_feedback=True))
+        original = Path.iterdir
+
+        def interrupt(directory):
+            if directory == other.parent:
+                raise PermissionError('Temporarily unreadable')
+            return original(directory)
+
+        with patch.object(Path, 'iterdir', interrupt), patch.object(learning, 'wake') as wake:
+            current = learning.config_for(self.project)
+            self.assertFalse(current['skills'])
+            self.assertEqual(learning.source_inventory(current), loaded)
+            self.assertFalse(learning.observe(self.project, 'codex', 'session', 'turn', 'assistant', 'Result.', loaded))
+            wake.assert_not_called()
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+        self.assertEqual(set(learning.config_for(self.project)['skills']), {'other'})
+
+    def test_excluded_receipt_survives_a_failed_manifest_read_on_completion(self):
+        excluded = self.make_skill(self.project, 'skip')
+        self.configure(self.project, selection='all', exclude=['skip'],
+                       automation={'reflect': True, 'improve': True, 'auto_apply': False})
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        loaded = learning.source_inventory(config)
+        self.assertEqual([row['path'] for row in loaded], [str(excluded / 'SKILL.md')])
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'turn', 'user', 'Prompt.', []))
+        original = Path.open
+        failures = []
+
+        def interrupt(path, *args, **kwargs):
+            if path == excluded / 'SKILL.md' and not failures:
+                failures.append(path)
+                raise PermissionError('Missing on first read')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', interrupt), patch.object(learning, 'wake') as wake:
+            self.assertFalse(learning.observe(self.project, 'codex', 's', 'turn', 'assistant', 'Answer.', loaded))
+            wake.assert_not_called()
+        self.assertEqual(len(failures), 1)
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+
+    def test_complete_discovery_only_rejects_the_exact_excluded_source(self):
+        from scripts import learning_journal
+
+        approved = self.home / 'approved'
+        unrelated = self.make_skill(approved, 'skip', 'team')
+        pinned = self.make_skill(self.project, 'skip')
+        duplicate = self.make_skill(self.project, 'skip', '.codex/skills')
+        managed = self.make_skill(self.project, 'skip', '.hermes/skills')
+        (managed / '.git').mkdir()
+        self.configure(self.project, selection='all', exclude=['skip'], linked_skill_roots=[str(approved)],
+                       skills={'skip': {'source': '.agents/skills/skip'}})
+        config = learning.config_for(self.project, enrolling=True)
+        for source in (pinned, duplicate, managed, unrelated):
+            with self.subTest(source=source):
+                facts = {'journal': {'exclude_candidates': [{'path': str(source / 'SKILL.md')}]}}
+                self.assertEqual(learning_journal.excluded(config, None, [], facts), source == pinned)
+
+    def test_excluded_receipt_survives_failure_on_recheck_of_directory_or_alias(self):
+        local = self.make_skill(self.project, 'skip')
+        approved = self.home / 'approved'
+        linked = self.make_skill(approved, 'linked', 'team')
+        (local.parent / 'linked').symlink_to(linked, target_is_directory=True)
+        self.configure(self.project, selection='all', exclude=['skip', 'linked'],
+                       linked_skill_roots=[str(approved)],
+                       automation={'reflect': True, 'improve': True, 'auto_apply': False})
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        receipts = learning.source_inventory(config)
+        self.assertEqual(len(receipts), 2)
+        for source, method, failed in ((local, 'lstat', local), (linked, 'open', linked / 'SKILL.md')):
+            turn = source.name
+            loaded = [r for r in receipts if r['path'] == str(source / 'SKILL.md')]
+            self.assertEqual(len(loaded), 1)
+            self.assertTrue(learning.observe(self.project, 'codex', 's', turn, 'user', 'Prompt.', []))
+            original = getattr(Path, method)
+            calls = []
+
+            def interrupt(path, *args, **kwargs):
+                if path == failed:
+                    calls.append(path)
+                    if len(calls) == 2:
+                        raise PermissionError('Missing on recheck')
+                return original(path, *args, **kwargs)
+
+            with self.subTest(source=turn), patch.object(Path, method, interrupt), patch.object(learning, 'wake') as wake:
+                accepted = learning.observe(self.project, 'codex', 's', turn, 'assistant', 'Answer.', loaded)
+                self.assertGreaterEqual(len(calls), 2)
+                self.assertFalse(accepted)
+                wake.assert_not_called()
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+
+    def test_failed_local_pin_does_not_block_an_unrelated_read_under_an_approved_root(self):
+        from scripts import learning_journal
+
+        approved = self.home / 'approved'
+        unrelated = self.make_skill(approved, 'skip', 'team')
+        pinned = self.make_skill(self.project, 'skip')
+        self.configure(self.project, selection='all', exclude=['skip'], linked_skill_roots=[str(approved)],
+                       skills={'skip': {'source': '.agents/skills/skip'}})
+        original = Path.open
+
+        def interrupt(path, *args, **kwargs):
+            if path == pinned / 'SKILL.md':
+                raise PermissionError('Missing on first read')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', interrupt):
+            config = learning.config_for(self.project, enrolling=True)
+        for source in (pinned, unrelated):
+            with self.subTest(source=source):
+                facts = {'journal': {'exclude_candidates': [{'path': str(source / 'SKILL.md')}]}}
+                self.assertEqual(learning_journal.excluded(config, None, [], facts), source == pinned)
+
+    def test_disputed_exclusions_follow_the_exact_id_and_active_roots(self):
+        from scripts import learning_journal
+
+        profile = self.home / 'profiles/work'
+        first = self.make_skill(self.home, 'skip')
+        second = self.make_skill(profile, 'skip', 'skills/team')
+        self.configure(self.home, scope='home', selection='all', exclude=['skip'],
+                       linked_skill_roots=[str(self.home / 'approved')])
+        original = Path.iterdir
+
+        def interrupt(path):
+            if path in (first.parent, second.parent):
+                raise PermissionError('Missing on completion')
+            return original(path)
+
+        with patch.object(Path, 'iterdir', interrupt):
+            config = learning.config_for(self.home, enrolling=True, hermes_home=profile)
+        for path, denied in (
+                ('.agents/skills/skip/SKILL.md', True),
+                ('profiles/work/skills/team/skip/SKILL.md', True),
+                ('profiles/work/skills/other/skip/SKILL.md', False),
+                ('.codex/skills/skip/SKILL.md', False),
+                ('approved/team/skip/SKILL.md', True),
+                ('.hermes/skills/skip/SKILL.md', False),
+                ('profiles/work/skills/a/b/skip/SKILL.md', False),
+                ('.agents/skills/other/SKILL.md', False),
+                ('other/skip/SKILL.md', False),
+                ('approved-team/skip/SKILL.md', False),
+                ('approved/team/skip/README.md', False)):
+            with self.subTest(path=path):
+                facts = {'journal': {'exclude_candidates': [{'path': str(self.home / path)}]}}
+                self.assertEqual(learning_journal.excluded(config, None, [], facts), denied)
+        self.assertFalse(config['skills'])
+
+    def test_incomplete_root_preserves_curator_inventory_and_pin(self):
+        from scripts import learning_curator
+
+        source = self.make_skill(self.project)
+        other = self.make_skill(self.project, directory='.hermes/skills')
+        self.configure(self.project, selection='all', skills={'demo': {'source': '.agents/skills/demo'}})
+        self.enable(self.project)
+        original = Path.iterdir
+
+        def interrupt(directory):
+            if directory == other.parent:
+                raise PermissionError('Temporarily unreadable')
+            return original(directory)
+
+        with patch.object(Path, 'iterdir', interrupt):
+            inventory = learning_curator.report(root=self.project)['inventory']
+        self.assertEqual([(entry['source'], entry['selected_for_learning']) for entry in inventory],
+                         [(source.relative_to(self.project).as_posix(), True)])
+
     def test_exclusion_applies_to_later_skills_and_source_pin_resolves_collisions(self):
         self.configure(self.project, selection='all', exclude=['skip'],
                        skills={'demo': {'source': './.codex/skills/demo'}})
