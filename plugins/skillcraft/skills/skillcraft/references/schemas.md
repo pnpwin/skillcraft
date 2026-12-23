@@ -21,6 +21,11 @@ Missing measurements are null. A registry error can set a top-level
 `registered`. A successful handoff has reason `started`. Only journal
 receipts establish the actual batch or publication result.
 
+When strict validation of a registered directory finds a symbolic link
+loop, the scope reports `scope_or_journal_invalid`. That check leaves
+`retry_at` unchanged. A temporary I/O error can instead produce
+`temporarily_unavailable` with a retry deadline.
+
 During a foreground hold the scope reports `reason: foreground_active`
 and `resume_when: foreground_clear`. Its `next_due_at` is a time to
 recheck readiness. It is not a provider retry deadline. The local timing

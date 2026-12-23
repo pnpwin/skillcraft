@@ -1,5 +1,6 @@
 """Disposable tests for durable Learning scheduling."""
 from contextlib import closing
+import errno
 import fcntl
 import json
 import os
@@ -622,6 +623,93 @@ class SchedulerTests(unittest.TestCase):
         state.symlink_to(target, target_is_directory=True)
         self.check('scope_or_journal_invalid')
         self.wake.assert_not_called()
+
+    def test_directory_loops_skip_only_the_invalid_scope_without_arming_retries(self):
+        config = self.config(profile=True)
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        key = registry.key(registry.scope(config))
+        for field in ('task_profile', 'root', 'state'):
+            with self.subTest(field=field):
+                path = config[field]
+                moved = path.with_name(path.name + '-offline')
+                path.rename(moved)
+                try:
+                    path.symlink_to(path.name, target_is_directory=True)
+                    with patch.object(sqlite3, 'connect', side_effect=AssertionError('invalid journal opened')):
+                        for _ in range(2):
+                            before = registry.read()
+                            self.check('scope_or_journal_invalid', dry_run=True)
+                            self.assertEqual(registry.read(), before)
+                            self.assertIsNone(self.check('scope_or_journal_invalid')['retry_at'])
+                            self.assertEqual(registry.read()[key].get('consecutive_failures', 0), 0)
+                finally:
+                    path.unlink(missing_ok=True)
+                    moved.rename(path)
+                self.check('would_start', dry_run=True)
+                self.wake.assert_not_called()
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_loop_appearing_at_journal_lookup_does_not_break_the_timer(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        journal = scheduler._journal
+
+        def loop(state):
+            moved = state.with_name('offline')
+            state.rename(moved)
+            try:
+                state.symlink_to(state.name, target_is_directory=True)
+                return journal(state)
+            finally:
+                state.unlink(missing_ok=True)
+                moved.rename(state)
+
+        with patch.object(scheduler, '_journal', side_effect=loop):
+            with (learning.private_worker_file(config['state'] / 'timer.lock') as lock,
+                  patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+                  patch.object(scheduler, '_wait_for_idle', side_effect=[True, False])):
+                scheduler.serve(config['root'], None, os.dup(lock.fileno()))
+            self.assertFalse(scheduler._note_activity(config))
+        self.wake.assert_not_called()
+        self.assertEqual(scheduler.status(config)['reason'], 'scope_or_journal_invalid')
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+        self.check('started')
+
+    def test_launch_error_does_not_invalidate_registered_directories(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        self.wake.side_effect = OSError(errno.ELOOP, 'worker executable')
+        row = self.check('temporarily_unavailable')
+        self.assertEqual(row['retry_at'], scheduler._timestamp(self.now + scheduler.RETRY_DELAYS[0]).isoformat())
+        self.check('retry_wait')
+        self.wake.assert_called_once()
+
+    def test_link_loop_keeps_an_existing_worker_retry_deadline(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        scheduler._update(registry.scope(config), {'retry_at': self.now + 90, 'consecutive_failures': 2})
+        path = config['root']
+        saved = self.home / 'saved'
+        path.rename(saved)
+        path.symlink_to(path.name, target_is_directory=True)
+        row = self.check('scope_or_journal_invalid')
+        self.assertEqual(row['retry_at'], scheduler._timestamp(self.now + 90).isoformat())
+        path.unlink()
+        saved.rename(path)
+        self.now += 89
+        self.check('retry_wait')
+        self.wake.assert_not_called()
+        self.now += 1
+        self.check('started')
 
     def test_temporarily_unavailable_journal_is_retried_without_recreating_it(self):
         config = self.config()
