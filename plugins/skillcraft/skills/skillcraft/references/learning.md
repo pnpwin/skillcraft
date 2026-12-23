@@ -1576,6 +1576,17 @@ attributed safely or the target has changed, `publication_recovery_blocked`
 requires inspection of the original journal and target. Preserve both until
 the interrupted operation has been reconciled.
 
+For a connected Hermes profile, the scheduler checks both approval files.
+A missing approval or a valid fingerprint for a different policy can
+confirm withdrawal. A temporary read error or a partial fingerprint in
+either file leaves the operation pending, even if the other approval is
+missing. This also applies to the read-only preview. Before undoing a task
+publication or a scheduled creation, the scheduler checks again under the
+target and candidate locks. A revision rollback also checks approval
+under the directory exchange lock. If approval has returned, the next
+eligible pass can resume ordinary work. An active idle timer retries a
+temporary read failure or a busy recovery worker on its normal interval.
+
 For a scheduled revision of a local skill, the worker checks the owner's
 approval again after native catalog verification. If the worker stops
 midway, the scheduler checks the original journal entry, approval record

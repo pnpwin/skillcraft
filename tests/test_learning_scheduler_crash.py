@@ -15,14 +15,15 @@ import unittest
 from unittest.mock import patch
 
 
-HERE = Path(__file__).resolve()
-ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
-sys.path.insert(0, str(ROOT))
+# The standalone worker needs the same path setup from tests/__init__.py as unittest.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import test_learning_task_review as fixtures
 from scripts import learning, learning_promotion, learning_scheduler as scheduler
 from scripts.utils import read_json, tree_hash, write_json
-from tests import test_learning_task_review as fixtures
+
+
+HERE = Path(__file__).resolve()
 
 
 def fixture_worker(stage, argv):
@@ -301,9 +302,12 @@ class SchedulerCrashTest(unittest.TestCase):
             'before_hash': before, 'after_hash': after, 'candidate_modes': modes,
             'passed_ab': True, 'trigger_validation': 'passed', 'auto_apply': True, 'protected_cases': [],
         })
-        promote = lambda: learning_promotion.promote(
-            source, candidate, before, state, expected_candidate_hash=after, expected_candidate_modes=modes,
-            track_directory_identity=True, record_path=attempt / 'promotion.json')
+
+        def promote():
+            return learning_promotion.promote(
+                source, candidate, before, state, expected_candidate_hash=after, expected_candidate_modes=modes,
+                track_directory_identity=True, record_path=attempt / 'promotion.json')
+
         if before_swap:
             with (patch.object(learning_promotion, '_atomic_exchange', side_effect=OSError('interrupted')),
                   self.assertRaisesRegex(OSError, 'interrupted')):
@@ -313,6 +317,169 @@ class SchedulerCrashTest(unittest.TestCase):
         self.assertEqual(learning.staged_candidates(state), [])
         self.assertEqual(tree_hash(source), before if before_swap else after)
         return attempt, before, after
+
+    def test_revision_rechecks_the_project_grant_after_waiting_for_promotion(self):
+        for boundary in ('lock', 'receipt', 'partial', 'prior', 'replaced'):
+            with self.subTest(boundary=boundary):
+                self._revision_reapproved(boundary)
+
+    def _revision_reapproved(self, boundary):
+        with self._ordinary_revision_scope() as case:
+            attempt, before, after = self.ordinary_revision(case)
+            marker = case.config['state'] / 'enabled'
+            original = marker.read_bytes()
+            receipt = attempt / 'catalog-rollback.json'
+            if boundary == 'prior':
+                with (patch.object(learning_promotion, '_atomic_exchange', side_effect=OSError('interrupted')),
+                      self.assertRaisesRegex(OSError, 'interrupted')):
+                    learning_promotion.rollback(case.skill, read_json(attempt / 'promotion.json'), case.config['state'],
+                                                record_path=receipt, require_directory_identity=True)
+                previous = receipt.read_bytes()
+            exchanges = case.config['state'] / 'exchanges'
+            original_stages = set(exchanges.iterdir())
+            marker.unlink()
+            lock = learning_promotion._lock
+            write = learning_promotion.write_recovery_record
+            entered = []
+
+            def reapprove():
+                marker.write_bytes(original)
+                entered.append(True)
+
+            def after_lock(state):
+                descriptor = lock(state)
+                if boundary == 'lock':
+                    reapprove()
+                return descriptor
+
+            def after_receipt(path, value):
+                installed = write(path, value)
+                if boundary != 'lock' and path == receipt:
+                    reapprove()
+                    if boundary == 'partial':
+                        marker.write_bytes(b'{"config_sha256":')
+                    elif boundary == 'replaced':
+                        receipt.rename(attempt / 'previous.json')
+                        receipt.write_bytes(b'owner copy')
+                return installed
+
+            with (patch.object(learning_promotion, '_lock', after_lock),
+                  patch.object(learning_promotion, 'write_recovery_record', after_receipt)):
+                report, = scheduler.tick()['scopes']
+            self.assertEqual('policy_unavailable_or_disabled' if boundary == 'partial' else 'policy_restored',
+                             report['reason'])
+            self.assertEqual([True], entered)
+            self.assertEqual(tree_hash(case.skill), after)
+            self.assertEqual(read_json(attempt / 'report.json')['status'], 'qualified')
+            if boundary == 'replaced':
+                self.assertEqual(b'owner copy', receipt.read_bytes())
+                return
+            self.assertEqual(original_stages, set(exchanges.iterdir()))
+            if boundary == 'prior':
+                self.assertEqual(previous, receipt.read_bytes())
+            if boundary in ('receipt', 'partial'):
+                from scripts import learning_candidates, learning_worker
+
+                marker.write_bytes(original)
+                result = read_json(attempt / 'report.json')
+                result.update(status='verifying_catalog', promotion=read_json(attempt / 'promotion.json'))
+                name = case.skill.name
+                settings = {**case.config['skills'][name], 'harnesses': case.config['automation']['harnesses']}
+
+                def probe(path, **_kwargs):
+                    return {'harness': 'codex', 'path': str(path), 'hash': after, 'enabled': True}
+
+                with patch.object(learning_candidates, 'native_catalog_probe', return_value=probe) as catalog:
+                    learning_worker.finish_scheduled_promotion(
+                        case.config, settings, case.skill, result, attempt, db=case.db, name=name)
+                self.assertEqual('applied', result['status'])
+                catalog.assert_called_once()
+                self.assertFalse(receipt.exists())
+                self.assertEqual(tree_hash(case.skill), after)
+                return
+            marker.unlink()
+            self.assertEqual(scheduler.tick()['scopes'][0]['reason'], 'publication_rolled_back')
+            self.assertEqual(tree_hash(case.skill), before)
+
+    def test_timer_reports_a_committed_revision_when_a_later_recheck_defers(self):
+        from scripts import learning_profile
+
+        with self._ordinary_revision_scope() as case:
+            state = case.config['state']
+            marker = state / 'enabled'
+            other = case.skill.with_name('ledger-entries')
+            shutil.copytree(case.skill, other)
+            self.ordinary_revision(case)
+            case.skill = other
+            self.ordinary_revision(case)
+            claim = learning_profile._lock_recovery_enrollment
+            waits = []
+            claimed = []
+
+            def wait(delay):
+                waits.append(delay)
+                if len(waits) == 1:
+                    marker.unlink()
+                return len(waits) == 1
+
+            def acquire(root, locks):
+                claim(root, locks)
+                claimed.append(True)
+                if len(claimed) == 2:
+                    locks.enter_context(patch.object(learning, 'read_learning_config', side_effect=OSError(5, 'I/O')))
+
+            with (learning.private_worker_file(state / 'timer.lock') as lock,
+                  patch.object(learning_profile, '_lock_recovery_enrollment', acquire),
+                  patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+                  patch.object(scheduler, '_wait_for_idle', wait)):
+                scheduler.serve(case.project, None, os.dup(lock.fileno()))
+            self.assertEqual(2, len(claimed))
+            self.assertEqual(2, len(waits))
+            self.assertCountEqual(['blocked', 'running'], [row[0] for row in case.db.execute('SELECT status FROM revisions')])
+            record, = scheduler.registry.read().values()
+            self.assertEqual('publication_rolled_back', record.get('reason'))
+            self.assertEqual('publication_rolled_back', scheduler.tick()['scopes'][0]['reason'])
+            self.assertEqual(['blocked', 'blocked'], [row[0] for row in case.db.execute('SELECT status FROM revisions')])
+            self.assertEqual('policy_unavailable_or_disabled', scheduler.tick()['scopes'][0]['reason'])
+
+    def test_active_timer_keeps_a_new_policy_after_restoring_an_old_revision(self):
+        with self._ordinary_revision_scope() as case:
+            _, before, _ = self.ordinary_revision(case)
+            state = case.config['state']
+            marker, policy = state / 'enabled', case.project / learning.CONFIG
+            old_policy, old_grant = policy.read_bytes(), marker.read_bytes()
+            case.policy['automation']['scheduler']['idle_minutes'] = 2
+            write_json(policy, case.policy)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(0, learning.main(['enable', str(case.project)]))
+            new_policy, new_grant = policy.read_bytes(), marker.read_bytes()
+            self.assertNotEqual(case.config['fingerprint'], learning.config_for(case.project)['fingerprint'])
+            policy.write_bytes(old_policy)
+            marker.write_bytes(old_grant)
+            private = learning.private_worker_file
+            waits = []
+
+            def advance(delay):
+                waits.append(delay)
+                if len(waits) == 1:
+                    marker.unlink()
+                return len(waits) <= 2
+
+            def enable(path):
+                stream = private(path)
+                if path == state / 'worker.lock':
+                    policy.write_bytes(new_policy)
+                    marker.write_bytes(new_grant)
+                return stream
+
+            with (private(state / 'timer.lock') as lock, patch.object(learning, 'private_worker_file', enable),
+                  patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+                  patch.object(scheduler, '_wait_for_idle', side_effect=advance),
+                  patch.object(scheduler, '_run_scope', return_value={'reason': 'not_due'}) as ordinary):
+                scheduler.serve(case.project, None, os.dup(lock.fileno()))
+            self.assertEqual(tree_hash(case.skill), before)
+            ordinary.assert_called_once()
+            self.assertEqual(2, scheduler.policy(ordinary.call_args.args[1])['idle_minutes'])
 
     def test_revocation_recovers_an_ordinary_revision_with_committed_wal_frames(self):
         with self._ordinary_revision_scope() as case:

@@ -924,11 +924,10 @@ class LearningExperienceTests(unittest.TestCase):
             self.assertFalse(any(item['operation'] == 'reflect-verify' for item in plan(db, self.config, [])))
         self.assertTrue(self.config['automation']['ab_before_apply'])
 
-    def interrupt_experience_rename(self):
+    def interrupt_experience_rename(self, name='new-report'):
         from scripts import learning_candidates
 
         self.approve_experience()
-        name = 'new-report'
         lesson = {'experience_hypothesis': True, 'topic': name}
         content = self.project / name
         content.mkdir()
@@ -967,6 +966,42 @@ class LearningExperienceTests(unittest.TestCase):
                                 experience_review=lambda _record: None, harness='codex', catalog_probe=self.fail)
         self.assertTrue(target.is_dir())
         return state, target, record_path
+
+    def test_scheduler_keeps_the_first_experience_result_if_the_second_grant_read_fails(self):
+        from scripts import learning_candidates, learning_scheduler as scheduler
+
+        state, first, _ = self.interrupt_experience_rename()
+        _, second, _ = self.interrupt_experience_rename('another-report')
+        with learning.connection(self.config):
+            pass
+        marker = state / 'enabled'
+        marker.unlink()
+        record = scheduler.registry.scope(self.config)
+        records = {scheduler.registry.key(record): record}
+        read = learning.read_regular
+        rollback = learning_candidates.rollback_candidate
+        restored = []
+
+        def finish(**kwargs):
+            result = rollback(**kwargs)
+            restored.append(result['id'])
+            return result
+
+        def unavailable(path, *args, **kwargs):
+            if restored and path == marker:
+                raise OSError(5, 'temporary read failure')
+            return read(path, *args, **kwargs)
+
+        with (patch.object(learning_candidates, 'rollback_candidate', finish),
+              patch.object(learning, 'read_regular', unavailable)):
+            report, = scheduler._tick(records, dry_run=False)
+        self.assertEqual(1, len(restored))
+        self.assertEqual(1, sum(target.exists() for target in (first, second)))
+        self.assertEqual('publication_rolled_back', report['reason'])
+        self.assertEqual('publication_rolled_back', scheduler._tick(records, dry_run=False)[0]['reason'])
+        self.assertFalse(first.exists() or second.exists())
+        self.assertEqual('policy_unavailable_or_disabled', scheduler._tick(records, dry_run=False)[0]['reason'])
+        self.wake.assert_not_called()
 
     def test_revocation_rolls_back_a_new_experience_skill_after_interrupted_rename(self):
         from scripts.learning_experience_publish import recover_interrupted

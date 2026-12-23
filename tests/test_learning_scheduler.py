@@ -26,7 +26,7 @@ class SchedulerTests(unittest.TestCase):
         self.wake = self.enterContext(patch.object(learning, 'wake', return_value=object()))
         self.enterContext(patch.object(scheduler, '_load', side_effect=self.load))
 
-    def load(self, root, profile, *, clock_only=False):
+    def load(self, root, profile, *, clock_only=False, for_recovery=False):
         return self.configs.get((root, profile))
 
     def config(self, name='project', *, profile=False, periodic=False):

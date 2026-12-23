@@ -106,7 +106,7 @@ def receipt(config, candidate, harnesses, db):
         raise ValueError('Experience verification was replaced before publication')
 
 
-def recover_interrupted(config, *, approved=True):
+def recover_interrupted(config, *, approved=True, recovered=None):
     """Undo an interrupted tree swap when its original policy no longer permits it."""
     from scripts.learning import config_for, staged_candidates
     from scripts.learning_automation import automation_approval
@@ -126,7 +126,11 @@ def recover_interrupted(config, *, approved=True):
 
     from scripts.learning_linked_publication import recover_pending
 
-    recovered = recover_pending(config)
+    # Keep completed restorations visible to the scheduler if the grant
+    # becomes unreadable while a later candidate waits for its lock.
+    if recovered is None:
+        recovered = []
+    recovered.extend(recover_pending(config))
     for candidate in staged_candidates(config['state'], limit=None):
         lesson = candidate.get('lesson') or {}
         if lesson.get('home_inference') and candidate['status'] in {'applying', 'rolling_back'}:

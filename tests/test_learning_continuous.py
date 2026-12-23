@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import (learning, learning_activity, learning_after_turn, learning_automation, learning_batch,
+from scripts import (learning, learning_after_turn, learning_automation, learning_batch,
                      learning_replay, learning_resources, learning_retries, learning_scheduler,
                      learning_tasks, learning_worker, runtime)
 from scripts.utils import write_json
@@ -681,7 +681,7 @@ class ContinuousTests(unittest.TestCase):
         now = learning_scheduler.time.time()
         disabled_at = now + 120
 
-        def policy_at_check(root, home, *, clock_only=False):
+        def policy_at_check(root, home, *, clock_only=False, for_recovery=False):
             # The worker and the timing reader may both recheck enrollment
             # in one pass. Withdraw it at the second wake, independent of reads.
             return case.config if now < disabled_at else None

@@ -1,5 +1,5 @@
 """Resume explicitly enrolled Learning work after an idle period."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
@@ -132,6 +132,11 @@ def _live_scopes(*, recover=False):
                 _journal(Path(record['state']))
                 yield record, config
             elif recover and _recovery_scope(record) is not None:
+                yield record, None
+        except registry.EnrollmentUnavailable:
+            # Keep the fallback watcher alive, without arming a scope timer
+            # or looking for a publication on an inconclusive policy read.
+            if recover:
                 yield record, None
         except (OSError, ValueError, sqlite3.Error, registry.InspectionStopped):
             continue
@@ -365,16 +370,27 @@ def ready(db, config, *, now=None, include_queue=True):
     return False
 
 
-def _approved_automation(root, home, *, clock_only):
+def _approved_automation(root, home, *, clock_only, for_recovery=False):
     if home is None:
         from scripts.learning import config_for
-        config = config_for(root, trusted_internal=True, _clock_only=clock_only)
+        try:
+            config = config_for(root, trusted_internal=True, _clock_only=clock_only, _for_recovery=for_recovery)
+        except OSError as error:
+            if for_recovery:
+                # The policy or managed enrollment can fail before the
+                # project marker is read. Keep the same deferral semantics.
+                registry.enrollment_error(error)
+            raise
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            if for_recovery:
+                raise registry.EnrollmentUnavailable from error
+            raise
     else:
         from scripts.learning_profile import profile_location, profile_policy
         # Select the journal once, inside profile_policy. Two independent
         # selections can misreport a transient rename as a revoked policy.
         context = profile_location(root, home)
-        config = context and profile_policy(context, clock_only=clock_only)
+        config = context and profile_policy(context, clock_only=clock_only, for_recovery=for_recovery)
     if (config and config['root'] == root and config.get('automation')
             and not config.get('automation_needs_approval')
             and config.get('learning_permissions', {}).get('background') is not False):
@@ -382,8 +398,11 @@ def _approved_automation(root, home, *, clock_only):
     return None
 
 
-def _load(root, home, *, clock_only=False):
-    config = _approved_automation(root, home, clock_only=clock_only)
+def _load(root, home, *, clock_only=False, for_recovery=False):
+    # Only a lookup that can authorize rollback needs to distinguish an
+    # unreadable grant from a withdrawal, even if its peer is already absent.
+    with registry.checking_enrollment() if for_recovery else nullcontext():
+        config = _approved_automation(root, home, clock_only=clock_only, for_recovery=for_recovery)
     return config if policy(config) else None
 
 
@@ -444,7 +463,7 @@ def _timer_policy(root, home, *, journal_id=None):
     # which may resolve the root or follow it to an enrollment marker.
     if not _unchanged_path(root) or (home is not None and not _unchanged_path(home)):
         raise _TickLocationChanged('Idle timer directory changed')
-    config = _load(root, home)
+    config = _load(root, home, for_recovery=True)
     if not config and home is not None and journal_id:
         from scripts.learning_profile import profile_context, profile_location, timer_wait_policy
 
@@ -509,7 +528,8 @@ def serve(root, home, descriptor, *, journal_id=None, renewal=False, origin=None
                 if not location or location['root'] != root or profile_origin(location) != origin:
                     return
             config = _timer_policy(root, home, journal_id=journal_id)
-        except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
+        except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged,
+                registry.EnrollmentUnavailable):
             return
         if not config or (origin is not None and profile_origin(config) != origin):
             return
@@ -560,8 +580,20 @@ def serve(root, home, descriptor, *, journal_id=None, renewal=False, origin=None
                 now = time.time()
                 if not current:
                     update = _recover_revoked_publication(record, dry_run=False)
+                    if update['reason'] in ('policy_restored', 'worker_busy'):
+                        resume = None
+                        continue
+                    _check_tick_location(record)
                     _update(identity, {**update, 'last_check_at': now}, snapshot=record)
-                    return
+                    # A new policy can allow ordinary work while still
+                    # withdrawing an older revision selected for recovery.
+                    current = _timer_policy(root, home, journal_id=config.get('_profile_journal'))
+                    _check_tick_location(record, current)
+                    if not current or current['state'] != config['state']:
+                        return
+                    config = current
+                    resume = None
+                    continue
                 if current['state'] != config['state']:
                     return
                 config = current
@@ -581,6 +613,13 @@ def serve(root, home, descriptor, *, journal_id=None, renewal=False, origin=None
                 for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
                     update.setdefault(field, None)
                 _update(identity, {**update, 'last_check_at': now}, snapshot=record)
+            except _PartialRollback:
+                _update(identity, {'reason': 'publication_rolled_back', 'last_check_at': now}, snapshot=record)
+                resume = None
+            except registry.EnrollmentUnavailable:
+                # This may be the only remaining wake source. Keep its original
+                # identity and retry at the next ordinary idle interval.
+                resume = None
             except (_TickJournalChanged, registry.InspectionStopped, FileNotFoundError) as error:
                 if not _retry_journal(config, current, error):
                     return
@@ -846,7 +885,7 @@ def _check_tick_location(record, scope=None):
         raise _TickJournalChanged('Hermes journal changed during the Learning tick')
 
 
-def _current(record, *, clock_only=False, local_worker=False):
+def _current(record, *, clock_only=False, local_worker=False, for_recovery=False):
     root = _canonical_path(record['root'])
     profile = _canonical_path(record['profile']) if record['profile'] else None
     if local_worker:
@@ -854,8 +893,13 @@ def _current(record, *, clock_only=False, local_worker=False):
         if not config:
             return None
     else:
-        config = _load(root, profile, clock_only=True) if clock_only else _load(root, profile)
+        # A full scheduler lookup can select recovery. Foreground-only
+        # lookups do not make a publication decision.
+        for_recovery = for_recovery or not clock_only
+        config = _load(root, profile, clock_only=clock_only, for_recovery=for_recovery)
         if not policy(config):
+            if for_recovery:
+                _check_tick_location(record)
             return None
     identity = registry.scope(config)
     if (identity is None or str(registry.scope_path(config['state']).absolute()) != identity['state']
@@ -964,12 +1008,58 @@ def _publication_enabled(config):
                 and config.get('learning_permissions', {}).get('publication', True))
 
 
+class _PublicationRestored(Exception):
+    """A lock wait outlasted the decision to undo an interrupted publication."""
+
+
+class _PartialRollback(Exception):
+    """Report a committed restoration and keep waiting for the remaining items."""
+
+
+def _check_recovery_policy(record, expected):
+    """Check grants and the selected journal without scanning skill trees under a writer lock."""
+    try:
+        _check_tick_location(record)
+        current = _current(record, clock_only=True, for_recovery=True)
+    except _TickLocationChanged as error:
+        # A changed selection is not an ambiguous match for a candidate.
+        # Let the timer check whether it can wait for the original journal.
+        raise registry.InspectionStopped from error
+    if _publication_enabled(current):
+        # A specific revision may be barred while other publications are
+        # approved. A changed policy needs a fresh per-skill decision.
+        fields = ('fingerprint', 'automation_inputs', 'linked_publication_approval')
+        if not _publication_enabled(expected) or any(current.get(k) != expected.get(k) for k in fields):
+            raise _PublicationRestored
+    elif _publication_enabled(expected):
+        raise registry.EnrollmentUnavailable
+
+
+def _recover_task_publication(record, scope, db, item):
+    from scripts.learning_profile import _lock_recovery_enrollment
+    from scripts.learning_task_review import recover_revoked_item
+
+    # Acquire enrollment only after obtaining the target slot and SQLite
+    # writer. Commit this item's receipt before trying the next target.
+    with ExitStack() as locks, db:
+        def claim():
+            db.execute('BEGIN IMMEDIATE')
+            _lock_recovery_enrollment(scope['root'], locks)
+            _check_recovery_policy(record, None)
+            current = db.execute("SELECT i.* FROM learning_batch_items i JOIN learning_batches b ON i.batch_id=b.id "
+                                 "WHERE i.id=? AND b.status='running'", (item['id'],)).fetchone()
+            if current != item:
+                raise registry.InspectionStopped
+
+        return recover_revoked_item(scope, db, item, before_rollback=claim)
+
+
 def _recover_revoked_publication(record, *, dry_run, config=None):
+    from scripts import learning_promotion
     from scripts.learning import private_worker_file
     from scripts.learning_experience_publish import pending_recovery, recover_interrupted
-    from scripts.learning_profile import _unfinished_task_items
+    from scripts.learning_profile import _lock_recovery_enrollment, _unfinished_task_items
     from scripts.learning_scheduler_creation import recover_creations
-    from scripts.learning_task_review import recover_revoked_item
     from scripts.learning_worker import recover_revoked_revision
 
     scope = _recovery_scope(record, config=config, dry_run=dry_run)
@@ -982,8 +1072,13 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
     worker = state / 'worker.lock'
     _check_tick_location(record)
     if dry_run:
-        return {'reason': 'worker_busy' if _held(worker) else 'would_check_publication_recovery'}
-    with private_worker_file(worker) as lock:
+        if _held(worker):
+            return {'reason': 'worker_busy'}
+        current = _current(record)
+        if _recovery_scope(record, config=current, dry_run=True) != scope:
+            return {'reason': 'policy_restored' if _publication_enabled(current) else 'policy_unavailable_or_disabled'}
+        return {'reason': 'would_check_publication_recovery'}
+    with private_worker_file(worker) as lock, ExitStack() as checks:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -996,12 +1091,26 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
             return {'reason': 'policy_restored' if enabled else 'publication_recovery_blocked'}
         journal = _journal(state)
         linked_pending = marker.is_file()
+
+        def recheck():
+            _check_recovery_policy(record, current)
+
+        checks.enter_context(learning_promotion.checking_rollback(recheck))
+        restored = []
+        results = set()
         try:
-            restored = not enabled and record['profile'] is None and bool(recover_interrupted(scope, approved=False))
+            recheck()
+            if not enabled and record['profile'] is None:
+                recover_interrupted(scope, approved=False, recovered=restored)
             with _existing_journal(journal, scope) as db, db:
                 _check_tick_location(record)
+                # The approval can change while opening the journal.
+                current = _current(record)
+                if _publication_enabled(current) != enabled:
+                    if restored:
+                        raise _PartialRollback
+                    return {'reason': 'publication_recovery_blocked' if enabled else 'policy_restored'}
                 db.row_factory = sqlite3.Row
-                results = set()
                 deferred_link = None
                 limited = set()
                 if enabled and linked_pending:
@@ -1015,22 +1124,36 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
                     row = next((r for r in _revoked_revisions(state, db, current)
                                 if r[3].relative_to(state).as_posix() == target), None)
                     if patch_name or row:
-                        restored = bool(recover_pending(current))
+                        restored.extend(recover_pending(current))
                         if marker.exists():
                             deferred_link = state / target
                             limited.add(patch_name or row[1])
                             results.add('needs_review')
                 if not enabled and all(_table(db, table) for table in (
                         'learning_batches', 'learning_batch_items', 'learning_lessons')):
-                    results = {recover_revoked_item(scope, db, item) for item in _unfinished_task_items(db)}
+                    for item in _unfinished_task_items(db):
+                        results.add(_recover_task_publication(record, scope, db, item))
                 for revision in _revoked_revisions(state, db, current):
-                    outcome = ('needs_review' if revision[3] == deferred_link else
-                               recover_revoked_revision(scope, db, revision))
+                    if revision[3] == deferred_link:
+                        outcome = 'needs_review'
+                    else:
+                        with ExitStack() as locks, db:
+                            db.execute('BEGIN IMMEDIATE')
+                            _lock_recovery_enrollment(scope['root'], locks)
+                            recheck()
+                            outcome = recover_revoked_revision(scope, db, revision)
                     if outcome == 'needs_review':
                         limited.add(revision[1])
                     results.add(outcome)
             if not enabled:
-                results.update(recover_creations(scope, journal, policy_restored=lambda: _publication_enabled(_current(record))))
+                recover_creations(scope, journal, require_withdrawal=recheck, results=results)
+        except (_PublicationRestored, registry.EnrollmentUnavailable) as error:
+            if restored or 'rolled_back' in results:
+                _check_tick_location(record)
+                raise _PartialRollback from error
+            if isinstance(error, _PublicationRestored):
+                return {'reason': 'policy_restored'}
+            raise
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             return {'reason': 'publication_recovery_blocked'}
         if not enabled and record['profile'] is None and pending_recovery(scope):
@@ -1043,8 +1166,6 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
                     **({'restricted_revisions': tuple(limited)} if enabled else {})}
         if restored or 'rolled_back' in results:
             return {'reason': 'publication_rolled_back'}
-        if 'policy_restored' in results:
-            return {'reason': 'policy_restored'}
         if 'busy' in results:
             return {'reason': 'worker_busy'}
         if 'cleared' in results or (linked_pending and not marker.exists()):
@@ -1535,6 +1656,7 @@ def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
     if dry_run:
         if _held(state / 'timer.lock'):
             return {'reason': 'timer_busy'}
+        config = _current(record)
         recovery = _recover_revoked_publication(record, dry_run=True, config=config)
         if recovery is not None:
             return recovery
@@ -1616,6 +1738,7 @@ def _tick(records, *, dry_run, retry_only=False):
         return snapshot
 
     occupied = []
+    unavailable = set()
     # A worker inherits its lock before Popen returns. Its parent can die
     # before recording the start, so timestamps alone cannot bound capacity.
     for record in records.values():
@@ -1624,6 +1747,8 @@ def _tick(records, *, dry_run, retry_only=False):
             if ((state / 'worker.lock').exists() and (holder := _current(record))
                     and _held(_journal(state).parent / 'worker.lock')):
                 occupied.append(priority.resources(holder))
+        except registry.EnrollmentUnavailable:
+            unavailable.add(registry.key(record))
         except (OSError, ValueError):
             continue
 
@@ -1641,6 +1766,8 @@ def _tick(records, *, dry_run, retry_only=False):
             continue
         identity = {field: record[field] for field in ('root', 'journal_kind', 'profile', 'state')}
         try:
+            if registry.key(record) in unavailable:
+                raise registry.EnrollmentUnavailable
             config = _current(record)
             selected = config if config is not None else _recovery_scope(record, dry_run=dry_run)
             if selected is None:
@@ -1650,7 +1777,9 @@ def _tick(records, *, dry_run, retry_only=False):
                 path = _journal(Path(record['state']))
                 routes = priority.resources(config) if config else {None}
                 update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active, occupied=occupied)
-        except registry.InspectionStopped:
+        except _PartialRollback:
+            update = {'reason': 'publication_rolled_back'}
+        except (registry.InspectionStopped, registry.EnrollmentUnavailable):
             update = {'reason': 'policy_unavailable_or_disabled'}
         except FileNotFoundError:
             update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}

@@ -1,5 +1,6 @@
-"""Recheck the original Hermes enrollment when handing a lock to a child."""
+"""Recheck the original Hermes enrollment during handoff and local recovery."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
+import errno
 import fcntl
 from io import StringIO
 import json
@@ -27,9 +28,9 @@ class HermesWakeTests(unittest.TestCase):
         self.spawn = self.enterContext(patch.object(learning.subprocess, 'Popen'))
         self.enroll(timer=True)
 
-    def enroll(self, *, timer):
+    def enroll(self, *, timer, auto_apply=False):
         policy = learning_automation.automatic_policy('project', 'codex', 'offline')
-        policy['automation'].update(auto_apply=False, ab_before_apply=False, scheduler={'enabled': timer})
+        policy['automation'].update(auto_apply=auto_apply, ab_before_apply=False, scheduler={'enabled': timer})
         write_json(self.project / learning.CONFIG, policy)
         with redirect_stdout(StringIO()):
             self.assertEqual(0, learning.main(['enable', str(self.project)]))
@@ -734,6 +735,398 @@ class HermesWakeTests(unittest.TestCase):
                 publication_state=learning.learning_state(self.project), harness='codex', catalog_probe=self.fail,
                 basic_review=lambda record, snapshot: {'status': 'passed'})
         return Path(candidate['target_path'])
+
+    def scheduled_publication(self, *, shared=False):
+        self.enroll(timer=True, auto_apply=True)
+        if shared:
+            self.config = learning.config_for(self.project, trusted_internal=True)
+            self.state = self.config['state']
+        target = self.interrupt_publication()
+        self.assertTrue(scheduler._publication_enabled(self.config))
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        with scheduler.registry.edit() as records:
+            record = records[key]
+            records.clear()
+            records[key] = dict(record, last_activity_at=scheduler.time.time(), last_message_seq=0)
+        self.skill = target / 'SKILL.md'
+        self.original = self.skill.read_bytes()
+
+    def assert_pending(self):
+        from scripts.learning_candidates import load_candidate
+
+        self.assertEqual('applying', load_candidate(candidate_id='example', state_dir=self.state)[0]['status'])
+        self.assertEqual(self.original, self.skill.read_bytes())
+        self.assertEqual([('running', 'running', None)], self.task_states())
+        self.spawn.assert_not_called()
+
+    def publication_tick(self, *, dry=False):
+        before = scheduler.registry.read()
+        report, = scheduler.tick(dry_run=dry)['scopes']
+        if dry:
+            self.assertEqual(before, scheduler.registry.read())
+        return report['reason']
+
+    @contextmanager
+    def unreadable(self, marker):
+        read = learning.read_regular
+
+        def fail(path, *args, **kwargs):
+            if path == marker:
+                raise OSError(errno.EIO, 'transient read error')
+            return read(path, *args, **kwargs)
+
+        with patch.object(learning, 'read_regular', fail):
+            yield
+
+    def test_tick_defers_both_unreadable_grants_even_when_the_other_is_missing(self):
+        self.scheduled_publication()
+        for marker, other in (self.markers, self.markers[::-1]):
+            for missing in (False, True):
+                with self.subTest(marker=marker, missing=missing), self.unreadable(marker), ExitStack() as stack:
+                    if missing:
+                        stack.enter_context(self.moved(other, link=False))
+                    with (patch.object(scheduler, '_recovery_scope', wraps=scheduler._recovery_scope) as recovery,
+                          patch.object(learning, 'wake') as wake):
+                        for dry in (True, False):
+                            self.assertEqual('policy_unavailable_or_disabled', self.publication_tick(dry=dry))
+                        recovery.assert_not_called()
+                        wake.assert_not_called()
+                    self.assertFalse((self.state / 'worker.lock').exists())
+                    self.assert_pending()
+        self.assertEqual('idle_wait', self.publication_tick())
+        self.assert_pending()
+        with self.moved(self.markers[0], link=False):
+            self.assertEqual('would_check_publication_recovery', self.publication_tick(dry=True))
+            self.assert_pending()
+            self.assertEqual('publication_rolled_back', self.publication_tick())
+            self.assertFalse(self.skill.exists())
+            self.assertEqual('policy_unavailable_or_disabled', self.publication_tick())
+        self.spawn.assert_not_called()
+
+    def test_first_read_error_defers_this_tick_without_disarming_the_fallback(self):
+        self.scheduled_publication()
+        with learning.private_worker_file(self.state / 'worker.lock'):
+            pass
+        read = learning.read_regular
+        for dry in (True, False):
+            errors = []
+
+            def once(path, *args, **kwargs):
+                if path == self.markers[1] and not errors:
+                    errors.append(True)
+                    raise PermissionError(errno.EACCES, 'one failed grant read')
+                return read(path, *args, **kwargs)
+
+            with self.moved(self.markers[0], link=False), patch.object(learning, 'read_regular', once):
+                self.assertEqual('policy_unavailable_or_disabled', self.publication_tick(dry=dry))
+                self.assertEqual([True], errors)
+            self.assert_pending()
+        with self.unreadable(self.markers[0]), patch.object(scheduler, '_recovery_scope') as recovery:
+            self.assertEqual([], list(scheduler._live_scopes()))
+            (_, policy), = scheduler._live_scopes(recover=True)
+            self.assertIsNone(policy)
+            recovery.assert_not_called()
+        self.assertEqual('idle_wait', self.publication_tick())
+        self.assert_pending()
+
+    def test_tick_rechecks_readability_at_timer_and_worker_locks_including_preview(self):
+        self.scheduled_publication()
+        real = fcntl.flock
+        for name in ('timer.lock', 'worker.lock'):
+            path = self.state / name
+            with learning.private_worker_file(path):
+                pass
+            for dry in (True, False):
+                with self.subTest(name=name, dry=dry), ExitStack() as stack:
+                    if name == 'worker.lock':
+                        stack.enter_context(self.moved(self.markers[0], link=False))
+                    changed = []
+
+                    def acquire(fd, operation):
+                        result = real(fd, operation)
+                        if operation & fcntl.LOCK_EX and os.path.samestat(path.stat(), os.fstat(
+                                fd if isinstance(fd, int) else fd.fileno())):
+                            changed.append(True)
+                            stack.enter_context(self.unreadable(self.markers[1]))
+                        return result
+
+                    with patch.object(fcntl, 'flock', acquire):
+                        self.assertEqual('policy_unavailable_or_disabled', self.publication_tick(dry=dry))
+                    self.assertEqual([True], changed)
+                    self.assert_pending()
+
+    def test_preview_discovers_a_withdrawal_while_checking_the_timer(self):
+        self.scheduled_publication()
+        held = scheduler._held
+
+        def withdraw(path):
+            busy = held(path)
+            if path.name == 'timer.lock':
+                stack.enter_context(self.moved(self.markers[1], link=False))
+            return busy
+
+        with ExitStack() as stack, patch.object(scheduler, '_held', withdraw):
+            self.assertEqual('would_check_publication_recovery', self.publication_tick(dry=True))
+            self.assert_pending()
+        self.assertFalse((self.state / 'worker.lock').exists())
+
+    def test_journal_open_cannot_turn_a_read_error_into_a_rollback(self):
+        self.scheduled_publication()
+        connect = sqlite3.connect
+        journal = (self.state / 'journal.sqlite').as_uri()
+        opened = []
+
+        def lose_access(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if str(path).startswith(journal + '?mode=rw'):
+                opened.append(True)
+                stack.enter_context(self.unreadable(self.markers[1]))
+            return db
+
+        with (self.moved(self.markers[0], link=False), ExitStack() as stack,
+              patch.object(sqlite3, 'connect', lose_access),
+              patch('scripts.learning_task_review.recover_revoked_item') as recover):
+            self.assertEqual('policy_unavailable_or_disabled', self.publication_tick())
+            self.assertEqual([True], opened)
+            recover.assert_not_called()
+        self.assert_pending()
+
+    def test_tick_requires_confirmed_withdrawal_inside_the_task_publication_slot(self):
+        self.scheduled_publication()
+        slot = learning_profile.publication_slot
+        for restored in (False, True):
+            with self.subTest(restored=restored), ExitStack() as withdrawal:
+                withdrawal.enter_context(self.moved(self.markers[1], link=False))
+                entered = []
+
+                @contextmanager
+                def change(*args):
+                    with slot(*args) as held, ExitStack() as guard:
+                        entered.append(True)
+                        withdrawal.close()
+                        if not restored:
+                            guard.enter_context(self.unreadable(self.markers[1]))
+                        yield held
+
+                with patch.object(learning_profile, 'publication_slot', change):
+                    self.assertIn(self.publication_tick(), ('policy_unavailable_or_disabled', 'policy_restored'))
+                self.assertEqual([True], entered)
+                self.assert_pending()
+        with self.moved(self.markers[1], link=False):
+            self.assertEqual('publication_rolled_back', self.publication_tick())
+        self.assertFalse(self.skill.exists())
+
+    def test_recheck_after_the_candidate_lock_can_still_cancel_a_task_rollback(self):
+        from scripts import learning_candidates
+
+        self.scheduled_publication()
+        lock = learning_candidates._candidate_lock
+        entered = []
+
+        @contextmanager
+        def delayed(*args):
+            with lock(*args), self.unreadable(self.markers[1]):
+                entered.append(True)
+                yield
+
+        with self.moved(self.markers[0], link=False), patch.object(learning_candidates, '_candidate_lock', delayed):
+            self.assertEqual('policy_unavailable_or_disabled', self.publication_tick())
+        self.assertEqual([True], entered)
+        self.assert_pending()
+
+    def test_last_grant_read_cannot_move_a_receipt_to_another_journal(self):
+        self.scheduled_publication()
+        slot = learning_profile.publication_slot
+        read = learning.read_regular
+        journal = self.state / 'journal.sqlite'
+        moved = []
+
+        def move(path, *args, **kwargs):
+            result = read(path, *args, **kwargs)
+            if path == self.markers[1] and not moved:
+                moved.append(stack.enter_context(self.moved(journal, link=False)))
+            return result
+
+        @contextmanager
+        def delayed(*args):
+            with slot(*args) as held, patch.object(learning, 'read_regular', move):
+                yield held
+
+        with (self.moved(self.markers[0], link=False), ExitStack() as stack,
+              patch.object(learning_profile, 'publication_slot', delayed)):
+            self.assertNotEqual('publication_rolled_back', self.publication_tick())
+            self.assertEqual(1, len(moved))
+            self.assertFalse(journal.exists())
+        self.assert_pending()
+        with self.moved(self.markers[0], link=False):
+            self.assertEqual('publication_rolled_back', self.publication_tick())
+
+    def assert_timer_resumes(self, interrupt, restore):
+        waits = []
+        now = scheduler.time.time()
+
+        def advance(delay):
+            nonlocal now
+            now += delay + 1
+            waits.append(delay)
+            if len(waits) == 1:
+                interrupt()
+            if len(waits) == 2:
+                self.assert_pending()
+                wake.assert_not_called()
+                restore()
+            return len(waits) <= 2
+
+        with (learning.private_worker_file(self.state / 'timer.lock') as lock,
+              patch.object(scheduler.time, 'time', side_effect=lambda: now),
+              patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+              patch.object(scheduler, '_wait_for_idle', side_effect=advance),
+              patch.object(learning, 'wake', return_value=object()) as wake):
+            scheduler.serve(self.project, self.config.get('task_profile'), os.dup(lock.fileno()))
+            self.assertEqual([60 * scheduler.policy(self.config)['idle_minutes']] * 3, waits)
+            wake.assert_called_once()
+            self.assertTrue(wake.call_args.kwargs['scheduler'])
+            self.assertEqual(self.state, wake.call_args.args[0]['state'])
+        self.assert_pending()
+
+    def test_active_timer_retries_a_partial_marker_and_resumes_due_work_once(self):
+        self.scheduled_publication()
+        marker = self.markers[0]
+        original = marker.read_bytes()
+        self.assert_timer_resumes(lambda: marker.write_bytes(b'{"config_sha256":'), lambda: marker.write_bytes(original))
+
+    def test_project_timer_retries_a_policy_read_error(self):
+        self.scheduled_publication(shared=True)
+        with ExitStack() as error:
+            def unavailable():
+                error.enter_context(patch.object(learning, 'read_learning_config', side_effect=OSError(errno.EIO, 'I/O')))
+
+            self.assert_timer_resumes(unavailable, error.close)
+
+    def test_managed_project_does_not_retry_a_failed_grant_read_in_the_same_tick(self):
+        from scripts import learning_defaults
+
+        project = self.home / 'managed'
+        project.mkdir()
+        learning_defaults.enroll_native_scope(project, 'codex', 'offline')
+        config = learning.config_for(project)
+        with learning.connection(config), learning.private_worker_file(config['state'] / 'worker.lock'):
+            pass
+        self.assertTrue(scheduler.register(config))
+        key = scheduler.registry.key(scheduler.registry.scope(config))
+        record = scheduler.registry.read()[key]
+        read = learning_defaults._owner_file
+        errors = []
+
+        def once(path, **kwargs):
+            if path == config['state'] / learning_defaults.RECORD and not errors:
+                errors.append(True)
+                raise OSError(errno.EIO, 'transient grant read failure')
+            return read(path, **kwargs)
+
+        with (patch.object(learning_defaults, '_owner_file', once),
+              patch.object(scheduler, '_inspect', return_value={'reason': 'not_due'}) as inspect):
+            self.assertEqual('policy_unavailable_or_disabled', scheduler._tick({key: record}, dry_run=False)[0]['reason'])
+            self.assertEqual([True], errors)
+            inspect.assert_not_called()
+            self.assertEqual('not_due', scheduler._tick({key: record}, dry_run=False)[0]['reason'])
+            inspect.assert_called_once()
+        self.spawn.assert_not_called()
+
+    def test_project_timer_retries_an_unreadable_enrollment_lock(self):
+        self.scheduled_publication(shared=True)
+        slot = learning_profile.publication_slot
+        entered = []
+
+        @contextmanager
+        def delayed(*args):
+            with (slot(*args) as held,
+                  patch.object(learning, 'read_learning_config', side_effect=OSError(errno.EIO, 'I/O'))):
+                entered.append(True)
+                yield held
+
+        with ExitStack() as withdrawal, patch.object(learning_profile, 'publication_slot', delayed):
+            self.assert_timer_resumes(lambda: withdrawal.enter_context(self.moved(self.markers[1], link=False)),
+                                      withdrawal.close)
+        self.assertEqual([True], entered)
+
+    def test_read_failure_while_saving_rollback_intent_keeps_the_candidate_resumable(self):
+        from scripts import learning_candidates
+
+        self.scheduled_publication()
+        save = learning_candidates._save_candidate_unlocked
+        interrupted = []
+
+        def after_save(*args):
+            saved = save(*args)
+            if saved['status'] == 'rolling_back':
+                interrupted.append(True)
+                stack.enter_context(self.unreadable(self.markers[1]))
+            return saved
+
+        with (self.moved(self.markers[0], link=False), ExitStack() as stack,
+              patch.object(learning_candidates, '_save_candidate_unlocked', after_save)):
+            self.assertEqual('policy_unavailable_or_disabled', self.publication_tick())
+        self.assertEqual([True], interrupted)
+        self.assert_pending()
+        self.assertEqual('idle_wait', self.publication_tick())
+        with self.moved(self.markers[0], link=False):
+            self.assertEqual('publication_rolled_back', self.publication_tick())
+        self.assertFalse(self.skill.exists())
+
+    def test_project_timer_survives_reapproval_at_the_publication_slot(self):
+        self.scheduled_publication(shared=True)
+        slot = learning_profile.publication_slot
+        entered = []
+
+        @contextmanager
+        def restore(*args):
+            with slot(*args) as held:
+                withdrawal.close()
+                entered.append(True)
+                yield held
+
+        with ExitStack() as withdrawal, patch.object(learning_profile, 'publication_slot', restore):
+            self.assert_timer_resumes(lambda: withdrawal.enter_context(self.moved(self.markers[1], link=False)),
+                                      lambda: self.assertEqual([True], entered))
+
+    def test_active_timer_retries_when_the_recovery_worker_lock_is_busy(self):
+        self.scheduled_publication()
+
+        def busy():
+            held.enter_context(self.moved(self.markers[0], link=False))
+            worker = held.enter_context(learning.private_worker_file(self.state / 'worker.lock'))
+            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with ExitStack() as held:
+            self.assert_timer_resumes(busy, held.close)
+
+    def test_completed_rollback_is_reported_even_if_the_next_policy_read_fails(self):
+        self.scheduled_publication()
+        recover = scheduler._recover_revoked_publication
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 1:
+                stack.enter_context(self.moved(self.markers[0], link=False))
+            return len(waits) == 1
+
+        def after(*args, **kwargs):
+            result = recover(*args, **kwargs)
+            self.assertEqual('publication_rolled_back', result['reason'])
+            stack.enter_context(self.unreadable(self.markers[1]))
+            return result
+
+        with (ExitStack() as stack, learning.private_worker_file(self.state / 'timer.lock') as lock,
+              patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+              patch.object(scheduler, '_wait_for_idle', wait),
+              patch.object(scheduler, '_recover_revoked_publication', after)):
+            scheduler.serve(self.project, self.profile, os.dup(lock.fileno()))
+        self.assertFalse(self.skill.exists())
+        record, = scheduler.registry.read().values()
+        self.assertEqual('publication_rolled_back', record.get('reason'))
+        self.spawn.assert_not_called()
 
     def test_approval_returning_at_the_publication_slot_cancels_the_rollback(self):
         from scripts import learning_candidates

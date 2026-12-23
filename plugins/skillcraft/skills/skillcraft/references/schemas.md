@@ -103,6 +103,14 @@ against the installed or archived tree. A legacy record without enough evidence
 to attribute the tree stays available for inspection. Recovery reports
 `publication_rolled_back` on restoration or `publication_recovery_blocked`
 when automatic restoration would be ambiguous.
+For a connected Hermes profile, a temporary read failure or an incomplete
+approval marker can produce `policy_unavailable_or_disabled` in a scheduler
+tick. The pending operation stays in place. A preview reports
+`would_check_publication_recovery` only if it can establish that a local
+check is due. It does not predict whether the rollback will succeed.
+If a pass restores one publication before an approval read fails for
+another, `publication_rolled_back` reports the completed restoration.
+Check the individual publication records for work still pending.
 If background analysis remains authorized while publication is disabled,
 an individual task or creation needing inspection can report
 `publication_recovery: publication_recovery_blocked` alongside the ordinary
