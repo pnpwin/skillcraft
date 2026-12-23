@@ -247,7 +247,8 @@ def archive_protection(settings):
     return value
 
 
-def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home=None, recheck=None):
+def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home=None, recheck=None,
+                    owner_exclusions=(), excluded_sources=None, discovery_gaps=None):
     from scripts.learning_linked_publication import AUTO_APPLY, validate_policy
 
     overrides = raw.get('skills', {})
@@ -287,7 +288,7 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
             active[name] = settings
         return active
 
-    from scripts.learning_selection import discover_local_skills
+    from scripts.learning_selection import discover_skill_sources
 
     exclude = raw.get('exclude', [])
     if not isinstance(exclude, list) or any(not isinstance(name, str) or name != safe_id(name) for name in exclude):
@@ -299,28 +300,45 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
     pins = {name: relative_path(settings['source']).as_posix() for name, settings in overrides.items()
             if 'source' in settings}
     result = {}
-    excluded = set(exclude)
+    excluded = set(exclude).union(owner_exclusions)
     running_skill = Path(__file__).resolve().parents[1]
-    discovered = discover_local_skills(
+    discovered, gaps = discover_skill_sources(
         root, scope=scope, linked_skill_roots=linked_roots, hermes_home=hermes_home, recheck=recheck,
     )
+    unresolved = {gap.name for gap in gaps}
+    if discovery_gaps is not None and gaps:
+        discovery_gaps.update(paths=gaps, pins=pins)
     for name, paths in discovered.items():
         if name in excluded:
+            if excluded_sources is None:
+                continue
+        elif name not in pins and (name in unresolved or None in unresolved):
             continue
         override = overrides.get(name, {})
-        if name in pins:
-            paths = [pins[name]] if pins[name] in paths else []
         candidates = {}
-        for path in paths:
-            target = root / path
-            linked = target.is_symlink()
-            if linked:
-                target = approved_link_target(root, path, linked_roots, recheck=recheck)
-            if target is not None and target != running_skill and (target not in candidates or not linked):
+        for path, target in paths.items():
+            if name in pins and pins[name] != path:
+                continue
+            linked = target != root / path
+            if target != running_skill and (target not in candidates or not linked):
                 candidates[target] = (path, linked)
         if len(candidates) != 1:
             continue
         target, (source, linked) = next(iter(candidates.items()))
+        # A disappearing or retargeted alias cannot turn another candidate
+        # into the sole match. Resolve uniqueness before rechecking the winner.
+        try:
+            if linked:
+                verified = approved_link_target(root, source, linked_roots, recheck=recheck) == target
+            else:
+                verified = stat.S_ISDIR(target.lstat().st_mode)
+        except (OSError, ValueError):
+            verified = False
+        if not verified:
+            if discovery_gaps is not None:
+                # The exact earlier path can reject capture, never authorize use.
+                discovery_gaps.setdefault('unverified', set()).add(target)
+            continue
         settings = {**defaults, **override, 'source': source}
         publication = settings.get('linked_publication')
         if publication and (not linked or publication['target'] != str(target)):
@@ -335,7 +353,12 @@ def selected_skills(root, raw, scope, selection, linked_roots=(), *, hermes_home
                 if not isinstance(pattern, str):
                     raise ValueError(f'defaults.{field} must be a project-relative path')
                 settings[field] = pattern.replace('{skill}', name)
-        result[name] = settings
+        if name in excluded:
+            # Keep a readable receipt for rejecting an excluded turn, even
+            # when uncertainty elsewhere prevents selecting it for Learning.
+            excluded_sources[name] = settings
+        else:
+            result[name] = settings
     return result
 
 
@@ -547,15 +570,17 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
             discovery_home = Path(raw['_managed_hermes_profile'])
         # A scheduler clock recheck needs the current policy and approval marker,
         # never a skill inventory. Do not traverse skill trees under writer locks.
+        excluded_sources = {}
+        discovery_gaps = {}
+        owner_exclusions = owner_options.get('exclude', [])
         skills = {} if _clock_only else selected_skills(
-            root, raw, scope, selection, linked_roots, hermes_home=discovery_home, recheck=_recheck)
-        excluded = list(dict.fromkeys((*raw.get('exclude', []), *owner_options.get('exclude', []))))
-        excluded_sources = {name: settings for name, settings in skills.items() if name in excluded}
-        if not _clock_only and selection == 'all' and raw.get('exclude'):
-            discoverable = selected_skills(root, {**raw, 'exclude': []}, scope, selection,
-                                           linked_roots, hermes_home=discovery_home, recheck=_recheck)
-            excluded_sources.update((name, discoverable[name]) for name in excluded if name in discoverable)
-        skills = {name: settings for name, settings in skills.items() if name not in excluded}
+            root, raw, scope, selection, linked_roots, hermes_home=discovery_home, recheck=_recheck,
+            owner_exclusions=owner_exclusions, excluded_sources=excluded_sources, discovery_gaps=discovery_gaps)
+        excluded = list(dict.fromkeys((*raw.get('exclude', []), *owner_exclusions)))
+        if selection == 'explicit':
+            for name in excluded:
+                if name in skills:
+                    excluded_sources[name] = skills.pop(name)
         if editable_defaults_approved:
             for settings in skills.values():
                 editable = effective_editable(settings, defaults_approved=True)
@@ -594,7 +619,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                                                  and 'interval_days' not in raw['automation']),
                 'default_candidate_limit': bool(automation and 'max_candidates_per_batch' not in raw['automation']),
                 'automation_needs_approval': needs_automation_approval,
-                'excluded_skills': excluded, 'excluded_sources': excluded_sources}, raw)
+                'excluded_skills': excluded, 'excluded_sources': excluded_sources, 'discovery_gaps': discovery_gaps}, raw)
     return None
 
 

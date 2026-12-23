@@ -143,7 +143,20 @@ Hermes skill roots allow one category level. Discovery stays under the
 enrolled project or home directory. To include a skill from a profile located
 outside `HOME`, use an eligible skill symlink and an approved
 `linked_skill_roots` entry. Managed installs, bundled skills and nested Git
-checkouts are excluded. If an ID appears more than once, pin its `source` or exclude it.
+checkouts are excluded. If an ID has several eligible targets, pin its `source`
+or exclude it. Multiple aliases of the same target count once.
+
+With `selection: all`, a missing optional root is normal. If Learning cannot
+read a known skill's `SKILL.md`, it skips that ID for the current scan. If it
+cannot determine which IDs a root or a Hermes category contains, it skips all
+unpinned IDs in that scope. A pin still requires a readable, eligible source
+at the exact path. Learning never substitutes a sibling for a failed pin.
+The next scan checks the paths again without changing the enrollment.
+If a scan or its final check fails, an earlier read of an excluded ID can
+still block capture. This includes a reported read under an approved linked
+root when an unreadable directory could contain its alias. A complete scan
+uses the verified sources. These checks never grant permission to use or
+change a skill.
 
 Symlinked skill roots are reviewed before use. In an interactive terminal,
 `enable PROJECT` asks about candidate roots on stderr and prints the result JSON

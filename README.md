@@ -255,7 +255,8 @@ and publication in the chosen scope. See
 
 Learning collects feedback as turns finish in the enrolled project or home
 scope. By default, `selection: "all"` discovers eligible local skills on
-each call. A legacy list of explicit sources stays closed. Check
+each call. If discovery is incomplete, Learning skips IDs whose unique
+source it cannot verify. A legacy list of explicit sources stays closed. Check
 `approved_skills` in Learning status for the current local targets.
 Symlinks require separate permissions and never join this list.
 A completed task with 10 tool calls, a correction or a repair
