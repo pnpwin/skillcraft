@@ -5,7 +5,7 @@ import errno
 import fcntl
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PosixPath
 import sqlite3
 import stat
 import tempfile
@@ -132,17 +132,25 @@ def directory():
     return Path.home().resolve() / '.local/share/skillcraft/scheduler'
 
 
+def scope_path(value):
+    """Reuse plain paths and normalize strings and subclasses before lookup."""
+    return value if type(value) is PosixPath else Path(value)
+
+
 def scope(config):
     profile = config.get('task_profile')
     if config.get('hermes') and not profile:
         return None
-    root, state = (Path(config[key]) for key in ('root', 'state'))
-    profile = Path(profile) if profile else None
+    root = scope_path(config['root'])
+    state = scope_path(config['state'])
+    profile = scope_path(profile) if profile else None
+    # Registry identities are strings. Resolve every component on each check
+    # without wrapping the result of realpath in another Path.
     return {
-        'root': str(root.resolve()),
+        'root': os.path.realpath(root),
         'journal_kind': 'hermes' if profile else config.get('scope', 'project'),
-        'profile': str(profile.resolve()) if profile else None,
-        'state': str(state.resolve()),
+        'profile': os.path.realpath(profile) if profile else None,
+        'state': os.path.realpath(state),
     }
 
 

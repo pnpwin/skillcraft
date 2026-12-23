@@ -656,7 +656,7 @@ def _current(record, *, clock_only=False, local_worker=False):
         if not policy(config):
             return None
     identity = registry.scope(config)
-    if (identity is None or Path(config['state']).absolute() != Path(identity['state'])
+    if (identity is None or str(registry.scope_path(config['state']).absolute()) != identity['state']
             or any(record.get(field) != value for field, value in identity.items())):
         raise ValueError('Registered Learning scope changed')
     _check_tick_location(record, config)

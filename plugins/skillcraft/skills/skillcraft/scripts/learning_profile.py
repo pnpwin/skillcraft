@@ -10,15 +10,17 @@ import stat
 
 from scripts.learning import connection, learning_state, skill_source
 from scripts.learning_automation import automation_approval
-from scripts.learning_scheduler_registry import EnrollmentUnavailable, checking_enrollment, enrollment_error, journal_stat
+from scripts.learning_scheduler_registry import (
+    EnrollmentUnavailable, checking_enrollment, enrollment_error, journal_stat, scope_path,
+)
 
 
 def profile_location(project, profile):
     """Validate the profile directories before looking up either approval."""
-    profile = Path(profile)
+    profile = scope_path(profile)
     try:
-        root = Path(project).resolve()
-        if not profile.is_absolute() or profile.resolve() != profile:
+        root = scope_path(project).resolve()
+        if not profile.is_absolute() or os.path.realpath(profile) != str(profile):
             return None
     except RuntimeError:  # Python 3.11 reports a symlink loop this way.
         return None
