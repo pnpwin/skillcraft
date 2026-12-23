@@ -1513,11 +1513,13 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     revision = record.get("record_revision", 0)
     with _candidate_lock(Path(state_dir).absolute()):
+        learning_promotion.check_rollback()
         current = _read_json(_candidate_dir(state_dir, candidate_id) / "candidate.json")
         if (current.get("record_revision", 0) != revision
                 or (expected_revision is not None and revision != expected_revision)):
             raise ValueError("candidate_state_conflict: state changed before rollback")
         record = current
+        previous = record.copy()
         promotion = record.get("promotion")
         if not promotion:
             raise ValueError("candidate_not_applied")
@@ -1577,10 +1579,20 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
                 if (_hash(target) != promotion.get("after_hash") or
                         learning_promotion.tree_modes(target) != promotion.get("after_modes")):
                     raise ValueError("rollback_hash_mismatch: published skill changed after apply")
+                learning_promotion.check_rollback()
                 record["rollback_stage"] = str(archive)
                 record["status"] = "rolling_back"
                 record = _save_candidate_unlocked(state_dir, candidate_id, record, revision)
                 revision = record["record_revision"]
+                try:
+                    learning_promotion.check_rollback()
+                except Exception:
+                    # Flushing the intent may have outlasted the decision.
+                    # Nothing moved. Undo only our own intent and keep the
+                    # revision counter monotonic for concurrent readers.
+                    if _read_json(_candidate_dir(state_dir, candidate_id) / "candidate.json") == record:
+                        _save_candidate_unlocked(state_dir, candidate_id, previous, revision)
+                    raise
                 _rename_noreplace(target, archive)
             if ((identity and learning_promotion.directory_identity(archive) != identity) or
                     _hash(archive) != promotion.get("after_hash") or

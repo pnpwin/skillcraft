@@ -518,9 +518,11 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
 
                 enrollment_error(error)
                 return None
-            except (ValueError, TypeError):
+            except (ValueError, TypeError) as error:
                 if _for_recovery:
-                    raise
+                    from scripts.learning_scheduler_registry import EnrollmentUnavailable
+
+                    raise EnrollmentUnavailable from error
                 return None
             if marker is None:
                 return None

@@ -385,6 +385,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   read or a settings file is incomplete. If approval returns, a fresh
   approved wake can resume remaining work. The same rule applies with
   the timer disabled.
+  Scheduled recovery checks both the project and the connected profile
+  before it can undo an interrupted publication. If either approval
+  is unreadable or incomplete, even when the other is missing, the check
+  defers. An active idle timer tries again at its usual interval.
   Withdrawing either approval excludes the profile's prompts from competing workers'
   decisions. An approved peer can still delay a worker on the same provider.
   Automatic workers check live interactive demand again before each model

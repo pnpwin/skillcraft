@@ -1,6 +1,6 @@
 """Roll back an exact, unfinished scheduled creation after policy revocation."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 from hashlib import sha256
 import json
@@ -101,7 +101,9 @@ def _written_tree(record, target, promotion_state):
             and learning_promotion._matches_tree(target, candidate_hash, modes))
 
 
-def _recover_one(scope, db, candidate_id, policy_restored):
+def _recover_one(scope, db, candidate_id, require_withdrawal):
+    from scripts.learning_profile import _lock_recovery_enrollment
+
     state, root = scope['state'], scope['root']
     candidate_file = state / 'candidates' / candidate_id / 'candidate.json'
     _private_file(candidate_file)
@@ -130,34 +132,35 @@ def _recover_one(scope, db, candidate_id, policy_restored):
         receipt = slots / f'{slot}-{change}.json'
         if receipt.exists() or receipt.is_symlink() or not _written_tree(record, target, state / 'promotion' / candidate_id):
             return 'needs_review'
-        if policy_restored():
-            return 'policy_restored'
-        rollback_candidate(candidate_id=candidate_id, state_dir=state, expected_revision=record['record_revision'],
-                           require_directory_identity=True)
+        with ExitStack() as locks:
+            _lock_recovery_enrollment(root, locks)
+            require_withdrawal()
+            rollback_candidate(candidate_id=candidate_id, state_dir=state, expected_revision=record['record_revision'],
+                               require_directory_identity=True)
     return 'rolled_back'
 
 
-def recover_creations(scope, journal, *, policy_restored):
-    """Use durable state only while holding the existing batch and target locks."""
+def recover_creations(scope, journal, *, require_withdrawal, results):
+    """Record each outcome before a later candidate can interrupt recovery."""
     from scripts.learning_scheduler import _existing_journal
 
     found = pending_creations(scope)
     if not found:
-        return set()
+        return results
     try:
         with (_existing_lock(scope['state'] / 'batch.lock'),
               _existing_journal(journal, scope, read_only=True) as db):
+            require_withdrawal()
             db.execute('BEGIN')
-            results = set()
             for candidate_id in found:
                 try:
-                    results.add(_recover_one(scope, db, candidate_id, policy_restored))
+                    results.add(_recover_one(scope, db, candidate_id, require_withdrawal))
                 except BlockingIOError:
                     results.add('busy')
                 except (KeyError, OSError, TypeError, ValueError, RuntimeError):
                     results.add('needs_review')
-            return results
     except BlockingIOError:
-        return {'busy'}
+        results.add('busy')
     except (OSError, sqlite3.Error, ValueError):
-        return {'needs_review'}
+        results.add('needs_review')
+    return results

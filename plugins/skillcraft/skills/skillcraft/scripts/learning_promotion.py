@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 import hashlib
 import json
@@ -14,6 +16,26 @@ import tempfile
 import time
 from typing import Callable
 import uuid
+
+_rollback_check = ContextVar("scheduled_rollback_check", default=None)
+
+
+@contextmanager
+def checking_rollback(check):
+    """Bind the scheduler's permission check to this synchronous recovery pass."""
+    token = _rollback_check.set(check)
+    try:
+        yield
+    finally:
+        _rollback_check.reset(token)
+
+
+def check_rollback():
+    """A nested lock can outlive the last approval read by the scheduler."""
+    check = _rollback_check.get()
+    if check is not None:
+        check()
+
 
 SAFE_SUFFIXES = frozenset({
     ".md", ".txt", ".rst", ".json", ".jsonl", ".yaml", ".yml", ".toml",
@@ -304,28 +326,52 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def write_recovery_record(record_path: Path | None, record: dict) -> None:
-    """Atomically write and sync a learning recovery record."""
+def _record_bytes(record: dict) -> bytes:
+    return (json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+
+def write_recovery_record(record_path: Path | None, record: dict) -> os.stat_result | None:
+    """Atomically sync a recovery record. Remember its file during a scheduled rollback."""
     if record_path is None:
         return
-    destination = Path(record_path).absolute()
+    return _write_record_bytes(Path(record_path).absolute(), _record_bytes(record))
+
+
+def _write_record_bytes(destination: Path, payload: bytes) -> os.stat_result | None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     _reject_symlink(destination, "record")
-    payload = (json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+            installed = os.fstat(handle.fileno()) if _rollback_check.get() is not None else None
         os.replace(temporary, destination)
         _fsync_directory(destination.parent)
+        return installed
     except BaseException:
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
         raise
+
+
+def _cancel_rollback_intent(path, installed, record, previous):
+    # A catalog retry interprets even an unexecuted rollback as a prior
+    # rejection. Undo only this attempt's write under the promotion lock.
+    if installed is None:
+        return path is None
+    path = Path(path).absolute()
+    if not os.path.samestat(path.lstat(), installed) or path.read_bytes() != _record_bytes(record):
+        return False
+    if previous is None:
+        path.unlink()
+        _fsync_directory(path.parent)
+    else:
+        _write_record_bytes(path, previous)
+    return True
 
 
 def _verify_exchange(source: Path, stage: Path, record: dict, *, expected_displaced_identity=None,
@@ -379,6 +425,7 @@ def recover_exchange(source: Path, record: dict, state: Path, *, require_directo
         raise ValueError("promotion_record_mismatch: record does not belong to this source")
     descriptor = _lock(state)
     try:
+        check_rollback()
         identity = record.get("directory_identity") if require_directory_identity else None
         if require_directory_identity and (not identity or directory_identity(source) != identity):
             return False
@@ -461,7 +508,14 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
               "timestamp": time.time()}
     if track_directory_identity:
         record["directory_identity"] = staged_identity
-    write_recovery_record(record_path, record)
+    previous = None
+    if record_path is not None and _rollback_check.get() is not None:
+        _reject_symlink(Path(record_path), "record")
+        try:
+            previous = Path(record_path).read_bytes()
+        except FileNotFoundError:
+            pass
+    installed = write_recovery_record(record_path, record)
     if not _matches_tree(stage, candidate_hash, candidate_modes):
         raise ValueError("candidate_hash_mismatch: staged copy changed before exchange")
     if not _matches_tree(source, before_hash, before_modes):
@@ -470,6 +524,15 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
         raise ValueError("candidate_identity_mismatch: staged directory changed before exchange")
     if expected_source_identity is not None and directory_identity(source) != expected_source_identity:
         raise ValueError("rollback_identity_mismatch: source directory was replaced before exchange")
+    # The durable intent and the final tree checks can also block.
+    try:
+        check_rollback()
+    except Exception:
+        if (_cancel_rollback_intent(record_path, installed, record, previous)
+                and staged_identity and directory_identity(stage) == staged_identity
+                and _matches_tree(stage, candidate_hash, candidate_modes)):
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
     durable = _atomic_exchange(source, stage)
     _verify_exchange(source, stage, record, expected_displaced_identity=expected_source_identity,
                      expected_active_identity=staged_identity)
@@ -503,6 +566,7 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
     source, state = Path(source).absolute(), Path(state).absolute()
     descriptor = _lock(state)
     try:
+        check_rollback()
         if str(source.resolve()) != record.get("source"):
             raise ValueError("rollback_source_mismatch: record belongs to another source")
         _reject_symlink(source, "source")
@@ -524,6 +588,7 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
                                expected_source_modes=record.get("after_modes"),
                                expected_candidate_modes=record.get("before_modes"),
                                track_directory_identity=require_directory_identity,
-                               expected_source_identity=identity)
+                               expected_source_identity=identity,
+                               before_write=lambda *_: check_rollback())
     finally:
         os.close(descriptor)

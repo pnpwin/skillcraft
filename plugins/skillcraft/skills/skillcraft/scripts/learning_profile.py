@@ -418,7 +418,7 @@ def recover_revoked_tasks(scope, *, scan_only=False):
     try:
         with profile_database(scope, scan_only=scan_only) as db:
             return _recover_tasks(scope, db, scan_only=scan_only)
-    except InspectionStopped:
+    except (InspectionStopped, EnrollmentUnavailable):
         return False
 
 
@@ -456,7 +456,7 @@ def _lock_recovery_enrollment(root, locks):
         if _owner_file(state / 'defaults.lock') is not None or _owner_file(state / RECORD) is not None:
             locks.enter_context(_enrollment_lock(state))
     except (OSError, ValueError) as error:
-        raise InspectionStopped from error
+        raise EnrollmentUnavailable from error
 
 
 def _recover_task(scope, db, item, *, lessons, last):

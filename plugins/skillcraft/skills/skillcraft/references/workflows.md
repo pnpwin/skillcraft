@@ -261,9 +261,18 @@ flowchart TD
     REMOVEJOB -->|No| TICK
     SYSTEM -->|No| TIMER["Idle timer or one explicit scheduler-tick"]
     TIMER --> CHECKPATH
-    TICK -->|Publication revoked during a local revision| SWAP{"Journal, intent and exchange receipts match?"}
+    CHECKPATH -->|Unfinished publication| RECOVERY_GRANT{"Publication approval after checking both grants for connected Hermes?"}
+    RECOVERY_GRANT -->|Unreadable or incomplete| RECOVERY_WAIT["Keep the pending operation and recheck on a later pass"]
+    RECOVERY_GRANT -->|Approved| RECHECK
+    RECOVERY_GRANT -->|Withdrawn, preview| PREVIEW_RECOVERY["Report a pending local check without writing"]
+    RECOVERY_GRANT -->|Withdrawn, task or creation| RECOVERY_SLOT{"Withdrawal still confirmed under target and candidate locks?"}
+    RECOVERY_SLOT -->|No or unknown| RECOVERY_WAIT
+    RECOVERY_SLOT -->|Yes| RESTORE_TASK["Undo only a verified unfinished publication"]
+    RECOVERY_GRANT -->|Withdrawn, local revision| SWAP{"Journal, intent and exchange receipts match?"}
     SWAP -->|No or owner changed the directory| BLOCKEDSWAP["Preserve both copies for inspection"]
-    SWAP -->|Verified exchange| RESTORESWAP["Restore the previous revision without calling a model"]
+    SWAP -->|Verified exchange| RECOVERY_SWAP{"Withdrawal still confirmed under the exchange lock?"}
+    RECOVERY_SWAP -->|Yes| RESTORESWAP["Restore the previous revision without calling a model"]
+    RECOVERY_SWAP -->|No or unknown| RECOVERY_WAIT
     SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
     TICK --> CHECKPATH{"Registered directory validation"}
     CHECKPATH -->|Link loop| INVALIDPATH["Skip this scope and keep any existing retry deadline"]
