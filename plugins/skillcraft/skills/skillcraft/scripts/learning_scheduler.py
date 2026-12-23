@@ -970,14 +970,28 @@ def _foreground_wait(config, now, active=None):
     return {}
 
 
-def _wake_approved(config, record, *, local_worker=False):
-    """A missing prompt hint is not permission to start a stale worker."""
+def _wake_policy(config, record, *, local_worker=False):
+    """Return only the current enrollment for this exact worker and scope."""
     try:
         fresh = _current(record, clock_only=True, local_worker=local_worker) if record else None
     except (OSError, ValueError, registry.EnrollmentUnavailable):
-        return False
-    return (fresh is not None and config is not None and fresh.get('fingerprint') == config.get('fingerprint')
-            and fresh.get('_profile_directories') == config.get('_profile_directories'))
+        return None
+    if (fresh is None or config is None or fresh.get('fingerprint') != config.get('fingerprint')
+            or fresh.get('_profile_directories') != config.get('_profile_directories')):
+        return None
+    return fresh
+
+
+def _wake_approved(config, record):
+    """A missing prompt hint is not permission to start a stale worker."""
+    return _wake_policy(config, record) is not None
+
+
+def worker_policy(config, *, scheduled):
+    """Read the automation policy for one admission check, without a skill inventory."""
+    if config.get('task_profile') is not None or config.get('automation') is None:
+        return None
+    return _wake_policy(config, registry.scope(config), local_worker=not scheduled and not policy(config))
 
 
 def _profile_launch_approved(config, *, scheduled):
@@ -1018,7 +1032,7 @@ def launch_approved(config, *, scheduled):
                         and fresh['fingerprint'] == config['fingerprint'])
         except (OSError, ValueError, registry.EnrollmentUnavailable):
             return False
-    return _wake_approved(config, registry.scope(config), local_worker=not scheduled and not policy(config))
+    return worker_policy(config, scheduled=scheduled) is not None
 
 
 def worker_reader(config, db, *, background):
