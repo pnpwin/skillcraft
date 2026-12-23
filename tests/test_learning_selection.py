@@ -523,7 +523,7 @@ class LearningSelectionTest(unittest.TestCase):
         roots = (source.resolve(),)
         self.assertIn("shared", self.selected())
         self.assertFalse(self.selected(linked_roots=roots))
-        with _interrupted(source / "shared/SKILL.md"):
+        with _interrupted(source.resolve() / "shared/SKILL.md"):
             self.assertFalse(self.selected(linked_roots=roots))
         self.assertEqual(self.selected(pin=local, linked_roots=roots)["shared"]["source"], local)
         settings = self.selected(pin=".codex/skills/shared", linked_roots=roots)["shared"]
