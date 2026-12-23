@@ -127,13 +127,21 @@ def approved_runner(config, harness, settings, *, skill_name=None):
 
 @contextmanager
 def project_lock(config, inherited=None):
-    config['state'].mkdir(parents=True, exist_ok=True, mode=0o700)
+    if inherited is None or '_profile_worker_lock' not in config:
+        config['state'].mkdir(parents=True, exist_ok=True, mode=0o700)
     path = config['state'] / 'worker.lock'
     if inherited is not None:
         with os.fdopen(inherited, 'a') as lock:
-            if not os.path.samestat(path.stat(), os.fstat(lock.fileno())):
-                raise ValueError('Inherited lock does not match the project')
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            info = os.fstat(lock.fileno())
+            if '_profile_worker_lock' in config:
+                # A profile child acquired this lock before the idle check.
+                from scripts.learning_profile import worker_current
+                if (info.st_dev, info.st_ino) != config['_profile_worker_lock'] or not worker_current(config):
+                    raise InspectionStopped
+            else:
+                if not os.path.samestat(path.stat(), info):
+                    raise ValueError('Inherited lock does not match the project')
+                fcntl.flock(lock, fcntl.LOCK_EX)
             yield
         return
     with path.open('a') as lock:
@@ -2158,7 +2166,7 @@ def _follow_up(config, db, reader, **options):
     return run_batch(config, db, **options)
 
 
-def work_profile(project, profile, lock_fd, *, journal_id=None):
+def work_profile(project, profile, lock_fd, *, selected=None):
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, automatic
     from scripts.learning_retries import WAITING_STATUSES
@@ -2167,12 +2175,11 @@ def work_profile(project, profile, lock_fd, *, journal_id=None):
 
     try:
         with checking_enrollment():
-            scope = profile_context(project, profile)
+            scope = selected or profile_context(project, profile)
     except (OSError, EnrollmentUnavailable):
         os.close(lock_fd)
         return Deferred('policy_unavailable_or_disabled').report()
-    if not scope or '_profile_journal' not in scope or (
-            journal_id is not None and scope['_profile_journal'] != journal_id):
+    if not scope or '_profile_journal' not in scope:
         os.close(lock_fd)
         return
     report = None
@@ -2209,6 +2216,8 @@ def work_profile(project, profile, lock_fd, *, journal_id=None):
                         "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1", (PREFIX,)).fetchone()
                     if task:
                         report = _follow_up(config, db, reader, reload_config=reload_config, after_turn_id=task[0])
+    except InspectionStopped:
+        return Deferred('policy_unavailable_or_disabled').report()
     except Deferred as pause:
         if report is not None and pause.reason == 'policy_unavailable_or_disabled':
             return report
@@ -2221,8 +2230,7 @@ def work_profile(project, profile, lock_fd, *, journal_id=None):
     # A completion delivered while this worker held the lock can be due now.
     if allow_queue and report.get('status') not in WAITING_STATUSES:
         with suppress(InspectionStopped), _check_busy_worker(config, background=True):
-            wake_profile(scope['root'], scope['task_profile'], after_message=latest_message,
-                         journal_id=scope['_profile_journal'])
+            wake_profile(scope['root'], scope['task_profile'], after_message=latest_message, selected=scope)
     return report
 
 

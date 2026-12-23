@@ -1061,10 +1061,13 @@ def launch_files(config, *, scheduled, timer=False, wait=False, inherited_timer=
 
 
 def profile_arguments(config):
-    """Carry the selected file across exec, without changing the on-disk registration."""
+    """Carry the selected directories and file across exec, outside the registry."""
     if not (profile := config.get('task_profile')):
         return []
+    from scripts.learning_profile import profile_origin
     args = ['--hermes-home', str(profile)]
+    if '_profile_directories' in config:
+        args.extend(('--hermes-origin', profile_origin(config)))
     if journal := config.get('_profile_journal'):
         args.extend(('--hermes-journal', str(journal[0]), str(journal[1])))
     return args
@@ -2780,15 +2783,21 @@ _SCHEDULED_DEFERRED = object()
 def _run_worker(args, home, function, *positional, worker_config=None, **options):
     from scripts import learning_scheduler
 
+    def load_worker():
+        if selected := options.get('selected'):
+            from scripts.learning_profile import profile_policy
+            config = profile_policy(selected)
+            return config if learning_scheduler.policy(config) else None
+        return learning_scheduler._load(args.project.resolve(), home)
+
     if args.scheduler:
         if args.lock_fd is None:
             raise ValueError('Scheduled work needs an inherited worker lock')
         # Native hooks can commit new messages while the child starts, even
         # though it already owns worker.lock. Only a dispatched worker waits.
         try:
-            worker_config = learning_scheduler._load(args.project.resolve(), home)
-            if home is not None and options.get('journal_id') is not None and (
-                    not worker_config or worker_config.get('_profile_journal') != options['journal_id']):
+            worker_config = load_worker()
+            if not worker_config and options.get('selected'):
                 os.close(args.lock_fd)
                 return _SCHEDULED_DEFERRED
             if not worker_config:
@@ -2808,7 +2817,7 @@ def _run_worker(args, home, function, *positional, worker_config=None, **options
         raise
     if not args.scheduler and report and worker_config is None:
         try:
-            worker_config = learning_scheduler._load(args.project.resolve(), home)
+            worker_config = load_worker()
         except (OSError, ValueError, sqlite3.Error):
             return report
     learning_scheduler.record_worker(worker_config, report, scheduled=args.scheduler,
@@ -2829,6 +2838,7 @@ def main(argv=None):
 
     cli = CommandParser(description=__doc__)
     cli.add_argument('--hermes-home', type=Path, help=argparse.SUPPRESS)
+    cli.add_argument('--hermes-origin', help=argparse.SUPPRESS)
     cli.add_argument('--hermes-journal', type=int, nargs=2, help=argparse.SUPPRESS)
     sub = cli.add_subparsers(dest='command', required=True)
     sub.add_parser('observe', help='Read one native message envelope from stdin')
@@ -2964,7 +2974,7 @@ def main(argv=None):
     try:
         home = args.hermes_home
         journal_id = tuple(args.hermes_journal) if args.hermes_journal else None
-        if journal_id and (home is None or args.command not in ('work', 'idle-timer')):
+        if (journal_id or args.hermes_origin) and (home is None or args.command not in ('work', 'idle-timer')):
             raise ValueError('A journal identity requires a Hermes worker or timer handoff')
         if home is not None:
             journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
@@ -2992,15 +3002,25 @@ def main(argv=None):
             from scripts.learning_scheduler import serve
             if args.renewal and not journal_id:
                 raise ValueError('A timer renewal requires its Hermes journal')
-            serve(args.project, home, args.descriptor, journal_id=journal_id, renewal=args.renewal)
+            if home is not None and not args.hermes_origin:
+                # An older launcher could not identify the original directories.
+                os.close(args.descriptor)
+                return 0
+            serve(args.project, home, args.descriptor, journal_id=journal_id, renewal=args.renewal,
+                  origin=args.hermes_origin)
             return 0
         if args.command == 'work' and home is not None:
             if (args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None
                     or args.periodic_review_now or args.retry_lesson is not None):
                 raise ValueError('Profile task work requires the inherited Hermes hook lock')
+            from scripts.learning_profile import inherited_worker
             from scripts.learning_worker import work_profile
 
-            _run_worker(args, home, work_profile, args.project, home, args.lock_fd, journal_id=journal_id)
+            selected = inherited_worker(args.project, home, args.lock_fd, args.hermes_origin, journal_id)
+            if not selected:
+                os.close(args.lock_fd)
+                return 0
+            _run_worker(args, home, work_profile, args.project, home, args.lock_fd, selected=selected)
             return 0
         if args.command == 'observe':
             payload = json.load(sys.stdin)

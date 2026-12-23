@@ -425,10 +425,14 @@ connected profiles use their current approval.
 An automatic wake stays bound to its original project, profile and state
 directories and to the selected profile journal. The worker and idle timer
 recheck them and both approvals before opening the lock, after acquiring it
-and before passing it to the child. The private handoff option
-`--hermes-journal` carries the device and file numbers for that operation.
-The child checks the selection at startup. Task work and recovery open an
-existing database and check the file again before using it. If the file
+and before passing it to the child. The private `--hermes-origin` argument
+identifies the original project, profile and state directories for this
+handoff. The private `--hermes-journal` argument carries the selected
+journal's device and file numbers. The child checks the original directories
+and inherited lock before reading any journal. A copied directory at the
+same path or a link to another enrolled project cancels the handoff.
+Task work and recovery open an existing database and check the file
+again before using it. If the file
 disappears or changes identity, restore the original journal before retrying.
 The initial capture in a newly enrolled profile can still create a journal.
 If only the selected journal is missing or replaced, an approved standard
@@ -448,8 +452,9 @@ timer can pass its lock to a new timer bound to the approved journal.
 The private `idle-timer --renewal` argument identifies this handoff. The
 new timer clears only the matching request and checks the remaining idle,
 retry and budget delays. Replacing the file alone cannot redirect a timer.
-The launcher checks the original directories through handoff. The child
-checks the selected journal and its inherited lock again at startup.
+The worker checks the same selection again before saving an idle delay
+or a result and before looking for more work. A stale handoff at startup
+leaves the original queue pending without adding a retry delay.
 Restore the original location and approvals for the next eligible wake.
 With the timer off, another completion can provide that wake. After withdrawal,
 the original private profile can still resume an interrupted restoration.

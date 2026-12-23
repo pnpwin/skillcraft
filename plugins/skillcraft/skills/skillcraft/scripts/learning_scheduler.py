@@ -500,13 +500,18 @@ def _accept_timer(config, identity, record):
     return False
 
 
-def serve(root, home, descriptor, *, journal_id=None, renewal=False):
+def serve(root, home, descriptor, *, journal_id=None, renewal=False, origin=None):
     with os.fdopen(descriptor, 'a') as lock:
         try:
+            if origin is not None:
+                from scripts.learning_profile import profile_location, profile_origin
+                location = profile_location(root, home)
+                if not location or location['root'] != root or profile_origin(location) != origin:
+                    return
             config = _timer_policy(root, home, journal_id=journal_id)
         except (FileNotFoundError, NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
             return
-        if not config:
+        if not config or (origin is not None and profile_origin(config) != origin):
             return
         selected = config.get('_profile_journal')
         if journal_id is not None:
@@ -1160,6 +1165,10 @@ def _wake_policy(config, record, *, local_worker=False):
             or fresh.get('_profile_directories') != config.get('_profile_directories')
             or ('_profile_journal' in config and fresh.get('_profile_journal') != config['_profile_journal'])):
         return None
+    if '_profile_worker_lock' in config:
+        from scripts.learning_profile import worker_lock_matches
+        if not worker_lock_matches(config):
+            return None
     return fresh
 
 
@@ -1187,11 +1196,11 @@ def _profile_launch_approved(config, *, scheduled):
             if 'fingerprint' not in config:
                 # Only a confirmed withdrawal can still need local restoration.
                 # An unreadable grant or a restored policy needs a fresh wake.
-                return not scheduled and fresh is None and same_profile(scope, profile_context(root, profile))
+                return not scheduled and fresh is None and same_profile(config, profile_context(root, profile))
             return bool(fresh and not fresh.get('automation_needs_approval')
                         and fresh['fingerprint'] == config['fingerprint']
                         and (policy(fresh) or (not scheduled and not policy(config)))
-                        and same_profile(scope, profile_context(root, profile)))
+                        and same_profile(config, profile_context(root, profile)))
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return False
 
@@ -1257,6 +1266,8 @@ def defer_worker(config):
         if config.get('_profile_journal'):
             return True
         raise
+    if not _worker_current(config):
+        return True
     deadline = max(idle_until, retry_at)
     wait = (_foreground_wait(config, now) if now >= deadline else
             {'reason': 'retry_wait' if retry_at > now else 'idle_wait', 'next_due_at': deadline})
@@ -1266,8 +1277,16 @@ def defer_worker(config):
     _update(identity, {
         **wait,
         'last_check_at': now, 'last_message_seq': seq, 'last_activity_at': activity,
-    }, snapshot=record)
+    }, snapshot=record, approved=lambda: _worker_current(config))
     return True
+
+
+def _worker_current(config):
+    """Only a dispatched profile child has a directory and worker lock to recheck."""
+    if '_profile_worker_lock' not in config:
+        return True
+    from scripts.learning_profile import worker_current
+    return worker_current(config)
 
 
 def _registered_scope(config, *, records=None):
@@ -1303,10 +1322,13 @@ def preflight_deferred(db, config, *, routed=False):
         # A routed wake owns an exact intake. If the timer cannot drain it,
         # keep this worker and wait at dispatch instead of losing the wake.
         can_resume = not routed or (record and settings['drain_queue'])
+        if not _worker_current(config):
+            return True
         if can_resume and (wait := _foreground_wait(
                 config, now, lambda: priority.foreground(records=records))):
             if record:
-                _update(registry.scope(config), {**wait, 'last_check_at': now}, snapshot=record)
+                _update(registry.scope(config), {**wait, 'last_check_at': now}, snapshot=record,
+                        approved=lambda: _worker_current(config))
             return True
         # A registered scope can disappear from the live set on withdrawal.
         # Check the wake itself before reading retry state or starting work,
@@ -1728,7 +1750,7 @@ def record_worker(config, result=None, *, failed=False, scheduled=True, recovery
     """Record scheduled outcomes and model availability without provider text or task data."""
     from scripts.learning_retries import WAITING_STATUSES, transient, waiting_status
 
-    identity = registry.scope(config) if config else None
+    identity = registry.scope(config) if config and _worker_current(config) else None
     if identity is None or (not scheduled and not policy(config)):
         return
     # Preflight spent no attempt. The registry reason can already describe
@@ -1781,7 +1803,7 @@ def record_worker(config, result=None, *, failed=False, scheduled=True, recovery
         else:
             update = {'last_worker_result': 'completed', 'last_completed_at': now,
                       'retry_at': None, 'consecutive_failures': 0}
-        _update(identity, {**update, 'last_worker_result_at': now})
+        _update(identity, {**update, 'last_worker_result_at': now}, approved=lambda: _worker_current(config))
     except (OSError, ValueError):
         # Reporting must never change the worker's completion or rollback behavior.
         return

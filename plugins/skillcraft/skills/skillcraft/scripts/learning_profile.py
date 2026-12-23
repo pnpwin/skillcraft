@@ -51,10 +51,53 @@ def saved_profile_scope(config, *, directories_only=False):
     return scope
 
 
+def profile_origin(scope):
+    """Identify the parent's directories across exec. Never use this as a grant."""
+    paths = [str(scope[key]) for key in ('root', 'task_profile', 'state')]
+    return sha256(json.dumps([paths, scope['_profile_directories']]).encode()).hexdigest()
+
+
+def worker_lock_matches(scope):
+    """The inherited file must still be the literal worker.lock, even after preflight."""
+    if '_profile_worker_lock' not in scope:
+        return True
+    try:
+        info = (scope['state'] / 'worker.lock').lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == scope['_profile_worker_lock']
+
+
 def same_profile(scope, current):
     """A first capture can supply the journal. Never switch an existing selection."""
     return bool(current and saved_profile_scope(current, directories_only='_profile_journal' not in scope)
-                == saved_profile_scope(scope))
+                == saved_profile_scope(scope) and worker_lock_matches(scope))
+
+
+def inherited_worker(project, profile, lock_fd, origin, journal_id):
+    """Reject stale private commands before selecting a policy or reading idle timing."""
+    if not origin or not journal_id:
+        return None
+    try:
+        scope = profile_location(project, profile)
+        if not scope or scope['root'] != project or profile_origin(scope) != origin:
+            return None
+        info = os.fstat(lock_fd)
+        scope.update(_profile_worker_lock=(info.st_dev, info.st_ino), _profile_journal=journal_id)
+        if not worker_lock_matches(scope):
+            return None
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return scope if worker_current(scope) else None
+    except (OSError, EnrollmentUnavailable):
+        return None
+
+
+def worker_current(config):
+    """Revalidate the original selection before acting on an earlier result."""
+    try:
+        return same_profile(config, profile_context(config['root'], config['task_profile']))
+    except (OSError, EnrollmentUnavailable):
+        return False
 
 
 def profile_context(project, profile):
@@ -111,7 +154,7 @@ def profile_database(config, *, initialize=False, scan_only=False, immutable=Fal
         if identity and _opening_state(journal, identity) != opening:
             raise InspectionStopped
         current = profile_context(root, profile)
-        if not same_profile(before, current) or '_profile_journal' not in current:
+        if not same_profile(before, current) or '_profile_journal' not in current or not worker_lock_matches(config):
             raise InspectionStopped
         # Also bind a configuration used for the very first write to its new file.
         if '_profile_journal' not in config:
@@ -134,7 +177,8 @@ def _connected(scope, *, clock_only, directories_only=False):
     # Losing either approval excludes the profile, even if the other marker
     # or the journal is temporarily inaccessible.
     current = (profile_location if clock_only else profile_context)(root, profile)
-    if not same_profile(saved_profile_scope(scope, directories_only=clock_only), current):
+    expected = saved_profile_scope(scope, directories_only=True) if clock_only else scope
+    if not same_profile(expected, current):
         return None
 
     def lookup(home):
@@ -166,6 +210,8 @@ def _connected(scope, *, clock_only, directories_only=False):
             current = (profile_location if directories_only else profile_context)(root, profile)
             if not same_profile(scope, current):
                 return None
+        if '_profile_worker_lock' in scope:
+            current['_profile_worker_lock'] = scope['_profile_worker_lock']
         return shared, local, current
     except (KeyError, TypeError, ValueError):
         return None
@@ -372,13 +418,13 @@ def _recover_tasks(scope, db, *, scan_only):
     return bool(items)
 
 
-def wake_profile(project, profile, *, after_message=None, recovery_only=False, journal_id=None):
+def wake_profile(project, profile, *, after_message=None, recovery_only=False, selected=None):
     """Use the existing wake handoff against the profile's own journal."""
     with suppress(InspectionStopped):
-        _wake_profile(project, profile, after_message, recovery_only, journal_id)
+        _wake_profile(project, profile, after_message, recovery_only, selected)
 
 
-def _wake_profile(project, profile, after_message, recovery_only, journal_id):
+def _wake_profile(project, profile, after_message, recovery_only, selected):
     from scripts.learning import wake
     from scripts.learning_batch import due
 
@@ -386,9 +432,8 @@ def _wake_profile(project, profile, after_message, recovery_only, journal_id):
     # authorize even a recovery-only wake.
     try:
         with checking_enrollment():
-            scope = profile_context(project, profile)
-            if not scope or '_profile_journal' not in scope or (
-                    journal_id is not None and scope['_profile_journal'] != journal_id):
+            scope = selected or profile_context(project, profile)
+            if not scope or '_profile_journal' not in scope or (selected and not worker_current(selected)):
                 return
             config = profile_policy(scope)
     except (OSError, EnrollmentUnavailable):

@@ -160,7 +160,9 @@ flowchart TD
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
     PROFILE_TASKS -->|Yes| PROFILE_WAKE{"Original locations, selected journal and approvals current before lock, after lock and at handoff?"}
-    PROFILE_WAKE -->|Yes| PROFILE_FILE{"Same journal at worker startup and after opening SQLite?"}
+    PROFILE_WAKE -->|Yes| PROFILE_ORIGIN{"Same directories and inherited lock at child startup?"}
+    PROFILE_ORIGIN -->|No| PROFILE_DEFER
+    PROFILE_ORIGIN -->|Yes| PROFILE_FILE{"Same journal before and after opening SQLite?"}
     PROFILE_FILE -->|Yes| PROFILE_BATCH["Review ordinary tasks in the active profile journal"]
     PROFILE_FILE -->|No| PROFILE_DEFER
     PROFILE_WAKE -->|No| PROFILE_DEFER["Leave work pending for a fresh wake"]
@@ -273,7 +275,7 @@ flowchart TD
     TWO_SLOTS --> ROOM
     COOL --> ROOM
     ROOM -->|No| HOLD
-    ROOM -->|Yes| WAKE_APPROVED{"Is the scheduled worker still approved before reading the idle clock?"}
+    ROOM -->|Yes| WAKE_APPROVED{"Still approved and, for Hermes, same directories, journal and worker lock before reading the idle clock?"}
     WAKE_APPROVED -->|No| WAIT
     WAKE_APPROVED -->|Yes| QUIET{"Still idle, past the retry deadline and clear of currently approved live turns?"}
     QUIET -->|Yes| JOURNAL_APPROVED{"Ordinary worker approved under lock and after opening its journal?"}
