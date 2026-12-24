@@ -1590,9 +1590,14 @@ def _demand(**options):
     return priority.foreground(signals=readings, **options), readings
 
 
-def _recheck_after(waited):
-    # Vary the phase of a retry so short bursts on a minute boundary cannot
-    # keep hiding an otherwise idle provider. Bound work under sustained use.
+def _recheck_after(waited, reason, now):
+    if reason == 'foreground_active':
+        # All projects in this tick share one retry, even after a restart.
+        # A minute advances 18 positions modulo 59, visiting every second
+        # between login ticks. Counting minutes separately also keeps a
+        # 59s idle timer sleep from repeating the same delay indefinitely.
+        stamp = int(now)
+        return 1 + (17 * stamp + stamp // WATCH_INTERVAL_SECONDS) % (WATCH_INTERVAL_SECONDS - 1)
     return WATCH_INTERVAL_SECONDS / (2 + min(4, waited / WATCH_INTERVAL_SECONDS))
 
 
@@ -1601,14 +1606,12 @@ def _admit(report, config, record, now, occupied, active):
         return False
     _check_tick_location(record)
     held, readings = active() if active else _demand(selections={registry.key(record): record})
-    reason = None
     since = min(now, record.get('capacity_wait_at') or now)
     waited = now - since
     routes = priority.resources(config)
-    delay = _recheck_after(waited)
-    if wait := _foreground_wait(config, now, lambda: held):
-        reason = wait['reason']
-    else:
+    reason = _foreground_wait(config, now, lambda: held).get('reason')
+    delay = _recheck_after(waited, reason, now)
+    if reason is None:
         advice = readings.advice(routes, waited_ms=int(waited * 1000))
         report.update(provider_limit=advice.limit, capacity_basis=advice.basis)
         if advice.delay_ms:
@@ -1736,13 +1739,18 @@ def _public(record):
 
 
 def recheck_delay(report):
-    """Keep regular polling unless an eligible scope has an earlier recheck."""
+    """Choose the next pass without shortening any scope's deadline."""
     now = time.time()
     delay = WATCH_INTERVAL_SECONDS
     for row in report.get('scopes', ()):
         if row.get('reason') in _RESUME and row.get('next_due_at'):
             due = datetime.fromisoformat(row['next_due_at']).timestamp()
-            delay = min(delay, max(1, due - now))
+            remaining = max(1, due - now)
+            # The login job has just one follow-up. An earlier slot check
+            # can run then too, but cannot keep displacing the shared retry.
+            if report.get('mechanism') == 'launchagent' and row['reason'] == 'foreground_active':
+                return min(WATCH_INTERVAL_SECONDS, remaining)
+            delay = min(delay, remaining)
     return delay
 
 
