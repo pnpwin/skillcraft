@@ -175,7 +175,8 @@ class LocalClockTests(unittest.TestCase):
                                             side_effect=lambda *a, **k: self.f.cli('observe', payload=k['payload'])))
         self.boot = self.enterContext(mock.patch.object(clock, 'boot_id', return_value='1' * 64))
         self.now = self.enterContext(mock.patch.object(clock, 'now_ms', return_value=0))
-        self.wall = self.enterContext(mock.patch.object(time, 'time_ns'))
+        # Lazy imports elsewhere must keep the process clock after this test.
+        self.wall = self.enterContext(mock.patch.object(store, 'time', wraps=time)).time_ns
 
     def record(self, turn, start, duration=1000, *, client='codex_exec', terminal='task_complete',
                shifted=0, jump=0, new_boot=False, forget=False, other_provider=False, coarse=False, early=0,
