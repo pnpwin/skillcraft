@@ -1415,6 +1415,134 @@ class HermesWakeTests(unittest.TestCase):
             recovery.assert_called_once()
             self.spawn.assert_called_once()
 
+    def test_recheck_hermes_before_collecting_foreground_timing(self):
+        with learning.connection(self.config):
+            pass
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        before = scheduler.registry.read()
+        for dry in (False, True):
+            for target in ('project', 'journal'):
+                with self.subTest(dry=dry, target=target), ExitStack() as cleanup:
+                    def ready(*args, **kwargs):
+                        cleanup.enter_context(self.copied(self.project) if target == 'project'
+                                              else self.displaced_journal(replace=True))
+                        return {'reason': 'ready'}
+
+                    with (patch.object(scheduler, '_inspect', side_effect=ready) as inspect,
+                          patch.object(scheduler.priority, 'foreground', wraps=scheduler.priority.foreground) as timing):
+                        row, = scheduler._tick({key: before[key]}, dry_run=dry)
+                    inspect.assert_called_once()
+                    timing.assert_not_called()
+                    self.assertEqual('scope_or_journal_invalid', row['reason'])
+                    self.assertEqual(before, scheduler.registry.read())
+                    self.spawn.assert_not_called()
+
+    def test_foreground_scan_keeps_the_journal_selected_by_either_timer(self):
+        with learning.connection(self.config):
+            pass
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        before = scheduler.registry.read()
+        foreground = scheduler.priority.foreground
+        for idle in (False, True):
+            with self.subTest(idle=idle), ExitStack() as cleanup:
+                def scan(**kwargs):
+                    cleanup.enter_context(self.displaced_journal(replace=True))
+                    return foreground(**kwargs)
+
+                with (patch.object(scheduler, '_inspect', return_value={'reason': 'ready'}),
+                      patch.object(scheduler.priority, 'foreground', side_effect=scan) as demand,
+                      patch.object(scheduler.priority, 'live', wraps=scheduler.priority.live) as live):
+                    if idle:
+                        with (learning.private_worker_file(self.state / 'timer.lock') as lock,
+                              patch.object(scheduler, '_standard_timer_allowed', side_effect=[True, False]),
+                              patch.object(scheduler, '_wait_for_idle', return_value=True)):
+                            scheduler.serve(self.project, self.profile, os.dup(lock.fileno()))
+                    else:
+                        scheduler._tick({key: before[key]}, dry_run=False)
+                demand.assert_called_once()
+                self.assertNotIn(key, [scheduler.registry.key(c.kwargs['record']) for c in live.call_args_list])
+                self.assertEqual(before, scheduler.registry.read())
+                self.spawn.assert_not_called()
+
+    def test_preview_keeps_one_hermes_selection_in_either_scan_order(self):
+        project = learning.config_for(self.project)
+        with learning.connection(project), learning.connection(self.config):
+            pass
+        registry = scheduler.registry
+        shared, local = (registry.key(registry.scope(c)) for c in (project, self.config))
+        before = registry.read()
+        foreground = scheduler.priority.foreground
+        for first in (shared, local):
+            with self.subTest(first=first), ExitStack() as cleanup:
+                records = {key: dict(before[key], capacity_wait_at=1 if key == first else 2) for key in (shared, local)}
+
+                def scan(**kwargs):
+                    hints = foreground(**kwargs)
+                    if hints:
+                        cleanup.enter_context(self.displaced_journal(replace=True))
+                    return hints
+
+                def hint(db, *, record, dry_run):
+                    return {None} if record['profile'] else set()
+
+                with (patch.object(scheduler.priority, 'foreground', scan),
+                      patch.object(scheduler.priority, 'live', hint),
+                      patch.object(scheduler, '_inspect', side_effect=lambda *a, **k: {'reason': 'ready'})):
+                    reports = scheduler._tick(records, dry_run=True)
+                reasons = {row['journal_kind']: row['reason'] for row in reports}
+                self.assertEqual('scope_or_journal_invalid', reasons['hermes'])
+                self.assertEqual('would_start' if first == local else 'foreground_active', reasons['project'])
+                self.assertEqual(before, registry.read())
+                self.spawn.assert_not_called()
+
+    def test_foreground_requires_the_selected_journal_through_sqlite_open(self):
+        with learning.connection(self.config):
+            pass
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        record = scheduler.registry.read()[key]
+        selected = scheduler._tick_record(record, learning_profile.profile_context(self.project, self.profile))
+        connect = sqlite3.connect
+
+        def reopen(path, **kwargs):
+            with self.displaced_journal(replace=True):
+                return connect(path, **kwargs)
+
+        with (patch.object(sqlite3, 'connect', side_effect=reopen) as opened,
+              patch.object(scheduler.priority, 'live') as live):
+            demand = scheduler.priority.foreground(records={key: selected})
+        opened.assert_called_once()
+        live.assert_not_called()
+        self.assertIn(scheduler.priority.UNAVAILABLE, demand)
+
+    def test_registry_lock_cannot_commit_a_decision_for_a_replaced_journal(self):
+        with learning.connection(self.config):
+            pass
+        key = scheduler.registry.key(scheduler.registry.scope(self.config))
+        before = scheduler.registry.read()
+        edit = scheduler.registry.edit
+
+        @contextmanager
+        def delayed(*args, **kwargs):
+            with edit(*args, **kwargs) as records, self.displaced_journal(replace=True):
+                yield records
+
+        with (patch.object(scheduler.registry, 'edit', delayed),
+              patch.object(scheduler, '_inspect', return_value={'reason': 'not_due'}) as inspect):
+            row, = scheduler._tick({key: before[key]}, dry_run=False)
+        inspect.assert_called_once()
+        self.assertEqual('scope_or_journal_invalid', row['reason'])
+        self.assertEqual(before, scheduler.registry.read())
+        self.spawn.assert_not_called()
+
+        # Older prompt clocks are saved during the scan under the same lock.
+        with edit() as records:
+            records[key]['legacy_prompts'] = {'1': 0}
+        before = scheduler.registry.read()
+        selected = scheduler._tick_record(before[key], learning_profile.profile_context(self.project, self.profile))
+        with patch.object(scheduler.registry, 'edit', delayed):
+            scheduler.priority.foreground(records={key: selected})
+        self.assertEqual(before, scheduler.registry.read())
+
     def test_tick_does_not_switch_journals_while_selecting_resources(self):
         with learning.connection(self.config):
             pass
