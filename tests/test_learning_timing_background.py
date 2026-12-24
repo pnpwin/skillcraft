@@ -1,8 +1,10 @@
 """Exercise the existing runner and retry boundaries without dispatching a real model."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from contextvars import copy_context
 from itertools import count
 from pathlib import Path
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -139,9 +141,20 @@ class BackgroundTimingTest(unittest.TestCase):
             entry['status'] = 'audited'
             return False
 
-        with patch.object(periodic, '_review_item', side_effect=run_item), patch.object(learning_worker, 'wake'):
+        persisted = []
+        persist = background._persist
+
+        def observe(*args, **kwargs):
+            with closing(sqlite3.connect(config['state'] / 'journal.sqlite')) as other:
+                persisted.append(other.execute('SELECT status FROM periodic_review_batches').fetchone()[0])
+            return persist(*args, **kwargs)
+
+        with (patch.object(periodic, '_review_item', side_effect=run_item), patch.object(learning_worker, 'wake'),
+              patch.object(background, '_persist', side_effect=observe)):
             report = learning_worker.work(config, periodic_review_now=True)
         self.assertEqual(report['periodic_review']['items'][0]['status'], 'audited')
+        self.assertTrue(persisted)
+        self.assertEqual({'handled'}, set(persisted))
         with learning.connection(config) as db:
             self.assertEqual(store.status(db)['background']['count'], 1)
             db.execute("DELETE FROM evidence WHERE id=?", (selected,))
@@ -183,6 +196,235 @@ class BackgroundTimingTest(unittest.TestCase):
             self.invoke(self.output.with_name('revoked'))
         self.assertEqual(self.status()['background']['count'], 0)
 
+    def _persisted(self):
+        with closing(sqlite3.connect(self.f.path)) as db:
+            return tuple(db.execute('SELECT (SELECT count(*) FROM request_timings), '
+                                    '(SELECT count(*) FROM request_inputs), '
+                                    '(SELECT topic FROM after_turn_queue WHERE id=1)').fetchone())
+
+    def _messages(self):
+        self.f.turn('inputs')
+        return [dict(harness='codex', session='s', turn='inputs')]
+
+    def test_withdrawal_at_owner_stops_before_inputs_and_does_not_repeat_the_call(self):
+        sources = self._messages()
+        statements = []
+
+        def observe(sql):
+            if statements or sql.startswith('SELECT 1 FROM after_turn_queue'):
+                statements.append(sql)
+
+        self.db.set_trace_callback(observe)
+        with self.work(rows=sources, reload_config=lambda: None if statements else self.config):
+            result = self.invoke()
+        self.db.set_trace_callback(None)
+        self.assertEqual('completed', result['status'])
+        self.assertEqual([(1, 'completed')], self.calls)
+        self.assertTrue(statements)
+        self.assertFalse(any('messages' in sql or sql.startswith('INSERT') for sql in statements))
+        self.assertEqual((0, 0, 'private'), self._persisted())
+        self.assertFalse(self.db.in_transaction)
+
+    def test_unavailable_grant_after_input_write_rolls_back_all_samples(self):
+        from scripts.learning_scheduler_registry import EnrollmentUnavailable
+
+        sources = self._messages()
+        writes = []
+
+        def recheck():
+            if writes:
+                raise EnrollmentUnavailable
+            return self.config
+
+        self.db.set_trace_callback(lambda sql: writes.append(sql) if 'INTO request_inputs' in sql else None)
+        with self.work(rows=sources, reload_config=recheck):
+            self.invoke()
+            self.invoke(self.output.with_name('second'))
+        self.db.set_trace_callback(None)
+        self.assertEqual(1, len(writes))
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual((0, 0, 'private'), self._persisted())
+        self.assertEqual([(1, 'completed'), (2, 'completed')], self.calls)
+
+    def test_pending_result_is_committed_before_measurement_and_rechecked_after_wait(self):
+        sources = self._messages()
+        for finish in ('rollback', 'withdrawn', 'approved'):
+            with self.subTest(finish=finish):
+                pending = []
+                policy = self.config
+                with self.work(rows=sources, reload_config=lambda: policy, after_commit=pending):
+                    self.invoke(self.output.with_name(finish))
+                    self.db.execute('UPDATE after_turn_queue SET topic=?', (finish,))
+                self.assertTrue(self.db.in_transaction)
+                self.assertFalse(self.db.execute('SELECT 1 FROM request_timings').fetchone())
+                self.assertNotEqual(finish, self._persisted()[2])
+                if finish == 'rollback':
+                    self.db.rollback()
+                    self.assertEqual((0, 0, 'private'), self._persisted())
+                    continue
+                if finish == 'withdrawn':
+                    policy = None
+                self.db.commit()
+                flush, = pending
+                flush()
+                counts = (0, 0) if policy is None else (1, 2)
+                self.assertEqual((*counts, finish), self._persisted())
+        self.db.execute("DELETE FROM messages WHERE turn='inputs'")
+        self.db.commit()
+        self.assertEqual((0, 0, 'approved'), self._persisted())
+
+    def test_an_unrelated_transaction_cannot_commit_optional_samples(self):
+        self.db.execute("UPDATE after_turn_queue SET topic='caller'")
+        with self.work(reload_config=lambda: self.config):
+            self.invoke()
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual((0, 0, 'private'), self._persisted())
+        self.db.commit()
+        self.assertEqual((0, 0, 'caller'), self._persisted())
+
+    def test_journal_route_must_still_approve_even_if_local_policy_is_unchanged(self):
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        owners = []
+
+        def check_route():
+            if owners:
+                raise InspectionStopped
+
+        def withdraw(sql):
+            if sql.startswith('SELECT 1 FROM after_turn_queue'):
+                owners.append(sql)
+
+        with store.recording(self.db, self.config, check=check_route):
+            self.db.set_trace_callback(withdraw)
+            with self.work(reload_config=lambda: self.config):
+                result = self.invoke()
+            self.db.set_trace_callback(None)
+        self.assertEqual('completed', result['status'])
+        self.assertEqual(1, len(owners))
+        self.assertEqual((0, 0, 'private'), self._persisted())
+        self.assertFalse(self.db.in_transaction)
+        with self.work(reload_config=lambda: self.config):
+            self.invoke(self.output.with_name('local'))
+        self.assertEqual((1, 0, 'private'), self._persisted())
+        self.assertEqual([(1, 'completed'), (2, 'completed')], self.calls)
+
+    def test_later_home_wake_still_needs_the_originating_project(self):
+        from scripts import learning_home
+        from tests import test_learning_home_task_route as routes
+        from tests.test_learning_home_intake import staged
+
+        def configure(path, value):
+            if Path(path).name == learning.CONFIG.name:
+                value['automation']['auto_apply'] = False
+            write_json(path, value)
+
+        with patch.object(routes, 'write_json', side_effect=configure), staged() as (case, _):
+            receipt, = case.receive()
+            rows = case.owner_rows()
+            marker = case.config['state'] / 'enabled'
+            original = marker.read_bytes()
+            # A later wake opens only the Home journal, without the intake connection.
+            with learning.connection(case.owner, worker=True) as db:
+                for revoke in (True, False):
+                    with (runtime.model_inputs(),
+                          background.job(db, case.owner, 'reflect', 'after', receipt['queue_id'],
+                                         rows=rows, origin='observations')):
+                        self.assertTrue(learning_home.guard_routes(case.owner, rows))
+                        self.invoke(self.output.with_name(f'route-{revoke}'))
+                        if revoke:
+                            marker.unlink()
+                    self.assertTrue((case.owner['state'] / 'enabled').is_file())
+                    self.assertEqual(int(not revoke), store.status(db)['background']['count'])
+                    if revoke:
+                        marker.write_bytes(original)
+        self.assertEqual([(1, 'completed'), (2, 'completed')], self.calls)
+
+    def test_policy_replacement_stops_the_current_and_remaining_periodic_items(self):
+        from scripts import learning_periodic_schedule as schedule
+
+        self.f.turn('trigger')
+        self.assertTrue(schedule.enqueue_completed_turn(self.db, self.config, 'codex', 's', 'trigger'))
+        task = schedule.active_batch(self.db)
+        self.db.commit()
+        new = {**self.config, 'approval': {'replacement': {}}}
+        writes = []
+
+        def observe(sql):
+            if 'INTO request_timings' in sql:
+                writes.append(sql)
+
+        self.db.set_trace_callback(observe)
+        with background.job(self.db, self.config, 'periodic', 'periodic', task['id'], rows=[task],
+                            origin='periodic', reload_config=lambda: new if writes else self.config):
+            for i in range(2):
+                with background.periodic_plan(self.db, {}):
+                    self.invoke(self.output.with_name(f'plan-{i}'))
+        self.db.set_trace_callback(None)
+        self.assertEqual(1, len(writes))
+        self.assertEqual((0, 0, 'private'), self._persisted())
+        self.assertEqual([(1, 'completed'), (2, 'completed')], self.calls)
+
+    def test_sqlite_waits_recheck_approval_and_leave_no_pending_commit(self):
+        sources = self._messages()
+        self.db.execute('PRAGMA busy_timeout=500')
+        for lock in ('writer', 'reader'):
+            for revoke in (True, False):
+                with self.subTest(lock=lock, revoke=revoke), closing(sqlite3.connect(self.f.path)) as other:
+                    self.db.execute('DELETE FROM request_timings')
+                    self.db.commit()
+                    other.execute('BEGIN IMMEDIATE' if lock == 'writer' else 'BEGIN')
+                    other.execute('SELECT * FROM request_timings').fetchall()
+                    self.sleep.reset_mock()
+                    self.sleep.side_effect = lambda _: other.rollback()
+
+                    def reload_config():
+                        return None if revoke and not other.in_transaction else self.config
+
+                    with self.work(rows=sources, reload_config=reload_config):
+                        self.invoke(self.output.with_name(f'{lock}-{revoke}'))
+                    self.sleep.assert_called_once()
+                    self.assertFalse(self.db.in_transaction)
+                    self.assertEqual(500, self.db.execute('PRAGMA busy_timeout').fetchone()[0])
+                    expected = (0, 0, 'private') if revoke else (1, 2, 'private')
+                    self.assertEqual(expected, self._persisted())
+        self.assertEqual(4, len(self.calls))
+
+    def test_expired_commit_wait_cannot_publish_timing_on_a_later_commit(self):
+        self.db.execute('PRAGMA busy_timeout=0')
+        with closing(sqlite3.connect(self.f.path)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT * FROM request_timings').fetchall()
+            with self.work(reload_config=lambda: self.config):
+                result = self.invoke()
+            reader.rollback()
+        self.assertEqual('completed', result['status'])
+        self.assertFalse(self.db.in_transaction)
+        self.db.execute("UPDATE after_turn_queue SET topic='later'")
+        self.db.commit()
+        self.assertEqual((0, 0, 'later'), self._persisted())
+        self.assertEqual([(1, 'completed')], self.calls)
+
+    def test_lost_message_rejects_the_whole_input_set(self):
+        sources = self._messages()
+        with self.work(rows=sources, reload_config=lambda: self.config):
+            self.invoke()
+            self.db.execute("DELETE FROM messages WHERE turn='inputs' AND role='user'")
+            self.db.commit()
+        self.assertEqual((0, 0, 'private'), self._persisted())
+
+    def test_unavailable_initial_timing_policy_preserves_the_completed_result(self):
+        from scripts.learning_scheduler_registry import EnrollmentUnavailable
+
+        def unavailable():
+            raise EnrollmentUnavailable
+
+        with self.work(reload_config=unavailable):
+            result = self.invoke()
+        self.assertEqual('completed', result['status'])
+        self.assertEqual([(1, 'completed')], self.calls)
+        self.assertEqual((0, 0, 'private'), self._persisted())
+
     def test_runner_preflight_label_cannot_override_the_actual_dispatch_boundary(self):
         for index, (client, session, dispatched, outcome) in enumerate((
             ('codex', None, True, 'error'), ('opencode', 'session', True, 'error'),
@@ -192,6 +434,7 @@ class BackgroundTimingTest(unittest.TestCase):
         )):
             with self.subTest(client=client, outcome=outcome):
                 self.db.execute('DELETE FROM request_timings')
+                self.db.commit()
                 run_id = f'{index:032x}'
                 dest = self.output.with_name(f'case-{index}')
                 dest.mkdir()
@@ -281,6 +524,47 @@ class BackgroundTimingTest(unittest.TestCase):
         self.assertEqual(data['outcomes'], {'not_sent': 1})
         self.assertIsNone(data['usage']['input_tokens']['sum'])
         self.assertIsNone(data['metrics']['queue_wait_ms']['p50'])
+
+    def test_service_wait_keeps_the_unsent_sample_after_releasing_the_attempt(self):
+        self._service_wait(early=True)
+
+    def test_scheduled_service_wait_keeps_the_unsent_sample_before_leaving_the_batch(self):
+        self._service_wait(early=False)
+
+    def _service_wait(self, *, early):
+        from scripts import learning_worker
+        from tests.test_learning_continuous import ContinuousTests
+
+        run_model = runtime.run_model
+        suite = ContinuousTests()
+        self.addCleanup(suite.doCleanups)
+        case = suite.fixture(policy={'auto_apply': False,
+                                     'scheduler': {'enabled': True, 'retry_transient_errors': True}})
+        if early:
+            case.batch()
+        suite.send(case, 'complex', 10)
+
+        def unavailable(prompt, output, model, **kwargs):
+            output.mkdir(parents=True, exist_ok=True)
+            background.launched({'operation': 'run', 'run_id': 'a' * 32, 'harness': 'codex', 'model': {}})
+            result = {'status': 'preflight_error', 'error_code': 'service_unavailable',
+                      'run_id': 'a' * 32, 'harness': 'codex'}
+            write_json(output / 'run.json', result)
+            return result
+
+        with (patch.object(runtime, 'run_model', run_model),
+              patch.object(runtime, '_run_once', side_effect=unavailable) as runner):
+            report = learning_worker.work(case.config)
+        runner.assert_called_once()
+        self.assertEqual('service_unavailable', report['status'])
+        queue = learning_after_turn.status(case.db)
+        self.assertEqual(0, queue['attempts_24h'])
+        if early:
+            self.assertEqual(1, queue['pending'])
+        else:
+            item, = case.db.execute("SELECT status FROM learning_batch_items WHERE operation='reflect'")
+            self.assertEqual('pending', item[0])
+        self.assertEqual({'not_sent': 1}, store.status(case.db)['background']['outcomes'])
 
     def test_changed_boot_and_tampered_receipt_do_not_invent_durations(self):
         self.boot.return_value = '2' * 64

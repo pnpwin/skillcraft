@@ -172,6 +172,21 @@ provider URL. Removing the turn attempt removes its sample. Removing a
 recorded job or one of its linked inputs removes the associated measurements.
 Periodic review tracks evidence per selected skill, including forced runs.
 An expired input prevents saving new measurements for that item.
+
+After a background call, the worker rechecks enrollment before reading the
+job and its dependencies, between writes and before committing the samples.
+For a routed Home lesson this includes the originating project and any
+participating Hermes profile, even when a later worker handles the queue.
+The worker repeats these checks during database lock waits. If approval changes,
+cannot be read or the write times out, the worker rolls back the unfinished
+group of samples and links. Earlier completed groups keep their own links.
+The worker commits a batch item or marks a periodic review handled first.
+It checks approval again before writing measurements in a separate
+transaction. Callers with an unrelated open transaction skip
+the measurement. The completed result, attempt accounting and schedule
+remain independent of these optional measurements. A missing measurement
+never triggers a second model call.
+
 Generating the report adds no model calls. The scheduler checks pending
 live prompts to [defer competing work](learning.md#interactive-use-of-a-shared-provider).
 Measurements never grant comparison or publication permissions.

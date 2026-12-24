@@ -57,6 +57,10 @@ class WorkerInspection(Inspection):
             return self._checked(lambda: self._db.execute(statement, *args))
         return super().execute(statement, *args)
 
+    def begin_immediate(self):
+        """Wait for a writer slot without starting any data changes."""
+        self._checked(lambda: self._db.execute('BEGIN IMMEDIATE'))
+
     def commit(self):
         if not self.in_transaction:
             self.check()
@@ -66,7 +70,8 @@ class WorkerInspection(Inspection):
     def _checked(self, operation, *, committing=False):
         # A writer can delay a SELECT and a rollback-journal reader can
         # delay COMMIT. Bring the wait outside SQLite so permission can be
-        # checked again. Retry only a read or a still-open commit, never DML.
+        # checked again. Retry only a read, lock acquisition or a still-open
+        # commit. Never repeat a statement that changes data.
         self.check()
         db = self._db
         timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]

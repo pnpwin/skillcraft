@@ -463,8 +463,11 @@ inherits periodic Improve when `periodic_review` is omitted.
   implied by a recorded result.
 - The same capture and reuse controls govern [request timing](continuous-outcomes.md#request-timing).
   Read `request_timing` in the status report to compare interactive and
-  background observations. Background samples also require current background
-  permission. The report introduces no latency thresholds or additional calls.
+  background observations. The worker rechecks consent while saving background
+  samples, including after a database lock wait. If consent changes or cannot
+  be verified, the worker discards the unfinished measurement and its input
+  links. The completed call still counts toward the budget. The report
+  introduces no latency thresholds or additional calls.
 - See [version outcomes and Curator](continuous-outcomes.md) for reuse, risk,
   rollback, archive, and maintenance controls. The numeric thresholds in
   the first three objects are positive integers. Set the archive age to `null`
