@@ -852,6 +852,10 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None, r
                 _check_tick_location(snapshot)
             except (_TickLocationChanged, OSError, registry.EnrollmentUnavailable):
                 return False
+            # Only the timer that inspected the queue can replace its decision.
+            # Leave timer_busy in this pass's report, even when timestamps tie.
+            if fields.get('reason') == 'timer_busy':
+                return
             fields = fields.copy()
             # A fast child can already have deferred this launch before the
             # parent reports it. Keep the newer observation and its deadline.
