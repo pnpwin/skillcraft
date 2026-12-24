@@ -88,6 +88,66 @@ class CapacitySignalsTests(unittest.TestCase):
                         *[receipt(start, start + 600) for start in (99000, 99100, 99200)]])
         self.assertEqual(self.signals(samples).advice({ROUTE}), capacity.Advice(1, 'recovering'))
 
+    def test_slowdown_survives_overlap_but_adjacent_turns_count_towards_recovery(self):
+        for start in (93999, 94000, 94001):
+            with self.subTest(start=start):
+                samples = series(end=94000) + [receipt(93000, 94500, kind='background'), receipt(start, start + 1000)]
+                self.now.return_value = 95010
+                signals = self.signals(samples)
+                self.assertEqual(signals.advice({ROUTE}), capacity.Advice(1, 'foreground_slowdown', 1990))
+                self.assertEqual(signals.advice({ROUTE}, waited_ms=2500).delay_ms, 500)
+                samples.extend([receipt(96000, 99000, kind='background'), receipt(96000, 97000), receipt(97000, 98000)])
+                self.now.return_value = 99000
+                self.assertEqual(self.signals(samples).advice({ROUTE}).limit, 1 if start < 94000 else 2)
+                self.assertEqual(self.signals(samples + [receipt(98000, 99000)]).advice({ROUTE}).limit, 2)
+
+    def test_uncertain_slow_end_must_precede_the_first_recovery_turn(self):
+        for start in (94009, 94010):
+            with self.subTest(start=start):
+                samples = series(end=94000, client='opencode')
+                samples.append(receipt(93000, 99000, kind='background'))
+                samples.extend(receipt(s, s + 1000, client='opencode') for s in (start, 96000, 98000))
+                for row in samples:
+                    if row['kind'] == 'foreground':
+                        a, b = row['start_ms'], row['end_ms']
+                        row.update(clock='wall', capture_boot=BOOT, capture_start_ms=a + 10, capture_end_ms=b + 10,
+                                   delivery={'start_ms': a, 'end_ms': b, 'uncertainty_ms': 10})
+                self.assertEqual(self.signals(samples).advice({ROUTE}).limit, 1 if start < 94010 else 2)
+
+    def test_idle_and_different_work_cannot_clear_a_provider_slowdown(self):
+        slow = series(end=94000)
+        self.now.return_value = 96000
+        idle = self.signals(slow + [receipt(95000, 96000)])
+        self.assertEqual(idle.advice({ROUTE}), capacity.Advice(1, 'foreground_slowdown', 1000))
+        wide = [receipt(s, s + 1000, input_tokens=1024) for s in (7000, 9000, 11000, 94000, 95000, 96000)]
+        wide.append(receipt(94000, 97000, kind='background'))
+        self.now.return_value = 97000
+        self.assertEqual(self.signals(wide).advice({ROUTE}).limit, 2)
+        self.assertEqual(self.signals(slow + wide).advice({ROUTE}).limit, 1)
+
+    def test_incomplete_receipt_may_have_finished_after_recovery(self):
+        samples = series(end=94000) + [receipt(94000, 99000, kind='background')]
+        samples.extend(receipt(s, s + 1000) for s in (94000, 96000, 98000))
+        for end in (98989, 98990, 98999, 99000, 99001):
+            with self.subTest(end=end):
+                uncertain = receipt(98000, end, clock='wall', client='opencode', capture_boot=BOOT,
+                                    capture_start_ms=98010, capture_end_ms=end + 10, output_tokens=None,
+                                    delivery={'start_ms': 98000, 'end_ms': end, 'uncertainty_ms': 10})
+                for resource in (ROUTE, None, OTHER):
+                    with self.subTest(resource=resource):
+                        signals = self.signals(samples + [{**uncertain, 'resource': resource}])
+                        expected = 2 if resource == OTHER or end + 10 < 99000 else 1
+                        self.assertEqual(signals.advice({ROUTE}).limit, expected)
+
+    def test_newer_results_do_not_shorten_a_longer_outstanding_delay(self):
+        samples = series(end=100000) + [receipt(100000, 105000, kind='background'), receipt(100000, 102000)]
+        samples.extend(receipt(start, start + 1000) for start in (102000, 103000, 104000))
+        self.now.return_value = 105000
+        signals = self.signals(samples)
+        self.assertEqual(signals.advice({ROUTE}), capacity.Advice(1, 'foreground_slowdown', 4000))
+        self.now.return_value = 109000
+        self.assertEqual(signals.advice({ROUTE}), capacity.Advice(2, 'healthy_overlap'))
+
     def test_slow_first_text_is_visible_even_when_total_time_stays_the_same(self):
         self.now.return_value = 91000
         rows = series()
@@ -101,6 +161,29 @@ class CapacitySignalsTests(unittest.TestCase):
         rows[3]['first_text_ms'] = 90800
         del rows[0]['first_text_ms']
         self.assertEqual(self.signals(rows).advice({ROUTE}), capacity.Advice())
+
+    def test_first_text_recovery_requires_first_text_under_load(self):
+        samples = series()
+        for row in samples[:3]:
+            row['first_text_ms'] = row['start_ms'] + 100
+        samples[3]['first_text_ms'] = 90800
+        for start in (91000, 92000, 93000):
+            samples.append(receipt(start, start + 1000))
+        samples.append(receipt(93000, 94000, kind='background'))
+        self.assertEqual(self.signals(samples).advice({ROUTE}).limit, 1)
+        samples.extend([receipt(94000, 95000, first_text_ms=94100), receipt(94500, 98000, kind='background')])
+        for start in (95000, 96000, 97000):
+            samples.append(receipt(start, start + 1000, first_text_ms=start + 100))
+            self.assertEqual(self.signals(samples).advice({ROUTE}).limit, 2 if start == 97000 else 1)
+
+    def test_missing_first_text_controls_still_require_independent_evidence(self):
+        samples = series()
+        samples[3]['first_text_ms'] = 90800
+        samples.append(receipt(91000, 94000, kind='background'))
+        for start in (91000, 92000, 93000):
+            samples.append(receipt(start, start + 1000))
+            expected = capacity.Advice(2, 'healthy_overlap') if start == 93000 else capacity.Advice()
+            self.assertEqual(self.signals(samples).advice({ROUTE}), expected)
 
     def test_aligned_delivery_and_native_timings_are_separate(self):
         rows = series(client='opencode')
