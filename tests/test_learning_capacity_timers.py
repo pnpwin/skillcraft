@@ -174,6 +174,52 @@ class AdaptiveRecheckTests(TestCase):
         self.assertEqual(scheduler.tick(_retry_only=True)['scopes'][0]['reason'], 'policy_unavailable_or_disabled')
         self.wake.assert_called_once()
 
+    def test_busy_timer_keeps_the_older_deferral_first_on_retry(self):
+        self.f.start(self.f.source)
+        self.f.tick('foreground_active')
+        self.f.advance(138)
+        other = self.f.scope('peer', queued=True)
+        scheduler.tick()
+        self.f.advance(61)
+        scheduler.tick()
+        self.f.advance(61)
+        before = self.registry.read()[self.key]
+        self.assertEqual(self.f.f.now - before['capacity_wait_at'], 260)
+        status = scheduler.status(self.config)
+        self.assertEqual(status['resume_when'], 'foreground_clear')
+        with learning.private_worker_file(self.config['state'] / 'timer.lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for dry in (True, False):
+                self.f.tick('timer_busy', dry=dry)
+                self.assertEqual(self.registry.read()[self.key], before)
+                self.assertEqual(scheduler.status(self.config), status)
+        self.wake.assert_not_called()
+        self.stop()
+        self.f.advance(61)
+        retry = scheduler.tick(_retry_only=True)
+        self.assertEqual([(r['root'], r['reason']) for r in retry['scopes']],
+                         [(str(self.config['root']), 'started'), (str(other['root']), 'tick_capacity')])
+        self.assertIsNone(self.registry.read()[self.key]['capacity_wait_at'])
+        self.assertNotIn('resume_when', scheduler.status(self.config))
+        self.assertFalse(scheduler.tick(_retry_only=True)['scopes'])
+        self.wake.assert_called_once_with(self.config, scheduler=True)
+
+    def test_busy_timer_cannot_replace_the_owners_decision_at_the_same_time(self):
+        self.f.start(self.f.source)
+        self.f.tick('foreground_active')
+        stale = self.registry.read()[self.key]
+        self.f.advance(61)
+        self.f.start(self.config, turn='new')
+        self.f.tick('idle_wait')
+        owner = self.registry.read()[self.key]
+        self.assertIsNone(owner['capacity_wait_at'])
+        with learning.private_worker_file(self.config['state'] / 'timer.lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            row, = scheduler._tick({self.key: stale}, dry_run=False)
+            self.assertEqual(row['reason'], 'timer_busy')
+        self.assertEqual(self.registry.read()[self.key], owner)
+        self.wake.assert_not_called()
+
     def launch(self, change=None):
         self.f.start(self.f.source)
         report = scheduler.tick()

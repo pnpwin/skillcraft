@@ -1817,6 +1817,10 @@ authorize a retry.
 A timer gives priority to scopes that have already waited for capacity.
 When wait and previous start times tie, a recorded message or pending task
 takes precedence over registration order. A deferred scan keeps its turn.
+If another timer holds the journal's timer lock, the current pass reports
+`timer_busy`. Scheduler status keeps the last decision, its resume condition
+and deadline. The queue keeps its original wait time until a timer can
+inspect the work again.
 Waiting never shortens the required quiet period after a new local message,
 a provider failure deadline or a budget hold. An active user retains
 priority. A timer can still miss a short idle gap.

@@ -288,7 +288,8 @@ flowchart TD
     CHECKPATH -->|Link loop or file in place of a project or profile parent| INVALIDPATH["Skip this scope and keep the retry deadline and failure count"]
     CHECKPATH -->|Temporary I/O error| PATHRETRY["Defer this scope and retry later"]
     CHECKPATH -->|Valid| RECHECK{"Current approval, quiet interval since live activity and lock available?"}
-    RECHECK -->|No| WAIT
+    RECHECK -->|Another timer holds the lock| TIMER_BUSY["Report timer_busy for this pass and preserve the last decision and wait time"]
+    RECHECK -->|Other condition unmet| WAIT
     RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
     TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
     TIMING_SCOPE -->|Match or other client| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
