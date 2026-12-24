@@ -21,9 +21,9 @@ Missing measurements are null. A registry error can set a top-level
 `registered`. A successful handoff has reason `started`. Only journal
 receipts establish the actual batch or publication result.
 
-When strict validation of a registered directory finds a symbolic link
-loop, the scope reports `scope_or_journal_invalid`. That check leaves
-`retry_at` unchanged. A temporary I/O error can instead produce
+When validation finds a directory link loop or a file replacing a parent
+of a registered project or profile, the scope reports `scope_or_journal_invalid`.
+The check preserves `retry_at` and the failure count. A temporary I/O error can produce
 `temporarily_unavailable` with a retry deadline.
 
 During a foreground hold the scope reports `reason: foreground_active`

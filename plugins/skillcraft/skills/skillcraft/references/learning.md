@@ -1731,12 +1731,12 @@ hold, check the registered scopes and restore read access to their journals.
 Removed, unsafe, incompatible and withdrawn peers do not supply timing data
 or keep other workers waiting.
 
-If a registered project, profile or journal directory contains a symbolic
-link loop, `scheduler-tick` reports `scope_or_journal_invalid` when it
-detects the loop during path validation. It skips that scope and keeps
-the registration. Restore the original directory and use
-`scheduler-tick --dry-run` to check eligibility. The loop adds no retry
-delay. Existing retry deadlines, idle time and active turns still apply.
+If a registered directory contains a symbolic link loop, or a file replaces
+a parent directory of the project or profile, `scheduler-tick` reports
+`scope_or_journal_invalid`. It skips that scope and preserves the registration,
+retry deadline and failure count. Restore the original directory and use
+`scheduler-tick --dry-run` to check eligibility. Idle time and active turns
+still apply.
 A standard idle timer exits if it loses the original project, profile
 or timer lock before it can check the journal. A later tick can inspect
 the restored scope. Worker launch failures still use the normal retry delay.

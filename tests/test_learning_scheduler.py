@@ -29,10 +29,10 @@ class SchedulerTests(unittest.TestCase):
     def load(self, root, profile, *, clock_only=False, for_recovery=False):
         return self.configs.get((root, profile))
 
-    def config(self, name='project', *, profile=False, periodic=False):
+    def config(self, name='project', *, profile=False, periodic=False, profile_name='hermes-profile'):
         root = self.home / name
         root.mkdir(exist_ok=True)
-        hermes = self.home / 'hermes-profile' if profile else None
+        hermes = self.home / profile_name if profile else None
         if hermes:
             hermes.mkdir(exist_ok=True)
         automation = {'reflect': True, 'create': False, 'improve': False,
@@ -651,6 +651,76 @@ class SchedulerTests(unittest.TestCase):
                 self.wake.assert_not_called()
         self.check('started')
         self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_parent_file_keeps_the_original_retry_and_registration(self):
+        projects = self.home / 'projects'
+        profiles = self.home / 'profiles'
+        projects.mkdir()
+        profiles.mkdir()
+        config = self.config('projects/work', profile=True, profile_name='profiles/hermes')
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        scope = registry.scope(config)
+        for parent in (projects, profiles):
+            for delay, failures in ((0, 0), (60, 1), (900, 0)):
+                with self.subTest(parent=parent.name, delay=delay):
+                    due = self.now + delay if delay else None
+                    scheduler._update(scope, {'retry_at': due, 'consecutive_failures': failures})
+                    saved = parent.rename(self.home / 'saved')
+                    try:
+                        parent.touch()
+                        before = registry.read()
+                        self.check('scope_or_journal_invalid', dry_run=True)
+                        self.assertEqual(before, registry.read())
+                        for _ in range(2):
+                            self.check('scope_or_journal_invalid')
+                            record = registry.read()[registry.key(scope)]
+                            self.assertEqual((due, failures), (record.get('retry_at'), record['consecutive_failures']))
+                            self.now += 1
+                    finally:
+                        parent.unlink()
+                        saved.rename(parent)
+                    if due:
+                        self.check('retry_wait', dry_run=True)
+                        self.now = due
+                    self.check('would_start', dry_run=True)
+        self.wake.assert_not_called()
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_enotdir_from_worker_launch_still_schedules_a_retry(self):
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        self.wake.side_effect = NotADirectoryError(errno.ENOTDIR, 'worker executable')
+        self.check('temporarily_unavailable')
+        self.check('retry_wait')
+        self.wake.assert_called_once()
+
+    def test_profile_parent_becomes_a_file_at_journal_lookup(self):
+        parent = self.home / 'profiles'
+        parent.mkdir()
+        config = self.config(profile=True, profile_name='profiles/hermes')
+        self.journal(config)
+        scheduler.start(config)
+        self.now += 60
+        journal_stat = registry.journal_stat
+
+        def lookup(path):
+            saved = parent.rename(self.home / 'saved')
+            try:
+                parent.touch()
+                return journal_stat(path)
+            finally:
+                parent.unlink()
+                saved.rename(parent)
+
+        with patch.object(registry, 'journal_stat', side_effect=lookup):
+            self.check('scope_or_journal_invalid')
+        self.wake.assert_not_called()
+        self.check('started')
 
     def test_loop_appearing_at_journal_lookup_does_not_break_the_timer(self):
         config = self.config()

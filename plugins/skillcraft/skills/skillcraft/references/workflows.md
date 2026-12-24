@@ -285,7 +285,7 @@ flowchart TD
     RECOVERY_SWAP -->|No or unknown| RECOVERY_WAIT
     SWAP -->|Verified before exchange| STOPSWAP["Stop the pending revision without publishing"]
     TICK --> CHECKPATH{"Registered directory validation"}
-    CHECKPATH -->|Link loop| INVALIDPATH["Skip this scope and keep any existing retry deadline"]
+    CHECKPATH -->|Link loop or file in place of a project or profile parent| INVALIDPATH["Skip this scope and keep the retry deadline and failure count"]
     CHECKPATH -->|Temporary I/O error| PATHRETRY["Defer this scope and retry later"]
     CHECKPATH -->|Valid| RECHECK{"Current approval, quiet interval since live activity and lock available?"}
     RECHECK -->|No| WAIT
