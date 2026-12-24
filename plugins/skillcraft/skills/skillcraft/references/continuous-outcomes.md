@@ -145,8 +145,27 @@ cannot establish cross-process order.
   projections on the wall clock do not.
 - `capture_overlap` uses the local interval between the two foreground
   journal writes. It can include hook and projection delays.
-- `delivery_overlap` uses the OpenCode V2 subscriber's monotonic clock and
-  background runner events. The subscriber timestamps each event before
+- `delivery_overlap` compares supported live events with background runner
+  events. For Codex CLI (including `codex exec`) and local Desktop, a new
+  tracked prompt and its matching Stop each read wall time between two
+  local monotonic readings. The pending turn keeps those numbers, the
+  client category and a provider digest. Stop, session restart or the next
+  accepted prompt clears this reference. If the client exits without Stop
+  or a write fails, it can remain in the private session state until then.
+  The pair must agree within clock rounding on the same boot, client and
+  provider. Both events must fall within one hook timeout (10 seconds)
+  of their receipts. Inconsistent readings, a stale event, replay, missing anchor
+  or uncertain client leaves the interval unavailable.
+
+  Codex measures from the local prompt receipt to task completion. It
+  never projects task start back beyond the first clock reading. If Stop
+  arrives first, a timestamped final answer item can establish delivery.
+  Its time leaves native completion unknown. The scheduler compares those
+  two kinds of intervals separately. Neither journal write supplies a
+  missing event time. The comparison assumes the clocks advance together
+  between observations. A jump that reverses between readings can go unseen.
+
+  The OpenCode V2 subscriber timestamps each event before
   ordered processing. It discards timing across recovery, a change of
   connection or a full event buffer. The process-relative Bun clock uses
   the interval bracketing the original user insert to bound its offset from

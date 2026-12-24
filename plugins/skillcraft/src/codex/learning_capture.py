@@ -422,7 +422,7 @@ def native_model(path, session, turn):
     return None
 
 
-def observe(python, script, payload):
+def observe(python, script, payload, *, receipt=None):
     project = payload['project']
     roles = {'user': 'prompt', 'assistant': 'stop', 'abandoned': 'abandon'}
     stage = roles.get(payload.get('role'), 'orphan_stop')
@@ -437,6 +437,8 @@ def observe(python, script, payload):
         if result.get('inserted') is False and payload.get('role') != 'abandoned':
             diagnostic(project, stage, 'not_inserted')
             return False
+        if receipt is not None and isinstance(result.get('request_anchor'), dict):
+            receipt['request_anchor'] = result['request_anchor']
         if result.get('status') in {'recovered', 'skipped'}:
             diagnostic(project, stage, result['status'])
     return result is not None
@@ -1079,7 +1081,8 @@ def turn_client(header):
     if originator == 'skillcraft_ingress':
         return 'codex'
     desktop = originator in ('Codex Desktop', 'codex_desktop', 'codex_app') or source == 'desktop'
-    cli = originator in ('codex_cli_rs', 'codex_cli') or source == 'cli'
+    cli = (originator in ('codex_cli_rs', 'codex_cli') or source == 'cli'
+           or (originator == 'codex_exec' and source == 'exec'))
     if desktop and not cli:
         return 'codex_desktop'
     if cli and not desktop:
@@ -1128,11 +1131,11 @@ def native_boundary_ms(row, seconds):
     # The envelope timestamp can refine the second recorded by the native
     # event. A timestamp outside that second cannot refine its boundary.
     if stamp is not None and (coarse is None or stamp // 1000 * 1000 == coarse):
-        return coarse or stamp, stamp
-    return coarse, coarse
+        return coarse or stamp, stamp, True
+    return coarse, coarse, False
 
 
-def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False):
+def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None):
     header, lines = rollout_tail(path)
     matches = header is not None and header.get('id') == session
     journal = {'client': turn_client(header if matches else None)}
@@ -1142,6 +1145,8 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
     if not matches:
         return journal
     starts, native_starts, finishes, native_finishes = set(), set(), set(), set()
+    answers = set()
+    precise_clock = True
     task_ids, outcomes = set(), set()
     fragments, seen_fragments = [], set()
     identities = {'model': set(), 'provider': set()}
@@ -1183,7 +1188,8 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
             if kind == 'task_started':
                 bound_turn = True
                 seconds = payload.get('started_at')
-                coarse, precise = native_boundary_ms(row, seconds)
+                coarse, precise, refined = native_boundary_ms(row, seconds)
+                precise_clock &= refined
                 if type(seconds) is int and 0 < seconds < 2**53:
                     starts.add(coarse)
                 if precise is not None:
@@ -1191,7 +1197,8 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
             elif kind in TURN_OUTCOMES:
                 bound_turn = True
                 outcomes.add(TURN_OUTCOMES[kind])
-                coarse, precise = native_boundary_ms(row, payload.get('completed_at'))
+                coarse, precise, refined = native_boundary_ms(row, payload.get('completed_at'))
+                precise_clock &= refined
                 if coarse is not None:
                     finishes.add(coarse)
                 if precise is not None:
@@ -1204,6 +1211,13 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
                         usage.append(total)
                 if kind not in terminal:
                     continue
+            elif kind == 'item_completed':
+                item = payload.get('item')
+                if (isinstance(item, dict) and item.get('type') == 'AgentMessage'
+                        and item.get('phase') == 'final_answer'):
+                    at = payload.get('completed_at_ms')
+                    answers.add(at if type(at) is int and at > 0 else None)
+                continue
             elif kind in TEXT_DELTAS:
                 text = payload.get('delta')
                 if (not outcomes and isinstance(text, str) and text.strip() and line not in seen_fragments
@@ -1239,6 +1253,14 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
             timing['fragments_ms'] = fragments
     if any(field in timing for field in ('start_ms', 'first_text_ms', 'end_ms')):
         timing['clock'] = 'wall'
+    # Stop can precede task_complete. An explicit final answer timestamps
+    # delivery only. It never completes a turn or establishes first text.
+    if live and anchor and precise_clock and 'start_ms' in timing and not abandoned:
+        end = timing.get('end_ms')
+        if not outcomes and len(answers) == 1:
+            end = answers.pop()
+        if end is not None and (not outcomes or outcomes == {'completed'}):
+            timing.update(request_anchor=anchor, delivered_ms=end)
     for field, values in identities.items():
         if field == 'provider' and not bound_turn:
             continue
@@ -1364,15 +1386,26 @@ def capture(event):
     if not isinstance(project, str) or not isinstance(session, str) or (event_name != 'SessionStart' and not isinstance(turn, str)):
         diagnostic(None, 'hook', 'invalid_payload')
         return 0
-    if not script.is_file():
-        diagnostic(project, 'hook', 'script_unavailable')
-        return 0
     data_root = os.environ.get('PLUGIN_DATA')
     data_dir = Path(data_root).resolve() if data_root else None
     session_key = hashlib.sha256(session.encode()).hexdigest()
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path, project) if state_path else {}
     child = bool(event.get('agent_id') or event.get('agent_type'))
+    anchor = None
+    closing = event_name == 'Stop' and state.get('pending_turn') == turn
+    if not child and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
+        # A rejected Stop or resumed session cannot supply a fresh clock.
+        anchor = state.pop('request_anchor')
+        try:
+            write_state(state_path, state)
+        except OSError:
+            # Optional measurement must not prevent ordinary journal capture.
+            diagnostic(project, 'hook', 'state_unavailable')
+            anchor = None
+    if not script.is_file():
+        diagnostic(project, 'hook', 'script_unavailable')
+        return 0
     automatic = installed_user_plugin(plugin_root) and not child
     if automatic and isinstance(state.get('learning_root'), str):
         project = state['learning_root']
@@ -1482,6 +1515,7 @@ def capture(event):
             if not observe_abandoned(python, script, project, session, pending, path, state_path, state, automatic):
                 return 0
             state = read_state(state_path) if state_path else {}
+        receipt = {}
         accepted = observe(python, script, {
             'project': project,
             **({'scope_root': project} if automatic else {}),
@@ -1495,13 +1529,15 @@ def capture(event):
             'capture_facts': {'journal': prompt_journal(path, session, live=live)},
             'diagnostic': missing_read if not target_turn else None,
             'defer_feedback': True,
-        })
+        }, receipt=receipt)
         if accepted and state_path:
             discard_tool_state(state_path, state.get('pending_turn'))
             recent_turns = [item for item in prompt_turns if isinstance(item, str)] + [turn]
             state.pop('turn_python', None)
+            state.pop('request_anchor', None)
             write_state(state_path, {
                 **state,
+                **receipt,
                 **({'turn_python': check.verified} if check and check.verified else {}),
                 **({'learning_root': project} if automatic else {}),
                 'pending_turn': turn,
@@ -1518,7 +1554,7 @@ def capture(event):
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
-        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live)
+        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor)
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),

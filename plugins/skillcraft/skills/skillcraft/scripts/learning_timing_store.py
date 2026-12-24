@@ -18,6 +18,9 @@ _RECORDING = ContextVar('request_journal', default=(None, 'disabled', None))
 _HEX = re.compile('[a-f0-9]{64}')
 _LABEL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,159}')
 _CLIENTS = ('codex_cli', 'codex_desktop', 'codex', 'opencode', 'hermes')
+_CODEX = ('codex_cli', 'codex_desktop')
+# Keep each native event within one registered Codex hook lifetime of its receipt.
+_HOOK_MS = 10_000
 _OPERATIONS = ('turn', 'reflect', 'create', 'improve', 'judge', 'optimizer', 'trigger', 'quality',
                'periodic', 'comparison', 'update', 'evaluate', 'reflect-verify', 'other')
 _SOURCES = {'item': 'learning_batch_items', 'after': 'after_turn_queue',
@@ -295,6 +298,74 @@ def _delivery(start_row, end, raw):
     return row
 
 
+def _stamp():
+    return [clock.now_ms(), time.time_ns() // 1_000_000, clock.now_ms()]
+
+
+def codex_anchor(meta):
+    """Return a temporary clock reference only for a newly opened, identified prompt."""
+    client = meta.get('client')
+    provider = _tag('provider', meta['timing'].get('provider'))
+    if client in _CODEX and provider:
+        return {'client': client, 'resource': provider, 'stamp': _stamp()}
+
+
+def _codex_delivery(sample, raw):
+    anchor = raw.get('request_anchor')
+    if (not isinstance(anchor, dict) or sample.get('clock') != 'wall' or sample['outcome'] != 'completed'
+            or anchor.get('client') != sample['client'] or not sample.get('resource')
+            or anchor.get('resource') != sample['resource']):
+        return
+    prompt = anchor.get('stamp')
+    start = sample.get('start_ms')
+    finish = clock.number(raw.get('delivered_ms'))
+    if (not isinstance(prompt, list) or len(prompt) != 3 or any(clock.number(n) is None for n in prompt)
+            or start is None or finish is None or finish != sample.get('end_ms', finish)):
+        return
+    before, wall, after = prompt
+    left, stop, right = _stamp()
+    if (not sample['capture_start_ms'] <= before <= after <= sample['capture_end_ms'] <= left <= right
+            or after - before > 1 or right - left > 1 or not start <= wall < finish <= stop
+            or wall - start > _HOOK_MS or stop - finish > _HOOK_MS):
+        return
+    # Each paired reading bounds the offset, including a tick for rounding.
+    # Disjoint bounds mean the clocks jumped. Keep both extremes for overlap.
+    if max(before - wall, left - stop) - min(after - wall, right - stop) >= 2:
+        return
+    lower, upper = min(before - wall, left - stop) - 1, max(after - wall, right - stop) + 1
+    # Never extrapolate back to task_started. A wall clock adjustment before
+    # our first reading cannot move the beginning of a measured interval.
+    return {'start_ms': wall + lower, 'end_ms': finish + lower, 'uncertainty_ms': upper - lower,
+            'prompt_lag_ms': wall - start}
+
+
+def _read_codex_delivery(row, raw):
+    if (not isinstance(raw, dict) or row.get('clock') != 'wall' or 'start_ms' not in row
+            or not row.get('resource') or row['outcome'] != 'completed'):
+        return
+    start, end = clock.interval(raw)
+    width = clock.number(raw.get('uncertainty_ms'))
+    lag = clock.number(raw.get('prompt_lag_ms'))
+    # Two one-tick brackets, their possible gap and two rounding ticks.
+    if (None in (start, end, width, lag, row.get('capture_start_ms'), row.get('capture_end_ms'))
+            or not 2 <= width <= 5 or lag > _HOOK_MS
+            or not row['capture_start_ms'] <= start + width < end <= row['capture_end_ms']
+            or end + width > row['capture_end_ms'] + 1):
+        return
+    offset = start - (row['start_ms'] + lag)
+    first, last, marks = clock.stream(row)
+    if (('end_ms' in row and row['end_ms'] + offset != end)
+            or any(t is not None and not start <= t + offset <= end for t in (first, last))):
+        return
+    # Reuse the native series instead of saving every text instant twice.
+    delivery = {'start_ms': start, 'end_ms': end, 'uncertainty_ms': width}
+    if marks:
+        delivery['fragments_ms'] = [t + offset for t in marks]
+    elif first is not None:
+        delivery['first_text_ms'] = first + offset
+    return delivery
+
+
 def _read_delivery(raw, capture_start, capture_end):
     if not isinstance(raw, dict) or capture_start is None or capture_end is None:
         return
@@ -333,8 +404,12 @@ def _decode(data):
     for k in ('queued_ms', 'launch_ms', 'capture_start_ms', 'capture_end_ms', 'retry_number'):
         if (value := clock.number(source.get(k))) is not None:
             row[k] = value
-    if kind == 'foreground' and row['client'] == 'opencode' and row.get('capture_boot'):
-        delivery = _read_delivery(source.get('delivery'), row.get('capture_start_ms'), row.get('capture_end_ms'))
+    if kind == 'foreground' and row.get('capture_boot') and 'delivery' in source:
+        delivery = None
+        if row['client'] in _CODEX:
+            delivery = _read_codex_delivery(row, source['delivery'])
+        elif row['client'] == 'opencode':
+            delivery = _read_delivery(source['delivery'], row.get('capture_start_ms'), row.get('capture_end_ms'))
         if delivery:
             row['delivery'] = delivery
     return row
@@ -379,6 +454,8 @@ def finish(db, attempt, client, user, state, meta, *, direct):
         if end >= row[1]:
             sample.update(capture_boot=boot, capture_start_ms=row[1], capture_end_ms=end)
             if client == 'opencode' and (delivery := _delivery(row[1], end, raw)):
+                sample['delivery'] = delivery
+            if client in _CODEX and (delivery := _codex_delivery(sample, raw)):
                 sample['delivery'] = delivery
     db.execute("INSERT OR IGNORE INTO request_timings VALUES(?,?,'turn',NULL,?)",
                (attempt, attempt, _encode(sample)))

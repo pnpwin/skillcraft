@@ -1784,6 +1784,10 @@ latest comparable interactive work during an actual background call against
 at least three separate, uncontended turns. It matches the client, model,
 clock source and approximate input, output and tool counts. It compares
 completion time and, when available during contention, time to first text.
+For Codex, a [clock check](continuous-outcomes.md#request-timing) must
+align the live events with the background call. If Stop precedes the
+terminal event, a timed final answer can be compared only with other
+timed final answers from the same client.
 It uses the median and the observed spread of those local samples. A single
 overlap cannot establish that the background call caused a change.
 

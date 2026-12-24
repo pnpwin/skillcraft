@@ -150,6 +150,9 @@ flowchart TD
     H --> TRACK
     TRACK -->|Yes| ATTEMPT["Store one native attempt with read receipts and actions"]
     ATTEMPT -.->|Direct live receipts| LIVE_TIMES["Record available turn boundaries and usage once"]
+    LIVE_TIMES -.->|Codex CLI or Desktop| ALIGN{"Same boot, client and provider with matching clocks and timed events?"}
+    ALIGN -->|Yes| ALIGNED["Compare completed turns and final answer deliveries separately"]
+    ALIGN -->|No| UNALIGNED["Keep native observations without inferring overlap"]
     LIVE_TIMES -.-> REQUEST_STATS["Report local request timing and missing signals in status"]
     ATTEMPT --> VERDICT{"Independent check or explicitly linked feedback?"}
     VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
