@@ -2318,16 +2318,17 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 def consent():
                     _require_current(config, reload_config=reload_review)
 
-                def timing_policy():
-                    return reload_config() if review_db is db else review_policy(config)
-
                 from scripts.learning_timing_background import job as timing_job
+                pending_timings = []
                 with (model_consent(consent), retry_policy(config, db, review_id),
                       timing_job(db, config, 'periodic', 'periodic', review_id, reader=review_db,
-                                 rows=[periodic_batch], origin='periodic', reload_config=timing_policy)):
+                                 rows=[periodic_batch], origin='periodic', after_commit=pending_timings,
+                                 reload_config=lambda: review_policy(config))):
                     periodic_report = run_review(config, db, review_id, reload_config=reload_review, reader=review_db)
                 mark_handled(review_db, review_id, config, periodic_report)
                 review_db.commit()
+                for flush in pending_timings:
+                    flush()
                 return periodic_report
 
             if periodic_review_now:

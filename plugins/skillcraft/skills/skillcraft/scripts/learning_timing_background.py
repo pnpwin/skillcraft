@@ -1,5 +1,5 @@
 """Observe approved Learning calls. Timing never reserves, retries, or dispatches work."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from hashlib import sha256
 import json
@@ -10,10 +10,13 @@ from threading import Lock
 from scripts import learning_timing as clock, learning_timing_store as store
 from scripts.learning_automation import permits
 from scripts.learning_journal_schema import enabled
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped, WorkerInspection
 
 
 _JOB = ContextVar('timing_job', default=None)
 _ATTEMPT = ContextVar('timing_attempt', default=None)
+_MEASUREMENT_ERRORS = (EnrollmentUnavailable, InspectionStopped, OSError, KeyError, TypeError,
+                       ValueError, RuntimeError, sqlite3.Error)
 
 
 def _mapping(value):
@@ -152,35 +155,54 @@ def measured(once):
     return execute
 
 
-def _persist(db, samples, source, owner, inputs):
+@contextmanager
+def _measurement(db, guard):
+    """Own only the transaction for this group of optional measurements."""
+    guard.begin_immediate()
+    try:
+        yield
+        guard.commit()
+    except BaseException:
+        # A reader can keep COMMIT busy until timeout. Do not leave a
+        # pending transaction that the worker could commit later.
+        db.rollback()
+        raise
+
+
+def _persist(db, samples, source, owner, inputs, guard):
     # Flush on the connection's owning thread, including results collected
     # by parallel evaluation workers. Never hold a SQLite writer over a call.
     if not samples:
         return
     table = store._SOURCES[source]
-    db.execute('SAVEPOINT request_samples')
-    try:
-        if not db.execute(f'SELECT 1 FROM {table} WHERE id=?', (owner,)).fetchone():
+    # Keep the number of grant reads under the writer lock independent of
+    # the number of messages. Each source and each sample is checked in turn.
+    by_kind = {}
+    for kind, key in inputs:
+        by_kind.setdefault(kind, []).append(key)
+    links = json.dumps(sorted(inputs))
+    with _measurement(db, guard):
+        if not guard.execute(f'SELECT 1 FROM {table} WHERE id=?', (owner,)).fetchone():
             return
-        store._expire_with(db, source)
-        for kind, key in inputs:
+        for kind, keys in by_kind.items():
             name = 'messages' if kind == 'message' else store._SOURCES[kind]
             column = 'seq' if kind == 'message' else 'id'
-            if not db.execute(f'SELECT 1 FROM {name} WHERE {column}=?', (key,)).fetchone():
+            if len(keys) == 1:
+                if not guard.execute(f'SELECT 1 FROM {name} WHERE {column}=?', keys).fetchone():
+                    return
+            elif guard.execute(f"""SELECT COUNT(*) FROM {name}
+                                   WHERE {column} IN (SELECT value FROM json_each(?))""",
+                               (json.dumps(keys),)).fetchone()[0] != len(keys):
                 return
-            if kind != 'message':
-                store._expire_with(db, kind)
+        for kind in sorted(({source} | by_kind.keys()) - {'message'}):
+            store._expire_with(guard, kind)
         for identity, sample in samples:
-            inserted = db.execute("INSERT OR IGNORE INTO request_timings VALUES(?,NULL,?,?,?)",
-                                  (identity, source, owner, sample)).rowcount
-            if inserted:
-                db.executemany('INSERT OR IGNORE INTO request_inputs VALUES(?,?,?)',
-                               ((identity, kind, key) for kind, key in inputs))
-    except sqlite3.Error:
-        db.execute('ROLLBACK TO request_samples')
-        raise
-    finally:
-        db.execute('RELEASE request_samples')
+            inserted = guard.execute("INSERT OR IGNORE INTO request_timings VALUES(?,NULL,?,?,?)",
+                                     (identity, source, owner, sample)).rowcount
+            if inserted and inputs:
+                guard.execute("""INSERT INTO request_inputs
+                                 SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]')
+                                 FROM json_each(?)""", (identity, links))
 
 
 def _dependencies(db, rows, origin):
@@ -245,9 +267,30 @@ def _allowed(config):
             and not config.get('automation_needs_approval'))
 
 
+def _same_grant(config, current):
+    return (_allowed(current) and all(current.get(key) == config.get(key) for key in (
+        'root', 'state', 'task_profile', 'fingerprint', 'approval', 'automation_inputs', 'continuous_v1')))
+
+
+def timing_policy(config):
+    """Recheck the worker's original scope without walking skills under a writer lock."""
+    if config.get('task_profile') is not None:
+        from scripts.learning_profile import profile_policy
+        return profile_policy(config, clock_only=True)
+    from scripts.learning import config_for
+    return config_for(config['root'], trusted_internal=True, _clock_only=True)
+
+
+def require_route_grants(grants):
+    """Keep the source approvals of a routed call even on a later Home wake."""
+    job = _JOB.get()
+    if job is not None:
+        job['route_grants'].update(grants)
+
+
 @contextmanager
 def job(db, config, operation, source, owner, *, queued_from=None, early_witness=None,
-        rows=(), origin=None, reload_config=None, reader=None):
+        rows=(), origin=None, reload_config=None, reader=None, after_commit=None):
     """Bound measurements to the job and evidence that justified it, including on deletion."""
     current = None
     if store.active(db) and _allowed(config) and source in store._SOURCES:
@@ -267,20 +310,39 @@ def job(db, config, operation, source, owner, *, queued_from=None, early_witness
         if queued_from and queued_from != (source, owner):
             inputs.add(queued_from)
         current = {'operation': operation if operation in store._OPERATIONS else 'other',
-                   'boot': boot, 'queued_ms': wait_from, 'samples': [], 'plans': [], 'lock': Lock()}
+                   'boot': boot, 'queued_ms': wait_from, 'samples': [], 'plans': [], 'lock': Lock(),
+                   'route_grants': {}}
     token = _JOB.set(current)
     try:
         yield
     finally:
         _JOB.reset(token)
         if current and (current['samples'] or current['plans']):
-            try:
-                policy = reload_config() if reload_config else config
-                if (_allowed(policy) and policy.get('root') == config.get('root')
-                        and policy.get('state') == config.get('state')):
-                    _persist(db, current['samples'], source, owner, inputs)
+            def approved(policy):
+                if not _same_grant(config, policy) or not store.check_recording(db):
+                    return False
+                # Only recheck the validated scopes here. Never reopen an
+                # origin journal or rescan a skill under the writer lock.
+                for check in current['route_grants'].values():
+                    check(destination=policy)
+                return True
+
+            def flush():
+                # The worker's result and attempts must not depend on a measurement.
+                with suppress(*_MEASUREMENT_ERRORS):
+                    if db.in_transaction:
+                        return
+                    guard = WorkerInspection(db, lambda: approved(reload_config() if reload_config else config))
+                    _persist(db, current['samples'], source, owner, inputs, guard)
                     for samples, extra in current['plans']:
-                        _persist(db, samples, source, owner, inputs | extra)
-            except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error):
-                # Measurement failures must not affect publication, budgets or the queue.
-                pass
+                        _persist(db, samples, source, owner, inputs | extra, guard)
+
+            with suppress(*_MEASUREMENT_ERRORS):
+                policy = reload_config() if reload_config else config
+                if approved(policy):
+                    # The worker may still have to mark a result handled even
+                    # if a previous transaction has already committed.
+                    if after_commit is not None:
+                        after_commit.append(flush)
+                    elif not db.in_transaction:
+                        flush()

@@ -686,6 +686,7 @@ def _validate_task_observation(home, row, route, *, check_version):
         raise TransferPaused('The project and Home must both allow the inferred lesson') from error
     if saved is None or json.loads(saved['route']) != route:
         raise ValueError('The project outbox no longer supports this exact Home inference')
+    return check
 
 
 def _linked_project_owner(project, bindings):
@@ -1224,12 +1225,15 @@ def dispatch(project, *, worker=False):
 def validate_routes(home, rows, *, check_version=True):
     """Revalidate both current permissions and the durable outbox before writes."""
     after_receipts = []
+    grants = {}
     for row in rows:
         detail = json.loads(row['details'])
         if row['kind'] == TASK_KIND or row['independent'].startswith(TASK_PREFIX) or 'home_inference' in detail:
             if not isinstance(detail.get('home_inference'), dict):
                 raise ValueError('The inferred Home lesson is missing its original route')
-            _validate_task_observation(home, row, detail['home_inference'], check_version=check_version)
+            route = detail['home_inference']
+            check = _validate_task_observation(home, row, route, check_version=check_version)
+            grants[route['target']['project_root'], None] = check
             continue
         meta = detail.get('home_route')
         if not meta:
@@ -1241,8 +1245,9 @@ def validate_routes(home, rows, *, check_version=True):
         target = meta['target']
         if row['skill'] != target['name'] or row['version'] != target['version']:
             raise ValueError('The home lesson no longer matches the loaded skill')
-        _, origin, _ = _check_target(home, meta, check_version=check_version, harness=row['harness'],
-                                     after_receipts=after_receipts)
+        _, origin, check = _check_target(home, meta, check_version=check_version, harness=row['harness'],
+                                         after_receipts=after_receipts)
+        grants[target['project_root'], target.get('profile')] = check
         journal = origin['state'] / 'journal.sqlite'
         if journal.resolve(strict=True) != journal:
             raise ValueError('The origin journal no longer matches its enrolled scope')
@@ -1259,16 +1264,19 @@ def validate_routes(home, rows, *, check_version=True):
         check_source()
     for _, recheck in after_receipts:
         recheck()
+    return grants
 
 
 def guard_routes(home, rows, *, check_version=True):
     """Keep the original outbox and all participating scopes bound to each call."""
+    from scripts.learning_timing_background import require_route_grants
     from scripts.runtime import ModelLaunchDenied, guard_model_input
 
-    validate_routes(home, rows, check_version=check_version)
+    grants = validate_routes(home, rows, check_version=check_version)
     routed = [row for row in rows if row['independent'].startswith(('home:', TASK_PREFIX))]
     if not routed:
         return False
+    require_route_grants(grants)
 
     def recheck(_prompt):
         try:

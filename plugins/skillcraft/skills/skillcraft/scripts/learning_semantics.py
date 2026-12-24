@@ -109,13 +109,13 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
                 raise ValueError('The procedure comparison has no available initial attempt')
 
         try:
-            from scripts.learning_timing_background import job as timing_job
+            from scripts.learning_timing_background import job as timing_job, timing_policy
             if claim_reader is not None:
                 claim_reader.check()
             with (model_consent(current), retry_policy(config, db, batch_id, witness),
                   timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
                              early_witness=early_witness, rows=selected, origin='observations', reader=reader,
-                             reload_config=reload_config)):
+                             reload_config=lambda: timing_policy(config))):
                 lessons = review_repeated(approved, records, attempt, skill_name=name,
                                           reserve_initial=reserve_initial)
         except (ValueError, OSError):

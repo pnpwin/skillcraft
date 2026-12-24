@@ -1437,6 +1437,13 @@ def _resume_preflight(state, batch_id, slot, reason):
     output.rename(previous)
 
 
+def _commit_item(db, pending_timings):
+    """Keep the result and budget independent of optional measurements."""
+    db.commit()
+    for flush in pending_timings:
+        flush()
+
+
 def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_topic=None,
               after_turn_id=None, retry_lesson=None, automatic_retry=False, reserved_transfers=None,
               transfer_check=None, claim_reader=None):
@@ -1786,6 +1793,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     settings["automation_inputs"] = cases[item_row["name"]]
                 if approved.get("binary") is not None:
                     settings["approved_binary"] = approved["binary"]
+            pending_timings = []
             try:
                 from scripts.learning_retries import retry_policy
 
@@ -1800,12 +1808,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
                                            (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
                 reservation = active_queue or retry_reservation
-                from scripts.learning_timing_background import job as timing_job
+                from scripts.learning_timing_background import job as timing_job, timing_policy
                 queued_from = ('after', batch['after_turn_id']) if batch['after_turn_id'] else None
                 with (model_consent(require_approval, after_inputs=require_transfer if transfer_check else None),
                       retry_policy(config, db, batch_id, reservation['witness'] if reservation else None),
                       timing_job(db, config, operation, 'item', item_row['id'], queued_from=queued_from, reader=reader,
-                                 rows=rows, origin=item_row['source_table'], reload_config=reload_config)):
+                                 rows=rows, origin=item_row['source_table'], after_commit=pending_timings,
+                                 reload_config=lambda: timing_policy(config))):
                     # A saved schedule may predate the current queue owner.
                     # Preserve its answer without starting an optimizer, judge
                     # or comparison for a transfer that has its own wake.
@@ -1884,7 +1893,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 # A missing login can be specific to one profile. Give the
                 # remaining independent items their usual turn in this pass.
                 if preflight_pending and status == 'service_unavailable':
-                    db.commit()
+                    _commit_item(db, pending_timings)
                     break
             except Deferred as pause:
                 db.execute("UPDATE learning_batch_items SET status='pending',result=?,updated_at=? WHERE id=?",
@@ -1894,7 +1903,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     # decide readiness, even if a different writer took the last slot.
                     db.execute("UPDATE after_turn_queue SET status='pending',updated_at=? WHERE id=?",
                                (_stamp(), batch['after_turn_id']))
-                db.commit()
+                _commit_item(db, pending_timings)
                 raise
             except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
                 if transfer_check and isinstance(error, ModelLaunchDenied) and not error.previous_attempts:
@@ -1907,7 +1916,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     "UPDATE learning_batch_items SET status='blocked',error=?,updated_at=? WHERE id=?",
                     (str(error)[:500], _stamp(), item_row["id"]),
                 )
-            db.commit()
+            _commit_item(db, pending_timings)
 
         items = db.execute("SELECT * FROM learning_batch_items WHERE batch_id=? ORDER BY ordinal", (batch_id,)).fetchall()
         unfinished = any(row["status"] in {"pending", "running"} for row in items)

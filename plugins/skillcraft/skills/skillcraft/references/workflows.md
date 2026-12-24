@@ -355,7 +355,10 @@ flowchart TD
     SCAN -.->|Tracking enabled| ENQUEUED
     REFLECT -.->|Measured runner launches| BG_TIMES["Associate each dispatch and retry with its job"]
     ENQUEUED -.->|Same boot| BG_TIMES
-    BG_TIMES -.->|Permission still current| REQUEST_STATS
+    BG_TIMES -.-> BG_RESULT["Finish pending worker writes before saving measurements separately"]
+    BG_RESULT -.-> BG_SAVE{"Same journal and route approvals through lock waits, writes and final check?"}
+    BG_SAVE -.->|Yes| REQUEST_STATS
+    BG_SAVE -.->|Lost, unreadable or timed out| BG_SKIP["Roll back unfinished samples and links. Keep results and attempt counts"]
     PAIRS --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]

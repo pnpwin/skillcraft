@@ -14,7 +14,7 @@ from scripts.learning_journal_schema import enabled, installed
 
 
 _VERSION = 1
-_RECORDING = ContextVar('request_journal', default=(None, 'disabled'))
+_RECORDING = ContextVar('request_journal', default=(None, 'disabled', None))
 _HEX = re.compile('[a-f0-9]{64}')
 _LABEL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,159}')
 _CLIENTS = ('codex_cli', 'codex_desktop', 'codex', 'opencode', 'hermes')
@@ -195,7 +195,7 @@ def recording(db, config, *, check=None):
         elif _exists(db):
             # Source deletion still has to work while measurement is paused.
             _ensure(db, create=False, check=check)
-    token = _RECORDING.set((db, state))
+    token = _RECORDING.set((db, state, check))
     try:
         yield
     finally:
@@ -203,8 +203,18 @@ def recording(db, config, *, check=None):
 
 
 def _state(db):
-    current, state = _RECORDING.get()
+    current, state, _ = _RECORDING.get()
     return state if db is current else 'disabled'
+
+
+def check_recording(db):
+    """Keep the original worker and route approvals attached to this journal."""
+    current, state, check = _RECORDING.get()
+    if current is not db or state != 'ok':
+        return False
+    if check is not None:
+        check()
+    return True
 
 
 def active(db):
