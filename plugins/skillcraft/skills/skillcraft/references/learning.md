@@ -1667,8 +1667,11 @@ cancellation or removal of the source prompt clears its signal.
 The timer, login job and automatic worker startup defer a competing launch.
 Look for `foreground_active` and `resume_when: foreground_clear` in scheduler
 status. The next check can run as soon as the foreground clears and the
-existing idle, retry, permission and budget rules allow it. A timer can
-recheck between regular passes to find gaps in periodic user activity.
+existing idle, retry, permission and budget rules allow it. The timer varies
+its retry delay to find gaps between recurring requests. Projects waiting
+for users in the same pass share a retry time. The login job uses its one
+extra check at that time and includes any other retries already due. An
+earlier slot check may therefore wait until the shared check.
 An explicit `scheduler-tick` still checks once. A hold spends no attempt.
 Capture continues, and a call
 already in progress can finish. A manual command is separate from this

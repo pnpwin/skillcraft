@@ -296,7 +296,9 @@ flowchart TD
     SAVE_SCOPE -->|Changed| SKIP_DECISION
     SAVE_SCOPE -->|Match or other client| SAVE_TICK["Record the scheduler decision"]
     PROVIDER -->|Conflict, unknown provider during a hold or temporary journal read failure| HOLD["Keep the queue and first deferral time without spending an attempt"]
-    HOLD -->|Timer recheck| RECHECK
+    HOLD -->|Active user| ROTATE["Vary the next check and share it across waiting projects"]
+    ROTATE --> RECHECK
+    HOLD -->|Other holds| RECHECK
     PROVIDER -->|Yes| CAPACITY{"Comparable interactive timing under background load?"}
     CAPACITY -->|Unknown| ONE_SLOT["One slot per competing route"]
     CAPACITY -->|Slow| COOL["One slot and a bounded delay reduced by time already waited"]

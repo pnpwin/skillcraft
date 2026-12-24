@@ -1,4 +1,5 @@
 """Deferred work gets another chance between periodic bursts, subject to all normal checks."""
+import fcntl
 import os
 from unittest import TestCase
 from unittest.mock import patch
@@ -48,6 +49,87 @@ class AdaptiveRecheckTests(TestCase):
         self.assertEqual(delays[::2], [60, 60])
         self.assertTrue(0 < delays[1] < scheduler.WATCH_INTERVAL_SECONDS)
         self.wake.assert_called_once_with(self.config, scheduler=True)
+
+    def check_idle_gap(self, busy):
+        self.mode.return_value = 'standard'
+        self.f.f.agent.return_value = False
+        self.f.start(self.f.source)
+        first_check = self.f.f.now + 60
+
+        def advance(delay):
+            if self.wake.called or self.f.f.now >= first_check + 600:
+                return False
+            self.assertGreater(delay, 0)
+            self.f.advance(delay)
+            elapsed = self.f.f.now - first_check
+            if not busy(elapsed):
+                self.stop()
+            return True
+
+        with (learning.private_worker_file(self.config['state'] / 'timer.lock') as lock,
+              patch.object(scheduler, '_wait_for_idle', side_effect=advance)):
+            scheduler.serve(self.config['root'], None, os.dup(lock.fileno()))
+        self.wake.assert_called_once_with(self.config, scheduler=True)
+        self.assertFalse(busy(self.f.f.now - first_check))
+
+    def test_idle_timer_finds_recurring_gaps_after_a_long_hold(self):
+        self.check_idle_gap(lambda t: t < 240 or 5 <= t % 10 < 7)
+
+    def test_idle_timer_does_not_repeat_the_longest_delay(self):
+        # A retry based only on the second modulo 59 can stay on +59 forever.
+        self.f.advance(15)  # First check at 1800000136.
+        self.check_idle_gap(lambda t: t % 59 < 2)
+
+    def test_login_recheck_can_reach_the_second_half_of_a_minute(self):
+        self.f.start(self.f.source)
+        for _ in range(10):
+            report = scheduler.tick()
+            self.wake.assert_not_called()
+            delay = scheduler.recheck_delay(report)
+            self.assertTrue(0 < delay < agent.INTERVAL_SECONDS)
+            self.f.advance(delay)
+            if delay >= 33:
+                self.stop()
+            scheduler.tick(_retry_only=True)
+            if self.wake.called:
+                self.assertGreaterEqual(delay, 33)
+                break
+            self.f.advance(agent.INTERVAL_SECONDS - delay)
+        self.wake.assert_called_once_with(self.config, scheduler=True)
+
+    def test_login_pass_reaches_both_waiting_projects_despite_an_earlier_capacity_check(self):
+        other = self.f.scope('peer', queued=True)
+        slot = self.f.scope('slot', queued=True)
+        holder = self.f.scope('holder')
+        for scope in (slot, holder):
+            scope['automation']['harnesses']['opencode']['model'] = 'another/demo'
+        self.f.start(self.f.source)
+        scheduler.tick()
+        self.f.advance(61)
+        with self.registry.edit() as records:
+            for scope, minutes in ((self.config, 4), (other, 24), (slot, 5)):
+                key = self.registry.key(self.registry.scope(scope))
+                records[key]['capacity_wait_at'] = self.f.f.now - minutes * 60
+
+        with learning.private_worker_file(holder['state'] / 'worker.lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for _ in range(10):
+                report = scheduler.tick()
+                reasons = [row['reason'] for row in report['scopes']]
+                self.assertEqual(reasons.count('foreground_active'), 2)
+                self.assertIn('tick_capacity', reasons)
+                delay = scheduler.recheck_delay(report)
+                self.f.advance(delay)
+                if delay >= 33:
+                    break
+                scheduler.tick(_retry_only=True)
+                self.wake.assert_not_called()
+                self.f.advance(agent.INTERVAL_SECONDS - delay)
+        self.assertGreaterEqual(delay, 33)
+        self.stop()
+        retry = scheduler.tick(_retry_only=True)
+        self.assertCountEqual([row['reason'] for row in retry['scopes']], ['started', 'started', 'tick_capacity'])
+        self.wake.assert_any_call(slot, scheduler=True)
 
     def test_a_manual_tick_does_not_sleep_and_only_the_previous_hold_can_be_rechecked(self):
         self.f.start(self.f.source)
