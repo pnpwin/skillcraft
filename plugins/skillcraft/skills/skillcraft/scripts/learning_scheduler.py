@@ -670,6 +670,10 @@ class _DirectoryLoop(OSError):
     """Only strict resolution of a registered directory encountered a link loop."""
 
 
+class _InvalidParent(NotADirectoryError):
+    """A parent of a registered directory is no longer a directory."""
+
+
 def _unchanged_path(path):
     try:
         return os.path.realpath(path, strict=True) == str(path)
@@ -679,6 +683,17 @@ def _unchanged_path(path):
         raise _DirectoryLoop(error.errno, error.strerror, path) from error
 
 
+@contextmanager
+def _checking_directory():
+    try:
+        yield
+    except NotADirectoryError as error:
+        # Only directory validation invalidates the scope. A worker launch
+        # can fail with the same errno and still needs a retry.
+        raise _InvalidParent(error.errno, error.strerror, error.filename) from error
+
+
+@_checking_directory()
 def _journal(state):
     path = state / 'journal.sqlite'
     if not _unchanged_path(state):
@@ -846,6 +861,7 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None, r
         record.update(fields)
 
 
+@_checking_directory()
 def _canonical_path(value):
     path = Path(value)
     if not path.is_absolute() or not _unchanged_path(path) or not stat.S_ISDIR(path.lstat().st_mode):
@@ -1552,9 +1568,8 @@ def _held(path):
 
 
 def _inspection_failure(record, now, error):
-    # A loop makes the path invalid. Leave existing deadlines and failure
-    # counts untouched so restoring the directory cannot postpone due work.
-    if isinstance(error, _DirectoryLoop):
+    # Keep prior deadlines and failure counts when a directory is invalid.
+    if isinstance(error, (_DirectoryLoop, _InvalidParent)):
         return {'reason': 'scope_or_journal_invalid'}
     return _retry(record, now, 'temporarily_unavailable')
 
