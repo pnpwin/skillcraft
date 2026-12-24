@@ -1,6 +1,6 @@
 """Conservative capacity advice from the current boot's local timing receipts."""
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from math import ceil
 import sqlite3
@@ -103,17 +103,19 @@ def _excess(observed, baseline):
     return ceil(observed - typical) if observed > typical + noise else 0
 
 
+@dataclass
+class _Recovery:
+    after: int
+    needs_first: bool = False
+    measured: bool = True
+    count: int = 0
+
+
 def _foreground_advice(resource, rows, waited_ms, max_delay, now):
     peers = [row for row in rows if row.resource in (resource, None)]
     foreground = [row for row in peers if row.resource == resource and row.kind == 'foreground']
     if not foreground:
         return Advice()
-    latest = max(foreground, key=lambda row: row.end)
-    if (not latest.healthy or not latest.interval or not latest.group
-            or sum(row.end == latest.end for row in foreground) > 1
-            or any(row.pressure and row.end + row.uncertainty >= latest.start for row in peers)):
-        return Advice()
-
     background = [row for row in peers if row.kind == 'background' and row.resource == resource
                   and row.healthy and row.interval]
     if not background:
@@ -126,38 +128,61 @@ def _foreground_advice(resource, rows, waited_ms, max_delay, now):
         begin = probe.start + probe.uncertainty
         return begin < end and bisect_left(starts, end) > bisect_right(ends, begin)
 
-    if not overlaps(latest, latest.end):
-        return Advice()
-    controls = [row for row in _isolated(peers)
-                if row.resource == resource and row.kind == 'foreground' and row.healthy and row.group == latest.group]
-    # One good result with a reduced load cannot undo a recent slowdown.
-    # Retain the lower limit until the recent comparisons agree again.
-    before, healthy = now, 0
-    for probe in sorted(foreground, key=lambda row: row.end, reverse=True):
-        if (probe.end + probe.uncertainty > before or not probe.healthy or not probe.interval
-                or probe.group != latest.group or not overlaps(probe, probe.end)):
+    controls = defaultdict(list)
+    for row in _isolated(peers):
+        if row.resource == resource and row.kind == 'foreground' and row.healthy and row.group:
+            controls[row.group].append(row)
+
+    latest = max(foreground, key=lambda row: row.end)
+    latest_healthy = False
+    delay = 0
+    recovery = {}
+    # Inspect every slowdown. Only recovery turns must be independent.
+    # Earliest possible reuse is the end plus the clock uncertainty.
+    for probe in sorted(foreground, key=lambda row: row.end + row.uncertainty):
+        if not (probe.healthy and probe.interval and probe.group and overlaps(probe, probe.end)):
             continue
-        baseline = [row for row in controls if row.end + row.uncertainty <= probe.start]
+        baseline = [row for row in controls[probe.group] if row.end + row.uncertainty <= probe.start]
         if len(baseline) < _BASELINE_COUNT:
-            break
+            continue
+        end = probe.end + probe.uncertainty
+        state = recovery.get(probe.group)
         excess = _excess(probe.end - probe.start, [row.end - row.start for row in baseline])
+        first_excess = None
         if probe.first is not None and overlaps(probe, probe.first):
             first = [row.first - row.start for row in baseline if row.first is not None]
             if len(first) >= _BASELINE_COUNT:
-                excess = max(excess, _excess(probe.first - probe.start, first))
+                first_excess = _excess(probe.first - probe.start, first)
+                excess = max(excess, first_excess)
             elif not excess:
-                return Advice()
+                # Preserve the conservative fallback for incomplete first-text comparisons.
+                if probe.group == latest.group and (not state or not state.measured):
+                    recovery[probe.group] = _Recovery(end, measured=False)
+                continue
         if excess:
-            if healthy:
-                return Advice(basis='recovering')
-            # A fresh worker must not reissue the same delay for an old sample.
-            elapsed = max(waited_ms, now - probe.end - probe.uncertainty)
-            return Advice(basis='foreground_slowdown', delay_ms=max(0, min(max_delay, excess) - elapsed))
-        before = probe.start
-        healthy += 1
-        if healthy >= _BASELINE_COUNT:
-            break
-    return Advice(2, 'healthy_overlap') if healthy else Advice()
+            needs_first = bool(first_excess or (state and state.needs_first))
+            recovery[probe.group] = _Recovery(end, needs_first=needs_first)
+            elapsed = max(waited_ms, now - end)
+            delay = max(delay, min(max_delay, excess) - elapsed)
+            continue
+        if probe is latest:
+            latest_healthy = True
+        if state and probe.start >= state.after and (not state.needs_first or first_excess is not None):
+            state.after = end
+            state.count += 1
+            if state.count == _BASELINE_COUNT:
+                del recovery[probe.group]
+
+    if delay or any(state.measured and not state.count for state in recovery.values()):
+        return Advice(basis='foreground_slowdown', delay_ms=delay)
+    if any(state.measured for state in recovery.values()):
+        return Advice(basis='recovering')
+    if (recovery or not latest_healthy
+            or any(row.kind == 'foreground' and row is not latest and row.end + row.uncertainty >= latest.end
+                   for row in peers)
+            or any(row.pressure and row.end + row.uncertainty >= latest.start for row in peers)):
+        return Advice()
+    return Advice(2, 'healthy_overlap')
 
 
 class Signals:

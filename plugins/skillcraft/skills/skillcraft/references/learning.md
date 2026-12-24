@@ -1798,11 +1798,16 @@ call visible across worker exits. The next check retires abandoned slots.
 If a comparable response slows down beyond the usual spread, the scheduler
 keeps one slot and can delay new submissions by the extra latency, up to a
 minute. Time since the slow response and time already spent waiting
-reduce this delay. While that slowdown is still in the comparison window,
-three subsequent, non-overlapping healthy turns under load are needed
-to allow the second slot again. This avoids switching back to two slots
-after a single fast turn with a lighter background load. Recent throttling
-and provider errors can hold the affected provider for a minute from the
+reduce this delay. A faster response cannot cancel the remaining delay.
+While the slowdown and its idle comparisons are still available, the
+second slot requires three healthy turns under load for the same kind
+of work. Each must start at or after the latest possible end of the slow
+turn and of the previous counted turn, including clock uncertainty.
+If the first text slowed down, each recovery turn must also measure
+first text under load. Idle turns and different workloads cannot clear
+the slowdown. If clock uncertainty or a missing provider ID makes the
+last turn ambiguous, the limit stays at one. Recent throttling and
+provider errors can hold the affected provider for a minute from the
 failure. If either call's provider is unknown, the scheduler applies the
 same pause because it cannot rule out a shared provider. Two known,
 different providers remain independent. The pause also applies before a

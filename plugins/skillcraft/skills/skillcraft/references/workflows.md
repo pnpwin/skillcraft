@@ -301,8 +301,10 @@ flowchart TD
     HOLD -->|Other holds| RECHECK
     PROVIDER -->|Yes| CAPACITY{"Comparable interactive timing under background load?"}
     CAPACITY -->|Unknown| ONE_SLOT["One slot per competing route"]
-    CAPACITY -->|Slow| COOL["One slot and a bounded delay reduced by time already waited"]
-    CAPACITY -->|Healthy| TWO_SLOTS["Allow two on a known route"]
+    CAPACITY -->|Slow or delay still pending| COOL["One slot and a bounded delay reduced by time already waited"]
+    CAPACITY -->|Healthy| RECOVERED{"No recent slowdown or three independent comparable turns under load since each slowdown?"}
+    RECOVERED -->|No| ONE_SLOT
+    RECOVERED -->|Yes| TWO_SLOTS["Allow two on a known route"]
     ONE_SLOT --> ROOM{"Start allowed now with the current worker count?"}
     TWO_SLOTS --> ROOM
     COOL --> ROOM
