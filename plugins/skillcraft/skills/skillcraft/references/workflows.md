@@ -289,7 +289,12 @@ flowchart TD
     CHECKPATH -->|Temporary I/O error| PATHRETRY["Defer this scope and retry later"]
     CHECKPATH -->|Valid| RECHECK{"Current approval, quiet interval since live activity and lock available?"}
     RECHECK -->|No| WAIT
-    RECHECK -->|Yes| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
+    RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
+    TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
+    TIMING_SCOPE -->|Match or other client| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
+    TICK -.-> SAVE_SCOPE{"Same Hermes selection under the registry lock?"}
+    SAVE_SCOPE -->|Changed| SKIP_DECISION
+    SAVE_SCOPE -->|Match or other client| SAVE_TICK["Record the scheduler decision"]
     PROVIDER -->|Conflict, unknown provider during a hold or temporary journal read failure| HOLD["Keep the queue and first deferral time without spending an attempt"]
     HOLD -->|Timer recheck| RECHECK
     PROVIDER -->|Yes| CAPACITY{"Comparable interactive timing under background load?"}

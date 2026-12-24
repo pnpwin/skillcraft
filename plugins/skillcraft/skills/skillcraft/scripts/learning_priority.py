@@ -92,9 +92,12 @@ def _fallback_open(record, estimates, now, dry_run):
         # directory might not exist and a live read must not create it.
         record['legacy_prompts'] = seen
     elif record and not dry_run and seen != previous:
+        from scripts import learning_scheduler as scheduler
+
         with registry.edit() as records:
             row = records.get(registry.key(record))
             if row and row['state'] == record['state']:
+                scheduler._check_tick_location(record)
                 observed = row.setdefault('legacy_prompts', {})
                 for key in previous.keys() - seen.keys():
                     observed.pop(key, None)
@@ -170,45 +173,59 @@ def _possible_journal(record):
     return True
 
 
-def _can_read(record, local_worker):
+def _read_scope(record, local_worker):
     from scripts import learning_scheduler as scheduler
 
     with registry.checking_enrollment():
         config = scheduler._current(record, clock_only=True, local_worker=record is local_worker)
-    return config is not None and enabled(config)
+    return config if config is not None and enabled(config) else None
 
 
 def _withdrawn(record, local_worker):
     """Only a confirmed withdrawal can discard an unavailable journal."""
     try:
-        return not _can_read(record, local_worker)
+        return _read_scope(record, local_worker) is None
     except (registry.EnrollmentUnavailable, OSError, ValueError):
         return False
 
 
-def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None):
+def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None, selections=None):
     """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
 
     active = set()
     # Older callers may pass a cached 'current' configuration. Scans shared
     # by several workers have no such hint. Neither path can reuse a grant.
-    for record in (registry.read() if records is None else records).values():
+    for key, record in (registry.read() if records is None else records).items():
         approved = False
         try:
-            if not _can_read(record, local_worker):
+            # Either the queue check or this shared scan can see a profile first.
+            if selections is not None and key in selections:
+                record = scheduler._tick_record(record, selections[key])
+            config = _read_scope(record, local_worker)
+            if config is None:
                 continue
+            if selections is not None and '_profile_directories' in config:
+                record = selections[key] = scheduler._tick_record(record, config)
             approved = True
             path = scheduler._journal(Path(record['state']))
+            # A selected journal can briefly change during SQLite open.
+            identity = record.get('_profile_journal')
+            if identity:
+                from scripts.learning_profile import _opening_state
+
+                opening = _opening_state(path, identity)
             # A dry run must not change WAL read marks or create sidecars.
             reader = (scheduler._snapshot(path, read_only=True) if dry_run else
                       closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.01)))
             with reader as source:
+                if identity and _opening_state(path, identity) != opening:
+                    raise scheduler.JournalSnapshotUnavailable
                 if not dry_run:
                     source.execute('PRAGMA trusted_schema=OFF')
                 # Opening a snapshot and processing live receipts can each
                 # wait for another process. Recheck before each kind of read.
-                db = registry.Inspection(source, lambda: _can_read(record, local_worker))
+                db = registry.Inspection(source, lambda: _read_scope(record, local_worker) is not None)
                 db.check()
                 hints = live(db, record=record, dry_run=dry_run)
                 if signals is not None:

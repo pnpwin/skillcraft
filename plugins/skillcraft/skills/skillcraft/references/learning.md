@@ -440,6 +440,11 @@ handoff. The private `--hermes-journal` argument carries the selected
 journal's device and file numbers. The child checks the original directories
 and inherited lock before reading any journal. A copied directory at the
 same path or a link to another enrolled project cancels the handoff.
+After finding work, the scheduler checks the selected directories and
+journal again before reading foreground timing. The timing scan keeps
+that selection even when another project needs the same scan. Before
+saving the decision, the scheduler checks the selection under the
+registry lock. If it changed, the previous registration stays intact.
 Task work and recovery open an existing database and check the file
 again before using it. If the file
 disappears or changes identity, restore the original journal before retrying.

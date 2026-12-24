@@ -612,7 +612,8 @@ def serve(root, home, descriptor, *, journal_id=None, renewal=False, origin=None
                     resume = min(60 * policy(config)['idle_minutes'], max(1, update['next_due_at'] - now))
                 for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):
                     update.setdefault(field, None)
-                _update(identity, {**update, 'last_check_at': now}, snapshot=record)
+                if _update(identity, {**update, 'last_check_at': now}, snapshot=record) is False:
+                    resume = None
             except _PartialRollback:
                 _update(identity, {'reason': 'publication_rolled_back', 'last_check_at': now}, snapshot=record)
                 resume = None
@@ -846,6 +847,11 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None, r
         if activity and (record.get('last_activity_at') or 0) > fields.get('last_activity_at', 0):
             return
         if snapshot is not None:
+            # A directory or the journal can change while waiting for registry.lock.
+            try:
+                _check_tick_location(snapshot)
+            except (_TickLocationChanged, OSError, registry.EnrollmentUnavailable):
+                return False
             fields = fields.copy()
             # A fast child can already have deferred this launch before the
             # parent reports it. Keep the newer observation and its deadline.
@@ -1593,7 +1599,8 @@ def _recheck_after(waited):
 def _admit(report, config, record, now, occupied, active):
     if report['reason'] != 'ready':
         return False
-    held, readings = active() if active else _demand()
+    _check_tick_location(record)
+    held, readings = active() if active else _demand(selections={registry.key(record): record})
     reason = None
     since = min(now, record.get('capacity_wait_at') or now)
     waited = now - since
@@ -1745,11 +1752,12 @@ def _tick(records, *, dry_run, retry_only=False):
     # Inspect other journals only if there is due work. Reuse this hint for
     # the tick. Each child independently rechecks it before starting.
     snapshot = None
+    selections = {}
 
     def active():
         nonlocal snapshot
         if snapshot is None:
-            snapshot = _demand(records=records, dry_run=dry_run)
+            snapshot = _demand(records=records, dry_run=dry_run, selections=selections)
         return snapshot
 
     occupied = []
@@ -1779,9 +1787,11 @@ def _tick(records, *, dry_run, retry_only=False):
         if retry_only and (record.get('reason') not in tuple(_RESUME)
                            or not record.get('next_due_at') or record['next_due_at'] > now):
             continue
+        key = registry.key(record)
+        record = selections.get(key, record)
         identity = {field: record[field] for field in ('root', 'journal_kind', 'profile', 'state')}
         try:
-            if registry.key(record) in unavailable:
+            if key in unavailable:
                 raise registry.EnrollmentUnavailable
             config = _current(record)
             selected = config if config is not None else _recovery_scope(record, dry_run=dry_run)
@@ -1789,9 +1799,18 @@ def _tick(records, *, dry_run, retry_only=False):
                 update = {'reason': 'policy_unavailable_or_disabled'}
             else:
                 record = _tick_record(record, selected)
+                # Another ready scope can request timing after this one stops.
+                if '_profile_directories' in record:
+                    selections[key] = record
                 path = _journal(Path(record['state']))
                 routes = priority.resources(config) if config else {None}
                 update = _tick_scope(record, config, path, dry_run=dry_run, now=now, active=active, occupied=occupied)
+                if dry_run:
+                    _check_tick_location(record)
+        except _TickLocationChanged:
+            snapshot = None
+            reports.append(_public({**record, 'reason': 'scope_or_journal_invalid'}))
+            continue
         except _PartialRollback:
             update = {'reason': 'publication_rolled_back'}
         except (registry.InspectionStopped, registry.EnrollmentUnavailable):
@@ -1812,7 +1831,13 @@ def _tick(records, *, dry_run, retry_only=False):
             update.setdefault(field, None)
         update['last_check_at'] = now
         if not dry_run:
-            _update(identity, update, snapshot=record)
+            saved = _update(identity, update, snapshot=record)
+            if saved is False:
+                # Discard this selection's contribution to the shared scan.
+                # A worker started before the lock wait still occupies capacity.
+                snapshot = None
+                if update['reason'] != 'started':
+                    update = {'reason': 'scope_or_journal_invalid'}
         reports.append(_public({**record, **update}))
     return reports
 
