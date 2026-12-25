@@ -39,6 +39,84 @@ necessary for these checks.
    in fresh fixtures with a decline and a reinstall while the dialog is open.
    Both must preserve the job.
 
+## A native turn between two Reflect requests
+
+Run the offline control from the repository root with the development
+interpreter. It uses synthetic user and assistant events for both routes.
+
+```sh
+python3 -B -m unittest tests.test_learning_dispatch.ReflectDispatchTests
+```
+
+For native acceptance, run the [Reflect fixture](reflect_turn.py) separately
+from sleep and login. It starts the installed worker with its inherited
+lock, seeds two unrelated tasks and holds the first local response after
+dispatch grants admission. It uses the profile worker for Hermes. The
+foreground prompt must come from the client itself.
+
+| `CLIENT` | Native start | Native success |
+| --- | --- | --- |
+| `opencode` V2 | `session.inbox.enqueued` | `session.execution.succeeded` |
+| `hermes` one-shot chat with `--format stream-json` | `system` with subtype `init` | `result` with exit code zero |
+| `cli` Codex with `exec --json` | `turn.started` | `turn.completed` |
+| `desktop` local Codex app server | `turn/start` | `turn/completed` |
+
+For each client and each `PAIRING` (`same` and `independent`), use a fresh
+private `ROOT` under `/private/tmp`. Put the disposable `HOME`, project
+(`PROJECT`) and installed skill (`SKILL`) under it. Use only loopback, no
+credentials, synthetic inputs and a local foreground server that can pause
+before replying. Record the client, Python and plugin versions and confirm
+registration. Start the client and fixture from a clean environment
+(`env -i`) with a trusted `PATH`. Set `HOME`, `TMPDIR`, `CODEX_HOME` and
+`XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`
+under `ROOT`. Do not inherit external configuration or plugin paths.
+
+Enable project Learning with session capture, background work, Reflect and
+creation. Disable the timer, after-turn work, periodic review, semantic
+grouping, curator, comparison, A/B, automatic application and publication.
+For Hermes, use an auto-importing profile under the test home, set
+`HERMES_HOME` and enable the profile too. Start with an empty journal.
+Name the foreground provider `fixture` (`custom` for Hermes). Select the same
+provider for the background model in the shared case and `independent` in
+the control. For Codex the fixture passes the corresponding provider digest
+at admission. Leave the client on the same foreground provider throughout.
+
+```sh
+mkdir -m 700 "$ROOT/signals"
+python3 -IB tests/reflect_turn.py "$SKILL" "$PROJECT" "$ROOT/signals" "$CLIENT" "$PAIRING"
+```
+
+In a second terminal, inspect the files in `$ROOT/signals`. Limit each
+wait to 120 seconds, including waits for dispatch and client events.
+On timeout, release the local response, stop the test client and fixture
+and record the case as incomplete.
+
+1. After `sent1.json`, send a tool-free native prompt. Hold the foreground
+   response until step 3. In the journal under the state in `where.json`,
+   join `request_starts`, `messages` and `request_routes` on `seq`. Require
+   one open user turn for that session. Compare `request_routes.resource`
+   with `provider` in `where.json`. Both tags (`provider`, `bg`) must be known
+   and equal only for `same`. Hermes may supply the session ID only at exit.
+2. Run `touch "$ROOT/signals/return-first"`. Save the first response hash.
+   - **Shared provider.** Wait for `foreground_active.json`. The fixture
+     observes `Worker.report` because scheduler status omits timerless
+     waits. Require one saved lesson, one completed `run.json` and no
+     `sent2.json`. The two Reflect items must be done and running.
+   - **Independent provider.** Require `sent2.json`, `settled.json` and
+     two lessons before releasing the prompt.
+3. Release the foreground response. Wait for native success and a matching
+   assistant message by harness, session and turn before stopping the
+   client. Either can arrive first. For the shared provider also require
+   `resumed.json`. In `sent2.json`, expect `active` and `matched_terminal`
+   to be 0 and 1 for the shared provider, 1 and 0 for the independent one.
+4. After `settled.json`, verify two distinct submissions with matching
+   run receipts and lessons, an unchanged first response, no publication
+   and no after-turn charges. The batch resource summary must show two
+   `runner_attempts`, two `model_runs`, zero `failed_runs` and zero
+   `unknown_outcomes`. Run `touch "$ROOT/signals/recheck"`. Require
+   `idle.json` with `not_due` and no further submissions. Report the event
+   order and counts for all eight cases and list setup failures separately.
+
 ## Provider-backed checks
 
 Run these checks separately from the empty-batch fixture. Use disposable
