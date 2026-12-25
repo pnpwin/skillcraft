@@ -163,6 +163,44 @@ class SchedulerTests(unittest.TestCase):
         scheduler.record_worker(config, {'status': 'done'})
         self.assertEqual(scheduler.status(config)['last_worker_result'], 'completed')
 
+    def test_queued_deadlines_crossed_between_scheduler_passes(self):
+        projects = [self.config(name, profile=name == 'profile')
+                    for name in ('first', 'second', 'third', 'profile')]
+        for config in projects:
+            self.journal(config)
+            scheduler.start(config)
+
+        self.now += 30
+        scheduler.record_worker(projects[-1], {'status': 'service_unavailable'})
+        before = scheduler.tick()['scopes']
+        self.assertCountEqual([row['reason'] for row in before], ['idle_wait'] * 3 + ['retry_wait'])
+        idle = scheduler._timestamp(self.now + 30).isoformat()
+        retry = scheduler._timestamp(self.now + 60).isoformat()
+        self.assertCountEqual([row['next_due_at'] for row in before], [idle] * 3 + [retry])
+        self.wake.assert_not_called()
+
+        # Miss both deadlines. Unknown providers share a single slot per pass.
+        self.now += 150
+        for remaining in range(3, -1, -1):
+            rows = scheduler.tick()['scopes']
+            self.assertCountEqual([row['reason'] for row in rows],
+                                  ['started'] + ['tick_capacity'] * remaining + ['not_due'] * (3 - remaining))
+            started, = [row for row in rows if row['reason'] == 'started']
+            config = self.wake.call_args.args[0]
+            self.assertEqual(str(config['root']), started['root'])
+            self.assertFalse(scheduler.defer_worker(config))
+            # Only stand in for the worker after it has passed the second check.
+            with learning.connection(config) as db:
+                cursor = db.execute("UPDATE after_turn_queue SET status='done' WHERE status='pending'")
+                self.assertEqual(1, cursor.rowcount)
+            scheduler.record_worker(config, {'status': 'done'})
+            self.now += 60
+
+        for _ in range(2):
+            self.assertEqual(['not_due'] * 4, [row['reason'] for row in scheduler.tick()['scopes']])
+            self.now += 60
+        self.assertEqual(4, self.wake.call_count)
+
     def test_new_messages_reset_idle_without_a_native_timer(self):
         config = self.config()
         path = self.journal(config)
