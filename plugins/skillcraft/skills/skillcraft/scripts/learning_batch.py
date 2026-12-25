@@ -1410,7 +1410,7 @@ def _report(batch, items, config=None, db=None):
 
 
 def _resume_preflight(state, batch_id, slot, reason):
-    from scripts.learning_retries import WAITING_STATUSES, preflight_wait
+    from scripts.learning_retries import WAITING_STATUSES, preflight_wait, saved_preflight
 
     if reason not in WAITING_STATUSES or not slot or slot in {'.', '..'} or Path(slot).name != slot:
         raise ValueError('Invalid scheduled preflight slot or reason')
@@ -1423,7 +1423,8 @@ def _resume_preflight(state, batch_id, slot, reason):
         run = attempt / 'run.json'
         if run.is_symlink():
             raise ValueError('Unsafe saved scheduled preflight result')
-        return run.is_file() and preflight_wait(read_json(run)) == reason
+        receipt = read_json(run) if run.is_file() else None
+        return saved_preflight(attempt, receipt, state, original=output) and preflight_wait(receipt) == reason
 
     previous = output.with_name(output.name + '.' + reason.replace('_', '-'))
     if output.is_symlink() or previous.is_symlink():

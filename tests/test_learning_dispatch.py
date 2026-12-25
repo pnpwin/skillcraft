@@ -857,26 +857,138 @@ class DurableDispatchTests(TestCase):
             self.assertEqual(1, after.status(self.db)['attempts_24h'])
             self.assertEqual(['reflect'], self.case.calls)
 
-    def test_scheduled_deadline_cannot_discard_a_finished_reflection(self):
-        def finish(prompt, output, model, **kwargs):
-            dispatch.current().grant(lambda: None)
-            saved = self.case.propose(prompt, output, model, **kwargs)
-            (output / 'run.json').write_text(json.dumps(saved))
-            (output / 'request.json').write_text(json.dumps({'prompt': prompt, 'harness': kwargs['harness']}))
+    def run_reflect_until(self, stop):
+        from scripts.learning_batch import run_batch
+        from scripts.utils import digest, write_json
+
+        def client(command, request, output, model, **kwargs):
+            self.output = output
+            if stop == 'mismatched-pending':
+                dispatch.current().grant(lambda: None)
+                write_json(output / 'run.json', {'status': 'preflight_error', 'error_code': 'service_unavailable',
+                                                 'run_id': 'a' * 32})
+                raise KeyboardInterrupt
+            dispatch.current().grant(lambda: (output / 'request.pending.json').replace(output / 'request.json'))
+            if stop == 'admitted':
+                raise KeyboardInterrupt
+            if stop == 'preflight-after-admission':
+                write_json(output / 'run.json', {'status': 'preflight_error', 'error_code': 'service_unavailable',
+                                                 'run_id': request['run_id']})
+                return None, '', 1
+            proposal = output / 'fixture'
+            self.case.propose(request['prompt'], proposal, model,
+                              output_schema=request['output_schema'], text_only=request['text_only'])
+            (proposal / 'response.txt').replace(output / 'response.txt')
+            if stop == 'response':
+                raise KeyboardInterrupt
+            receipt = {key: request[key] for key in ('run_id', 'harness', 'model', 'mode')}
+            receipt.update(status='completed', evidence_hashes={'response.txt': digest(output / 'response.txt')})
+            write_json(output / 'run.json', receipt)
+            if stop == 'native':
+                raise KeyboardInterrupt
+            return None, '', 1
+
+        def finish(*args, **kwargs):
+            result = runtime._run_once(*args, **kwargs)
+            if stop == 'preflight-after-admission':
+                return result
+            self.assertEqual('completed', result['status'])
             raise KeyboardInterrupt
 
-        from scripts.learning_batch import run_batch
-
         with (dispatch.automatic(self.case.config, self.db, background=True),
-              patch.object(runtime, 'run_model', side_effect=finish),
-              self.assertRaises(KeyboardInterrupt)):
-            run_batch(self.case.config, self.db, update=self.fail, after_turn_id=self.queue)
+              patch.dict('os.environ', SKILLCRAFT_TEMP=str(self.case.project.parent)),
+              patch.object(dispatch, 'run', side_effect=client),
+              patch.object(runtime, 'run_model', side_effect=finish)):
+            return run_batch(self.case.config, self.db, update=self.fail, after_turn_id=self.queue)
+
+    def interrupt_reflect(self, stop='final'):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_reflect_until(stop)
+        return self.output
+
+    def test_scheduled_deadline_cannot_discard_a_finished_reflection(self):
+        self.interrupt_reflect()
         self.db.execute('UPDATE learning_automation_schedule SET last_started_at=NULL,next_due_at=NULL')
         self.db.commit()
         self.assertEqual('done', self.batch(scheduled=True)['status'])
         self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
         self.assertEqual(1, after.status(self.db)['attempts_24h'])
         self.assertEqual(['reflect'], self.case.calls)
+
+    def assert_interrupted_reflection_blocked(self):
+        from scripts import learning_worker
+
+        first = self.batch()
+        self.assertEqual('blocked', first['status'])
+        self.assertIn('inspect', first['items'][0]['result']['candidate']['reason'].lower())
+        self.assertEqual('not_due', learning_worker.work(self.case.config)['status'])
+        self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+        self.assertFalse(learning.staged_candidates(self.case.config['state']))
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+        self.assertEqual(['reflect'], self.case.calls)
+
+    def test_response_without_receipt_is_not_a_lesson(self):
+        self.interrupt_reflect('response')
+        self.assert_interrupted_reflection_blocked()
+
+    def test_native_receipt_is_not_a_finalized_reflection(self):
+        self.interrupt_reflect('native')
+        self.assert_interrupted_reflection_blocked()
+
+    def test_malformed_reflection_receipt_is_not_a_retry(self):
+        (self.interrupt_reflect() / 'run.json').write_text('[]')
+        self.assert_interrupted_reflection_blocked()
+
+    def test_reflection_requires_the_finalized_response(self):
+        path = self.interrupt_reflect() / 'response.txt'
+        path.write_text(path.read_text() + ' ')
+        self.assert_interrupted_reflection_blocked()
+
+    def test_reflection_requires_the_same_run(self):
+        path = self.interrupt_reflect() / 'run.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'run_id': 'a' * 32}))
+        self.assert_interrupted_reflection_blocked()
+
+    def test_reflection_requires_the_same_lesson_even_if_prompt_matches(self):
+        from scripts.utils import digest, read_json, write_json
+
+        output = self.interrupt_reflect()
+        request, receipt = output / 'request.json', output / 'run.json'
+        write_json(request, {**read_json(request), 'lesson_id': 'a' * 64})
+        run = read_json(receipt)
+        run['evidence_hashes']['request.json'] = digest(request)
+        write_json(receipt, run)
+        self.assert_interrupted_reflection_blocked()
+
+    def test_preflight_with_a_saved_answer_cannot_refund_the_submission(self):
+        path = self.interrupt_reflect() / 'run.json'
+        path.write_text(json.dumps({'status': 'preflight_error', 'error_code': 'service_unavailable'}))
+        self.assert_interrupted_reflection_blocked()
+
+    def test_preflight_cannot_refund_an_admitted_request_without_an_answer(self):
+        from scripts.utils import read_json, write_json
+
+        output = self.interrupt_reflect('admitted')
+        request = read_json(output / 'request.json')
+        write_json(output / 'run.json', {'status': 'preflight_error', 'error_code': 'service_unavailable',
+                                        'run_id': request['run_id']})
+        first = self.batch()
+        self.assertEqual('blocked', first['status'])
+        self.assertEqual(1, first['resources']['summary']['unknown_outcomes'])
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+        self.assertEqual([], self.case.calls)
+
+    def test_conflicting_pending_request_does_not_authorize_retry(self):
+        self.interrupt_reflect('mismatched-pending')
+        self.assertEqual('blocked', self.batch()['status'])
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+        self.assertEqual([], self.case.calls)
+
+    def test_current_client_cannot_undo_its_grant_with_a_preflight_error(self):
+        report = self.run_reflect_until('preflight-after-admission')
+        self.assertEqual('blocked', report['status'])
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+        self.assertEqual(1, report['resources']['summary']['unknown_outcomes'])
 
 
 class InterruptedRevisionTests(TestCase):

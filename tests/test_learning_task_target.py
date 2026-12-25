@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -25,10 +27,14 @@ class TaskTargetTests(unittest.TestCase):
         fixture.capture('west')
         fixture.capture('east')
         phases = []
+        lesson_ids = []
 
         def propose(prompt, output, model, **kwargs):
             phases.append(output.name)
+            lesson_ids.append(kwargs.get('lesson_id'))
             if output.name == 'reflector-target':
+                self.assertTrue(lesson_ids[0])
+                self.assertEqual(lesson_ids[0], lesson_ids[1])
                 payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns"'):])
                 self.assertEqual(payload['eligible_targets'], ['report-owners'])
                 self.assertIn('search-ledger', [entry['name'] for entry in payload['catalog']])
@@ -80,6 +86,26 @@ class TaskTargetTests(unittest.TestCase):
         self.assertEqual(len(fixture.lesson()['task_results']), 2)
         self.assertEqual(fixture.lesson()['status'], 'needs_review')
         self.assertEqual(tree_hash(fixture.skill), before)
+
+    def test_target_selection_does_not_reuse_an_unfinished_response(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / 'reflector-target'
+
+        def interrupted(prompt, output, model, **kwargs):
+            write_json(output / 'request.json', {'prompt': prompt, 'harness': 'codex'})
+            write_json(output / 'response.txt', {'decision': 'skip'})
+            write_json(output / 'run.json', {'status': 'completed'})
+            raise KeyboardInterrupt
+
+        def select():
+            return learning_task_target.focused_proposal(
+                {}, {'turns': [], 'catalog': []}, {}, folder, 'codex', {}, 'offline', timeout=1, skill_name=None)
+
+        with (patch('scripts.learning_worker.approved_runner'),
+              patch('scripts.runtime.run_model', side_effect=interrupted) as model):
+            with self.assertRaises(KeyboardInterrupt):
+                select()
+            self.assertIsNone(select())
+            model.assert_called_once()
 
     def test_prompt_limits_stop_model_invocation(self):
         with patch.object(learning_task_target, 'MAX_PROMPT_BYTES', 1):

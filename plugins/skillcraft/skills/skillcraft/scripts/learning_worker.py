@@ -1177,8 +1177,9 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             output = attempt / 'optimizer'
             from scripts.learning_retries import retry_point
 
+            response = None
             if resume and not retry_point(output, prompt, optimizer_model, optimizer) and output.exists():
-                result = _completed_optimizer(output, prompt, optimizer, optimizer_model)
+                result, response = completed_optimizer(output, prompt, optimizer, optimizer_model)
             else:
                 from scripts.runtime import ModelLaunchDenied
 
@@ -1197,8 +1198,10 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 report['optimizer']['usage'] = read_json(usage)
             if result['status'] != 'completed':
                 raise ValueError(f'Optimizer did not complete: {result["status"]}')
-            proposed = validate_proposal(parse_json_response((attempt / 'optimizer/response.txt').read_text()))
-            response_hash = digest(attempt / 'optimizer' / 'response.txt')
+            if response is None:
+                response = (output / 'response.txt').read_bytes()
+            proposed = validate_proposal(parse_json_response(response.decode('utf-8')))
+            response_hash = hashlib.sha256(response).hexdigest()
             saved_hash = proposal_hash(proposed)
             write_recovery_record(proposal_record(attempt),
                                   proposal_archive(proposed, report, response_hash=response_hash))
@@ -1850,10 +1853,9 @@ def _resume_scheduled_revision(config, existing, job_id, name, source, version):
     return report
 
 
-def _completed_optimizer(folder, prompt, harness, model):
-    """Only reuse the parent's finalized receipt. A native run.json alone is ambiguous."""
+def completed_optimizer(folder, prompt, harness, model, *, output_schema=None, text_only=False, lesson_id=None):
+    """Return the finalized receipt and the exact response bytes it verified."""
     from scripts.compliance import runner_hash
-    from scripts.runtime import model_ref
 
     files = ('request.json', 'response.txt', 'run.json')
     if (folder.resolve() != folder or any(
@@ -1861,17 +1863,28 @@ def _completed_optimizer(folder, prompt, harness, model):
             or (folder / f).stat().st_nlink != 1 for f in files)):
         raise ValueError('Interrupted optimizer has no verified result')
     run = read_json(folder / 'run.json')
-    request = read_json(folder / 'request.json')
-    expected = run.get('evidence_hashes') or {}
+    raw = (folder / 'request.json').read_bytes()
+    request = json.loads(raw)
+    response = (folder / 'response.txt').read_bytes()
+    if not isinstance(run, dict) or not isinstance(request, dict):
+        raise ValueError('Interrupted optimizer has no verified result')
+    if output_schema is not None and (
+            request.get('operation') != 'run' or run.get('model') != request.get('model')
+            or run.get('mode', 'optimizer') != 'optimizer' or request.get('output_schema') != output_schema
+            or request.get('text_only', False) is not text_only or request.get('lesson_id') != lesson_id):
+        raise ValueError('Interrupted reflection has different inputs')
+    expected = run.get('evidence_hashes')
     if (run.get('status') != 'completed' or run.get('harness') != harness
             or run.get('runner_hash') != runner_hash(harness)
             or not request.get('run_id') or run.get('run_id') != request['run_id']
             or request.get('prompt') != prompt or request.get('mode') != 'optimizer'
             or request.get('model') != model_ref(model, harness)
             or request.get('output') != str(folder) or request.get('harness') != harness
-            or any(expected.get(f) != digest(folder / f) for f in files[:2])):
+            or not isinstance(expected, dict)
+            or expected.get('request.json') != hashlib.sha256(raw).hexdigest()
+            or expected.get('response.txt') != hashlib.sha256(response).hexdigest()):
         raise ValueError('Interrupted optimizer has no matching finalized evidence')
-    return run
+    return run, response
 
 
 def _archive_unstarted_validation(attempt):

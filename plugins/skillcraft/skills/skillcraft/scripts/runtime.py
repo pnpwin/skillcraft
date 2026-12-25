@@ -191,7 +191,7 @@ def cancel_runner(proc, output, request):
 def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=None,
               attach=False, files=(), timeout=180, profile=None, operation='run', preparation=None,
               harness='opencode', output_schema=None, additional_instructions=None, text_only=False,
-              trigger_context=None, expected_entry_hash=None, expected_fixtures=None):
+              trigger_context=None, expected_entry_hash=None, expected_fixtures=None, lesson_id=None):
     require_model_consent()
     model_config = model_ref(model, harness)
     selection = harness_metadata(harness)
@@ -327,6 +327,10 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         request['instructions'] = system
     if output_schema is not None:
         request['output_schema'] = output_schema
+    if lesson_id is not None:
+        # Local recovery metadata. Keep the lesson identity out of the model prompt.
+        request['lesson_id'] = lesson_id
+        request['admission_required'] = gated
     if text_only:
         request['text_only'] = True
     request_path = output / ('request.pending.json' if gated else 'request.json')
@@ -401,6 +405,10 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     if response.exists():
         shutil.copy2(response, output / 'outputs' / '_response.txt')
     result = read_json(output / 'run.json')
+    if gated and lesson_id is not None and result.get('status') == 'preflight_error':
+        # A client can lose the acknowledgement after submitting the turn.
+        # The zero-grant branch returned above. Never refund this admission.
+        result['status'] = 'unknown'
     # Keep execution directories for reproducibility and cancellation investigation.
     result['execution_directory'] = str(directory)
     result['fixtures'] = fixture_hashes
