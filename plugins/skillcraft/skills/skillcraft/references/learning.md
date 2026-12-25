@@ -1536,6 +1536,20 @@ status, `last_message_seq` can trail the journal after recovery or exceed its
 maximum after an excluded turn. Removing the prompt clears its content while
 preserving the fact that the user was active.
 
+When a project directory disappears, the scheduler reports `project_missing`
+on the first observation and `project_suspended` on subsequent misses. It
+checks again after 1, 2, 5, 10 and then every 15 minutes while the shared
+scheduler runs. Between checks it skips scheduled work for that project.
+A foreground demand check can still notice the first returning prompt.
+Renewed enrollment cancels the wait. Otherwise the next due pass rechecks
+the project and its permissions.
+
+The original SQLite journal, queued work and worker retry deadline stay
+in place. No directory is moved or copied. A missing journal, an unreadable
+directory, a missing Hermes profile and a disabled policy keep their own
+handling. With only per-project idle timers, the next native event or an
+explicit `scheduler-tick` can resume checks.
+
 A worker launched by the scheduler checks the journal again at startup.
 If a live message arrived during launch,
 the worker leaves the task pending and reports `idle_wait` without using a

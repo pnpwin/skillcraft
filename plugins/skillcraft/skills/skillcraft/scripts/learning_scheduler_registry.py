@@ -214,7 +214,7 @@ def _valid_record(identity, record):
             for seq, value in legacy.items()):
         return False
     return all(type(record.get(field, 0)) is int and record.get(field, 0) >= 0
-               for field in ('consecutive_failures', 'last_message_seq'))
+               for field in ('consecutive_failures', 'last_message_seq', 'root_misses'))
 
 
 def read():

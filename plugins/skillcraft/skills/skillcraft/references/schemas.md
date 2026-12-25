@@ -16,7 +16,10 @@ confers no authority. The registry does not contain prompts or commands.
 `scheduler-tick` returns the mechanism, `dry_run` and a `scopes` list.
 A scope reports its reason and may include ISO timestamps, the message
 sequence, oldest pending task age in seconds and a worker outcome.
-Missing measurements are null. A registry error can set a top-level
+For a missing project, the registry records a bounded `root_misses` count
+and a separate `root_probe_at` timestamp. `project_missing` and
+`project_suspended` expose this time as `next_due_at` without changing
+the worker's `retry_at`. Missing measurements are null. A registry error can set a top-level
 `reason` with an empty list. The scope's `status.scheduler` also reports
 `registered`. A successful handoff has reason `started`. Only journal
 receipts establish the actual batch or publication result.
