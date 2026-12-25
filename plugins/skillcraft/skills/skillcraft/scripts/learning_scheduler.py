@@ -124,14 +124,39 @@ def _start_idle_timer(config, *, environment=None, inherited=None):
         return True
 
 
+def _missing_project(record):
+    """Only absence of the registered project itself warrants suspension."""
+    if record['journal_kind'] == 'project':
+        try:
+            os.lstat(record['root'])
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _waiting_for_project(record, now):
+    # A clock change must not strand a registration past the longest probe.
+    return (record.get('journal_kind') == 'project'
+            and 0 < (record.get('root_probe_at') or 0) - now <= RETRY_DELAYS[-1])
+
+
 def _live_scopes(*, recover=False):
     for record in registry.read().values():
+        if recover and _waiting_for_project(record, time.time()):
+            yield record, None
+            continue
         try:
             config = _current(record)
             if config:
                 _journal(Path(record['state']))
                 yield record, config
             elif recover and _recovery_scope(record) is not None:
+                yield record, None
+        except FileNotFoundError:
+            # Keep the fallback alive even if its only project is away.
+            if recover and _missing_project(record):
                 yield record, None
         except registry.EnrollmentUnavailable:
             # Keep the fallback watcher alive, without arming a scope timer
@@ -676,6 +701,11 @@ def register(config, *, renewal=None):
         previous = scopes.get(item, {})
         if any(previous.get(field) != value for field, value in identity.items()):
             scopes[item] = {**identity, 'registered_at': time.time()}
+        elif previous.get('root_probe_at'):
+            _canonical_path(identity['root'])
+            previous.pop('root_probe_at')
+            previous.pop('root_misses', None)
+            previous.pop('reason', None)
         if renewal and renewal == timer_target(config, profile_only=True) and _held(config['state'] / 'timer.lock'):
             scopes[item]['profile_timer'] = {'target': renewal, 'armed': False}
     return True
@@ -861,6 +891,9 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None, r
         if activity and (record.get('last_activity_at') or 0) > fields.get('last_activity_at', 0):
             return
         if snapshot is not None:
+            if fields.get('root_probe_at') and not _missing_project(record):
+                # The project returned while this tick waited for registry.lock.
+                return False
             # A directory or the journal can change while waiting for registry.lock.
             try:
                 _check_tick_location(snapshot)
@@ -1738,6 +1771,8 @@ def _public(record):
               'last_worker_result', 'last_check_at', 'last_started_at', 'last_completed_at',
               'last_activity_at', 'next_due_at', 'retry_at')
     result = {field: record.get(field) for field in fields}
+    if record.get('root_probe_at'):
+        result['next_due_at'] = record['root_probe_at']
     phase = record.get('dispatch_state')
     if phase in (*_RESUME, 'resumed', 'stopped'):
         result['dispatch_state'] = phase
@@ -1779,18 +1814,26 @@ def _tick(records, *, dry_run, retry_only=False):
     # the tick. Each child independently rechecks it before starting.
     snapshot = None
     selections = {}
+    waiting = []
 
     def active():
         nonlocal snapshot
         if snapshot is None:
+            # A running worker can outlive the absence of its project.
+            # Count it before admitting other work, even before the next probe.
+            while waiting:
+                row = waiting.pop()
+                if not _missing_project(row):
+                    count_worker(row)
             snapshot = _demand(records=records, dry_run=dry_run, selections=selections)
         return snapshot
 
     occupied = []
     unavailable = set()
+
     # A worker inherits its lock before Popen returns. Its parent can die
     # before recording the start, so timestamps alone cannot bound capacity.
-    for record in records.values():
+    def count_worker(record):
         try:
             state = Path(record['state'])
             if ((state / 'worker.lock').exists() and (holder := _current(record))
@@ -1799,7 +1842,13 @@ def _tick(records, *, dry_run, retry_only=False):
         except registry.EnrollmentUnavailable:
             unavailable.add(registry.key(record))
         except (OSError, ValueError):
-            continue
+            pass
+
+    for record in records.values():
+        if _waiting_for_project(record, now):
+            waiting.append(record)
+        else:
+            count_worker(record)
 
     def order(row):
         # A first deferral wins. For equal launch histories, give a scope with
@@ -1812,6 +1861,9 @@ def _tick(records, *, dry_run, retry_only=False):
     for record in sorted(records.values(), key=order):
         if retry_only and (record.get('reason') not in tuple(_RESUME)
                            or not record.get('next_due_at') or record['next_due_at'] > now):
+            continue
+        if _waiting_for_project(record, now):
+            reports.append(_public(record))
             continue
         key = registry.key(record)
         record = selections.get(key, record)
@@ -1842,7 +1894,12 @@ def _tick(records, *, dry_run, retry_only=False):
         except (registry.InspectionStopped, registry.EnrollmentUnavailable):
             update = {'reason': 'policy_unavailable_or_disabled'}
         except FileNotFoundError:
-            update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}
+            if _missing_project(record):
+                misses = min(record.get('root_misses', 0) + 1, len(RETRY_DELAYS))
+                update = {'reason': 'project_missing' if misses == 1 else 'project_suspended',
+                          'root_misses': misses, 'root_probe_at': now + RETRY_DELAYS[misses - 1]}
+            else:
+                update = {'reason': 'scope_or_journal_unavailable', 'retry_at': now + RETRY_DELAYS[0]}
         except WalSnapshotUnavailable:
             update = {'reason': 'live_wal_read_only_snapshot_unavailable'}
         except JournalSnapshotUnavailable:
@@ -1851,6 +1908,8 @@ def _tick(records, *, dry_run, retry_only=False):
             update = _inspection_failure(record, now, error)
         except (ValueError, sqlite3.DatabaseError):
             update = {'reason': 'scope_or_journal_invalid'}
+        if record.get('root_probe_at') and 'root_probe_at' not in update:
+            update.update(root_misses=0, root_probe_at=None)
         if update['reason'] in {'started', 'would_start'}:
             occupied.append(routes)
         for field in ('capacity_wait_at', 'capacity_basis', 'provider_limit'):

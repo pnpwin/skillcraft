@@ -197,6 +197,10 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
     # Older callers may pass a cached 'current' configuration. Scans shared
     # by several workers have no such hint. Neither path can reuse a grant.
     for key, record in (registry.read() if records is None else records).items():
+        # A returning project can have an interactive prompt before its first
+        # completion re-registers it. Only skip an absent root on this path.
+        if record.get('root_probe_at') and scheduler._missing_project(record):
+            continue
         approved = False
         try:
             # Either the queue check or this shared scan can see a profile first.

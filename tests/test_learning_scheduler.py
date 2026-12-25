@@ -819,6 +819,119 @@ class SchedulerTests(unittest.TestCase):
         self.now += 1
         self.check('started')
 
+    def test_missing_project_backs_off_without_touching_experience_then_returns(self):
+        config = self.config()
+        journal = self.journal(config)
+        scheduler.start(config)
+        root = config['root']
+        parked = root.rename(self.home / 'away')
+        before = registry.read()
+        original = journal.read_bytes()
+        self.check('project_missing', dry_run=True)
+        self.assertEqual(before, registry.read())
+        for i, delay in enumerate((*scheduler.RETRY_DELAYS, scheduler.RETRY_DELAYS[-1])):
+            reason = 'project_suspended' if i else 'project_missing'
+            row = self.check(reason)
+            self.assertEqual(row['next_due_at'], scheduler._timestamp(self.now + delay).isoformat())
+            snapshot = registry.read()
+            self.now += delay - 1
+            with patch.object(scheduler, '_current', side_effect=AssertionError('premature project scan')):
+                self.check(reason)
+                self.assertTrue(any(scheduler._live_scopes(recover=True)))
+                self.assertEqual(set(), scheduler.priority.foreground())
+            self.assertEqual(snapshot, registry.read())
+            self.now += 1
+        self.assertEqual(original, journal.read_bytes())
+        self.wake.assert_not_called()
+        parked.rename(root)
+        self.check('would_start', dry_run=True)
+        self.assertEqual(snapshot, registry.read())
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+        with closing(sqlite3.connect(journal)) as db:
+            self.assertEqual(db.execute('SELECT turn FROM messages').fetchall(), [('1',)])
+            self.assertEqual(db.execute('SELECT topic FROM after_turn_queue').fetchall(), [('sample',)])
+
+    def test_missing_project_resumes_on_registration_and_preserves_worker_backoff(self):
+        config = self.config()
+        config['sources'] = ['sessions']
+        config['automation']['continuous_learning'] = {'track_reuse_after_patch': True}
+        self.journal(config)
+        scheduler.start(config)
+        scheduler._update(registry.scope(config), {'retry_at': self.now + 600, 'consecutive_failures': 2})
+        parked = config['root'].rename(self.home / 'away')
+        self.check('project_missing')
+        self.now += 60
+        self.check('project_suspended')
+        parked.rename(config['root'])
+        # A foreground prompt can arrive before completion re-arms the timer.
+        with patch.object(scheduler.priority, 'live', return_value={'interactive'}):
+            self.assertEqual({'interactive'}, scheduler.priority.foreground())
+        scheduler.register(config)
+        row = self.check('retry_wait')
+        self.assertEqual(scheduler._timestamp(self.now + 540).isoformat(), row['retry_at'])
+        self.wake.assert_not_called()
+
+    def test_standard_timer_handoff_rechecks_a_return_before_the_probe(self):
+        project = self.config()
+        self.journal(project)
+        scheduler.start(project)
+        parked = project['root'].rename(self.home / 'away')
+        self.assertTrue(any(scheduler._live_scopes(recover=True)))
+        self.check('project_missing')
+        with (patch.object(scheduler, '_standard_timer_allowed', return_value=True),
+              patch.object(scheduler, '_start_idle_timer') as start):
+            scheduler.rearm_idle_timers()
+            start.assert_not_called()
+            parked.rename(project['root'])
+            scheduler.rearm_idle_timers()
+            self.assertEqual(start.call_count, 1)
+
+    def test_returning_worker_still_occupies_capacity_before_the_probe(self):
+        project = self.config('one')
+        self.journal(project)
+        scheduler.start(project)
+        with learning.private_worker_file(project['state'] / 'worker.lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            parked = project['root'].rename(self.home / 'away')
+            self.check('project_missing')
+            self.now += 60
+            self.check('project_suspended')
+            other = self.config('two')
+            self.journal(other)
+            scheduler.start(other)
+            self.now += 60
+            parked.rename(project['root'])
+            for preview in (True, False):
+                rows = scheduler.tick(dry_run=preview)['scopes']
+                self.assertIn('tick_capacity', [row['reason'] for row in rows])
+                self.wake.assert_not_called()
+        self.now += 1
+        scheduler.tick()
+        self.wake.assert_called_once_with(other, scheduler=True)
+
+    def test_missing_project_does_not_hide_other_work_or_overwrite_a_return(self):
+        config = self.config()
+        other = self.config('other')
+        for scope in (config, other):
+            self.journal(scope)
+            scheduler.start(scope)
+        parked = config['root'].rename(self.home / 'away')
+        self.now += 60
+        update = scheduler._update
+
+        def resume(identity, fields, **options):
+            if fields.get('reason') == 'project_missing':
+                parked.rename(config['root'])
+                scheduler.register(config)
+            return update(identity, fields, **options)
+
+        with patch.object(scheduler, '_update', side_effect=resume):
+            scheduler.tick()
+        self.wake.assert_called_once_with(other, scheduler=True)
+        self.assertTrue(config['root'].is_dir())
+        self.assertNotEqual('project_missing', scheduler.status(config)['reason'])
+
     def test_temporarily_unavailable_journal_is_retried_without_recreating_it(self):
         config = self.config()
         journal = self.journal(config)
