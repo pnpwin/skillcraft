@@ -190,7 +190,7 @@ def _recover_interrupted(config, approved, recovered):
 def recovery_scopes(project, *, only_project=False):
     """Find interrupted publications in the invocation scope and its ancestors."""
     from scripts.learning import has_project_boundary, learning_state
-    from scripts.learning_scheduler_registry import project_identity
+    from scripts.learning_scheduler_registry import ProjectChanged, project_identity
 
     path = Path(project).resolve()
     home = Path.home().resolve()
@@ -201,7 +201,13 @@ def recovery_scopes(project, *, only_project=False):
         state = learning_state(root)
         scope = {'root': root, 'state': state}
         if not state.is_symlink() and state.is_dir():
-            project_identity(root, state=state)
+            try:
+                project_identity(root, state=state)
+            except ProjectChanged:
+                if root == path:
+                    raise
+                # An unconfirmed ancestor cannot recover or block a separate child.
+                continue
             if pending_recovery(scope):
                 yield scope
         if root == home:

@@ -297,6 +297,29 @@ class LearningScopeTests(unittest.TestCase):
         self.assertEqual(learning.config_for(self.project)['state'], config['state'])
         self.assertFalse(registry.read())
 
+    def test_confirmed_child_runs_without_recovering_unconfirmed_parent(self):
+        from scripts import learning_scheduler_registry as registry
+
+        child = self.project / 'child'
+        for root in (self.project, child):
+            self.configure(root, selection='all')
+            self.enable(root)
+        (registry.directory() / 'registry.json').unlink()
+        registry.confirm_project(child)
+        parent = learning.learning_state(self.project)
+        with redirect_stdout(io.StringIO()), patch.object(learning, 'wake') as wake:
+            for pending in (False, True):
+                if pending:
+                    (parent / 'linked-pending.json').write_text('{}')
+                for command in ('inventory', 'native-inventory', 'work'):
+                    with self.subTest(pending=pending, command=command):
+                        extra = ['codex'] if command == 'native-inventory' else []
+                        self.assertEqual(learning.main([command, str(child), *extra]), 0)
+            wake.assert_not_called()
+        with self.assertRaises(registry.ProjectChanged):
+            learning.config_for(self.project)
+        self.assertEqual((parent / 'linked-pending.json').read_text(), '{}')
+
     def test_new_profile_cannot_adopt_an_unconfirmed_shared_enrollment(self):
         from scripts import learning_scheduler_registry as registry
 
