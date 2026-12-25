@@ -117,6 +117,94 @@ and record the case as incomplete.
    `idle.json` with `not_due` and no further submissions. Report the event
    order and counts for all eight cases and list setup failures separately.
 
+## Matched queue comparison
+
+Use [the offline planner](queue_comparison.py) from the repository root.
+It generates synthetic inputs, orders trials and summarizes observations.
+It makes no model calls. The [unit tests](test_queue_comparison.py) replay
+known counts, delays, missing evidence and a failed job without a client.
+
+```sh
+python3 -B -m unittest tests.test_queue_comparison
+python3 -IB tests/queue_comparison.py --fixtures
+python3 -IB tests/queue_comparison.py --blocks 5
+```
+
+Compare the local control and a provider in **separate runs**. First
+freeze the plugin and client versions, provider, model, effort, input
+set, checks and stopping rule. Keep one shared route for both projects.
+For a remote run get explicit approval for that provider, the synthetic
+inputs including background data, and a spending limit. Enforce it before
+each dispatch including retries. Stop if the next dispatch could exceed
+the limit or if the billing route is uncertain. Leave remote results
+inconclusive without permission or sufficient observations.
+
+One block schedules 15 foreground turns and 27 background jobs. Five
+blocks balance positions within each case. Ten also balance adjacent
+mode pairs. A single block is a pilot. These counts exclude retries and
+extra calls such as tool follow-ups. Never treat them as billing limits.
+
+Use the clean profiles described [above](#a-native-turn-between-two-reflect-requests).
+Enable foreground capture only. Use a separate disposable background
+project for each trial, text-only workers and synthetic evidence.
+Disable automatic wakeups, comparison, A/B, curator, grouping, automatic
+application and publication. Isolate the observation from other workers.
+
+| Mode | Work at foreground dispatch |
+| --- | --- |
+| `empty` | None |
+| `pending` | Three distinct queued Reflect tasks |
+| `reflect` | One running Reflect |
+| `improve` | One running Improve optimizer on a synthetic correction |
+| `reflect_queue` | One running Reflect and three more queued |
+
+1. For the local control use a loopback responder with one slot. Return
+   a skip for Reflect after 3.05 s and no change for Improve after 3.15 s.
+   Stream the reference one line at a time starting at 60 ms with 16 ms
+   between lines. Keep synthetic usage counts separate from provider use.
+2. Follow the generated order. In active modes wait for the background
+   request to start. Verify the journal state at dispatch. Start a fresh
+   native turn with only the case's `prompt`. For `tool`, allow just one
+   read-only lookup of the fixed test record returning `QF82. Total 12.`
+   Check the answer against `reference` after trimming outer whitespace.
+   Record client overlap separately from any evidence of server overlap.
+3. After the turn, let the worker finish and run pending jobs in order.
+   Match each original ID to its batch, completed item, successful model
+   result, usage and timing. Require one completion per job. Check that
+   another wake reports `not_due`. This measures controlled draining.
+   Test unattended resumption separately.
+4. Save the schedule fields plus `source` (`local` or `provider`), fixed
+   private `provider` and `model` labels, `foreground` and `jobs` in one
+   JSON object per line. See [sample](test_queue_comparison.py) for the
+   field names. Record unknown numeric values as `null`. Keep failed
+   turns and charges. Leave absent trials out without reordering others.
+   A missing receipt leaves the full sum unknown. `partial` gives the
+   known subtotal and its count of individual receipts, including those
+   from failed turns. A subtotal cannot establish remaining budget.
+
+Use a monotonic clock. For `foreground`, measure from dispatch to first
+nonblank text and terminal event. Count output tokens per second over
+the whole turn, including tool time. Set `overlap` only if a background
+request was in flight at dispatch. In `jobs`, use trial-local integer
+IDs, `running` or `pending` at dispatch, and `reflect` or `improve`.
+Measure each `wait_ms` from its own enqueue to start and `elapsed_ms`
+from the **first** enqueue to that job's confirmed completion. Report
+the median wait within each trial and time until all its jobs finish.
+
+```sh
+python3 -IB tests/queue_comparison.py --blocks 5 --observations "$RUN/observations.jsonl"
+```
+
+Keep the JSON report private. Publish only aggregates across multiple
+trials. For a pilot or a single observation publish counts of trials only.
+Pair each verified turn with the empty control
+in its block and case. Report counts and missing rows alongside each
+metric's sample size. With five independent blocks the sample range
+covers the population median with nominal probability 93.75%. With ten
+the second through ninth values give 97.85%. Shared load can correlate
+blocks. The nearest-rank p95 is the maximum at both sizes. A complete
+measurement alone cannot establish a general slowdown or token savings.
+
 ## Provider-backed checks
 
 Run these checks separately from the empty-batch fixture. Use disposable
