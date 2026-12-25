@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from scripts import learning, learning_candidates as candidates, learning_periodic as periodic
-from scripts.learning_periodic_evaluation import evaluate
 from scripts.utils import digest, load_evals, tree_hash, write_json
 from tests.revision_review_fixtures import approved_review_response
 
@@ -162,6 +161,77 @@ class PeriodicReviewTest(unittest.TestCase):
               patch('scripts.learning_worker.run_model', side_effect=revision_review),
               patch('scripts.learning_candidates.native_catalog_probe', side_effect=catalog_probe)):
             return periodic.run_review(config, db, review_id)
+
+    def test_periodic_audit_waits_before_opening_a_workspace_and_resumes_once(self):
+        from scripts import learning_dispatch
+
+        self.policy['automation']['periodic_review'] = {
+            'mode': 'audit', 'harnesses': {'opencode': {'model': 'fixture/offline'}}}
+        self.enroll()
+        self.publish('Use the word correct.')
+        config = learning.config_for(self.project)
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch('scripts.scheduler_opencode.snapshot_command', side_effect=RuntimeError)):
+            report = self.review(1)
+            self.assertEqual('opencode_unavailable', report['status'])
+            self.assertFalse(report['items'][0].get('finished'))
+            self.assertEqual([], self.quality_calls)
+            self.assertFalse(list((config['state'] / 'periodic-reviews/1').rglob('audit-opencode')))
+
+        def disconnected(skill, evals, workspace, *args, **kwargs):
+            learning_dispatch.start_preparation(workspace / 'pilot/case/with_skill', 'a' * 32)
+            raise learning_dispatch.Deferred('opencode_unavailable')
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(self, 'quality', side_effect=disconnected)):
+            self.assertEqual('opencode_unavailable', self.review(1)['status'])
+        self.assertEqual('done', self.review(1)['status'])
+        self.assertTrue(self.review(1)['items'][0]['finished'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_periodic_partial_comparison_is_not_sent_again_in_the_next_window(self):
+        from scripts import learning_dispatch
+
+        self.policy['automation']['periodic_review'] = {
+            'mode': 'audit', 'harnesses': {'opencode': {'model': 'fixture/offline'}}}
+        self.enroll()
+        self.publish('Use the word correct.')
+
+        def disconnected(skill, evals, workspace, *args, **kwargs):
+            folder = workspace / 'pilot/case/with_skill'
+            learning_dispatch.start_preparation(folder, 'b' * 32)
+            (folder / 'request.pending.json').replace(folder / 'request.json')
+            raise learning_dispatch.Deferred('opencode_unavailable')
+
+        with patch.object(self, 'quality', side_effect=disconnected) as quality:
+            first = self.review(1)['items'][0]
+            self.assertEqual('empty', self.review(2)['status'])
+            self.assertEqual('awaiting_checks', first['status'])
+            quality.assert_called_once()
+
+    def test_periodic_script_audit_retries_only_before_first_admission(self):
+        from scripts import learning_dispatch
+        from scripts.learning_periodic_evaluation import evaluate_static
+
+        config = learning.config_for(self.project)
+        workspace = config['state'] / 'periodic-reviews/1/audit-opencode'
+        folder = workspace / 'runs/case/with_skill'
+
+        def disconnected(*args, **kwargs):
+            learning_dispatch.start_preparation(folder, 'b' * 32)
+            if issued:
+                (folder / 'request.pending.json').replace(folder / 'request.json')
+            raise learning_dispatch.Deferred('opencode_unavailable')
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch('scripts.learning_script_ab.evaluate_static_pair', side_effect=disconnected) as compare):
+            for issued in (False, True):
+                with self.assertRaises(ValueError if issued else learning_dispatch.Deferred):
+                    evaluate_static(config, 'fixture-skill', {}, [], workspace, 'opencode',
+                                    {'model': 'fixture/offline'}, repeats=1, timeout=1, fixture_base=self.project)
+                self.assertEqual(issued, workspace.exists())
+            self.assertTrue((folder / 'request.json').is_file())
+            self.assertEqual(2, compare.call_count)
 
     def test_owner_opt_out_cancels_frozen_reconsideration_before_new_calls(self):
         from scripts.learning_defaults import PREFERENCES
@@ -473,10 +543,10 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(tree_hash(self.live), item['active_hash'])
         self.assertEqual('reviewed_evidence', item['status'])
 
-    def test_include_existing_false_skips_strict_description_for_manual_skill(self):
+    def enable_description(self, *, include_existing):
         self.policy['automation']['reflect'] = True
         self.policy['automation']['continuous_learning'] = {'optimize_description': True}
-        self.policy['automation']['periodic_review']['include_existing'] = False
+        self.policy['automation']['periodic_review']['include_existing'] = include_existing
         self.skill(self.live, 'Keep the documented rule.')
         for part in ('train', 'holdout'):
             fixture = self.project / f'{part}.json'
@@ -484,7 +554,29 @@ class PeriodicReviewTest(unittest.TestCase):
             data['evals'][0]['trigger_negatives'] = [f'Translate the separate {part} fixture.']
             write_json(fixture, data)
         self.enroll()
+
+    def test_partial_description_review_does_not_repeat_the_first_probe(self):
+        from scripts import learning_dispatch
+
+        self.enable_description(include_existing=True)
+
+        def disconnected(config, db, plan, entry, directory, *args):
+            folder = directory / 'selection-fixture/before/train'
+            learning_dispatch.start_preparation(folder, 'b' * 32)
+            (folder / 'request.pending.json').replace(folder / 'request.json')
+            raise learning_dispatch.Deferred('opencode_unavailable')
+
+        with patch('scripts.learning_description.review', side_effect=disconnected) as review:
+            report = self.review(1)
+            self.assertEqual('awaiting_checks', report['items'][0]['status'])
+            self.review(1)
+            self.review(2)
+            review.assert_called_once()
+
+    def test_include_existing_false_skips_strict_description_for_manual_skill(self):
         from scripts.learning_description import opportunities
+
+        self.enable_description(include_existing=False)
 
         config = learning.config_for(self.project)
         with learning.connection(config) as db:

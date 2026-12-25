@@ -161,6 +161,57 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(self.entry().read_text(), 'refresh')
             self.assertNotIn('warning', self.record())
 
+    def test_codex_refresh_without_node_then_trusted_rebind_without_a_version_bump(self):
+        from scripts import scheduler_opencode as op
+
+        node = self.home / 'node'
+        node.write_bytes(b'old')
+        node.chmod(0o700)
+        self.enterContext(patch.object(op, 'NODE_SEARCH', str(self.home)))
+        self.enterContext(patch.object(op, 'NODE_INSTALLATIONS', (self.home,)))
+        runner = self.source / 'scripts/opencode-runner'
+        (runner / 'src').mkdir(parents=True)
+        for name in ('package.json', 'package-lock.json', op.INTEGRITY):
+            (runner / name).write_text('{}')
+
+        def build(source, stage):
+            (stage / 'scripts/opencode-runner' / op.BUNDLE).touch(mode=0o600)
+
+        with patch.object(op, '_build_bundle', side_effect=build), patch.object(op, '_check_node'):
+            lifecycle.activate('codex')
+        old = self.entry()
+        self.assertTrue(agent.manage('status')['opencode']['available'])
+        node.unlink()
+        (self.source / 'scripts/learning.py').write_text('refresh')
+        with patch.object(op, '_build_bundle', side_effect=AssertionError('unexpected build')):
+            lifecycle.activate('codex')
+            waiting = self.entry()
+            self.assertNotEqual(old, waiting)
+            self.assertEqual(waiting.read_text(), 'refresh')
+            status = agent.manage('status')
+            self.assertTrue(status['active'])
+            self.assertFalse(status['opencode']['available'])
+            self.assertIn('Node.js 22', status['opencode']['reason'])
+            node.write_bytes(b'new')
+            node.chmod(0o700)
+            with patch.object(op, '_check_node') as verify:
+                with self.assertRaises(RuntimeError):
+                    op.snapshot_command(waiting.parent / 'opencode-runner')
+                verify.assert_not_called()
+                verify.side_effect = ValueError('unsupported runtime')
+                lifecycle.activate('codex')
+                self.assertEqual(self.entry(), waiting)
+                self.assertTrue(agent.active())
+                verify.side_effect = None
+                lifecycle.activate('codex')
+                self.assertNotEqual(self.entry(), waiting)
+                self.assertTrue(agent.manage('status')['opencode']['available'])
+                lifecycle.activate('codex')
+                self.assertEqual(verify.call_count, 2)
+        self.ask.assert_called_once()
+        agent._verify_runtime(old)
+        agent._verify_runtime(waiting)
+
     def test_fallback_requires_the_same_verified_source(self):
         cache = self.source / 'scripts/__pycache__'
         cache.mkdir()

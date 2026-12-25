@@ -34,6 +34,10 @@ class Deferred(Exception):
         self.reason = reason
 
     def report(self):
+        if self.reason == 'opencode_unavailable':
+            from scripts.scheduler_opencode import UNAVAILABLE
+
+            return {'status': self.reason, 'reason': UNAVAILABLE, 'items': []}
         if self.reason == 'service_unavailable':
             return {'status': self.reason, 'items': []}
         return {'status': 'not_due', 'preflight_deferred': True, 'reason': self.reason, 'items': []}
@@ -134,6 +138,35 @@ def prepared(folder, run_id=None, *, original=None, state=None):
                     'runner_lost', 'preflight_error', 'failed', 'runner_error', 'cancelled', 'timeout'}):
             return False
     return not promoted or rejected_handoff(folder, saved, record)
+
+
+class PartialValidation(ValueError):
+    """Keep an issued comparison for review without scheduling a replay."""
+
+
+def validation_unissued(workspace):
+    """Only unissued or explicitly rejected requests can be prepared again."""
+    if workspace.is_symlink() or (workspace / 'benchmark.json').exists():
+        return False
+    records = ('request.pending.json', 'request.json', 'run.json')
+    folders = {f.parent for kind in records for f in workspace.rglob(kind)}
+    return all(prepared(folder) for folder in folders)
+
+
+@contextmanager
+def validation_workspace(workspace):
+    """Retain partial A/B results and free only an unissued workspace for retry."""
+    try:
+        yield
+    except Deferred as pause:
+        if pause.reason != 'opencode_unavailable':
+            raise
+        if pause.previous_attempts or not validation_unissued(workspace):
+            raise PartialValidation('OpenCode became unavailable during A/B. '
+                                    f'Review partial results in {workspace.name}.') from pause
+        if workspace.exists():
+            workspace.rename(workspace.with_name('.unsubmitted-' + uuid.uuid4().hex))
+        raise
 
 
 def retire_prepared(folder):
@@ -392,6 +425,10 @@ class Worker:
 def before_attempt(model, options):
     if (worker := current()) and options.get('operation', 'run') == 'run':
         harness = options.get('harness', 'opencode')
+        if harness == 'opencode':
+            from scripts.scheduler_opencode import require_runner
+
+            require_runner((harness,))
         route = priority.resource(harness, model)
         if route is None and harness in ('codex', 'chatgpt'):
             worker.wait(route, resolving=True)

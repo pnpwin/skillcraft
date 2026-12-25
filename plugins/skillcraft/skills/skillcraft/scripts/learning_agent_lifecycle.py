@@ -342,13 +342,12 @@ def _needs_refresh(record, entry, previous, source):
         return False
     if not record.get('version') or entry['version'] > record['version']:
         return True
-    if entry['client'] == 'opencode':
-        from scripts.scheduler_opencode import BUNDLE
-        runtime = agent._home() / STATE / record['runtime']
-        if not (runtime / 'scripts/opencode-runner' / BUNDLE).is_file():
-            return True
+    from scripts.scheduler_opencode import BUNDLE, needs_refresh
+    runner = agent._home() / STATE / record['runtime'] / 'scripts/opencode-runner'
+    if entry['client'] == 'opencode' and not (runner / BUNDLE).is_file():
+        return True
     if record['digest'] == entry['digest']:
-        return False
+        return needs_refresh(runner)
     current = record['installs'][record['current']]
     if entry.get('config') and entry['config'] == current.get('config'):
         # A Git update can move OpenCode to a fresh cache while retaining the

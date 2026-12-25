@@ -145,7 +145,19 @@ def _catchup_remaining(db, automation, now=None):
     return max(0, MAX_CATCHUP_BATCHES - len(passes))
 
 
-def due(db, automation, *, now=None, include_tasks=True, include_catchup=False):
+def paused_opencode(db):
+    """Keep waiting batches resumable without letting them monopolize a journal."""
+    from scripts.scheduler_opencode import snapshot_ready
+
+    if not {'report', 'after_turn_id'} <= {row[1] for row in db.execute('PRAGMA table_info(learning_batches)')}:
+        return {}
+    paused = dict(db.execute(
+        "SELECT id,after_turn_id FROM learning_batches WHERE status='running' AND json_valid(report) "
+        "AND json_extract(report,'$.status')='opencode_unavailable'"))
+    return paused if paused and not snapshot_ready() else {}
+
+
+def due(db, automation, *, now=None, include_tasks=True, include_catchup=False, paused=None):
     """Return whether automatic work is due, persisting its next-run time."""
     _ensure_schema(db)
     if not isinstance(automation, dict) or not any(automation.get(key) is True for key in ("create", "improve")):
@@ -159,7 +171,10 @@ def due(db, automation, *, now=None, include_tasks=True, include_catchup=False):
         )
         return True
     # An interrupted batch is resumable immediately, regardless of interval.
-    if db.execute("SELECT 1 FROM learning_batches WHERE status='running' AND manual_topic IS NULL LIMIT 1").fetchone():
+    running = db.execute("SELECT id FROM learning_batches WHERE status='running' AND manual_topic IS NULL").fetchall()
+    if running and paused is None:
+        paused = paused_opencode(db)
+    if any(batch[0] not in paused for batch in running):
         return True
     next_due, last_started = row[1], row[2]
     if last_started:
@@ -229,6 +244,10 @@ def batch_status(config, db, *, now=None):
 def approved_catalog_probe(config, harnesses, skill_name):
     from scripts.learning_candidates import native_catalog_probe
     from scripts.learning_worker import approved_runner, runner_environment
+    from scripts.scheduler_opencode import require_runner
+
+    if config.get('task_profile') is None:
+        require_runner(harnesses)
 
     def catalog_probe(target_path, *, harness):
         probes = []
@@ -405,6 +424,26 @@ def resume_verified_creation(candidate, attempt, cases, harness, model, settings
 
 
 def create_candidate(config, db, name, settings, observations, batch_id, *, staged_id=None):
+    """Keep the entire qualification, including the trigger checks, behind one replay decision."""
+    from scripts.learning_dispatch import Deferred, validation_unissued
+
+    identity = _json([config.get("fingerprint"), name, _row_ids(observations)])
+    candidate_id = staged_id or f"auto-{batch_id}-{sha256(identity.encode()).hexdigest()[:16]}"
+    attempt = Path(config["state"]) / "batches" / str(batch_id) / name
+    try:
+        return _create_candidate(config, db, name, settings, observations, batch_id, attempt, candidate_id, staged_id)
+    except Deferred as pause:
+        if pause.reason != 'opencode_unavailable':
+            raise
+        checks = list(attempt.glob('verification-*'))
+        if not checks or (not pause.previous_attempts and all(map(validation_unissued, checks))):
+            raise
+        return {'status': 'awaiting_checks', 'ab': 'incomplete', 'candidate_id': candidate_id,
+                'workspace': str(attempt), 'reason': 'OpenCode became unavailable after A/B started. '
+                'Review the saved draft and results before publication.'}
+
+
+def _create_candidate(config, db, name, settings, observations, batch_id, attempt, candidate_id, staged_id):
     """Draft and verify a new skill from training-only, approved evidence.
 
     The optimizer sees confirmed training signals and train cases only. Holdout
@@ -420,9 +459,6 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     from scripts.utils import parse_frontmatter, parse_json_response, write_json
 
     topic = settings.get("automation_topic", name)
-    identity = _json([config.get("fingerprint"), name, _row_ids(observations)])
-    candidate_id = staged_id or f"auto-{batch_id}-{sha256(identity.encode()).hexdigest()[:16]}"
-    attempt = Path(config["state"]) / "batches" / str(batch_id) / name
 
     def finish_creation_recovery(candidate_record):
         """Commit creation holdouts after publication, including interrupted retries."""
@@ -641,6 +677,13 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
     if not evidence and not staged_id:
         return {"status": "awaiting_checks", "reason": "No confirmed observations map to approved training cases"}
 
+    compare = ((config.get('automation') or {}).get('ab_before_apply') is not False
+               and config.get('learning_permissions', {}).get('comparison') is not False)
+    if compare and splits['holdout']:
+        from scripts.scheduler_opencode import require_runner
+
+        require_runner(harnesses)
+
     # Only training cases and sanitized confirmations enter the optimizer call.
     train_payload = [{"id": row["id"], "prompt": row["prompt"],
                       "checks": row.get("checks", [])} for row in splits["train"]]
@@ -718,8 +761,7 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                                   collision_roots=collisions, target=Path(candidate['target_path']))
         except (OSError, ValueError) as error:
             return {'status': 'needs_review', 'candidate': candidate, 'reason': sanitize(str(error))[:350]}
-    if ((config.get('automation') or {}).get('ab_before_apply') is False
-            or config.get('learning_permissions', {}).get('comparison') is False):
+    if not compare:
         return {'status': 'awaiting_checks', 'candidate': candidate, 'ab': 'skipped',
                 'reason': 'Automatic A/B is disabled. The staged draft is available for manual verification.'}
     if not splits["holdout"]:
@@ -1297,22 +1339,21 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
                 json.loads(row['result']).get('status') in {
                     'reflection_preflight_error', 'awaiting_review', *WAITING_STATUSES})
     }
-    # A suspended after-turn batch still owns its observations. Replanning
-    # them in a due batch would bypass the queue's service retry policy.
+    # A suspended batch still owns its evidence until it can resume.
     held = set()
     if reflect_topic is None:
-        held = {r[0] for r in db.execute(
-            "SELECT j.value FROM learning_batches b JOIN learning_batch_items i ON i.batch_id=b.id "
-            "JOIN json_each(i.row_ids) j WHERE b.status='running' AND b.after_turn_id IS NOT NULL "
-            "AND i.source_table='observations' AND i.status IN ('pending','running') AND i.scope_hash=?",
+        held = {tuple(r) for r in db.execute(
+            "SELECT i.source_table,j.value FROM learning_batches b JOIN learning_batch_items i ON i.batch_id=b.id "
+            "JOIN json_each(i.row_ids) j WHERE b.status='running' "
+            "AND i.status IN ('pending','running') AND i.scope_hash=?",
             (scope_hash,))}
-        held.update(reserved_sources)
+        held.update(('observations', row_id) for row_id in reserved_sources)
 
     def unprocessed(items):
         return [item for item in items if (
             item["operation"], item["name"], item["topic"], _json(_row_ids(item["rows"]))
-        ) not in processed and not (held and item.get('source_table') == 'observations'
-                                    and held.intersection(_row_ids(item['rows'])))]
+        ) not in processed and not any((item.get('source_table'), row_id) in held
+                                        for row_id in _row_ids(item['rows']))]
 
     candidates = unprocessed(candidates)
     if automation.get('reflect') and _table_exists(db, 'observations'):
@@ -1484,13 +1525,17 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         reflect_topic = queued['topic']
     if reflect_topic is not None and (not reflect_topic.strip() or not automation.get('reflect')):
         raise ValueError('Early review needs one topic and an approved reflection policy')
-    legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
-                                        "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
-                             if reflect_topic is None and not profile_tasks else None)
+    def manual_running(paused):
+        return (reflect_topic is None and not profile_tasks and any(
+            row[0] not in paused for row in db.execute(
+                "SELECT id FROM learning_batches WHERE status='running' "
+                "AND manual_topic IS NOT NULL AND after_turn_id IS NULL")))
+
+    paused = paused_opencode(reader)
     if after_turn_id is not None:
         # Seeding or recomputing the deadline may wait for a writer even
         # when this handoff returns before taking the batch lock.
-        scheduled_due = due(reader, automation, now=now)
+        scheduled_due = due(reader, automation, now=now, paused=paused)
         if claim_check:
             if scheduled_due and db.in_transaction:
                 reader.commit()
@@ -1498,7 +1543,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 claim_check()
         if scheduled_due:
             return {'status': 'scheduled_due', 'items': []}
-    if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now, include_catchup=True):
+    if reflect_topic is None and not manual_running(paused) and not due(
+            db, automation, now=now, include_catchup=True, paused=paused):
         return {"status": "not_due", "items": []}
     with _batch_lock(config):
         if claim_check:
@@ -1519,10 +1565,10 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 reader.commit()
                 return {'status': 'approval_changed', 'items': []}
         # Recheck after locking because another hook may have completed the run.
-        legacy_manual_running = (db.execute("SELECT 1 FROM learning_batches WHERE status='running' "
-                                            "AND manual_topic IS NOT NULL AND after_turn_id IS NULL LIMIT 1").fetchone()
-                                 if reflect_topic is None and not profile_tasks else None)
-        if reflect_topic is None and not legacy_manual_running and not due(db, automation, now=now, include_catchup=True):
+        paused = paused_opencode(reader)
+        legacy_manual_running = manual_running(paused)
+        if reflect_topic is None and not legacy_manual_running and not due(
+                db, automation, now=now, include_catchup=True, paused=paused):
             return {"status": "not_due", "items": []}
         stamp = _stamp(now)
         scope_hash = _scope_hash(config)
@@ -1532,8 +1578,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             # due time arrives; the queued lesson remains available to that batch.
             early = db.execute(
                 "SELECT * FROM learning_batches WHERE status='running' AND after_turn_id IS NOT NULL "
+                "AND id NOT IN (SELECT value FROM json_each(?)) "
                 "AND after_turn_id NOT IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 1",
-                (_json(list(reserved_transfers or ())),)).fetchone()
+                (_json(list(paused)), _json(list(reserved_transfers or ())))).fetchone()
             from scripts import learning_dispatch
             from scripts.learning_scheduler import service_queue_allowed
 
@@ -1565,6 +1612,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             "AND after_turn_id IS NULL AND manual_topic IS NOT NULL" if legacy_manual_running else
             "AND after_turn_id IS NULL" if reflect_topic is not None else "AND manual_topic IS NULL")
         batch_args = (after_turn_id,) if after_turn_id is not None else ()
+        if paused and reflect_topic is None:
+            batch_clause += " AND id NOT IN (SELECT value FROM json_each(?))"
+            batch_args = (_json(list(paused)),)
         batch = reader.execute(f"SELECT * FROM learning_batches WHERE status='running' {batch_clause} ORDER BY id LIMIT 1",
                                batch_args).fetchone()
         if claim_check:
@@ -1572,7 +1622,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if batch is not None and reflect_topic is not None and after_turn_id is None:
             return {'status': 'blocked', 'reason': 'Resume the running batch before requesting early review', 'items': []}
         if batch is None:
-            scheduled = reflect_topic is None and due(db, automation, now=now, include_tasks=False)
+            scheduled = reflect_topic is None and due(db, automation, now=now, include_tasks=False, paused=paused)
             pair_only = reflect_topic is None and not scheduled and _pair_ready(db, automation)
             catchup_only = reflect_topic is None and not scheduled and not pair_only
             schedule_kind = ('scheduled' if scheduled else 'pair' if pair_only else
@@ -1905,6 +1955,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     db.execute("UPDATE after_turn_queue SET status='pending',updated_at=? WHERE id=?",
                                (_stamp(), batch['after_turn_id']))
                 _commit_item(db, pending_timings)
+                if pause.reason == 'opencode_unavailable':
+                    # The next item may use another client in the same journal.
+                    continue
                 raise
             except (OSError, TypeError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
                 if transfer_check and isinstance(error, ModelLaunchDenied) and not error.previous_attempts:
@@ -1920,7 +1973,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             _commit_item(db, pending_timings)
 
         items = db.execute("SELECT * FROM learning_batch_items WHERE batch_id=? ORDER BY ordinal", (batch_id,)).fetchall()
-        unfinished = any(row["status"] in {"pending", "running"} for row in items)
+        unfinished = sum(row["status"] in {"pending", "running"} for row in items)
+        waiting_for_node = 0
         result_statuses = []
         started_attempt = False
         pending_waits = set()
@@ -1939,11 +1993,16 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                         completed_transfers.add(tuple(json.loads(row['row_ids'])))
                     if row['status'] == 'pending' and result.get('status') in WAITING_STATUSES:
                         pending_waits.add(result['status'])
+                    if (row['status'] == 'pending' and result.get('status') == 'dispatch_pending'
+                            and result.get('reason') == 'opencode_unavailable'):
+                        waiting_for_node += 1
                     candidate = result.get("candidate")
                     started_attempt |= isinstance(candidate, dict) and candidate.get("started_attempt") is True
                 except (TypeError, ValueError):
                     pass
         waiting = waiting_status(result_statuses)
+        if unfinished and waiting_for_node == unfinished:
+            pending_waits.add('opencode_unavailable')
         status = ((waiting_status(pending_waits) or "running") if unfinished else
                   waiting if waiting else
                   "blocked" if "blocked" in result_statuses else
@@ -1952,6 +2011,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                   "awaiting_checks" if "awaiting_checks" in result_statuses else "done")
         batch_obj = dict(db.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone())
         report = _report({**batch_obj, "status": status, "updated_at": _stamp()}, items, config, db)
+        if status == 'opencode_unavailable':
+            report['reason'] = WAITING_STATUSES[status]
         if status in WAITING_STATUSES and retry_reservation and not report['resources']['summary']['model_runs']:
             from scripts.learning_after_turn import release_attempt
 

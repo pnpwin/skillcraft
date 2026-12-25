@@ -1176,6 +1176,7 @@ class LearningTest(unittest.TestCase):
               patch('scripts.learning_script_apply.publish_script_draft', wraps=publish_script_draft) as publish,
               patch('scripts.learning_promotion._run_isolated_tests') as execute):
             batch = learning_worker.work(self.config)
+            optimizer.assert_called_once()
             result = batch['items'][0]['result']['candidate']
             self.assertEqual('awaiting_checks', result['status'], result)
             report = json.loads(Path(result['report']).read_text())
@@ -1201,6 +1202,38 @@ class LearningTest(unittest.TestCase):
         quality.assert_not_called()
         execute.assert_not_called()
         self.assertEqual(before, tree_hash(self.source))
+
+    def test_scheduled_script_resumes_same_draft_before_first_ab_request(self):
+        from scripts import learning_dispatch
+
+        self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': True}
+        self.configuration['skills']['demo']['editable'] = ['scripts/*.sh']
+        script = self.source / 'scripts/existing.sh'
+        script.parent.mkdir()
+        script.write_text('printf old\n')
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+
+        def propose(prompt, out, *_args, **_kwargs):
+            write_json(out / 'response.txt', {'rationale': 'Fix the date', 'changes': [
+                {'path': 'scripts/existing.sh', 'content': 'printf fixed\n'}]})
+            return {'status': 'completed'}
+
+        with (learning.connection(self.config) as db, learning_dispatch.automatic(self.config, db, background=True),
+              patch.object(learning_worker, 'run_model', side_effect=propose) as optimizer,
+              patch('scripts.learning_script_apply._qualify_ab', side_effect=[
+                  learning_dispatch.Deferred('opencode_unavailable'), ValueError('comparison completed without gain')
+              ]) as compare):
+            args = (self.config, db, 'demo', self.config['skills']['demo'],
+                    db.execute('SELECT * FROM evidence ORDER BY id').fetchall(), 1)
+            with self.assertRaises(learning_dispatch.Deferred):
+                learning_worker.scheduled_revision(*args)
+            result = learning_worker.scheduled_revision(*args)
+            self.assertEqual(2, compare.call_count, result)
+            self.assertEqual([result['candidate_id']] * 2, [c.args[4]['id'] for c in compare.call_args_list])
+            optimizer.assert_called_once()
+            self.assertEqual('printf old\n', script.read_text())
 
     def test_scheduled_script_revision_uses_static_review_on_existing_no_ab_policy(self):
         from scripts.learning_candidates import load_candidate
@@ -1309,6 +1342,27 @@ class LearningTest(unittest.TestCase):
                                               '--model', 'gpt-test']))
         manual.assert_called_once()
         self.assertFalse((self.project / '.agents/skills/metrics-labels').exists())
+
+    def test_mixed_revision_waits_before_starting_validation_but_allows_a_codex_only_draft(self):
+        from scripts.learning_dispatch import Deferred, automatic
+
+        self.configuration['automation'] = {'improve': True, 'reflect': True}
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        settings = {**self.config['skills']['demo'], 'auto_apply': False,
+                    'harnesses': {'codex': {'model': 'gpt-test'}, 'opencode': {'model': 'fixture/offline'}}}
+        with (learning.connection(self.config) as db, automatic(self.config, db, background=True),
+              patch('scripts.scheduler_opencode.snapshot_command', side_effect=RuntimeError),
+              patch.object(learning_worker, 'revise', return_value={'status': 'awaiting_checks'}) as revise):
+            rows = db.execute('SELECT * FROM evidence ORDER BY id').fetchall()
+            with self.assertRaises(Deferred) as pause:
+                learning_worker.scheduled_revision(self.config, db, 'demo', settings, rows, 1)
+            self.assertEqual('opencode_unavailable', pause.exception.reason)
+            revise.assert_not_called()
+            self.config['automation']['ab_before_apply'] = False
+            learning_worker.scheduled_revision(self.config, db, 'demo', settings, rows, 1)
+            revise.assert_called_once()
 
     def test_scheduled_revision_withholds_notes_from_another_skills_holdout(self):
         self.configuration['automation'] = {'improve': True, 'reflect': True}

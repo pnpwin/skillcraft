@@ -205,6 +205,25 @@ class ScriptApplyTests(unittest.TestCase):
                 for name in refs:
                     (self.source / 'references' / name).unlink(missing_ok=True)
 
+    def test_script_ab_preserves_issued_request_when_opencode_disappears(self):
+        from scripts import learning_dispatch as dispatch
+
+        self.enable_policy(requires_ab=True)
+        candidate = self.stage(**{'extra.py': 'VALUE = "new"\n'})
+        requests = []
+
+        def interrupted(_config, _name, _source, _snapshot, _record, attempt, *_args, **_kwargs):
+            folder = attempt / 'opencode/runs/case/active'
+            dispatch.start_preparation(folder, 'c' * 32)
+            requests.append((folder / 'request.pending.json').replace(folder / 'request.json'))
+            raise dispatch.Deferred('opencode_unavailable')
+
+        with (patch('scripts.learning_script_apply._qualify_ab', side_effect=interrupted),
+              self.assertRaises(dispatch.PartialValidation)):
+            self.apply(candidate, ab_inputs={'train': [], 'holdout': []})
+        self.assertTrue(requests[0].is_file())
+        self.assertEqual(candidate['source_hash'], tree_hash(self.source))
+
     def test_strict_policy_publishes_after_independent_gain_and_reuses_bound_ab(self):
         self.enable_policy(requires_ab=True)
         candidate = self.stage(**{'extra.py': 'VALUE = "new"\n'})

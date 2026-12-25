@@ -3,12 +3,11 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'plugins/skillcraft/skills/skillcraft'
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning_automation import parse_automation
 from scripts.learning_periodic_schedule import (
@@ -64,6 +63,15 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         mark_running(self.db, first['id'], now=self.now)
         resumed = prepare(self.db, self.config, now=self.now + timedelta(days=2))
         self.assertEqual(first['id'], resumed['id'])
+
+    def test_missing_node_keeps_periodic_cohort_without_relaunching_it(self):
+        self.config['fingerprint'] = 'unchanged'
+        first = prepare(self.db, self.config, now=self.now)
+        mark_handled(self.db, first['id'], self.config, {'status': 'opencode_unavailable'}, now=self.now)
+        with patch('scripts.scheduler_opencode.snapshot_command', side_effect=RuntimeError):
+            self.assertIsNone(prepare(self.db, self.config, now=self.now))
+            self.assertEqual('pending', active_batch(self.db)['status'])
+        self.assertEqual(first['id'], prepare(self.db, self.config, now=self.now)['id'])
 
     def test_handled_batch_advances_separate_deadline_and_new_turn_waits(self):
         enqueue_completed_turn(self.db, self.config, 'opencode', 's', 't', now=self.now)
@@ -162,7 +170,6 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
                                     'max_skills_per_batch': 3, 'harnesses': {}},
             },
         }
-        from scripts.learning import connection
         from scripts.learning_after_turn import enqueue_observations
         from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 

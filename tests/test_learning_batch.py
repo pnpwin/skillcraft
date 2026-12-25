@@ -8,9 +8,7 @@ from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "plugins/skillcraft/skills/skillcraft"
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts.learning_batch import batch_status, due, run_batch
 
@@ -588,6 +586,46 @@ class LearningBatchTests(unittest.TestCase):
         self.assertEqual(2, len(calls))
         self.assertEqual("awaiting_checks", third["status"])
 
+    def test_unavailable_opencode_defers_only_its_item_and_resumes_once(self):
+        from scripts.learning_dispatch import automatic
+        from scripts.learning_observations import SCHEMA
+        from scripts.scheduler_opencode import require_runner
+
+        self.db.executescript(SCHEMA)
+        for name in ('opencode', 'codex', 'hermes'):
+            self.add_observation(topic=name, session=name, independent=name)
+        completed = []
+
+        def update(name, settings, rows, batch_id):
+            require_runner((name,))
+            completed.append((name, batch_id))
+            return {'status': 'staged'}
+
+        with automatic(self.config, self.db, background=True):
+            with patch('scripts.scheduler_opencode.snapshot_command', side_effect=RuntimeError) as missing:
+                first = run_batch(self.config, self.db, update=update, now=self.now)
+                self.assertEqual('opencode_unavailable', first['status'])
+                self.assertIn('Node.js 22', first['reason'])
+                self.assertEqual(['pending', 'done', 'done'], [i['status'] for i in first['items']])
+                missing.assert_called_once()
+                batch = first['batch_id']
+                self.assertEqual(completed, [('codex', batch), ('hermes', batch)])
+                self.assertIsNone(self.db.execute(
+                    'SELECT last_completed_at FROM learning_automation_schedule').fetchone()[0])
+                ready_before_interval = due(self.db, self.config['automation'], now=self.now)
+                self.add_observation(topic='later', session='later', independent='later')
+                later = self.now.replace(day=9)
+                other = run_batch(self.config, self.db, update=update, now=later)
+                self.assertEqual('done', other['status'])
+                self.assertFalse(ready_before_interval)
+                self.assertEqual(1, len(other['items']))
+                self.assertNotEqual(batch, other['batch_id'])
+            second = run_batch(self.config, self.db, update=update, now=later)
+            self.assertEqual(('done', batch), (second['status'], second['batch_id']))
+            self.assertEqual('not_due', run_batch(self.config, self.db, update=update, now=later)['status'])
+        self.assertEqual(completed, [('codex', batch), ('hermes', batch),
+                                     ('later', other['batch_id']), ('opencode', batch)])
+
     def test_resume_reuses_durable_rows_and_completed_items_are_not_repeated(self):
         self.db.execute("""CREATE TABLE observations(
             id INTEGER PRIMARY KEY, witness TEXT UNIQUE, harness TEXT, session TEXT, turn TEXT,
@@ -742,10 +780,19 @@ class LearningBatchTests(unittest.TestCase):
         apply.assert_not_called()
 
     def test_false_trigger_keeps_quality_evidence_and_blocks_publication(self):
+        self.check_creation_triggers(lost_node=False)
+
+    def test_node_loss_during_triggers_does_not_restart_two_completed_comparisons(self):
+        self.check_creation_triggers(lost_node=True)
+
+    def check_creation_triggers(self, *, lost_node):
         from scripts.learning_batch import create_candidate
+        from scripts.learning_dispatch import Deferred
 
         self.config["automation"]["auto_apply"] = True
         settings = {"harnesses": {"opencode": {"model": "provider/test"}}}
+        if lost_node:
+            settings['harnesses'] = {'codex': {'model': 'test'}, **settings['harnesses']}
         train = {"id": "train", "prompt": "Create a receipt for order 14."}
         negative = ["Define a receipt without creating one.", "Explain the difference between an invoice and a receipt."]
         holdout = {"id": "holdout", "prompt": "Create a receipt for order 21.",
@@ -764,6 +811,8 @@ class LearningBatchTests(unittest.TestCase):
             return {"status": "completed"}
 
         def trigger(_skill, evals, workspace, _model, **kwargs):
+            if lost_node:
+                raise Deferred('opencode_unavailable')
             probes = json.loads(evals.read_text(encoding="utf-8"))["evals"]
             self.assertEqual([(holdout["prompt"], True), *((prompt, False) for prompt in negative)],
                              [(case["prompt"], case["should_trigger"]) for case in probes])
@@ -773,31 +822,45 @@ class LearningBatchTests(unittest.TestCase):
             (workspace / "report.html").write_text("<p>Trigger results</p>", encoding="utf-8")
             return {"summary": {**counts, "controlled": True}}
 
+        def verify(*, workspace, **kwargs):
+            workspace.mkdir()
+            (workspace / 'benchmark.json').write_text('{}')
+            return {"trusted_pass": True, "candidate": {"verification": {"quality_evidence": quality}}}
+
         with (patch("scripts.learning_observations.derived_cases", return_value=([train], [holdout])),
               patch("scripts.runtime.run_model", side_effect=draft),
-              patch("scripts.learning_candidates.verify_candidate", return_value={
-                  "trusted_pass": True, "candidate": {"verification": {"quality_evidence": quality}},
-              }),
+              patch("scripts.learning_candidates.verify_candidate", side_effect=verify),
               patch("scripts.learning_candidates._check_matrix", return_value=(
                   {("holdout", "receipt"): {"with_skill": [True]}}, None)),
               patch("scripts.run_eval.run_eval", side_effect=trigger),
               patch("scripts.learning_batch.publish_creation") as publish):
             result = create_candidate(self.config, self.db, "receipt", settings, observations, 1)
 
+        publish.assert_not_called()
+        if lost_node:
+            self.assertEqual('awaiting_checks', result['status'])
+            self.assertEqual(2, len(list(Path(result['workspace']).glob('verification-*/benchmark.json'))))
+            return
         self.assertEqual("blocked", result["status"])
         self.assertEqual("failed", result["trigger_validation"])
         self.assertEqual("opencode", result["trigger_harness"])
         self.assertEqual(counts, result["trigger_counts"])
         self.assertEqual(quality, result["verification_results"][0]["quality_evidence"])
-        publish.assert_not_called()
-
 
     def test_creation_rechecks_consent_after_the_optimizer(self):
+        self.check_creation_interruption('consent')
+
+    def test_creation_does_not_repeat_an_issued_opencode_comparison(self):
+        self.check_creation_interruption('issued')
+
+    def check_creation_interruption(self, interruption):
+        from scripts.learning_dispatch import Deferred, start_preparation
         from scripts.learning_batch import create_candidate
         from scripts.learning_observations import SCHEMA
 
         self.db.executescript(SCHEMA)
-        self.config['automation']['harnesses'] = {'codex': {'model': 'test'}}
+        self.config['automation']['harnesses'] = ({'opencode': {'model': 'fixture/offline'}}
+                                                   if interruption == 'issued' else {'codex': {'model': 'test'}})
         self.config['automation']['auto_apply'] = True
         current = self.config
         for index in range(2):
@@ -815,19 +878,37 @@ class LearningBatchTests(unittest.TestCase):
             (output / 'response.txt').write_text(json.dumps({
                 'skill_md': '---\nname: draft-demo\ndescription: Create the fixture.\n---\n\nCheck the label.\n',
             }))
-            current = None
+            if interruption == 'consent':
+                current = None
             return {'status': 'completed'}
 
+        def lost_node(*, workspace, **kwargs):
+            folder = workspace / 'pilot/case/with_skill'
+            start_preparation(folder, 'b' * 32)
+            (folder / 'request.pending.json').replace(folder / 'request.json')
+            raise Deferred('opencode_unavailable')
+
         with (patch('scripts.runtime.run_model', side_effect=generate) as optimizer,
-              patch('scripts.learning_candidates.verify_candidate', return_value={'trusted_pass': False}) as verify,
+              patch('scripts.learning_candidates.verify_candidate', side_effect=lost_node) as verify,
               patch('scripts.learning_batch.publish_creation') as publish):
-            report = run_batch(self.config, self.db, reload_config=lambda: current, now=self.now,
-                               update=lambda *args: create_candidate(self.config, self.db, *args))
+            def batch(now):
+                return run_batch(self.config, self.db, reload_config=lambda: current, now=now,
+                                 update=lambda *args: create_candidate(self.config, self.db, *args))
+            report = batch(self.now)
+            if interruption == 'issued':
+                self.assertEqual([], batch(self.now.replace(day=9))['items'])
         optimizer.assert_called_once()
-        verify.assert_not_called()
         publish.assert_not_called()
-        self.assertEqual('blocked', report['status'])
-        self.assertIn('approval changed', report['items'][0]['error'])
+        if interruption == 'consent':
+            verify.assert_not_called()
+            self.assertEqual('blocked', report['status'])
+            self.assertIn('approval changed', report['items'][0]['error'])
+        else:
+            verify.assert_called_once()
+            self.assertEqual('awaiting_checks', report['status'])
+            result = report['items'][0]['result']['candidate']
+            self.assertIn('OpenCode', result['reason'])
+            self.assertEqual(1, len(list(Path(result['workspace']).rglob('request.json'))))
 
     def test_model_launch_rechecks_consent_after_local_preparation(self):
         from scripts.runtime import model_consent, run_model

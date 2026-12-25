@@ -653,6 +653,9 @@ def plan(db, config, existing, *, initialize=True):
             continue
         if cheap_autogate and outcome.get('verification_status') == 'needs_review':
             continue
+        if outcome.get('ab') == 'incomplete' and draft['status'] in {'staged', 'verified', 'verification_failed'}:
+            # A new reflect-verify operation would repeat the first comparison.
+            continue
         statuses = {'staged', 'verified', 'verification_failed', 'applying', 'applied_verified'}
         if cheap_autogate:
             statuses.add('applied_checked')
@@ -2837,6 +2840,7 @@ def _carry_script_protected_cases(db, intent, candidate, publication):
 def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=False, resume_only=False):
     from scripts.learning import sanitize
     from scripts.learning_batch import create_candidate
+    from scripts.learning_dispatch import PartialValidation
     from scripts.learning_candidates import check_automatic_draft, load_candidate, rollback_candidate
     from scripts.learning_experience_publish import allowed as experience_publish_allowed
     from scripts.learning_history import repeated_bindings_match, require_known_prior_lineage
@@ -3086,6 +3090,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 if strict_ab:
                     _carry_script_protected_cases(db, intent, candidate, publication)
                 result.update(publication)
+            except PartialValidation as error:
+                result.update(status='awaiting_checks', ab='incomplete', reason=sanitize(str(error)))
             except (OSError, ValueError, RuntimeError) as error:
                 if task_review and pending_write and _candidate_already_written(config, candidate):
                     rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],

@@ -1060,6 +1060,7 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
 def run_review(config, db, review_id, *, reload_config=None, reader=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
     from scripts import learning_dispatch
+    from scripts.scheduler_opencode import require_runner
 
     if reader is None:
         reader = review_reader(config, db)
@@ -1107,6 +1108,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         report['status'] = 'stale_policy'
         _write_report(directory, report)
         return report
+    waiting_for_node = False
     for index, plan in enumerate(plans):
         prior = report['items'][index] if index < len(report['items']) else {}
         if prior.get('finished'):
@@ -1127,6 +1129,10 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         try:
             with periodic_plan(reader, plan):
                 _check_reader(reader)
+                if not static and prior.get('status') != 'rolled_back':
+                    settings = config.get('skills', {}).get(plan['name'], {})
+                    require_runner(policy.get('harnesses') or settings.get('harnesses')
+                                   or config['automation']['harnesses'])
                 if prior.get('status') == 'rolled_back':
                     # The filesystem mutation survived an interrupted journal
                     # transaction. Only finish bookkeeping for that same item.
@@ -1148,7 +1154,9 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                             for group in list_pending_publications(config['state'], recheck=recheck)):
                         raise ValueError('Periodic review of existing skills is disabled')
                     from scripts.learning_description import review as review_description
-                    retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
+                    # Description probes share one baseline across all arms and clients.
+                    with learning_dispatch.validation_workspace(item_directory):
+                        retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
                 else:
                     retry = _review_item(config, db, plan, entry, item_directory, policy,
                                          lambda: _write_report(directory, report), reload_config)
@@ -1156,6 +1164,16 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                         # Do not rescan artifacts or issue another checked query
                         # before recording the completed rollback.
                         write_json(report_path, report)
+        except learning_dispatch.Deferred as pause:
+            if pause.reason != 'opencode_unavailable':
+                raise
+            entry.update(status=pause.reason, reason=pause.report()['reason'])
+            waiting_for_node = True
+            continue
+        except learning_dispatch.PartialValidation as error:
+            # Finish this review window without a successful comparison or promotion.
+            entry.update(status='awaiting_checks', ab='incomplete', reason=sanitize(str(error)))
+            retry = False
         except ERRORS as error:
             entry.update(status='blocked', reason=sanitize(str(error))[:350])
             retry = True
@@ -1191,6 +1209,6 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         except ERRORS as error:
             report['curator'] = {'status': 'blocked', 'reason': sanitize(str(error))[:350]}
     _check_reader(reader)
-    report['status'] = 'done' if plans else 'empty'
+    report['status'] = 'opencode_unavailable' if waiting_for_node else 'done' if plans else 'empty'
     _write_report(directory, report)
     return report

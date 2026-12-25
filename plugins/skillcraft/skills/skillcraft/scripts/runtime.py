@@ -78,9 +78,9 @@ def opencode_runner_executable(runner):
 
 
 def opencode_runner_command(runner, *, direct=False):
-    from scripts.scheduler_opencode import snapshot_command
+    from scripts.scheduler_opencode import snapshot_command, snapshot_command_for_work
 
-    scheduled = snapshot_command(runner)
+    scheduled = snapshot_command_for_work(runner) if direct else snapshot_command(runner)
     if scheduled:
         return scheduled
     executable = opencode_runner_executable(runner)

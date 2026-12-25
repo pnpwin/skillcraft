@@ -131,10 +131,7 @@ def _snapshot(source, state, *, expected=None, previous=None):
             raise ValueError('SkillCraft installation changed while preparing the scheduler')
         if not (stage / 'scripts/learning.py').is_file():
             raise ValueError('Install from the trusted SkillCraft skill directory')
-        prepare_bundle(source, stage)
-        if previous is not None:
-            from scripts.scheduler_opencode import retain_bundle
-            retain_bundle(previous, stage)
+        prepare_bundle(source, stage, previous)
         digest = _snapshot_tree(stage)
         runtime = state / f'runtime-{digest}'
         try:
@@ -456,6 +453,12 @@ def manage(action):
                 if not _recent(Path(args[-2])):
                     result.setdefault('reason', 'The scheduler has no recent successful check')
                 result['active'] = 'reason' not in result
+                from scripts.scheduler_opencode import snapshot_command
+                try:
+                    snapshot_command(Path(args[-2]).parent / 'opencode-runner')
+                    result['opencode'] = {'available': True}
+                except RuntimeError as error:
+                    result['opencode'] = {'available': False, 'reason': str(error)}
             except (OSError, ValueError) as error:
                 result['reason'] = f'Scheduler runtime is unavailable: {error}'
         elif content is not None:

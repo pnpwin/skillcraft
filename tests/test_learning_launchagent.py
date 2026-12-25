@@ -3,6 +3,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import plistlib
 import shutil
 import subprocess
@@ -11,9 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'plugins/skillcraft/skills/skillcraft'
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
 from scripts import learning_launchagent as agent
 from scripts import scheduler_opencode
 from scripts.runtime import opencode_runner_command
@@ -219,6 +218,10 @@ class LaunchAgentTest(unittest.TestCase):
         def fake_build(command, *, cwd, env, **kwargs):
             calls.append(command)
             self.assertEqual(env, {})
+            if command[1] == '--version':
+                return self.response(stdout=b'v22.0.0\n')
+            if command[1] == '--no-global-search-paths':
+                return self.response(2, stderr=b'Usage: tsx src/main.ts /absolute/request.json\n')
             if command[1] == 'src/main.ts':
                 self.assertTrue((cwd / 'node_modules/@opencode/client/package.json').is_file())
                 (cwd / scheduler_opencode.BUNDLE).write_text('/* synthetic ESM */')
@@ -233,8 +236,15 @@ class LaunchAgentTest(unittest.TestCase):
                 with self.subTest(tampered=file.name):
                     original = file.read_bytes()
                     file.write_bytes(original + b'\n# tampered')
-                    with self.assertRaisesRegex(ValueError, 'failed integrity verification'):
-                        agent._snapshot(self.source, state)
+                    # The shared job remains usable, but no unverified input
+                    # enters the snapshot or reaches the compiler.
+                    core = agent._snapshot(self.source, state)
+                    agent._verify_runtime(core)
+                    rejected = core.parent / 'opencode-runner'
+                    self.assertFalse((rejected / scheduler_opencode.BUNDLE).exists())
+                    self.assertFalse((rejected / 'node_modules').exists())
+                    with self.assertRaisesRegex(RuntimeError, 'Node.js 22'):
+                        opencode_runner_command(rejected)
                     self.assertEqual(calls, [])
                     file.write_bytes(original)
             entry = agent._snapshot(self.source, state)
@@ -249,13 +259,16 @@ class LaunchAgentTest(unittest.TestCase):
             agent._verify_runtime(refreshed)
             self.assertEqual((refreshed.parent / 'opencode-runner' / bundle.name).read_bytes(), bundle.read_bytes())
             main.write_text('export const changed = true;')
-            with self.assertRaisesRegex(ValueError, 'updated OpenCode installation'):
-                agent._snapshot(self.source, state, previous=entry)
+            changed = agent._snapshot(self.source, state, previous=entry)
+            agent._verify_runtime(changed)
+            self.assertFalse((changed.parent / 'opencode-runner' / bundle.name).exists())
+            self.assertEqual((changed.parent / 'opencode-runner/src/main.ts').read_bytes(), main.read_bytes())
             shutil.rmtree(self.source)
             self.assertFalse((runner / 'node_modules').exists())
             expected = [str(node), '--no-global-search-paths', str(bundle)]
             self.assertEqual(opencode_runner_command(runner), expected)
-            self.assertEqual(len(calls), 4)
+            checks = ['--version', '--no-global-search-paths']
+            self.assertEqual([cmd[1] for cmd in calls], ['src/main.ts', *checks] * 2 + checks)
             agent._verify_runtime(entry)
             node.write_text('replacement bytes at same path')
             with self.assertRaisesRegex(RuntimeError, 'reinstall scheduler-agent') as error:
@@ -264,6 +277,65 @@ class LaunchAgentTest(unittest.TestCase):
             bundle.write_text('/* tampered */')
             with self.assertRaisesRegex(ValueError, 'Snapshot changed'):
                 agent._verify_runtime(entry)
+
+    def test_worker_relocates_only_identical_node_without_rewriting_snapshot(self):
+        runner = self.home / ('runtime-' + 'a' * 64) / 'scripts/opencode-runner'
+        runner.mkdir(parents=True)
+        node = self.home / 'node'
+        node.write_bytes(b'original')
+        node.chmod(0o700)
+        self.enterContext(patch.object(scheduler_opencode, 'NODE_INSTALLATIONS', (self.home,)))
+        self.enterContext(patch.object(scheduler_opencode, 'NODE_SEARCH', str(self.home)))
+        old = self.home / 'retired' / 'node'
+        receipt = runner / scheduler_opencode.NODE_RECEIPT
+        data = json.dumps({**scheduler_opencode._node_identity(node), 'path': str(old)})
+        receipt.write_text(data)
+        bundle = runner / scheduler_opencode.BUNDLE
+        bundle.touch(mode=0o600)
+        receipt.chmod(0o600)
+        with patch.object(subprocess, 'run') as probe:
+            node.write_bytes(b'replacement')
+            with self.assertRaisesRegex(RuntimeError, 'Node.js 22'):
+                opencode_runner_command(runner)
+            probe.assert_not_called()
+            node.write_bytes(b'original')
+            # An unusable first match must not hide a working second one.
+            broken = self.home / 'broken'
+            broken.mkdir()
+            shutil.copy2(node, broken / 'node')
+            scheduler_opencode.NODE_SEARCH = os.pathsep.join(map(str, (broken, self.home)))
+            version = self.response(stdout=b'v26.15.1\n')
+            probe.side_effect = [version, self.response(1, stderr=b'Cannot load module'),
+                                 version, self.response(2, stderr=b'Usage: tsx src/main.ts /absolute/request.json\n')]
+            self.assertEqual(opencode_runner_command(runner), [str(node), '--no-global-search-paths', str(bundle)])
+            self.assertEqual([call.args[0][1] for call in probe.call_args_list],
+                             ['--version', '--no-global-search-paths'] * 2)
+            self.assertEqual(receipt.read_text(), data)
+            probe.side_effect = None
+            probe.return_value = self.response(stdout=b'v21.9.9\n')
+            with self.assertRaisesRegex(RuntimeError, 'Node.js 22'):
+                opencode_runner_command(runner)
+            # Even an unchanged 0.2.0 pin has not yet passed a version check.
+            old.parent.mkdir()
+            node.rename(old)
+            with self.assertRaisesRegex(RuntimeError, 'Node.js 22'):
+                opencode_runner_command(runner)
+
+    def test_node_verification_requires_a_supported_version_and_working_bundle(self):
+        node = self.home / 'node'
+        node.touch(mode=0o700)
+        with patch.object(scheduler_opencode, 'NODE_INSTALLATIONS', (self.home,)):
+            identity = scheduler_opencode._node_identity(node)
+            for version in (b'v21.99.99', b'node', b'v22.0.0-rc.1'):
+                with self.subTest(version=version), patch.object(subprocess, 'run',
+                        return_value=self.response(stdout=version)) as probe:
+                    with self.assertRaisesRegex(ValueError, '22'):
+                        scheduler_opencode._check_node(identity, self.home)
+                    probe.assert_called_once()
+            with patch.object(subprocess, 'run', side_effect=[
+                    self.response(stdout=b'v23.2.1'), subprocess.CalledProcessError(1, 'node')]):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    scheduler_opencode._check_node(identity, self.home)
 
     def test_missing_dependency_reenables_fallback_timer(self):
         dependency = self.source / 'scripts/learning_scheduler.py'
