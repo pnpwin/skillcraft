@@ -12,6 +12,23 @@ from scripts.learning_observations import write_observation
 from scripts.utils import tree_hash, write_json
 
 
+def finalize_reflection(prompt, output, model, *, harness, mode, lesson_id, output_schema, text_only=False, **kwargs):
+    """Save the parent receipt for a synthetic response that must survive a restart."""
+    from scripts.compliance import runner_hash
+    from scripts.runtime import model_ref
+    from scripts.utils import digest
+
+    identity = {'run_id': os.urandom(16).hex(), 'model': model_ref(model, harness), 'harness': harness, 'mode': mode}
+    write_json(output / 'request.json', {
+        **identity, 'operation': 'run', 'prompt': prompt, 'output': str(output), 'lesson_id': lesson_id,
+        'output_schema': output_schema, 'text_only': text_only,
+    })
+    write_json(output / 'run.json', {
+        **identity, 'status': 'completed', 'runner_hash': runner_hash(harness),
+        'evidence_hashes': {name: digest(output / name) for name in ('request.json', 'response.txt')},
+    })
+
+
 class HomeTaskRouteTest(unittest.TestCase):
     RULE = 'Capture stdout, stderr, and exit status. Describe which findings remain uncertain after a timeout.'
     CONDITION = 'When running shell diagnostics with incomplete command output'
@@ -509,11 +526,10 @@ class HomeTaskRouteTest(unittest.TestCase):
 
         def finish(prompt, output, model, **kwargs):
             source = next(r for r in self.owner_rows() if r['session'] == (manual if self.RULE in prompt else witness))
-            write_json(output / 'request.json', {'prompt': prompt, 'harness': kwargs['harness']})
             write_json(output / 'response.txt', {'decision': 'skip', 'reason': 'No revision needed.',
                        'applies_when': '', 'rule': '', 'matches': [], 'source_ids': [source['id']],
                        'name': '', 'skill_md': '', 'old_text': '', 'new_text': ''})
-            write_json(output / 'run.json', {'status': 'completed'})
+            finalize_reflection(prompt, output, model, **kwargs)
             return {'status': 'completed'}
 
         def interrupt(*args, **kwargs):
@@ -570,7 +586,7 @@ class HomeTaskRouteTest(unittest.TestCase):
         with (patch.object(scheduler.time, 'time', return_value=time.time() + 1800),
               patch('scripts.learning_home.verify_task_review'),
               patch('scripts.learning_reflection.reflect', return_value={'status': 'nothing_to_save'}) as model,
-              patch.object(learning_worker, 'wake') as wake):
+              patch.object(learning_worker, 'wake')):
             # The normal interval is due too. Let the following tick finish
             # either the normal pass or the exact transfer.
             for _ in range(3):
@@ -707,8 +723,7 @@ class HomeTaskRouteTest(unittest.TestCase):
                         'source_ids': [source['id']], 'name': self.name, 'skill_md': '', 'old_text': '', 'new_text': ''}
             write_json(output / 'response.txt', response)
             if saved:
-                write_json(output / 'request.json', {'prompt': prompt, 'harness': kwargs['harness']})
-                write_json(output / 'run.json', {'status': 'completed'})
+                finalize_reflection(prompt, output, model, **kwargs)
                 if saved == 'draft':
                     raise KeyboardInterrupt
             return {'status': 'completed'}
