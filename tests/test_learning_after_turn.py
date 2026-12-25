@@ -12,9 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "plugins/skillcraft/skills/skillcraft"
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins/skillcraft/skills/skillcraft"))
 
 from scripts.learning_after_turn import (
     budget_available, enqueue_observations, ensure_schema, reserve_attempt, status, witness_key,
@@ -24,12 +22,23 @@ from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_reflection import SCHEMA as REFLECTION_SCHEMA
 
 
+def save_run(output, run):
+    from scripts.learning_dispatch import start_preparation
+
+    if run['status'] == 'preflight_error':
+        run = {**run, 'run_id': os.urandom(16).hex()}
+        start_preparation(output, run['run_id'])
+    else:
+        output.mkdir(parents=True)
+    (output / 'run.json').write_text(json.dumps(run))
+
+
 class LearningAfterTurnTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "project"
-        self.state = Path(self.temp.name) / "state"
+        self.state = Path(self.temp.name).resolve() / "state"
         self.root.mkdir()
         self.state.mkdir()
         self.db = sqlite3.connect(":memory:")
@@ -270,10 +279,9 @@ class LearningAfterTurnTests(unittest.TestCase):
         queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
 
         def execute(prompt, output, model, **kwargs):
-            output.mkdir(parents=True)
-            (output / 'run.json').write_text(json.dumps({
+            save_run(output, {
                 'status': 'preflight_error', 'error_code': 'service_unavailable', 'error': 'private fixture',
-            }))
+            })
             raise SystemExit(73)
 
         def reenter():
@@ -310,9 +318,8 @@ class LearningAfterTurnTests(unittest.TestCase):
         ])
 
         def execute(prompt, output, model, **kwargs):
-            output.mkdir(parents=True)
             run = next(outcomes)
-            (output / 'run.json').write_text(json.dumps(run))
+            save_run(output, run)
             if interrupt and run['status'] == 'preflight_error':
                 raise SystemExit(73)
             return run
@@ -359,10 +366,9 @@ class LearningAfterTurnTests(unittest.TestCase):
             calls.append((batch_id, topic))
             result = next(outcomes)
             output = self.state / 'batches' / str(batch_id) / slot / 'reflector'
-            output.mkdir(parents=True)
             run = ({'status': 'preflight_error', 'error_code': reason}
                    if result['status'] == reason else {'status': 'completed'})
-            (output / 'run.json').write_text(json.dumps(run))
+            save_run(output, run)
             return result
 
         with (patch('scripts.learning_batch._plan', return_value=plan) as planner,

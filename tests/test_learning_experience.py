@@ -759,9 +759,9 @@ class LearningExperienceTests(unittest.TestCase):
             self.defer_scheduled_batch(db)
 
             def initial_model(prompt, attempt, model, **kwargs):
-                attempt.mkdir(parents=True)
-                write_json(attempt / 'request.json', {'prompt': prompt, 'harness': 'codex'})
                 if attempt.name == 'experience':
+                    attempt.mkdir(parents=True)
+                    write_json(attempt / 'request.json', {'prompt': prompt, 'harness': 'codex'})
                     write_json(attempt / 'response.txt', {
                         'rule': 'Verify the saved report with the input table.',
                         'applies_when': 'the report comes from an approved source table',
@@ -769,7 +769,10 @@ class LearningExperienceTests(unittest.TestCase):
                     })
                     result = {'status': 'completed', 'session_id': 'synthetic'}
                 else:
-                    result = {'status': 'preflight_error', 'error_code': 'service_unavailable'}
+                    from scripts.learning_dispatch import start_preparation
+
+                    result = {'status': 'preflight_error', 'error_code': 'service_unavailable', 'run_id': 'c' * 32}
+                    start_preparation(attempt, result['run_id'])
                 write_json(attempt / 'run.json', result)
                 if interrupted and result['status'] == 'preflight_error':
                     raise KeyboardInterrupt

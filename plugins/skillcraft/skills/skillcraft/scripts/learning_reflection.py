@@ -1537,9 +1537,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     from scripts.learning_history import (_archived_owner_sources, _legacy_candidate_may_include_archived_prior,
                                           repeated_bindings_match)
     from scripts.learning_home import TASK_KIND, TransferPaused, guard_routes, stage_task_lesson
-    from scripts.learning_worker import approved_runner, optimizer_profile
+    from scripts.learning_worker import approved_runner, completed_optimizer, optimizer_profile
     from scripts.runtime import ModelLaunchDenied, require_model_consent, run_model
-    from scripts.utils import parse_json_response, read_json, tree_hash
+    from scripts.utils import parse_json_response, tree_hash
 
     # The queue is the only entry point for turning a saved repetition into a
     # proposal. Keep separate lessons separate even if their source rows coincide.
@@ -2190,17 +2190,29 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             validate_inputs(config, rows)
         except (OSError, KeyError, TypeError, ValueError):
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
-    from scripts.learning_retries import retry_point
+    from scripts.learning_retries import retry_point, saved_preflight
 
     interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
     saved_attempt = attempt.exists() and interrupted_retry is None
+    text_only = bool(tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed)
+    response = None
     if saved_attempt:
-        run = read_json(attempt / 'run.json') if (attempt / 'run.json').is_file() else {}
-        if run.get('status') == 'completed':
-            saved = read_json(attempt / 'request.json') if (attempt / 'request.json').is_file() else {}
-            if saved.get('prompt') != prompt or saved.get('harness') != harness:
-                return {'status': 'reflection_preflight_error', 'lesson_id': identity,
-                        'reason': 'Saved reflection request differs from the eligible inputs'}
+        from scripts.learning import read_regular
+
+        try:
+            receipt = read_regular(attempt / 'run.json')
+            run = json.loads(receipt[0]) if receipt else None
+            if not isinstance(run, dict) or not isinstance(run.get('status'), str):
+                raise ValueError('Missing Reflect receipt')
+            if run.get('status') == 'completed':
+                run, response = completed_optimizer(attempt, prompt, harness, optimizer_model,
+                                                    output_schema=output_schema, text_only=text_only, lesson_id=identity)
+            elif run['status'] == 'preflight_error' and not saved_preflight(attempt, run, config['state']):
+                raise ValueError('Unconfirmed Reflect response')
+        except (OSError, ValueError):
+            return {'status': 'blocked', 'lesson_id': identity,
+                    'reason': 'Interrupted Reflect result is incomplete or differs from the current inputs. '
+                              'Inspect the local batch and model history before any manual retry.'}
     elif resume_only:
         return {'status': 'awaiting_review', 'lesson_id': identity,
                 'reason': 'The Home transfer queue owns this pending review'}
@@ -2219,8 +2231,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     return {'status': 'blocked', 'lesson_id': identity,
                             'reason': 'This affirmed lesson already used its after-turn model attempt'}
             run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
-                           'output_schema': output_schema}
-            if tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed:
+                           'output_schema': output_schema, 'lesson_id': identity}
+            if text_only:
                 run_options['text_only'] = True
             try:
                 run = run_model(prompt, attempt, optimizer_model, **run_options)
@@ -2270,7 +2282,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         _persist(db, identity, topic, rows, result)
         return result
     try:
-        proposal = parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8'))
+        if response is None:
+            response = (attempt / 'response.txt').read_bytes()
+        proposal = parse_json_response(response.decode('utf-8'))
     except (OSError, ValueError):
         proposal = None
     if catalog_is_empty and isinstance(proposal, dict):
@@ -2332,7 +2346,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 try:
                     focused = focused_proposal(config, focused_material, focused_schema, focused_attempt,
                                                harness, optimizer_settings, optimizer_model,
-                                               timeout=min(timeout, 180), skill_name=skill_name)
+                                               timeout=min(timeout, 180), skill_name=skill_name, lesson_id=identity)
                 except (OSError, KeyError, TypeError, ValueError):
                     focused = None
                 focused_examples = focused.pop('examples', None) if isinstance(focused, dict) else None

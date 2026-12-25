@@ -4,7 +4,7 @@ import json
 import os
 
 from scripts.learning_worker import EDITABLE, editable_path
-from scripts.utils import parse_json_response, read_json
+from scripts.utils import parse_json_response
 
 
 MAX_PROMPT_BYTES = 256_000
@@ -54,9 +54,9 @@ def has_targeted_edit(proposal, destinations):
     return bool(old and new.strip() and old != new and max(len(old), len(new)) <= 2400 and body.count(old) == 1)
 
 
-def focused_proposal(config, material, schema, attempt, harness, settings, model, *, timeout, skill_name):
+def focused_proposal(config, material, schema, attempt, harness, settings, model, *, timeout, skill_name, lesson_id=None):
     from scripts.learning_task_review import TASK_INSTRUCTIONS
-    from scripts.learning_worker import approved_runner
+    from scripts.learning_worker import approved_runner, completed_optimizer
     from scripts.runtime import require_model_consent, run_model
 
     prompt = (
@@ -99,14 +99,15 @@ def focused_proposal(config, material, schema, attempt, harness, settings, model
         return None
     require_model_consent()
     if attempt.exists():
-        run = read_json(attempt / 'run.json')
-        saved = read_json(attempt / 'request.json')
-        if not isinstance(saved, dict) or saved.get('prompt') != prompt or saved.get('harness') != harness:
+        try:
+            _, response = completed_optimizer(attempt, prompt, harness, model, output_schema=schema,
+                                              text_only=True, lesson_id=lesson_id)
+            return parse_json_response(response.decode('utf-8'))
+        except (OSError, ValueError):
             return None
-    else:
-        with approved_runner(config, harness, settings, skill_name=skill_name):
-            run = run_model(prompt, attempt, model, mode='optimizer', harness=harness, timeout=timeout,
-                            output_schema=schema, text_only=True)
+    with approved_runner(config, harness, settings, skill_name=skill_name):
+        run = run_model(prompt, attempt, model, mode='optimizer', harness=harness, timeout=timeout,
+                        output_schema=schema, text_only=True, lesson_id=lesson_id)
     if isinstance(run, dict) and run.get('status') == 'completed':
         return parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8'))
     return None

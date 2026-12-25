@@ -1753,10 +1753,9 @@ The attempt budget is checked again at admission. If the last slot went
 to another task, the item stays pending until budget returns. An eligible
 worker can restart an unsubmitted client and continue a pending retry
 with its original retry number. It checks the input and previous failure
-before doing so. A completed Reflect response keeps its original batch
-when the scheduled deadline passes. A scheduled revision can resume
-before its first validation if the source, evidence, approval and evaluation
-inputs still match. An ambiguous optimizer result or an issued validation
+before doing so. A scheduled revision can resume before its first validation
+if the source, evidence, approval and evaluation inputs still match.
+An ambiguous optimizer result or an issued validation
 requires the existing recovery checks. A hold never grants comparison or
 publication permission.
 
@@ -1775,6 +1774,22 @@ optimizers before launch. Equal IDs are treated as shared across
 projects and models. Different aliases for a single endpoint may conceal
 contention. A tick also checks held worker locks before allowing another
 worker for the same provider.
+
+#### Recovering an interrupted Reflect call
+
+The next eligible worker checks current approval and resumes the original
+batch, even if another batch is due. It can reuse a response once the worker
+has finalized `run.json`. The lesson, request, model, runner and response
+must still match. An interrupted target selection leaves the original
+suggestion for review if the worker cannot verify the follow-up answer.
+
+An answer alone, a native client's preliminary receipt or an older request
+without the lesson ID cannot establish a match. Reflect reports `blocked`
+for that item and keeps any existing charge. It does not send the request
+again. Check the batch in `status`. Compare the run ID in
+`request.json` and `run.json`, then check the provider's history before
+deciding whether to start new work. Leave the saved files in place.
+If approval was withdrawn, restore it only if the work is still wanted.
 
 #### How the scheduler chooses a start time
 

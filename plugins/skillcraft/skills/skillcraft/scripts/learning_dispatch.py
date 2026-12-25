@@ -76,14 +76,15 @@ def rejected_handoff(folder, request, result):
             and (harness != 'hermes' or timing.get('no_dispatch') is True))
 
 
-def prepared(folder, run_id=None):
+def prepared(folder, run_id=None, *, original=None, state=None):
     """Require positive local evidence that the first turn was never admitted."""
     from scripts.utils import read_json
 
-    worker = current()
-    if not worker or not folder.is_dir():
+    if state is None and (worker := current()):
+        state = worker.config['state']
+    if state is None or not folder.is_dir():
         return False
-    state = Path(worker.config['state'])
+    state = Path(state)
     if folder.resolve() != folder or state.resolve() != state or not folder.is_relative_to(state):
         return False
     if any((folder / f).exists() or (folder / f).is_symlink()
@@ -117,7 +118,8 @@ def prepared(folder, run_id=None):
     saved = read_json(marker)
     if (not isinstance(saved, dict) or saved.get('operation') != 'run'
             or run_id is not None and saved.get('run_id') != run_id
-            or saved.get('output') != str(folder) or not re.fullmatch('[a-f0-9]{32}', str(saved.get('run_id')))):
+            or saved.get('output') != str(original or folder)
+            or not re.fullmatch('[a-f0-9]{32}', str(saved.get('run_id')))):
         return False
     result = folder / 'run.json'
     record = None

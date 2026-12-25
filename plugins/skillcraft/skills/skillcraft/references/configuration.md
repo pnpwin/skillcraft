@@ -442,6 +442,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   A generic failed turn, a permission denial or a validation error does
   not authorize a retry. Each retry of an early or automatically replayed
   lesson needs a remaining attempt and current consent.
+  An incomplete or mismatched [Reflect receipt](learning.md#recovering-an-interrupted-reflect-call)
+  does not authorize another submission.
   For a scheduled Reflect item waiting for login before a model call,
   this setting also keeps the original item pending until the next eligible
   check after 15 minutes. Disabling it preserves the normal batch interval.

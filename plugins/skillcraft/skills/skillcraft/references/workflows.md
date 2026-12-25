@@ -375,6 +375,10 @@ flowchart TD
     PAIRS --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan; no model calls"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
+    REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
+    RECEIPT_MATCH -->|Yes| LESSON
+    RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Block this item and keep its charge without resending"]
+    RECEIPT_MATCH -->|Approval withdrawn| BG_STOP
     REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]

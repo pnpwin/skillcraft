@@ -66,9 +66,12 @@ def _attempts(folder, state, phase, harness):
     harness = run.get('harness') or request.get('harness') or harness
     harness = harness if isinstance(harness, str) and harness in HARNESSES else 'unknown'
     executor = usage.get('executor') or {}
+    status = run.get('status', 'unknown')
+    if status == 'preflight_error' and request.get('admission_required') is True:
+        # A stable automatic request may already have reached the provider.
+        status = 'unknown'
     yield {'path': str(folder), 'stage': phase, 'harness': harness,
-           'status': run.get('status', 'unknown'),
-           'model_run': run.get('status') != 'preflight_error',
+           'status': status, 'model_run': status != 'preflight_error',
            **_usage(executor), 'wall_time_seconds': timing.get('total_duration_seconds')}
     maintenance = usage.get('maintenance')
     if isinstance(maintenance, dict) and maintenance:

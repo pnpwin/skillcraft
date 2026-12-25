@@ -34,6 +34,35 @@ def preflight_wait(result):
     return None
 
 
+def saved_preflight(folder, run, state, *, original=None):
+    """A preflight receipt cannot reverse evidence of an admitted Reflect call."""
+    from scripts.learning import read_regular
+
+    if not isinstance(run, dict) or run.get('status') != 'preflight_error' or not run.get('run_id'):
+        return False
+    # Recovery can switch between scheduled and explicit work. Inspect the
+    # original request independently of which worker is resuming it.
+    pending = folder / 'request.pending.json'
+    if pending.exists() or pending.is_symlink():
+        return dispatch.prepared(folder, run['run_id'], original=original, state=state)
+    # Foreground clients write empty response and usage files even before
+    # submission. Require the parent's record of an unstarted request.
+    hashes = run.get('evidence_hashes')
+    if not isinstance(hashes, dict) or (answer := read_regular(folder / 'response.txt')) and answer[0]:
+        return False
+    records = {}
+    for name in ('request.json', 'timing.json'):
+        raw = read_regular(folder / name)
+        if not raw or sha256(raw[0]).hexdigest() != hashes.get(name):
+            return False
+        records[name] = json.loads(raw[0])
+    request, timing = records['request.json'], records['timing.json']
+    return (isinstance(request, dict) and request.get('run_id') == run['run_id']
+            and request.get('output') == str(original or folder)
+            and request.get('admission_required') is False
+            and isinstance(timing, dict) and 'request' in timing and timing['request'] is None)
+
+
 def release_unstarted_attempt(db, witness, batch, output, *, retry_base=None):
     """Release the reservation matching the stable run after a confirmed preflight."""
     from scripts.learning_after_turn import release_attempt
