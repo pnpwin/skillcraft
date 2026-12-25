@@ -58,6 +58,17 @@ def active_batch(db):
     ).fetchone()
 
 
+def waiting_for_runner(batch, config):
+    """Keep the original cohort, but avoid waking a worker just to wait again."""
+    from scripts.scheduler_opencode import snapshot_ready
+
+    if not batch or not batch['report']:
+        return False
+    saved = json.loads(batch['report'])
+    return (saved.get('status') == 'opencode_unavailable' and saved.get('policy_hash') == config['fingerprint']
+            and not snapshot_ready())
+
+
 def _create(db, policy, *, now=None, forced=False, harness=None, session=None, turn=None):
     stamp = _stamp(now)
     cursor = db.execute(
@@ -97,7 +108,7 @@ def prepare(db, config, *, force=False, now=None, reader=None):
     ensure_schema(reader)
     batch = active_batch(reader)
     if batch is not None:
-        return batch
+        return None if not force and waiting_for_runner(batch, config) else batch
     schedule = reader.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
     if not force and schedule['next_due_at'] is not None and _utc(schedule['next_due_at']) > _utc(now):
         return None
@@ -120,7 +131,7 @@ def mark_retryable(db, review_id, *, now=None):
 
 
 def mark_handled(db, review_id, config, report, *, now=None):
-    """Close a returned review; manual early runs retain the existing deadline."""
+    """Preserve deferred cohorts and close completed reviews."""
     policy = _policy(config)
     if policy is None:
         return
@@ -128,6 +139,11 @@ def mark_handled(db, review_id, config, report, *, now=None):
     batch = db.execute('SELECT forced FROM periodic_review_batches WHERE id=?', (review_id,)).fetchone()
     if batch is None:
         raise ValueError('Unknown periodic review ID')
+    if report['status'] == 'opencode_unavailable':
+        wait = {'status': report['status'], 'policy_hash': config['fingerprint']}
+        db.execute("UPDATE periodic_review_batches SET status='pending',updated_at=?,report=? WHERE id=?",
+                   (stamp, json.dumps(wait), review_id))
+        return
     payload = json.dumps(report, ensure_ascii=False, sort_keys=True, default=str)
     db.execute("UPDATE periodic_review_batches SET status='handled',updated_at=?,report=? WHERE id=?",
                (stamp, payload, review_id))

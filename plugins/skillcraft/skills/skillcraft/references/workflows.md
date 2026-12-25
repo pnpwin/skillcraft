@@ -259,7 +259,9 @@ flowchart TD
     MACSTART["First trusted macOS plugin launch"] --> CHOICE{"User enables autonomous mode?"}
     CHOICE -->|No or dismissed| TIMER
     CHOICE -->|Yes| INSTALLJOB["Install shared agent and verify first tick"]
-    UPDATEJOB["Updated plugin starts"] -->|Previously opted in| INSTALLJOB
+    UPDATEJOB["Trusted plugin starts after a plugin or Node update"] -->|Previously opted in| INSTALLJOB
+    INSTALLJOB --> OPTIONAL_OC["Verify compatible OpenCode bundle and Node.js 22+ separately"]
+    OPTIONAL_OC -->|Unavailable| OC_LOCAL["Defer only work requiring the local OpenCode runner"]
     INSTALLJOB --> SYSTEM
     REGISTER --> SYSTEM{"macOS login agent selected?"}
     SYSTEM -->|Yes| VERIFYJOB{"Verified copy and recent successful check?"}
@@ -330,6 +332,8 @@ flowchart TD
     NATIVE_APPROVAL -->|No| WAIT
     NATIVE_APPROVAL -->|Yes| BG_CHECK
     BG_CHECK -->|Approval lost| BG_STOP["Stop before sending"]
+    BG_CHECK -->|Required local OpenCode runner unavailable| OC_LOCAL
+    OC_LOCAL -->|Next eligible pass| RECHECK
     BG_CHECK -->|Active or uncertain| BG_HOLD["Keep the item and release the database writer"]
     BG_HOLD -->|Recheck without new input| BG_CHECK
     BG_CHECK -->|Client ready| BG_SLOT{"Provider slot available after rechecking current load?"}

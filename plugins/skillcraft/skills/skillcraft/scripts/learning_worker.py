@@ -1241,17 +1241,29 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                 raise ValueError('The opted-in skill changed before evaluation')
             if scheduled_code:
                 # Durable publication recovery takes over before staging scripts.
-                if report.pop('resume_before_validation', None):
+                resume_key = report.pop('resume_before_validation', None)
+                if resume_key:
                     write_recovery_record(attempt / 'report.json', report)
                 if not is_linked:
-                    from scripts.learning_candidates import stage_candidate
+                    from scripts.learning_candidates import load_candidate, stage_candidate
                     from scripts.learning_reflection import collision_roots
 
-                    staged = stage_candidate(content_path=candidate, state_dir=config['state'],
-                                             project_root=config['root'], name=name, kind='revision',
-                                             source_path=source, expected_source_hash=version,
-                                             collision_roots=collision_roots(config), requires_manual_apply=True,
-                                             enrolled_source=source)
+                    if resume and resume.get('candidate_id'):
+                        from scripts.learning_metadata import prepare_revision_stamp
+
+                        staged, _ = load_candidate(candidate_id=resume['candidate_id'], state_dir=config['state'])
+                        prepare_revision_stamp(original, candidate, staged['created_at'])
+                        if (staged['status'] != 'staged' or staged['record_revision'] != 0
+                                or staged['source_path'] != str(source) or staged['source_hash'] != version
+                                or staged['candidate_hash'] != resume['candidate_hash']
+                                or staged['candidate_hash'] != tree_hash(candidate)):
+                            raise ValueError('The deferred script draft changed before validation')
+                    else:
+                        staged = stage_candidate(content_path=candidate, state_dir=config['state'],
+                                                 project_root=config['root'], name=name, kind='revision',
+                                                 source_path=source, expected_source_hash=version,
+                                                 collision_roots=collision_roots(config), requires_manual_apply=True,
+                                                 enrolled_source=source)
                     candidate_hash = staged['candidate_hash']
                     report.update(candidate_id=staged['id'], candidate=staged['candidate_path'],
                                   candidate_hash=candidate_hash)
@@ -1287,6 +1299,16 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                             config, settings, staged, report, evidence=[row['note'] for row in usable], ab_inputs=ab_inputs,
                             db=db, name=name, attempt=attempt,
                         )
+                    except learning_dispatch.Deferred as pause:
+                        # The A/B guard turns issued requests into PartialValidation.
+                        # Only an untouched draft can return to pre-validation.
+                        if strict_ab and resume_key and pause.reason == 'opencode_unavailable':
+                            pending, _ = load_candidate(candidate_id=staged['id'], state_dir=config['state'])
+                            if pending['record_revision'] == 0 and pending['status'] == 'staged':
+                                if session_protected:
+                                    (attempt / 'activation-intent.json').rename(attempt / '.unsubmitted-intent.json')
+                                report.update(status='validating', resume_before_validation=resume_key)
+                        raise
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         report.update(status='awaiting_checks', reason=sanitize(str(error)))
                         if strict_ab:
@@ -1480,6 +1502,15 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                            db=db, name=name)
             else:
                 report['status'] = 'applied'
+        return report
+    except learning_dispatch.Deferred as pause:
+        if (pause.reason != 'opencode_unavailable' or report['status'] != 'validating'
+                or (not pause.previous_attempts and all(learning_dispatch.validation_unissued(work)
+                                                       for work in attempt.glob('ab-*')))):
+            raise
+        # A paid comparison cannot be replayed as a new, unissued request.
+        report.update(status='awaiting_checks', ab='incomplete',
+                      reason='OpenCode became unavailable during A/B. Review the saved draft and partial results.')
         return report
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         report['status'] = 'blocked'
@@ -1839,15 +1870,8 @@ def _resume_scheduled_revision(config, existing, job_id, name, source, version):
     # Never reopen an issued evaluation, a publication or a manual revision.
     if any((attempt / p).exists() for p in ('promotion.json', 'activation-intent.json')):
         return None
-    for work in attempt.glob('ab-*'):
-        if work.is_symlink():
-            return None
-        # A client can leave diagnostics after losing the admission channel.
-        # Require a matching unissued input, and wait for any live client to
-        # exit before archiving the interrupted preparation.
-        folders = {f.parent for kind in ('request.pending.json', 'request.json', 'run.json') for f in work.rglob(kind)}
-        if any(not learning_dispatch.prepared(folder) for folder in folders):
-            return None
+    if not all(learning_dispatch.validation_unissued(work) for work in attempt.glob('ab-*')):
+        return None
     if report['status'] == 'validating' and load_saved_proposal(attempt, report) is None:
         return None
     return report
@@ -1961,6 +1985,14 @@ def scheduled_revision(config, db, name, settings, rows, batch_id):
 
     if any(row['version'] != version for row in rows):
         return {'status': 'blocked', 'reason': 'Skill changed before the batch started'}
+
+    # Once the first A/B arm has run, restarting the revision would repeat it.
+    # Recovery of an existing publication above must remain independent of Node.
+    if auto_apply or (config['automation'].get('ab_before_apply') is not False
+                      and config.get('learning_permissions', {}).get('comparison') is not False):
+        from scripts.scheduler_opencode import require_runner
+
+        require_runner(options)
 
     attempt = config['state'] / 'revisions' / str(job_id) / name
     if resume is not None:
@@ -2225,16 +2257,13 @@ def work_profile(project, profile, lock_fd, *, selected=None, revoked_only=False
                     return {'status': 'not_due', 'items': [], 'preflight_deferred': True}
                 latest_message = db.execute("SELECT COALESCE(MAX(seq),0) FROM messages "
                                             "WHERE harness='hermes' AND role='assistant'").fetchone()[0]
-                from scripts.learning_activity import PREFIX
-                from scripts.learning_scheduler import queued
+                from scripts.learning_scheduler import next_queued
                 require_worker_enrollment(config)
                 report = run_batch(config, db, reload_config=reload_config)
                 allow_queue = service_queue_allowed(config)
                 reader = worker_reader(config, db, background=True)
-                if allow_queue and report.get('status') in {'not_due', 'no_evidence'} and queued(reader, config):
-                    task = reader.execute(
-                        "SELECT id FROM after_turn_queue WHERE status!='done' AND instr(witness,?)=1 "
-                        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1", (PREFIX,)).fetchone()
+                if allow_queue and report.get('status') in {'not_due', 'no_evidence'}:
+                    task = next_queued(reader, config)
                     if task:
                         report = _follow_up(config, db, reader, reload_config=reload_config, after_turn_id=task[0])
     except InspectionStopped:
@@ -2358,11 +2387,12 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                 def update(name, settings, rows, batch_id):
                     return scheduled_candidate(config, db, name, settings, rows, batch_id)
 
-                from scripts.learning_scheduler import _dispatch_budget_at, home_transfers
+                from scripts.learning_batch import paused_opencode
+                from scripts.learning_scheduler import _dispatch_budget_at, home_transfers, next_queued
 
                 if lock_fd is not None:
                     require_worker_enrollment(config)
-                    routed, reserved = home_transfers(reader, config)
+                    routed, reserved = home_transfers(reader, config, paused=paused_opencode(reader).values())
                 if lock_fd is not None and _dispatch_budget_at(reader, None):
                     report = Deferred('deferred_budget').report()
                 else:
@@ -2372,18 +2402,9 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                                        reload_config=reload_config, update=update, reserved_transfers=reserved)
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
-                    from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
-                                                             budget_available, ensure_schema)
-                    ensure_schema(reader)
-                    queued = routed or reader.execute(
-                        "SELECT id,status,witness,row_ids FROM after_turn_queue WHERE status IN ('running','pending') "
-                        "AND id NOT IN (SELECT value FROM json_each(?)) "
-                        "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) "
-                        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
-                        (json.dumps(list(reserved)), config.get('activity_v1') is True,
-                         REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX),
-                    ).fetchone()
-                    if queued and (queued['status'] == 'running' or budget_available(reader)):
+                    from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, budget_available
+                    queued = routed or next_queued(reader, config, reserved=reserved)
+                    if queued and (not routed or queued['status'] == 'running' or budget_available(reader)):
                         report = _follow_up(config, db, reader, after_turn_id=queued['id'],
                                             reload_config=reload_config, update=update)
                         if queued['witness'].startswith(EXPERIENCE_WITNESS_PREFIX):
@@ -2458,9 +2479,10 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
         pending = bool(reader.execute("SELECT 1 FROM checkpoints WHERE status != 'done' LIMIT 1").fetchone())
         if ((config.get('automation') or {}).get('periodic_review') is not None
                 and not periodic_review_now and reflect_topic is None and not retry_blocked):
-            from scripts.learning_periodic_schedule import active_batch, ensure_schema
+            from scripts.learning_periodic_schedule import active_batch, ensure_schema, waiting_for_runner
             ensure_schema(reader)
-            pending = pending or active_batch(reader) is not None
+            batch = active_batch(reader)
+            pending = pending or (batch is not None and not waiting_for_runner(batch, config))
         if report is not None and (config.get('automation') or {}).get('reflect') is True:
             from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
                                                      budget_available)
@@ -2501,6 +2523,7 @@ def work_imported_history(config, db, queue_ids, *, transfer_check=None):
 
     results = []
     routed = current() is not None
+    blocking_waits = WAITING_STATUSES.keys() - {'opencode_unavailable'}
     # A timerless project handoff has no scheduler to resume it. If the
     # regular interval wins, service it once under this same worker lock.
     service_due = routed and transfer_check is not None and policy(config) is None
@@ -2519,7 +2542,7 @@ def work_imported_history(config, db, queue_ids, *, transfer_check=None):
                 _, reserved = home_transfers(db, config)
                 transfer_check()
                 regular = run_batch(config, db, update=update, reload_config=reload_config, reserved_transfers=reserved)
-                if regular['status'] in WAITING_STATUSES or regular.get('preflight_deferred'):
+                if regular['status'] in blocking_waits or regular.get('preflight_deferred'):
                     # The unrelated batch is not evidence about this lesson.
                     record_worker(config, regular, scheduled=False)
                     results.append({'queue_id': queue_id, 'batch_id': None, 'status': regular['status'], 'items': []})
@@ -2543,7 +2566,7 @@ def work_imported_history(config, db, queue_ids, *, transfer_check=None):
                           'reason': sanitize(reason)[:350] if isinstance(reason, str) else None})
         results.append({'queue_id': queue_id, 'batch_id': batch.get('batch_id'),
                         'status': batch['status'], 'items': items})
-        if routed and (batch.get('preflight_deferred') or batch['status'] in WAITING_STATUSES):
+        if routed and (batch.get('preflight_deferred') or batch['status'] in blocking_waits):
             break
     return results
 

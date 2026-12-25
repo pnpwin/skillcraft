@@ -529,7 +529,7 @@ def _wake_profile(project, profile, after_message, recovery_only, selected):
         if running:
             wake(config)
         return
-    from scripts.learning_scheduler import queued, worker_reader
+    from scripts.learning_scheduler import next_queued, worker_reader
 
     with connection(config, worker=after_message is not None) as db:
         reader = worker_reader(config, db, background=after_message is not None)
@@ -538,7 +538,7 @@ def _wake_profile(project, profile, after_message, recovery_only, selected):
             "ON a.harness=u.harness AND a.session=u.session AND a.turn=u.turn "
             "WHERE a.harness='hermes' AND a.role='assistant' AND u.role='user'"
         ).fetchone()
-        pending = (queued(reader, config) or ((after_message is None or completions[1] > after_message)
+        pending = (next_queued(reader, config) or ((after_message is None or completions[1] > after_message)
                    and completions[0] >= 2 and due(reader, config['automation'], include_catchup=True)))
         if after_message is not None:
             reader.commit()

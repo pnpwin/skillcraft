@@ -1490,20 +1490,32 @@ During sleep or logout, work waits in the journal. The job uses a minimal
 environment without shell-only credentials. Check the provider login in
 each enrolled profile before relying on unattended work.
 
-For OpenCode, install the locked runner dependencies in the trusted skill
-before installing the agent. For a standalone copy use
+The shared job can update and run Codex and Hermes work without Node.js.
+OpenCode needs Node.js 22 or later. Its plugin installs the runner dependencies.
+For a standalone copy use
 `npm ci --ignore-scripts --prefix "$SKILLCRAFT/scripts/opencode-runner"`.
 The installer looks for Node.js in the Homebrew and system binary directories.
 It checks the locally installed esbuild and runtime dependencies against
 the packaged digests before building the runner. The snapshot records the
 resolved Node path and hash. The verifier covers the bundle and the Node
-record. The runner checks the installed Node binary before use. The snapshot excludes
-`node_modules` and never searches parent directories for a replacement runner.
-When updating from another client, SkillCraft can keep an already verified
-OpenCode bundle with matching source and lockfiles. If those inputs have
-changed, launch the updated OpenCode plugin with its dependencies present.
-Use `scheduler-agent install` for a standalone copy after changing Python
-or Node. Codex and Hermes can run without this bundle.
+record. If the recorded path disappears, the worker can use an identical
+executable from a trusted system location after checking the version and
+the bundle. A different executable needs a trusted plugin launch or an
+explicit `scheduler-agent install`. The installer verifies the executable's
+location, ownership, permissions and version, then loads the bundle without
+sending a request to OpenCode.
+
+Check `opencode.available` separately from `active` in `scheduler-agent status`.
+A refresh can keep a verified bundle with matching sources, manifest,
+lockfile and integrity data. The snapshot excludes `node_modules`.
+If the bundle cannot be built or reused, open the updated OpenCode plugin
+with its dependencies installed. On a standalone installation, run
+`scheduler-agent install` again after installing the dependencies.
+An automatic item waiting for the local runner reports `opencode_unavailable`.
+It keeps its place without charging an unsent call. Other items can finish.
+The next eligible pass retries the unfinished work. If Node disappears
+after a revision has already sent an A/B request, SkillCraft keeps the
+draft and partial results for review instead of repeating the request.
 OpenCode also needs its authenticated service to be discoverable at login.
 The LaunchAgent does not sign in or start that service.
 

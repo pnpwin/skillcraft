@@ -1023,7 +1023,7 @@ class SchedulerTests(unittest.TestCase):
             self.assertFalse(scheduler.preflight_deferred(db, config))
         self.check('started')
 
-        scheduler.record_worker(config, waiting)
+        scheduler.record_worker(config, {'learning': waiting, 'periodic_review': {'status': 'opencode_unavailable'}})
         self.assertEqual(scheduler._timestamp(self.now + 120).isoformat(), scheduler.status(config)['retry_at'])
         self.now += 110
         with learning.connection(config) as db:

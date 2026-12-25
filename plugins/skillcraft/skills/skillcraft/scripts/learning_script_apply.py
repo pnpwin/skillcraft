@@ -317,8 +317,12 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
             raise ValueError('A successful text-only script A/B is required for this exact revision')
 
     if requires_ab and not record.get('script_ab'):
+        from scripts.learning_dispatch import validation_workspace
+        from scripts.scheduler_opencode import require_runner
+
         if record['status'] in {'applying', 'applied_checked'}:
             raise ValueError('Interrupted script publication has no text-only A/B receipt')
+        require_runner(harnesses)
         _static_checks(source, snapshot, record, current_settings)
         if ab_root.is_symlink():
             raise ValueError('Script A/B artifacts cannot be written through a symlink')
@@ -334,10 +338,11 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
                 check_inputs()
 
         before_model()
-        comparisons = _qualify_ab(
-            current, name, source, snapshot, record, attempt, harnesses, ab_inputs,
-            repeats=repeats, timeout=timeout, before_model=before_model,
-        )
+        with validation_workspace(attempt):
+            comparisons = _qualify_ab(
+                current, name, source, snapshot, record, attempt, harnesses, ab_inputs,
+                repeats=repeats, timeout=timeout, before_model=before_model,
+            )
         before_model()
         if tree_modes(source) != source_modes:
             raise ValueError('Source permissions changed during script A/B')

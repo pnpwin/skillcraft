@@ -5,6 +5,7 @@ from pathlib import Path
 from scripts.inputs import input_specs, serial_inputs
 from scripts.learning import dataset_snapshot, local_path
 from scripts.learning_candidates import _check_matrix, _evaluation_hash, render_quality_review
+from scripts.learning_dispatch import validation_workspace
 from scripts.learning_reflection import approved_cases, independent_checks
 from scripts.learning_resources import _attempts, _eval_attempts, _summary
 from scripts.learning_worker import approved_runner, families
@@ -79,7 +80,7 @@ def evaluate(config, name, current, previous, cases, evals, workspace, harness, 
         require_model_consent()
         if before_model:
             before_model()
-        with approved_runner(config, harness, models, skill_name=name):
+        with approved_runner(config, harness, models, skill_name=name), validation_workspace(workspace):
             report = run_quality(current, evals, workspace, models['model'], previous=previous, repeats=repeats,
                                  timeout=timeout, judge_model=models.get('judge_model'), harness=harness)
         if (workspace / 'benchmark.json').is_file():
@@ -142,9 +143,10 @@ def evaluate_static(config, name, versions, cases, workspace, harness, models, *
                   'report': str(report), 'report_hash': saved['report_hash'],
                   'harness': harness, 'model': models['model']}
     else:
-        result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
-                                      repeats=repeats, timeout=timeout, fixture_base=fixture_base,
-                                      before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)
+        with validation_workspace(workspace):
+            result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
+                                          repeats=repeats, timeout=timeout, fixture_base=fixture_base,
+                                          before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)
     report = Path(result.get('report') or (workspace / 'report.json'))
     if not report.is_file():
         report = workspace / 'report.json'

@@ -270,7 +270,7 @@ def watch(descriptor):
         return
 
 
-def home_transfers(db, config):
+def home_transfers(db, config, *, paused=()):
     """Separate the next automatic transfer from Home receipts outside general draining.
 
     The queue owns these observations until an exact transfer or explicit
@@ -293,21 +293,30 @@ def home_transfers(db, config):
         if drain and row[4] == 'received_automatic':
             continue
         owned[row[0]] = row[3]
-        if routed is None and row[4] == 'received_automatic':
+        if routed is None and row[4] == 'received_automatic' and row[0] not in paused:
             routed = row
     return routed, owned
 
 
-def queued(db, config, *, now=None, reserved=()):
-    from scripts.learning_after_turn import budget_available, ensure_schema
+def next_queued(db, config, *, now=None, reserved=(), paused=None):
+    from scripts.learning_after_turn import (EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX,
+                                             budget_available, ensure_schema)
     from scripts.learning_activity import PREFIX
+    from scripts.learning_batch import paused_opencode
 
     ensure_schema(db)
-    row = db.execute("SELECT status FROM after_turn_queue WHERE status!='done' AND (? OR instr(witness,?)=1) "
-                     "AND id NOT IN (SELECT value FROM json_each(?)) "
-                     "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
-                     (not config.get('task_profile'), PREFIX, json.dumps(list(reserved)))).fetchone()
-    return bool(row and (row[0] == 'running' or budget_available(db, now=now)))
+    if paused is None:
+        paused = paused_opencode(db)
+    excluded = set(reserved).union(paused.values()) - {None}
+    row = db.execute(
+        "SELECT id,status,witness,row_ids FROM after_turn_queue WHERE status IN ('running','pending') "
+        "AND id NOT IN (SELECT value FROM json_each(?)) AND (? OR instr(witness,?)=1) "
+        "AND (? OR instr(witness,?)=1 OR instr(witness,?)=1) "
+        "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id LIMIT 1",
+        (json.dumps(list(excluded)), not config.get('task_profile'), PREFIX,
+         config.get('activity_v1') is True or bool(config.get('task_profile')),
+         REPEATED_WITNESS_PREFIX, EXPERIENCE_WITNESS_PREFIX)).fetchone()
+    return row if row and (row[1] == 'running' or budget_available(db, now=now)) else None
 
 
 def _dispatch_budget_at(db, now):
@@ -332,26 +341,28 @@ def _dispatch_budget_at(db, now):
 
 
 def ready(db, config, *, now=None, include_queue=True):
-    from scripts.learning_batch import due, _utc
+    from scripts.learning_batch import due, paused_opencode, _utc
     from scripts.learning_replay import automatic_lesson
 
     automation = config['automation']
     settings = policy(config)
     if not settings:
         return False
-    routed, owned = home_transfers(db, config)
+    paused = paused_opencode(db)
+    routed, owned = home_transfers(db, config, paused=paused.values())
     if _dispatch_budget_at(db, now) is None:
         if _table(db, 'learning_batches'):
             # A paused early item keeps its running batch. Only an eligible
             # worker or its own automatic transfer can resume it.
             has_queue = any(row[1] == 'after_turn_id' for row in db.execute('PRAGMA table_info(learning_batches)'))
             column = 'after_turn_id' if has_queue else 'NULL'
-            running = db.execute(f"SELECT {column} FROM learning_batches WHERE status='running'")
-            if any(row[0] is None or (include_queue and row[0] not in owned) for row in running):
+            running = db.execute(f"SELECT id,{column} FROM learning_batches WHERE status='running'")
+            if any(batch not in paused and (turn is None or (include_queue and turn not in owned))
+                   for batch, turn in running):
                 return True
-        if due(db, automation, now=now, include_catchup=settings['drain_queue']):
+        if due(db, automation, now=now, include_catchup=settings['drain_queue'], paused=paused):
             return True
-    if include_queue and settings['drain_queue'] and queued(db, config, now=now, reserved=owned):
+    if include_queue and settings['drain_queue'] and next_queued(db, config, now=now, reserved=owned, paused=paused):
         return True
     if include_queue and routed is not None:
         from scripts.learning_after_turn import budget_available
@@ -360,10 +371,13 @@ def ready(db, config, *, now=None, include_queue=True):
             return True
     if not config.get('task_profile'):
         if automation.get('periodic_review'):
-            from scripts.learning_periodic_schedule import active_batch, ensure_schema
+            from scripts.learning_periodic_schedule import active_batch, ensure_schema, waiting_for_runner
             ensure_schema(db)
             deadline = db.execute('SELECT next_due_at FROM periodic_review_schedule WHERE id=1').fetchone()
-            if active_batch(db) or not deadline or not deadline[0] or _utc(deadline[0]) <= _utc(now):
+            batch = active_batch(db)
+            if batch and not waiting_for_runner(batch, config):
+                return True
+            if not batch and (not deadline or not deadline[0] or _utc(deadline[0]) <= _utc(now)):
                 return True
         if include_queue and settings['drain_queue'] and automatic_lesson(config, db, now=now):
             return True
@@ -1964,6 +1978,10 @@ def record_worker(config, result=None, *, failed=False, scheduled=True, recovery
                     and AUTHORIZATION_ERROR.search(str(report.get('error', '') or report.get('reason', ''))))
                 for report in reports)):
             update = {'last_worker_result': 'authorization_required', 'retry_at': now + RETRY_DELAYS[-1]}
+        elif waiting == 'opencode_unavailable':
+            # A missing local runner is not a provider outage. Leave other
+            # clients eligible and let the next normal wake retry this item.
+            update = {'last_worker_result': waiting, 'retry_at': None, 'consecutive_failures': 0}
         elif waiting == 'service_unavailable':
             update = {'last_worker_result': waiting}
             if (policy(config) or {}).get('retry_transient_errors'):

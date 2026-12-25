@@ -163,6 +163,49 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
         self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
 
+    def test_missing_node_keeps_the_same_early_lesson_without_spending_an_attempt(self):
+        from scripts import learning_dispatch, learning_scheduler, runtime
+        from scripts.learning_reflection import FIELDS
+
+        self.config['automation']['harnesses'] = {'opencode': {'model': 'fixture/offline'}}
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation(harness='opencode')], now=self.now)
+
+        def process():
+            with learning_dispatch.automatic(self.config, self.db, background=True):
+                return run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=lambda *_: None)
+
+        def completed(prompt, output, model, **kwargs):
+            proposal = dict.fromkeys(FIELDS, '')
+            proposal.update(decision='skip', reason='No reusable change', matches=[], source_ids=[])
+            save_run(output, {'status': 'completed'})
+            (output / 'response.txt').write_text(json.dumps(proposal))
+            return {'status': 'completed'}
+
+        with (patch.object(runtime, 'require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext())):
+            with (patch('scripts.scheduler_opencode.snapshot_command', side_effect=RuntimeError),
+                  patch.object(learning_dispatch, 'run', side_effect=AssertionError('unexpected model launch'))):
+                first = process()
+                self.assertEqual('opencode_unavailable', first['status'], first)
+                self.assertEqual('pending', first['items'][0]['status'])
+                self.assertEqual(first['batch_id'], process()['batch_id'])
+                self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+                self.assertFalse(list(self.state.rglob('request.pending.json')))
+                active = {**self.config, 'activity_v1': True, 'continuous_v1': True}
+                self.assertFalse(learning_scheduler.ready(self.db, active, now=self.now))
+                later, = enqueue_observations(self.db, [self.add_observation(
+                    topic='other', session='later')], now=self.now)
+                self.assertTrue(learning_scheduler.ready(self.db, active, now=self.now))
+                self.assertEqual(later['id'], learning_scheduler.next_queued(self.db, active, now=self.now)['id'])
+            self.assertEqual(queued['id'], learning_scheduler.next_queued(self.db, active, now=self.now)['id'])
+            with patch.object(runtime, 'run_model', side_effect=completed) as model:
+                second = process()
+                self.assertEqual(('done', first['batch_id']), (second['status'], second['batch_id']))
+                self.assertEqual('nothing_to_save', second['items'][0]['result']['status'])
+                self.assertEqual('no_evidence', process()['status'])
+                model.assert_called_once()
+
     def test_authorization_preflight_leaves_early_work_for_the_next_worker(self):
         run_batch(self.config, self.db, now=self.now)
         row = self.add_observation()
@@ -390,6 +433,37 @@ class LearningAfterTurnTests(unittest.TestCase):
         artifact = self.state / 'batches' / str(batch_id) / 'second'
         self.assertEqual({'reflector', 'reflector.' + reason.replace('_', '-')}, {path.name for path in artifact.iterdir()})
         self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
+
+    def test_missing_node_does_not_suspend_a_service_retry_in_the_same_batch(self):
+        from scripts.learning_dispatch import Deferred
+        from scripts.learning_scheduler import ready
+
+        self.config.update(activity_v1=True, continuous_v1=True)
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
+        plan = [{'operation': 'reflect', 'name': name, 'topic': name, 'source_table': 'observations',
+                 'rows': [self.add_observation(topic=name)]} for name in ('opencode', 'codex', 'hermes')]
+        completed = []
+
+        def reflect(config, db, topic, rows, batch_id, slot, **kwargs):
+            if topic == 'opencode':
+                raise Deferred('opencode_unavailable')
+            output = self.state / 'batches' / str(batch_id) / slot
+            if topic == 'codex' and not output.exists():
+                save_run(output / 'reflector', {'status': 'preflight_error', 'error_code': 'service_unavailable'})
+                return {'status': 'service_unavailable'}
+            completed.append(topic)
+            return {'status': 'nothing_to_save'}
+
+        with (patch('scripts.learning_batch._plan', return_value=plan),
+              patch('scripts.scheduler_opencode.snapshot_command', side_effect=RuntimeError),
+              patch('scripts.learning_reflection.reflect', side_effect=reflect)):
+            first = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            self.assertEqual('service_unavailable', first['status'])
+            self.assertTrue(ready(self.db, self.config, now=self.now))
+            second = run_batch(self.config, self.db, now=self.now, update=lambda *_: None)
+            self.assertEqual('opencode_unavailable', second['status'])
+            self.assertEqual(['codex', 'hermes'], completed)
+            self.assertFalse(ready(self.db, self.config, now=self.now))
 
     def test_scheduled_login_resume_rechecks_approval(self):
         self.config.update(activity_v1=True, continuous_v1=True)

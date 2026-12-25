@@ -9,6 +9,7 @@ import time
 
 from scripts.learning_automation import options
 from scripts import learning_dispatch as dispatch
+from scripts.scheduler_opencode import UNAVAILABLE as OPENCODE_UNAVAILABLE
 from scripts.utils import digest, read_json, write_json
 
 _current = ContextVar('learning_retries', default=None)
@@ -20,6 +21,7 @@ TRANSIENT = re.compile(r'\b(?:429|502|503|504|timed? out|timeout|temporarily una
 WAITING_STATUSES = {
     'authorization_required': 'Authorize the approved model profile for background Reflect',
     'service_unavailable': 'Check the approved Codex CLI or start the enrolled OpenCode service for background Reflect',
+    'opencode_unavailable': OPENCODE_UNAVAILABLE,
 }
 
 

@@ -1132,6 +1132,20 @@ class InterruptedRevisionTests(TestCase):
     def test_an_issued_first_validation_is_not_replayed(self):
         self.resume_validation(change=False, client='issued')
 
+    def test_loss_of_node_during_an_issued_validation_keeps_the_draft_for_review(self):
+        def disconnected(*args, **kwargs):
+            folder = args[2] / 'pilot' / 'case' / 'with_skill'
+            dispatch.start_preparation(folder, 'c' * 32)
+            (folder / 'request.pending.json').replace(folder / 'request.json')
+            raise dispatch.Deferred('opencode_unavailable')
+
+        report = self.batch(self.fixture.proposal, disconnected)
+        self.assertEqual('awaiting_checks', report['status'])
+        self.assertIn('OpenCode', report['items'][0]['result']['candidate']['reason'])
+        self.assertEqual('not_due', self.batch(self.fail, self.fail)['status'])
+        self.assertEqual(self.original, self.fixture.markdown.read_bytes())
+        self.assertEqual(0, self.db.execute('SELECT SUM(consumed) FROM evidence').fetchone()[0])
+
     def test_an_unrelated_validation_diagnostic_blocks_replay(self):
         self.resume_validation(change=False, client='mismatch')
 

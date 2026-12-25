@@ -10,9 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "plugins/skillcraft/skills/skillcraft"
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts import learning_reflection
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
@@ -1074,6 +1072,13 @@ class LearningReflectionTests(unittest.TestCase):
             evaluated = evaluate(self.config, self.db, result["lesson_id"], {}, [row], 19, focused_review=True)
         self.assertEqual("awaiting_review", evaluated["status"])
         self.assertIn("scheduled approved A/B", evaluated["reason"])
+        from scripts.learning_dispatch import PartialValidation
+        with patch('scripts.learning_script_apply.publish_script_draft',
+                   side_effect=PartialValidation('OpenCode stopped after the first comparison')) as publish:
+            stopped = evaluate(self.config, self.db, result['lesson_id'], {}, [row], 20)
+            publish.assert_called_once()
+            self.assertEqual('incomplete', stopped['ab'])
+            self.assertFalse(learning_reflection.plan(self.db, self.config, existing=[]))
 
     def test_strict_ab_recovery_uses_saved_receipt_without_rebuilding_inputs(self):
         _source, _version, row = self.make_script_skill()
