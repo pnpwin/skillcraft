@@ -20,7 +20,7 @@ JSON_SEPARATOR = re.compile(r"\s*:\s*")
 YAML_VERSION = re.compile(r"^version:[ \t]+(?P<value>[^ \t\r\n#]+)[ \t]*(?:#[^\r\n]*)?\r?$", re.M)
 MAIN = "refs/heads/main"
 ORIGIN_MAIN = "refs/remotes/origin/main"
-VERSION_SERIES = (0, 1)
+FIRST_02_RUN = ".github/skillcraft-0.2.0-run"
 BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -105,24 +105,72 @@ def versioned_manifests(contents, version):
     return updated
 
 
-def bump(base):
+def release_state(ref):
+    """Read the run that reserved patch zero from this exact Git snapshot."""
+    version = package_version(ref)
+    entry = git("ls-tree", ref, "--", FIRST_02_RUN)
+    if version.startswith("0.1.") and not entry:
+        return version, 0
+    if version.startswith("0.2.") and entry.startswith("100644 blob "):
+        number = command("git", "show", f"{ref}:{FIRST_02_RUN}", text=False).stdout
+        if re.fullmatch(rb"[1-9][0-9]*\n", number):
+            return version, int(number)
+    raise ReleaseError(f"Unexpected version {version} or invalid {FIRST_02_RUN}.")
+
+
+def bump(base, *, start_02=False):
     package_version()
-    version = next_patch(package_version(base))
-    for path, content in versioned_manifests(manifest_content(), version).items():
+    previous, first = release_state(base)
+    if start_02 and first:
+        raise ReleaseError("The 0.2 series has already started.")
+    version = "0.2.0" if start_02 else next_patch(previous)
+    contents = versioned_manifests(manifest_content(), version)
+    if start_02:
+        marker = Path(FIRST_02_RUN)
+        if marker.parent.is_symlink() or marker.is_symlink():
+            raise ReleaseError(f"Expected a regular file at {marker}.")
+        marker.parent.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=marker.parent) as temp:
+            path = Path(temp) / marker.name
+            path.write_bytes(f"{int(previous.split('.')[-1]) + 1}\n".encode("ascii"))
+            path.replace(marker)
+    for path, content in contents.items():
         Path(path).write_bytes(content.encode("utf-8"))
     print(version)
     return version
 
 
-def check_version(base, head):
-    expected = next_patch(package_version(base))
-    actual = package_version(head)
-    if actual != expected:
+def release_versions(base, head, run_number=None):
+    """Return the manifest version and the version reserved for this push."""
+    previous, old_first = release_state(base)
+    current, first = release_state(head)
+    series, patch = previous.rsplit(".", 1)
+    if first != old_first:
+        if old_first or current != "0.2.0" or first != int(patch) + 1:
+            raise ReleaseError(f"Only the initial 0.2.0 release can set {FIRST_02_RUN}.")
+        if run_number is not None and run_number != first:
+            raise ReleaseError(f"Expected workflow run {first} for 0.2.0, got {run_number}.")
+        return current, current
+
+    expected = next_patch(previous)
+    if current != expected and not (run_number is not None and current == previous):
         raise ReleaseError(
-            f"Expected SkillCraft {expected} for this update, found {actual}. "
+            f"Expected SkillCraft {expected} for this update, found {current}. "
             "Update your branch from main, run 'python3 scripts/release.py bump origin/main', "
             "then commit all three manifests."
         )
+    if run_number is None:
+        return current, current
+    # Concurrent pushes can share the same base version. Reserve a distinct
+    # patch for each run even if a newer push finishes first.
+    reserved = run_number - first
+    if reserved <= int(patch):
+        raise ReleaseError(f"Workflow run {run_number} cannot advance SkillCraft {previous}.")
+    return current, f"{series}.{reserved}"
+
+
+def check_version(base, head):
+    actual, _ = release_versions(base, head)
     print(actual)
     return actual
 
@@ -202,7 +250,8 @@ def ensure_github_release(repository, tag):
 
 def promote_latest(repository):
     tip = refresh_main()
-    tag = f"v{package_version(tip)}"
+    version, _ = release_state(tip)
+    tag = f"v{version}"
     if remote_tag(tag) != tip:
         print(f"Latest unchanged. Main tip {tip} has no matching release tag.")
         return
@@ -253,19 +302,7 @@ def publish(before, after, repository, run_number):
         raise ReleaseError("The push did not advance main.")
     require_ancestor(base, head, "Main history was rewritten. Verify the push before publishing.")
     require_ancestor(head, tip, "The pushed commit is outside the current main history.")
-    previous = package_version(base)
-    current = package_version(head)
-    previous_parts = tuple(map(int, previous.split(".")))
-    current_parts = tuple(map(int, current.split(".")))
-    expected_version = (*VERSION_SERIES, run_number)
-    version = ".".join(map(str, expected_version))
-    if (previous_parts[:2] != VERSION_SERIES or current_parts[:2] != VERSION_SERIES
-            or previous_parts >= expected_version or not previous_parts <= current_parts <= expected_version):
-        raise ReleaseError(
-            f"Expected SkillCraft {version} for this workflow run. "
-            f"The push changed the version from {previous} to {current}. "
-            "Check the workflow counter and the manifest versions."
-        )
+    current, version = release_versions(base, head, run_number)
     tag = f"v{version}"
     expected = head if current == version else create_version_commit(head, version)
     target = remote_tag(tag)
@@ -280,11 +317,13 @@ def publish(before, after, repository, run_number):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="action", required=True)
-    check = subparsers.add_parser("check", help="Validate the next patch version at two Git refs")
+    check = subparsers.add_parser("check", help="Validate a patch or the transition to 0.2.0 at two Git refs")
     check.add_argument("base")
     check.add_argument("head")
-    bump_parser = subparsers.add_parser("bump", help="Write the next patch version into the working tree")
+    bump_parser = subparsers.add_parser("bump", help="Prepare the next version in the working tree")
     bump_parser.add_argument("base")
+    bump_parser.add_argument("--start-0.2", dest="start_02", action="store_true",
+                             help="Start 0.2.0 and record its expected workflow run")
     release = subparsers.add_parser("publish", help="Publish a push to main")
     release.add_argument("before")
     release.add_argument("after")
@@ -297,7 +336,7 @@ def main():
         if args.action == "check":
             check_version(resolve(args.base), resolve(args.head))
         elif args.action == "bump":
-            bump(resolve(args.base))
+            bump(resolve(args.base), start_02=args.start_02)
         elif args.action == "publish":
             publish(args.before, args.after, args.repository, args.run_number)
         else:

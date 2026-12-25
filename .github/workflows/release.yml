@@ -1,5 +1,5 @@
 name: Release SkillCraft
-run-name: Release SkillCraft v0.1.${{ github.run_number }} from ${{ github.sha }}
+run-name: Release SkillCraft run ${{ github.run_number }} from ${{ github.sha }}
 
 on:
   push:

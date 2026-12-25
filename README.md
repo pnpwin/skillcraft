@@ -471,9 +471,9 @@ For installations migrating from `.opencode/skills/` or the former `skill-creato
 
 ## Releases
 
-Each update to `main` advances the patch version shared by the Codex,
-OpenCode and Hermes manifests. CI checks the proposed merge. The release
-workflow publishes the corresponding Git tag and GitHub Release.
+The Codex, OpenCode and Hermes manifests share a version. CI checks each
+proposed merge for the next patch or the one-time transition to 0.2.0.
+The release workflow publishes the corresponding Git tag and GitHub Release.
 See [Release policy](RELEASE.md) for the version command and recovery steps.
 
 ## Layout
