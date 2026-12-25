@@ -132,6 +132,122 @@ class SkillCraftReleaseTest(unittest.TestCase):
         failed = self.cli("check", self.base, "HEAD", check=False)
         self.assertIn("SkillCraft manifests disagree", failed.stderr)
 
+    def start_series(self, patch=46):
+        self.versions(f"0.1.{patch - 1}")
+        self.base = self.push("Earlier patch")
+        self.versions(f"0.1.{patch}")
+        previous = self.push("Last patch before transition")
+        self.assertEqual(self.cli("bump", previous, "--start-0.2").stdout.strip(), "0.2.0")
+        head = self.push("Start 0.2")
+        self.assertEqual(self.cli("check", previous, head).stdout.strip(), "0.2.0")
+        return previous, head
+
+    def test_explicit_transition_then_normal_patch_and_late_retry(self):
+        previous, transition = self.start_series()
+        self.assertEqual(self.git("show", f"{transition}:.github/skillcraft-0.2.0-run"), "47")
+        self.assertEqual(self.cli("bump", transition).stdout.strip(), "0.2.1")
+        patch_head = self.push()
+        self.assertEqual(self.cli("check", transition, patch_head).stdout.strip(), "0.2.1")
+        self.assertEqual(set(self.git("diff", "--name-only", transition, patch_head).splitlines()),
+                         set(release.MANIFESTS))
+        self.publish(transition, patch_head, 48)
+        self.verify_latest("v0.2.1")
+        self.publish(previous, transition, 47)
+        self.publish(previous, transition, 47)
+        self.publish(self.base, previous, 46)
+        self.assertEqual(self.remote("v0.1.46"), previous)
+        self.assertEqual(self.remote("v0.2.0"), transition)
+        self.assertEqual(self.remote("v0.2.1"), patch_head)
+        self.assertEqual(self.tags(), ["v0.1.46", "v0.2.0", "v0.2.1"])
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), self.tags())
+        self.verify_latest("v0.2.1")
+
+    def test_shifted_transition_and_two_direct_pushes_in_reverse_order(self):
+        previous, transition = self.start_series(47)
+        self.assertEqual(self.git("show", f"{transition}:.github/skillcraft-0.2.0-run"), "48")
+        first = self.push()
+        second = self.push()
+        self.publish(first, second, 50)
+        self.publish(transition, first, 49)
+        self.publish(previous, transition, 48)
+        self.publish(transition, first, 49)
+        self.assertEqual(self.remote("v0.2.0"), transition)
+        self.assertEqual(self.remote("v0.2.1^"), first)
+        self.assertEqual(self.remote("v0.2.2^"), second)
+        self.assertEqual(self.remote("main"), self.remote("v0.2.2"))
+        self.verify_latest("v0.2.2")
+
+    def test_rejects_transition_on_wrong_run_and_conflicting_tag(self):
+        previous, transition = self.start_series()
+        for number in (46, 48):
+            failed = self.publish(previous, transition, number, check=False)
+            self.assertIn("run 47", failed.stderr)
+        self.assertEqual(self.tags(), [])
+        self.git("push", "origin", f"{previous}:refs/tags/v0.2.0")
+        failed = self.publish(previous, transition, 47, check=False)
+        self.assertIn("does not match main update", failed.stderr)
+        self.assertEqual(self.remote("v0.2.0"), previous)
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_transition_requires_correct_run_file_and_matching_manifests(self):
+        self.versions("0.1.46")
+        previous = self.push()
+        self.versions("0.2.0")
+        marker = self.repo / ".github/skillcraft-0.2.0-run"
+        marker.parent.mkdir()
+        for text in (None, "0", "048", "48", "47"):
+            with self.subTest(text=text):
+                if text is not None:
+                    marker.write_text(text + "\n")
+                if text == "47":
+                    (self.repo / release.MANIFESTS[-1]).write_text("version: 0.1.47\n")
+                bad = self.push("Invalid transition")
+                self.assertEqual(self.cli("check", previous, bad, check=False).returncode, 1)
+                self.assertEqual(self.publish(previous, bad, 47, check=False).returncode, 1)
+                self.git("checkout", "main")
+        self.assertEqual(self.tags(), [])
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_rejects_skipped_versions_even_with_spare_run_numbers(self):
+        self.versions("0.1.2")
+        event = self.push()
+        self.assertEqual(self.cli("check", self.base, event, check=False).returncode, 1)
+        self.assertEqual(self.publish(self.base, event, 3, check=False).returncode, 1)
+        self.assertEqual(self.tags(), [])
+
+    def test_rejects_second_transition_and_changed_run_number(self):
+        _, transition = self.start_series()
+        self.assertEqual(self.cli("bump", transition, "--start-0.2", check=False).returncode, 1)
+        for version, number in (("0.3.0", 48), ("0.1.47", 47), ("0.2.2", 47), ("0.2.1", 48)):
+            with self.subTest(version=version):
+                self.versions(version)
+                (self.repo / ".github/skillcraft-0.2.0-run").write_text(f"{number}\n")
+                bad = self.push("Unexpected version or changed counter")
+                self.assertEqual(self.cli("check", transition, bad, check=False).returncode, 1)
+                self.assertEqual(self.publish(transition, bad, 49, check=False).returncode, 1)
+                self.git("checkout", "main")
+        self.assertEqual(self.tags(), [])
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_patch_preserves_the_exact_run_file(self):
+        _, transition = self.start_series()
+        self.versions("0.2.1")
+        for data in (b"47", b"47\r\n"):
+            with self.subTest(data=data):
+                (self.repo / ".github/skillcraft-0.2.0-run").write_bytes(data)
+                bad = self.push("Changed run file formatting")
+                self.assertEqual(self.cli("check", transition, bad, check=False).returncode, 1)
+                self.assertEqual(self.publish(transition, bad, 48, check=False).returncode, 1)
+                self.git("checkout", "main")
+        self.assertEqual(self.tags(), [])
+
+    def test_transition_writes_only_in_the_checkout(self):
+        (self.repo / ".github").symlink_to(self.state, target_is_directory=True)
+        failed = self.cli("bump", self.base, "--start-0.2", check=False)
+        self.assertIn("Expected a regular file", failed.stderr)
+        self.assertFalse(list(self.state.iterdir()))
+        self.assertEqual(self.git("diff", "--name-only"), "")
+
     def test_versioned_push_releases_event_commit_after_main_moves(self):
         self.versions("0.1.1")
         event = self.push()
