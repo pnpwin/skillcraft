@@ -1,5 +1,81 @@
 # SkillCraft releases
 
+## SkillCraft 0.2.0
+
+SkillCraft gives interactive turns priority over new background calls on
+a shared provider. A call already admitted can finish. Waiting for the
+user's turn to finish consumes no attempt. Independent providers can keep
+working. The scheduler uses comparable local timings to adjust concurrency
+and looks for gaps between turns. There are no new settings to tune.
+
+This release brings together the following changes.
+
+- [Learning permissions and recovery](https://github.com/pnpwin/skillcraft/pull/75)
+  separate capture, background work, comparisons and publication. On macOS,
+  an optional login agent can resume approved work without a new chat.
+- The journal records [task results and skill versions at read time](https://github.com/pnpwin/skillcraft/pull/82).
+  You can [import selected history](https://github.com/pnpwin/skillcraft/pull/85)
+  from Codex, OpenCode or Hermes.
+- [Phase 2.5](https://github.com/pnpwin/skillcraft/compare/v0.1.8...v0.1.45)
+  covers interactive priority, queue recovery, consent checks and timing
+  across all four clients. [0.1.46](https://github.com/pnpwin/skillcraft/pull/200)
+  prepared the version transition. The final bump adds no runtime changes.
+
+### Upgrading
+
+Use **Python 3.14.0 or newer** for Learning and evaluations. The plugin
+declares the minimum in `plugins/skillcraft/.env`. If you set
+`SKILLCRAFT_VENV`, check its interpreter too. OpenCode also needs Node.js 22+.
+
+For installations that follow `main`, use the command for your client.
+These commands follow the branch as it advances. See the
+[installation guide](https://github.com/pnpwin/skillcraft/blob/v0.2.0/README.md#install-and-configure)
+to pin the [0.2.0 snapshot](https://github.com/pnpwin/skillcraft/tree/v0.2.0).
+
+- **Codex CLI and local Codex in ChatGPT Desktop** — run
+  `codex plugin marketplace upgrade pnpwin`. Review the five hooks in
+  `/hooks` or the desktop Hooks settings.
+- **OpenCode V2** — run
+  `opencode plugin update 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'`.
+- **Hermes Agent** — in the same profile, run `hermes plugins update skillcraft`
+  and then `hermes plugins doctor skillcraft`. The recorded source must
+  select the `plugins/skillcraft` directory.
+
+Open a fresh session and verify skill discovery. Existing explicit policies
+remain in effect. Learning can use model quota and publish skills.
+The built-in policy and the automatic preset turn background A/B off by
+default. If a policy specifies a selection mode or a legacy source list
+and omits `ab_before_apply`, it still requires A/B. For the optional macOS agent,
+[check its status](https://github.com/pnpwin/skillcraft/blob/v0.2.0/plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login)
+after the updated plugin starts.
+
+### What we verified
+
+- Local tests used Codex CLI 0.180.0, local Codex in ChatGPT Desktop
+  (embedded app server 0.180.0-alpha.5.1), OpenCode V2 2.3.0 and Hermes
+  Agent 1.0.4. These are tested versions. The Desktop check covers the
+  app server only. With local responders on 0.2.0, each client captured a
+  tool turn. All four due tasks waited when background permission was
+  withdrawn. Each finished Reflect once after permission returned. Eight
+  further queue checks found no work. The responders chose to save nothing.
+- In the [0.1.43 local test](https://github.com/pnpwin/skillcraft/pull/196),
+  all four clients deferred a second Reflect call on the busy provider
+  and allowed it on an independent provider.
+- In the [0.1.44 provider trial](https://github.com/pnpwin/skillcraft/pull/197),
+  all 75 foreground answers matched. Of 134 background jobs started,
+  121 completed. Only 50 of 60 nonempty queues drained with complete
+  receipts. Across the 37 active pairs with complete costs, the extra
+  work increased total tokens every time. The trial establishes neither
+  a speedup nor savings. [Interrupted runs](https://github.com/pnpwin/skillcraft/issues/198)
+  limit the comparison. These tests did not measure skill quality.
+- In a [macOS sleep test on 0.1.45](https://github.com/pnpwin/skillcraft/pull/199),
+  four deadlines fell inside one sleep interval. A temporary login agent
+  started all four tasks on the first eligible pass after wake. Eight
+  subsequent checks found no duplicates. The separate [login test](https://github.com/pnpwin/skillcraft/pull/75)
+  covered all four clients on `57add63`.
+
+## Preparing a release
+
 The Codex manifest, Hermes manifest and OpenCode package share a version.
 The private OpenCode runner and the Hermes evaluation plugin keep their
 own versions. Each ordinary pull request advances the patch by one.
