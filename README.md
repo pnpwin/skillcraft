@@ -28,8 +28,9 @@ for setup and verification in a local ChatGPT desktop chat.
   `/usr/bin/sandbox-exec`. See the
   [Hermes runner guide](plugins/skillcraft/skills/skillcraft/references/hermes-runner.md).
 
-Live checks have been run with Codex 0.170.0 and OpenCode 2.2.7. SkillCraft records
-the versions it observes and checks the runtime interfaces it uses.
+The [0.2.0 release notes](RELEASE.md#skillcraft-020) list the tested client
+versions, results and upgrade steps. SkillCraft records the versions it
+observes and checks the runtime interfaces it uses.
 
 ## Install and configure
 
@@ -486,6 +487,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 ├── README.md
 ├── RELEASE.md
 ├── .agents/plugins/marketplace.json     # Codex marketplace
+├── .github/skillcraft-0.2.0-run         # First release run for 0.2
 ├── .github/workflows/ci.yml
 ├── .github/workflows/release.yml
 ├── scripts/
