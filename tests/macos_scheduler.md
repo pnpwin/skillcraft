@@ -240,6 +240,44 @@ can share a scheduled pass. Record a separate result for each project.
    separately. Remove only the test services, sign out disposable profiles
    and verify journal integrity. Retain sanitized counts and timings.
 
+### A deadline inside real sleep
+
+For [#79](https://github.com/pnpwin/skillcraft/issues/79) use the four
+provider-backed queues above. A task already eligible at sleep entry
+only tests recovery of overdue work. The separate restart and login
+check has its own queue IDs and revision.
+
+1. Use one pending task per client. Complete any initial empty scheduled
+   scan before the turn. Match the task to its journal, witness, source
+   turn and message sequence. Save the activity time, attempt count,
+   available budget and the last pre-sleep decision for each queue.
+   Release the test locks. Require a stable activity clock and no new
+   foreground work.
+2. With no other work due and budget available, the effective deadline
+   is the latest of the activity time plus `idle_minutes`, the scheduler
+   retry time and any pending login retry. Check it against the recorded
+   `next_due_at` before sleep. Allow time to enter sleep before the
+   earliest deadline and to stay asleep past the latest one.
+3. Keep the UTC offsets and precision of the power events. Verify the
+   same boot and a single sleep interval containing **all four**
+   deadlines strictly inside it. Use the first actual wake, including
+   DarkWake. Ignore wake requests. A missed deadline, overlapping
+   timestamp uncertainty or missing event leaves this case inconclusive.
+4. Record every automatic pass from before sleep through two more passes
+   after completion, including any targeted retry. Match each start to
+   the first eligible pass with capacity. Account for earlier deferrals
+   with the actual provider limit and competing workers. Check the
+   child's decision, original queue ID, batch, item, attempt and final
+   receipt. Report skipped proposals and incomplete calls separately.
+   A closed task or the latest scheduler status alone cannot prove this.
+5. Check unchanged messages and policies, journal integrity and removal
+   of the test services and registrations. Keep IDs, paths and raw logs
+   private. Share elapsed times and aggregate counts only.
+
+The [scheduler test](test_learning_scheduler.py) skips over idle and retry
+deadlines on a simulated clock. It exercises capacity and repeated checks
+with a mock worker. Physical sleep still requires the approved window.
+
 ## Set up the test account
 
 Use Bash for the commands. Set `CHECKOUT` to an absolute path to the exact SkillCraft revision or candidate checkout, and `TEST_PYTHON` to an absolute path to a trusted Python 3.14.0 or newer. Copy the skill into the disposable account. Keep the copy private and leave all production installations untouched.
