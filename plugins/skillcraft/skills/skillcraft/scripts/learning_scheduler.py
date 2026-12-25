@@ -158,7 +158,7 @@ def _live_scopes(*, recover=False):
             # Keep the fallback alive even if its only project is away.
             if recover and _missing_project(record):
                 yield record, None
-        except registry.EnrollmentUnavailable:
+        except (registry.EnrollmentUnavailable, registry.ProjectChanged):
             # Keep the fallback watcher alive, without arming a scope timer
             # or looking for a publication on an inconclusive policy read.
             if recover:
@@ -666,7 +666,7 @@ def serve(root, home, descriptor, *, journal_id=None, renewal=False, origin=None
                 # The standard timer may be the only remaining wake source.
                 # Retry on the next regular idle interval with the same identity.
                 resume = None
-            except (NotADirectoryError, _DirectoryLoop, _TickLocationChanged):
+            except (NotADirectoryError, _DirectoryLoop, _TickLocationChanged, registry.ProjectChanged):
                 # The registry or timer can disappear while local Learning is disabled.
                 return
 
@@ -696,7 +696,7 @@ def register(config, *, renewal=None):
         return False
     if Path(config['state']).absolute() != Path(identity['state']):
         raise ValueError('Learning scheduler requires a canonical journal path')
-    with registry.edit(create=True) as scopes:
+    with registry.edit(create=True, registration=config) as scopes:
         item = registry.key(identity)
         previous = scopes.get(item, {})
         if any(previous.get(field) != value for field, value in identity.items()):
@@ -891,7 +891,14 @@ def _update(identity, fields, *, activity=False, snapshot=None, approved=None, r
         if activity and (record.get('last_activity_at') or 0) > fields.get('last_activity_at', 0):
             return
         if snapshot is not None:
-            if fields.get('root_probe_at') and not _missing_project(record):
+            if fields.get('reason') == 'project_confirmation_required':
+                try:
+                    registry.project_identity(Path(record['root']), state=Path(record['state']))
+                except registry.ProjectChanged:
+                    pass
+                else:
+                    return False
+            if fields.get('root_misses') and not _missing_project(record):
                 # The project returned while this tick waited for registry.lock.
                 return False
             # A directory or the journal can change while waiting for registry.lock.
@@ -960,6 +967,8 @@ def _check_tick_location(record, scope=None):
 
 def _current(record, *, clock_only=False, local_worker=False, for_recovery=False):
     root = _canonical_path(record['root'])
+    if 'registered_at' in record:
+        registry.project_identity(root, state=Path(record['state']))
     profile = _canonical_path(record['profile']) if record['profile'] else None
     if local_worker:
         config = _approved_automation(root, profile, clock_only=True)
@@ -1036,7 +1045,9 @@ def _recovery_scope(record, *, config=None, dry_run=False):
             or (record['journal_kind'] == 'home' and root != Path.home().resolve())):
         raise ValueError('Learning recovery requires its registered journal')
     scope = {'root': root, 'state': state}
-    if profile is not None:
+    if profile is None:
+        registry.project_identity(root, state=state)
+    else:
         from scripts.learning_profile import profile_context
 
         scope = profile_context(root, profile)
@@ -1891,6 +1902,8 @@ def _tick(records, *, dry_run, retry_only=False):
             continue
         except _PartialRollback:
             update = {'reason': 'publication_rolled_back'}
+        except registry.ProjectChanged:
+            update = {'reason': 'project_confirmation_required', 'root_probe_at': now + RETRY_DELAYS[-1]}
         except (registry.InspectionStopped, registry.EnrollmentUnavailable):
             update = {'reason': 'policy_unavailable_or_disabled'}
         except FileNotFoundError:

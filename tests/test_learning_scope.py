@@ -279,6 +279,97 @@ class LearningScopeTests(unittest.TestCase):
         self.assertIsNone(learning.config_for(self.project))
         self.assertFalse((marker.parent / RECORD).exists())
 
+    def test_capture_only_registration_is_protected_without_a_timer(self):
+        from scripts import learning_scheduler_registry as registry
+
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        self.assertFalse(registry.read())
+        config = learning.config_for(self.project)
+        self.assertTrue(learning.observe(self.project, 'codex', 's', 'one', 'user', 'first', []))
+        original = (config['state'] / 'journal.sqlite').read_bytes()
+        self.project.rename(self.home / 'away')
+        self.configure(self.project, selection='all')
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            learning.observe(self.project, 'codex', 's', 'two', 'user', 'second', [])
+        self.assertEqual((config['state'] / 'journal.sqlite').read_bytes(), original)
+        registry.confirm_project(self.project)
+        self.assertEqual(learning.config_for(self.project)['state'], config['state'])
+        self.assertFalse(registry.read())
+
+    def test_new_profile_cannot_adopt_an_unconfirmed_shared_enrollment(self):
+        from scripts import learning_scheduler_registry as registry
+
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        (registry.directory() / 'registry.json').unlink()
+        profile = self.home / 'hermes'
+        profile.mkdir()
+        with self.assertRaises(registry.ProjectChanged):
+            learning.config_for(self.project, enrolling=True, hermes_home=profile)
+        registry.confirm_project(self.project)
+        self.assertIsNotNone(learning.config_for(self.project, enrolling=True, hermes_home=profile))
+
+    def test_enabling_shared_learning_does_not_confirm_a_legacy_hermes_only_journal(self):
+        from scripts import learning_scheduler_registry as registry
+
+        self.configure(self.project, selection='all')
+        profile = self.home / 'hermes'
+        profile.mkdir()
+        self.enable(self.project, '--hermes-home', str(profile))
+        (registry.directory() / 'registry.json').unlink()
+        self.project.rename(self.home / 'away')
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        with self.assertRaises(registry.ProjectChanged):
+            learning.config_for(self.project, hermes_home=profile)
+        registry.confirm_project(self.project, profile)
+        self.assertFalse(learning.config_for(self.project, hermes_home=profile)['auto_import'])
+
+    def test_first_managed_hermes_journal_after_shared_confirmation_is_bound(self):
+        from scripts import learning_scheduler_registry as registry
+
+        profile = self.home / 'hermes'
+        profile.mkdir()
+        learning.native_inventory(self.project, 'hermes', hermes_home=profile)
+        (registry.directory() / 'registry.json').unlink()
+        registry.confirm_project(self.project)
+        learning.native_inventory(self.project, 'hermes', hermes_home=profile)
+        with learning.connection(learning.config_for(self.project, hermes_home=profile)):
+            pass
+        self.assertIsNotNone(learning.config_for(self.project, hermes_home=profile))
+
+    def test_project_copy_needs_confirmation_before_native_capture_or_enrollment(self):
+        from scripts.learning_defaults import RECORD
+
+        learning.native_inventory(self.project, 'codex', 'test-model')
+        config = learning.config_for(self.project)
+        state = config['state']
+        marker = (state / RECORD).read_bytes()
+
+        def capture(turn):
+            return learning.observe(self.project, 'codex', 'session', turn, 'user', 'example', [])
+
+        self.assertTrue(capture('before'))
+        original = (state / 'journal.sqlite').read_bytes()
+        self.project.rename(self.home / 'away')
+        self.project.mkdir()
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            learning.native_inventory(self.project, 'opencode', 'provider/test-model')
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            capture('after')
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            with learning.connection(config):
+                self.fail('accepted a stale scope')
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(0, learning.main(['confirm-project', str(self.project)]))
+        self.assertEqual((state / RECORD).read_bytes(), marker)
+        self.assertEqual((state / 'journal.sqlite').read_bytes(), original)
+        self.assertTrue(capture('after'))
+        self.assertFalse(capture('after'))
+        with learning.connection(learning.config_for(self.project)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT turn FROM messages ORDER BY seq')], ['before', 'after'])
+
     def test_managed_preferences_exclude_exact_ids_and_can_enable_ab(self):
         from scripts.learning_defaults import PREFERENCES, enroll_native_scope
 

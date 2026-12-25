@@ -1541,8 +1541,28 @@ on the first observation and `project_suspended` on subsequent misses. It
 checks again after 1, 2, 5, 10 and then every 15 minutes while the shared
 scheduler runs. Between checks it skips scheduled work for that project.
 A foreground demand check can still notice the first returning prompt.
-Renewed enrollment cancels the wait. Otherwise the next due pass rechecks
-the project and its permissions.
+When the same directory returns, renewed enrollment cancels the wait.
+Otherwise the next due pass rechecks the project and its permissions.
+
+Learning checks the registered project directory before using its history,
+including on the first native event and when the scheduler is disabled.
+A replacement at the same path pauses Learning with
+`project_confirmation_required`. Returning the original identified directory
+resumes normal checks automatically. Older project enrollments without a
+saved identity need one confirmation per journal on upgrade. The same
+applies if you lose the registry. Home does not need confirmation.
+
+For an upgrade or a restored copy, verify that this is the same project and run
+`python3 scripts/learning.py confirm-project /absolute/path/to/project` from
+the skill directory. This reconnects the shared journal at that path.
+To reconnect a Hermes profile journal, run the command separately with
+`--hermes-home /absolute/profile` before `confirm-project`.
+Confirmation leaves approvals unchanged and starts no work. For a
+different project, use another path and leave the old history disconnected.
+
+The check uses device and inode numbers plus creation time when available.
+It cannot recognize replacement of the contents inside the original directory
+or distinguish reused inode numbers on filesystems without creation times.
 
 The original SQLite journal, queued work and worker retry deadline stay
 in place. No directory is moved or copied. A missing journal, an unreadable

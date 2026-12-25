@@ -11,7 +11,8 @@ import stat
 from scripts.learning import connection, learning_state, skill_source
 from scripts.learning_automation import automation_approval
 from scripts.learning_scheduler_registry import (
-    EnrollmentUnavailable, InspectionStopped, checking_enrollment, enrollment_error, journal_stat, scope_path,
+    EnrollmentUnavailable, InspectionStopped, ProjectChanged, checking_enrollment, enrollment_error, journal_stat,
+    project_identity, scope_path,
 )
 
 
@@ -41,6 +42,10 @@ def profile_location(project, profile):
         if path == state and info.st_mode & 0o077:
             return None
         directories.append((info.st_dev, info.st_ino))
+    try:
+        project_identity(root, state=state)
+    except ProjectChanged:
+        return None
     return {'root': root, 'state': state, 'task_profile': profile, '_profile_directories': tuple(directories)}
 
 

@@ -134,13 +134,19 @@ class JournalTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE turn='omit'").fetchone()[0], 0)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_reads').fetchone()[0], 0)
 
+    def copy_profile(self, source, copy):
+        shutil.copytree(source, copy)
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            learning.config_for(self.project, hermes_home=copy)
+        self.cli('--hermes-home', str(copy), 'confirm-project', str(self.project))
+
     def test_paused_metrics_do_not_admit_observations_from_a_stale_copy(self):
         first = self.profile('first')
         self.turn('work', harness='hermes', profile=first, loaded=self.loaded[:1],
                   events=[{'id': 'tool', 'tool': 'read', 'status': 'ok'}])
         learning.import_hermes(self.project, first)
         other = self.home / 'copied'
-        shutil.copytree(first, other)
+        self.copy_profile(first, other)
         self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
         self.enable()
         self.cli('--hermes-home', str(other), 'enable', str(self.project), '--auto-import')
@@ -160,7 +166,7 @@ class JournalTest(unittest.TestCase):
                   events=[{'id': 'tool', 'tool': 'read', 'status': 'ok'}])
         learning.import_hermes(self.project, first, completed_session='s', automatic=True)
         other = self.home / 'copied'
-        shutil.copytree(first, other)
+        self.copy_profile(first, other)
         self.cli('--hermes-home', str(other), 'enable', str(self.project), '--auto-import')
         result = learning.import_hermes(self.project, other, completed_session='s', automatic=True)
         self.assertEqual(result.get('reason'), 'duplicate_profile')
@@ -546,7 +552,7 @@ class JournalTest(unittest.TestCase):
         self.turn('check', prompt='I verified it works.', target='work', harness='hermes', profile=profile)
         learning.import_hermes(self.project, profile)
         copy = self.home / 'clone'
-        shutil.copytree(profile, copy)
+        self.copy_profile(profile, copy)
         for turn, count in (('check', 1), ('work', 0)):
             with learning.connection(learning.config_for(self.project, hermes_home=profile)) as db:
                 db.execute("DELETE FROM messages WHERE turn=?", (turn,))
@@ -645,7 +651,7 @@ class JournalTest(unittest.TestCase):
             for _ in range(3):
                 learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
         copy = self.home / 'clone'
-        shutil.copytree(first, copy)
+        self.copy_profile(first, copy)
         learning.import_hermes(self.project, copy)
         report = self.report()
         self.assertEqual((report['tasks'], report['attributed_tasks'], report['tool_errors']), (4, 2, 2))

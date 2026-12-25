@@ -108,15 +108,31 @@ def receipt(config, candidate, harnesses, db):
 
 def recover_interrupted(config, *, approved=True, recovered=None):
     """Undo an interrupted tree swap when its original policy no longer permits it."""
+    from scripts.learning_promotion import checking_rollback
+    from scripts.learning_scheduler_registry import project_identity
+
+    # Check after worker.lock and again under any nested publication lock.
+    def check():
+        project_identity(config['root'], state=config['state'])
+
+    check()
+    with checking_rollback(check):
+        return _recover_interrupted(config, approved, recovered)
+
+
+def _recover_interrupted(config, approved, recovered):
     from scripts.learning import config_for, staged_candidates
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import load_candidate, rollback_candidate
     from scripts.learning_reflection import _candidate_already_written
+    from scripts.learning_scheduler_registry import ProjectChanged
     from scripts.utils import read_json
 
     if approved and pending_recovery(config):
         try:
             current_config = config_for(config['root'], trusted_internal=True)
+        except ProjectChanged:
+            raise
         except (OSError, ValueError):
             current_config = None
         if current_config and current_config['root'] == config['root']:
@@ -174,6 +190,7 @@ def recover_interrupted(config, *, approved=True, recovered=None):
 def recovery_scopes(project, *, only_project=False):
     """Find interrupted publications in the invocation scope and its ancestors."""
     from scripts.learning import has_project_boundary, learning_state
+    from scripts.learning_scheduler_registry import project_identity
 
     path = Path(project).resolve()
     home = Path.home().resolve()
@@ -183,8 +200,10 @@ def recovery_scopes(project, *, only_project=False):
             break
         state = learning_state(root)
         scope = {'root': root, 'state': state}
-        if not state.is_symlink() and pending_recovery(scope):
-            yield scope
+        if not state.is_symlink() and state.is_dir():
+            project_identity(root, state=state)
+            if pending_recovery(scope):
+                yield scope
         if root == home:
             break
 

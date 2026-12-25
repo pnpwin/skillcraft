@@ -215,6 +215,7 @@ def _enrollment_lock(state):
 
 def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes_home=None):
     from scripts.learning import INTERNAL, enrollment_lock, learning_state, write_enrollment
+    from scripts.learning_scheduler_registry import bind_project, project_identity
 
     path = Path(project).resolve(strict=True)
     if os.environ.get(INTERNAL) == '1':
@@ -245,6 +246,8 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
     if model is not None:
         model = _native_model(harness, model)
     state = learning_state(root)
+    selected = learning_state(root, hermes_home)
+    project_id = project_identity(root, state=selected)
     marker = state / RECORD
     previous = _owner_file(marker)  # Validate the state path before creating directories.
     owner_options = preferences()
@@ -287,6 +290,9 @@ def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes
                         or (snapshot is None and current_options.get('continuous_learning', True)
                             != owner_options.get('continuous_learning', True))):
                     raise ValueError('Default Learning policy changed during enrollment')
+            bind_project(root, state, project_id)
+            if selected != state:
+                bind_project(root, selected, project_id)
             write_enrollment([(marker, snapshot, contents)], verify)
             from scripts.learning import register_enrollment
 

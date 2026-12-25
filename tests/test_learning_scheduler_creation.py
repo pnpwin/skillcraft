@@ -40,6 +40,7 @@ class SchedulerCreationRecoveryTests(unittest.TestCase):
         self.attempt = self.state / 'batches/1/report-owners'
         self.intent = self.attempt / 'publication-intent.json'
         self.identity = {'root': str(self.root), 'state': str(self.state), 'profile': None, 'journal_kind': 'project'}
+        scheduler.registry.confirm_project(self.root)
         self.enterContext(patch.object(scheduler, '_current', return_value=None))
 
     def _apply(self, *, manual=False, crash=True, crash_at_rename=False, probe_error=None):

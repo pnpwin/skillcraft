@@ -1,8 +1,10 @@
 """Private, atomically replaced scheduler registrations for this user."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 import errno
 import fcntl
+from functools import lru_cache
 import json
 import os
 from pathlib import Path, PosixPath
@@ -25,6 +27,83 @@ class EnrollmentUnavailable(Exception):
 
 class InspectionStopped(Exception):
     """An enrollment changed during a journal inspection."""
+
+
+class ProjectChanged(ValueError):
+    """A path match cannot establish continuity of a registered project."""
+
+    def __init__(self, *, profile=False):
+        option = '--hermes-home PROFILE ' if profile else ''
+        super().__init__('Learning paused. If this is the same project at its original path, '
+                         f'run learning.py {option}confirm-project PROJECT.')
+
+
+def _known(data, state, *, check_files=True):
+    from scripts.learning_defaults import RECORD
+
+    key = str(state)
+    return (key in data.get('projects', {}) or any(r['state'] == key for r in data['scopes'].values())
+            or (check_files and any((state / name).exists()
+                                    for name in ('enabled', RECORD, 'journal.sqlite', 'candidates'))))
+
+
+def project_identity(root, *, state, registering=None):
+    """Check the selected journal and its shared policy, even without a timer."""
+    from scripts.learning import learning_state
+    from scripts.learning_promotion import directory_identity
+
+    if root == Path.home().resolve():
+        return None
+    current = directory_identity(root)
+    if not current:
+        raise ProjectChanged
+    data = _registry() if registering is None else registering
+    # Enrollment checks prior files before creating them. Under the registry
+    # lock recheck existing bindings, including changes by another process.
+    shared = learning_state(root)
+    for path in (shared, state) if shared != state else (shared,):
+        if (data.get('projects', {}).get(str(path)) != current
+                and _known(data, path, check_files=registering is None)):
+            raise ProjectChanged(profile=path != shared)
+    return current
+
+
+def bind_project(root, state, expected):
+    """Capture-only projects share the registry without creating a scheduled job."""
+    if expected is not None:
+        with _edit_registry(create=True) as data:
+            _bind(data, root, state, expected)
+
+
+def _bind(data, root, state, expected):
+    current = project_identity(root, state=state, registering=data)
+    if expected is not None and expected != current:
+        raise ProjectChanged
+    if current:
+        data.setdefault('projects', {})[str(state)] = current
+
+
+def confirm_project(project, profile=None):
+    """Reconnect only the selected journal without changing any grant."""
+    from scripts.learning import learning_state
+    from scripts.learning_promotion import directory_identity
+
+    root = project.absolute()
+    current = directory_identity(root)
+    if not current or root.resolve(strict=True) != root or root == Path.home().resolve():
+        raise ValueError('Choose the original canonical project path')
+    state = learning_state(root, profile)
+    with _edit_registry(create=True) as data:
+        if not _known(data, state):
+            raise ValueError('No Learning registration at this project path')
+        if root.resolve(strict=True) != root or directory_identity(root) != current:
+            raise ProjectChanged
+        data.setdefault('projects', {})[str(state)] = current
+        for record in data['scopes'].values():
+            if record['state'] == str(state) and record.get('root_probe_at'):
+                for field in ('root_misses', 'root_probe_at', 'reason'):
+                    record.pop(field, None)
+    return {'confirmed_project': str(root)}
 
 
 class Inspection:
@@ -217,18 +296,30 @@ def _valid_record(identity, record):
                for field in ('consecutive_failures', 'last_message_seq', 'root_misses'))
 
 
-def read():
+def _registry():
     try:
         path = _directory() / 'registry.json'
         with private_file(path, os.O_RDONLY) as stream:
-            value = json.load(stream)
+            return _validated(stream.read())
     except FileNotFoundError:
-        return {}
+        return {'schema_version': 1, 'scopes': {}}
+
+
+@lru_cache(maxsize=1)
+def _validated(contents):
+    # A worker checks identity between statements. Reopen the private file
+    # every time, but only validate the same bytes once. Writers take a copy.
+    value = json.loads(contents)
     if (not isinstance(value, dict) or value.get('schema_version') != 1
+            or not isinstance(value.get('projects', {}), dict)
             or not isinstance(value.get('scopes'), dict)
             or not all(_valid_record(identity, record) for identity, record in value['scopes'].items())):
         raise ValueError('Unsupported Learning scheduler registry')
-    return value['scopes']
+    return value
+
+
+def read():
+    return deepcopy(_registry()['scopes'])
 
 
 @contextmanager
@@ -244,18 +335,26 @@ def lock(name, *, create=False, blocking=False):
 
 
 @contextmanager
-def edit(*, create=False):
+def edit(*, create=False, registration=None):
+    with _edit_registry(create=create) as data:
+        if registration:
+            _bind(data, Path(registration['root']), Path(registration['state']), registration.get('_project_identity'))
+        yield data['scopes']
+
+
+@contextmanager
+def _edit_registry(*, create):
     with lock('registry.lock', create=create, blocking=True):
-        records = read()
-        original = json.dumps(records, sort_keys=True)
-        yield records
-        if original == json.dumps(records, sort_keys=True):
+        data = deepcopy(_registry())
+        original = json.dumps(data, sort_keys=True)
+        yield data
+        if original == json.dumps(data, sort_keys=True):
             return
         path = directory()
         descriptor, temporary = tempfile.mkstemp(prefix='.registry-', dir=path)
         try:
             with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-                json.dump({'schema_version': 1, 'scopes': records}, stream, sort_keys=True)
+                json.dump(data, stream, sort_keys=True)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path / 'registry.json')
