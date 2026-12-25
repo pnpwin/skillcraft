@@ -783,6 +783,65 @@ class DispatchTests(TestCase):
         self.assertEqual(0, self.count())
 
 
+class ReflectDispatchTests(TestCase):
+    def test_shared_provider_resumes_after_the_turn(self):
+        self.check_batch('shared', wait=True)
+
+    def test_independent_provider_finishes_during_the_turn(self):
+        self.check_batch('other', wait=False)
+
+    def check_batch(self, provider, *, wait):
+        from tests.test_learning_continuous import ContinuousTests
+
+        run_model = runtime.run_model
+        fixture = ContinuousTests()
+        self.addCleanup(fixture.doCleanups)
+        case = fixture.fixture(policy={'auto_apply': False, 'periodic_review': {'enabled': False},
+                                       'harnesses': {'opencode': {'model': provider + '/demo'}}})
+        case.decision = 'skip'
+        fixture.send(case, 'stock', 0, prompt='Convert quarterly inventory to a table', harness='opencode')
+        fixture.send(case, 'poem', 0, prompt='Write a rhyming poem about elephants', harness='opencode')
+        active = (case.project, 'opencode', 'live', 'turn')
+        grants = []
+
+        def open_turns():
+            return case.db.execute('SELECT COUNT(*) FROM request_starts').fetchone()[0]
+
+        def respond(prompt, output, model, **options):
+            route = priority.resource(options['harness'], model)
+            dispatch.current().grant(lambda: grants.append(open_turns()), route=route)
+            if len(grants) == 1:
+                # The foreground turn starts after admission, before the first reply.
+                facts = {'journal': {'timing': {'live': True, 'provider': 'shared'}}}
+                learning.observe(*active, 'user', 'Count the trains', [], capture_facts=facts)
+                self.assertEqual(1, open_turns())
+            return case.propose(prompt, output, model, **options)
+
+        def finish():
+            self.assertEqual(1, open_turns())
+            learning.observe(*active, 'assistant', 'Three trains.', [])
+            self.assertEqual(0, open_turns())
+
+        def resume(_):
+            self.assertTrue(wait)
+            self.assertEqual([0], grants)
+            self.assertEqual(1, case.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+            finish()
+
+        with (dispatch.automatic(case.config, case.db, background=True),
+              patch.object(runtime, 'run_model', run_model),
+              patch.object(runtime, '_run_once', side_effect=respond),
+              patch.object(dispatch, 'sleep', side_effect=resume) as pause):
+            report = case.batch()
+        self.assertEqual([0, 0 if wait else 1], grants, report)
+        self.assertEqual(int(wait), pause.call_count)
+        if not wait:
+            finish()
+        self.assertEqual(['nothing_to_save'] * 2, [item['result']['status'] for item in report['items']])
+        self.assertEqual(2, case.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+        self.assertEqual(0, after.status(case.db)['attempts_24h'])
+
+
 class DurableDispatchTests(TestCase):
     def setUp(self):
         from tests.test_learning_continuous import ContinuousTests
