@@ -56,6 +56,8 @@ def _reading(sample, boot):
         delivery = sample.get('delivery') if sample.get('clock') == 'wall' else None
         if delivery:
             window, domain, uncertainty = delivery, 'delivery', delivery['uncertainty_ms']
+            if sample['client'] in ('codex_cli', 'codex_desktop') and 'end_ms' not in sample:
+                domain = 'answer'
         else:
             # A local terminal receipt can date a failure or show a more
             # recent foreground request. Its span is an observation window.

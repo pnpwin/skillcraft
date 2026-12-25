@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -16,7 +17,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from scripts import codex_runner
+from scripts import codex_runner, learning, learning_capacity_signals as capacity
+from scripts import learning_timing as clock, learning_timing_store as store
 from scripts.runner_dispatch import runner_cli
 from tests.test_learning_capture import CAPTURE, capture
 
@@ -151,6 +153,186 @@ class ForegroundTimingTests(unittest.TestCase):
         self.assertEqual('fixture', journal['timing']['provider'])
         self.append({'type': 'session_meta', 'payload': {'id': 'session', 'model_provider': 'different'}})
         self.assertNotIn('provider', capture.turn_journal(str(self.rollout), 'session', 'turn')['timing'])
+
+
+class LocalClockTests(unittest.TestCase):
+    """Run live hooks through observe and SQLite. Only the clocks and subprocess transport are simulated."""
+    epoch = 1767323045000
+
+    def setUp(self):
+        from tests.test_learning_outcome_journal import JournalTest
+
+        self.f = JournalTest()
+        self.addCleanup(self.f.doCleanups)
+        self.f.setUp()
+        self.rollout = self.f.home / 'rollout.jsonl'
+        self.data = self.f.home / 'plugin-data'
+        self.enterContext(mock.patch.dict(os.environ, {'PLUGIN_ROOT': str(CAPTURE.parents[1]),
+                                                       'PLUGIN_DATA': str(self.data)}, clear=True))
+        self.enterContext(mock.patch.object(capture, 'inventory', return_value=[]))
+        self.enterContext(mock.patch.object(capture, 'enabled', return_value=True))
+        self.enterContext(mock.patch.object(capture, 'run_capture',
+                                            side_effect=lambda *a, **k: self.f.cli('observe', payload=k['payload'])))
+        self.boot = self.enterContext(mock.patch.object(clock, 'boot_id', return_value='1' * 64))
+        self.now = self.enterContext(mock.patch.object(clock, 'now_ms', return_value=0))
+        # Lazy imports elsewhere must keep the process clock after this test.
+        self.wall = self.enterContext(mock.patch.object(store, 'time', wraps=time)).time_ns
+
+    def record(self, turn, start, duration=1000, *, client='codex_exec', terminal='task_complete',
+               shifted=0, jump=0, new_boot=False, forget=False, other_provider=False, coarse=False, early=0,
+               fail_cleanup=False):
+        self.rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {
+            'id': 'session', 'originator': client, 'source': 'exec' if client == 'codex_exec' else 'vscode',
+            'model_provider': 'local'}}) + '\n')
+        native = self.epoch + start + shifted
+
+        def event(kind, at, **extra):
+            stamp = datetime.fromtimestamp(at / 1000, timezone.utc).isoformat(timespec='milliseconds')
+            with self.rollout.open('a') as stream:
+                print(json.dumps({'type': 'event_msg', 'timestamp': stamp, 'payload': {
+                    'turn_id': turn, 'thread_id': 'session', 'type': kind, **extra}}), file=stream)
+
+        def hook(name, at, **extra):
+            self.now.return_value = at
+            self.wall.return_value = (self.epoch + at + (jump if name == 'Stop' else 0)) * 1000000
+            capture.capture({'hook_event_name': name, 'cwd': str(self.f.project), 'session_id': 'session',
+                             'turn_id': turn, 'transcript_path': str(self.rollout), **extra})
+
+        event('task_started', native - early, started_at=(native - early) // 1000 - int(coarse))
+        with self.rollout.open('a') as stream:
+            print(json.dumps({'type': 'turn_context', 'payload': {'turn_id': turn, 'model': 'sample'}}), file=stream)
+        hook('UserPromptSubmit', start + 10, prompt='Synthetic request.')
+        if forget:
+            path, = (self.data / 'learning-capture').glob('*.json')
+            state = json.loads(path.read_text())
+            state.pop('request_anchor', None)
+            path.write_text(json.dumps(state))
+        if other_provider:
+            self.rollout.write_text(self.rollout.read_text().replace('"local"', '"other"'))
+        end = native + duration
+        event('agent_message_delta', native + 200, delta='text')
+        usage = {'input_tokens': 100, 'output_tokens': 20}
+        if terminal == 'task_complete':
+            event(terminal, end, completed_at=end // 1000, usage=usage)
+        else:
+            event('item_completed', end, completed_at_ms=end, item={'type': 'AgentMessage', 'phase': terminal})
+            event('token_count', end, info={'last_token_usage': usage, 'total_token_usage': usage})
+            hook('PostModelRequest', start + duration + 2, request_id='sampling', kind='sampling', status='completed')
+        if new_boot:
+            self.boot.return_value = '2' * 64
+        if fail_cleanup:
+            write = capture.write_state
+
+            def unavailable(path, state):
+                if 'pending_turn' in state:
+                    raise OSError('temporary write failure')
+                return write(path, state)
+
+            self.enterContext(mock.patch.object(capture, 'write_state', side_effect=unavailable))
+        hook('Stop', start + duration + 10, last_assistant_message='Synthetic answer.')
+        with learning.connection(self.f.config) as db:
+            data, = db.execute('SELECT sample FROM request_timings ORDER BY rowid DESC LIMIT 1').fetchone()
+        self.assertNotIn('request_anchor', data)
+        self.assertNotIn('local', data)
+        self.assertNotIn('fragments_ms', json.loads(data).get('delivery', {}))
+        return store._decode(data)
+
+    def series(self, *, duration=1000, control=None, **options):
+        for i in (1, 3, 5):
+            self.record(str(i), i * 1000, **(control or options))
+        row = self.record('probe', 90000, duration, **options)
+        signals = capacity.Signals()
+        with learning.connection(self.f.config) as db:
+            signals.observe(db)
+        resource = store._tag('provider', 'local')
+        signals.add(dict(kind='background', client='codex', resource=resource, clock='monotonic', boot='1' * 64,
+                         start_ms=90500, end_ms=90900, outcome='completed'))
+        return row, signals.advice({resource})
+
+    def test_exec_with_complete_terminals_allows_measured_overlap(self):
+        row, advice = self.series()
+        self.assertEqual('codex_cli', row['client'])
+        self.assertEqual(capacity.Advice(2, 'healthy_overlap'), advice)
+        self.assertEqual('wall', row['clock'])
+        self.assertEqual(self.epoch + 91000, row['end_ms'])
+        self.assertEqual(190, row['delivery']['fragments_ms'][0] - row['delivery']['start_ms'])
+        self.assertGreater(row['delivery']['uncertainty_ms'], 0)
+
+    def test_desktop_final_answer_before_stop_detects_slowdown_without_native_end(self):
+        row, advice = self.series(client='Codex Desktop', terminal='final_answer', duration=4000)
+        self.assertEqual('codex_desktop', row['client'])
+        self.assertEqual('foreground_slowdown', advice.basis)
+        self.assertEqual(1, advice.limit)
+        self.assertGreater(advice.delay_ms, 0)
+        self.assertNotIn('end_ms', row)
+        self.assertIsNone(clock.measure(row)['duration_ms'])
+
+    def test_answer_and_terminal_are_independent_baselines(self):
+        row, advice = self.series(client='codex_cli_rs', terminal='final_answer', control={'client': 'codex_cli_rs'})
+        self.assertIn('delivery', row)
+        self.assertEqual(capacity.Advice(), advice)
+
+    def test_rounding_can_leave_overlap_unknown_and_inconsistent_rows_lose_alignment(self):
+        row = self.record('probe', 90000, client='codex_cli_rs')
+        self.assertIn('delivery', row)
+        self.assertIsNone(clock._delivery_pair(row['delivery'], {'start_ms': 89900, 'end_ms': 90011})[0])
+        for change in (dict(uncertainty_ms=0), dict(uncertainty_ms=6), dict(end_ms=90900)):
+            altered = {**row, 'delivery': {**row['delivery'], 'prompt_lag_ms': 10, **change}}
+            self.assertNotIn('delivery', store._decode(json.dumps(altered)))
+
+    def test_jump_before_prompt_receipt_cannot_extend_the_measured_window(self):
+        row = self.record('normal', 90000)
+        self.assertIn('delivery', row)
+        baseline = row['delivery']
+        for jump in (500, 5000):
+            row = self.record(str(jump), 90000, early=jump)
+            self.assertEqual(baseline, row['delivery'])
+            self.assertFalse(clock._delivery_pair(row['delivery'], {'start_ms': 89600, 'end_ms': 89900})[0])
+
+    def test_declined_stop_and_resume_consume_the_live_anchor(self):
+        self.rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {
+            'id': 'session', 'originator': 'Codex Desktop', 'model_provider': 'local'}}) + '\n')
+        event = dict(cwd=str(self.f.project), session_id='session', transcript_path=str(self.rollout))
+        self.wall.return_value = self.epoch * 1000000
+        for key in ('revoked', 'unavailable', 'resume'):
+            with self.subTest(key=key):
+                capture.capture(dict(event, turn_id=key, hook_event_name='UserPromptSubmit', prompt='Test request.'))
+                path, = (self.data / 'learning-capture').glob('*.json')
+                self.assertIn('request_anchor', json.loads(path.read_text()))
+                if key == 'resume':
+                    capture.capture(dict(event, hook_event_name='SessionStart', source='resume'))
+                else:
+                    root = self.f.home / 'missing' if key == 'unavailable' else CAPTURE.parents[1]
+                    with mock.patch.dict(os.environ, {'PLUGIN_ROOT': str(root)}), \
+                            mock.patch.object(capture, 'enabled', return_value=False):
+                        capture.capture(dict(event, hook_event_name='Stop', turn_id=key, last_assistant_message='Done.'))
+                self.assertNotIn('request_anchor', json.loads(path.read_text()))
+
+    def test_unaligned_and_unidentified_turns_keep_only_original_evidence(self):
+        for index, case in enumerate((dict(jump=250), dict(jump=-250), dict(shifted=-60000), dict(shifted=60000),
+                                      dict(forget=True), dict(other_provider=True), dict(terminal='commentary'),
+                                      dict(coarse=True), dict(client='unknown'), dict(new_boot=True))):
+            with self.subTest(case=case):
+                row = self.record(str(index), 90000, **case)
+                self.assertEqual('wall', row['clock'])
+                self.assertNotIn('delivery', row)
+
+    def test_failed_anchor_cleanup_keeps_the_native_result(self):
+        row = self.record('probe', 90000, fail_cleanup=True)
+        self.assertEqual('completed', row['outcome'])
+        self.assertEqual(self.epoch + 91000, row['end_ms'])
+        self.assertNotIn('delivery', row)
+
+    def test_no_anchor_for_paused_tracking_or_duplicate_prompts(self):
+        payload = dict(project=str(self.f.project), harness='codex', session='session', turn='turn', role='user',
+                       text='test', loaded=[], capture_facts={'journal': {'client': 'codex_cli',
+                                              'timing': {'live': True, 'provider': 'local'}}})
+        self.wall.return_value = self.epoch * 1000000
+        self.assertIn('request_anchor', self.f.cli('observe', payload=payload))
+        self.assertNotIn('request_anchor', self.f.cli('observe', payload=payload))
+        self.f.policy['automation']['continuous_learning'] = {'track_reuse_after_patch': False}
+        self.f.enable()
+        self.assertNotIn('request_anchor', self.f.cli('observe', payload={**payload, 'turn': 'paused'}))
 
 
 class BackgroundTimingTests(unittest.TestCase):

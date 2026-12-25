@@ -1660,6 +1660,11 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         receipt.update(status='inserted' if inserted else 'duplicate')
         if harness == 'hermes' and role == 'user':
             receipt['request_open'] = request_open
+        if harness == 'codex' and request_open:
+            from scripts.learning_timing_store import codex_anchor
+
+            if anchor := codex_anchor(journal._metadata(capture_facts)):
+                receipt['request_anchor'] = anchor
     return bool(inserted)
 
 

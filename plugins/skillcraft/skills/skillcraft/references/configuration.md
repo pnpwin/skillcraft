@@ -411,6 +411,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   A call in progress continues.
   The scheduler normally admits one automatic call per shared provider.
   Comparable local timings can allow a second call or briefly delay a start.
+  Codex needs a live prompt and Stop with compatible local clocks.
+  Imported transcripts alone cannot establish overlap.
   A recent provider failure or throttling can extend the wait before a retry.
   The wait applies if either request has an unknown provider.
   No latency settings, extra model calls or additional permissions are needed.
