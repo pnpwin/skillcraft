@@ -390,6 +390,14 @@ Statuses:
 - `execution_error`: provider/model/agent execution failed.
 - `permission_blocked`, `question_blocked`: interactive execution cannot proceed.
 - `timeout`, `cancelled`, `interrupted`: incomplete execution, cancellation recorded.
+  For [sustained blank output](learning.md#reading-a-blocked-reflect-result)
+  during Codex Reflect, `interrupted` includes `error_code: "blank_output"`.
+  Timing records `cancelled` even if a late terminal arrives.
+  The answer, message list and transcript omit the interrupted payload.
+  The original local request remains available for recovery checks.
+  `usage.json` keeps any reported counters under `partial_executor`.
+  The final `executor` and `root_executor` stay null, so partial readings
+  do not enter final totals. Unreported counters and cost stay null.
 - `transport_error`, `attachment_error`: protocol/collection/attachment failure.
 - `snapshot_error`: the executor modified a frozen skill or input fixture.
 - `artifact_error`: output collection failed (for example, an output symlink).

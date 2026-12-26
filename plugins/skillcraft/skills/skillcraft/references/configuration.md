@@ -447,6 +447,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
   minimum delays of 2 and 8 seconds for transient runner or provider errors. This
   includes confirmed Codex connection failures and stream interruptions.
+  Stopping sustained blank output during structured Codex Reflect keeps
+  the admitted attempt and does not trigger a retry.
   A generic failed turn, a permission denial or a validation error does
   not authorize a retry. Each retry of an early or automatically replayed
   lesson needs a remaining attempt and current consent.

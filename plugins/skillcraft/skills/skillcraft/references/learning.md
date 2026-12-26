@@ -1936,6 +1936,19 @@ non-dispatch, `provider_charge` is `none`. Otherwise it stays `unknown`.
 An empty response or a failed event without a specific code cannot
 establish an outage or a login failure.
 
+For a structured Codex Reflect request, the runner watches for sustained
+blank output after text has begun. It requests an interrupt when at least
+256 consecutive empty or whitespace-only text events for that turn span
+at least 20 seconds. New nonblank text resets the count. Silence and a
+quick burst of indentation do not qualify. A terminal already received
+takes precedence. An unusually long run of valid JSON whitespace can
+also meet both conditions. The runner cannot predict what would follow.
+
+If the runner stops the stream, `run.json` records `interrupted` and
+`blank_output`. The timing receipt records local cancellation. Inspect the
+batch and the provider history. A late answer cannot supply a lesson, and
+the local stop does not prove that the provider stopped or charged nothing.
+
 #### Recovering an interrupted Reflect call
 
 The next eligible worker checks current approval and resumes the original
