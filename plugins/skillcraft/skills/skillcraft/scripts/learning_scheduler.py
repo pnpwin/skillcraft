@@ -691,18 +691,15 @@ def _retry_journal(config, current, error):
 
 def reconcile_home(*, codex_home, hermes_home):
     """Restore the shared Home schedule without treating project activity as a Home turn."""
+    from scripts.learning_defaults import matches_home_profile
     from scripts.learning_launchagent import login_environment
 
     root = Path.home().resolve()
     config = _load(root, None, clock_only=True)
     if not config or config['scope'] != 'home':
         return
-    if config['managed_defaults']:
-        codex = config['automation']['harnesses'].get('codex', {})
-        if codex_home is not None and codex.get('codex_home') not in (None, str(codex_home.resolve())):
-            return
-        if hermes_home is not None and config['hermes_skill_home'] != hermes_home.resolve():
-            return
+    if config['managed_defaults'] and not matches_home_profile(root, codex_home, hermes_home):
+        return
     if not _registered_scope(config) and not register(config, missing_only=True):
         return
 

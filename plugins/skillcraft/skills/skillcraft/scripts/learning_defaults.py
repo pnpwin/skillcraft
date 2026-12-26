@@ -191,6 +191,19 @@ def default_snapshot(root, *, hermes_home=None):
     return (json.dumps(raw, ensure_ascii=False, sort_keys=True).encode(), 0o600)
 
 
+def matches_home_profile(root, codex_home, hermes_home):
+    """The managed enrollment can bind a profile before recording its first model."""
+    from scripts.learning import learning_state
+
+    if codex_home is None and hermes_home is None:
+        return True
+    marker = _owner_file(learning_state(root) / RECORD)
+    record = json.loads(marker[0]) if marker else None
+    return (isinstance(record, dict) and record.get('root') == str(root)
+            and (codex_home is None or record.get('codex_profile') == str(codex_home.resolve()))
+            and (hermes_home is None or record.get('hermes_profile') == str(hermes_home.resolve())))
+
+
 def _authored_root(path):
     from scripts.learning import read_learning_config
 

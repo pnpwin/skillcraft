@@ -1591,6 +1591,13 @@ restart the standard timer for an existing journal. It preserves the
 journal, the last Home activity time and any existing retry deadline.
 It copies no project messages and grants no additional permissions.
 A disabled, stale or unreadable Home approval cannot authorize the repair.
+Managed profiles must match their enrollment even before a model is known.
+
+The registry retains the shared Home retry deadline and failure count
+separately from its scheduling entry. Losing only that entry preserves an
+active wait recorded by this version. Removing the whole registry or losing
+a legacy entry before its wait was saved leaves only journal deadlines
+available. Avoid deleting the registry to repair a missing entry.
 
 Use `python3 "$SKILLCRAFT/scripts/learning.py" status "$HOME"` to check the
 shared Home schedule. For `not_registered`, open a fresh turn in a trusted
