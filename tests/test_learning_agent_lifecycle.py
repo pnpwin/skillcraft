@@ -549,13 +549,22 @@ class LifecycleTest(unittest.TestCase):
         config.write_text(json.dumps({'plugins': [spec]}))
         self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec))
         self.enterContext(patch.object(op, 'snapshot_command', return_value=['node']))
-        first, failed, replacement = [
+        def bundle(source, stage, previous):
+            runner = stage / 'scripts/opencode-runner'
+            runner.mkdir(mode=0o700)
+            (runner / op.BUNDLE).touch(mode=0o600)
+
+        self.enterContext(patch.object(op, 'prepare_bundle', side_effect=bundle))
+        first, failed, replacement, identical = [
             self.package(f'.cache/opencode/npm/fixture/{name}/node_modules/opencode-skillcraft')
-            for name in ('first', 'failed', 'replacement')
+            for name in ('first', 'failed', 'replacement', 'identical')
         ]
-        for source in (first, failed, replacement):
+        for source in (first, failed, replacement, failed, identical):
+            starts = self.job.commands.count('bootstrap')
             with patch.object(agent, 'SOURCE', source):
-                (source / 'scripts/learning.py').write_text(source.parents[3].name)
+                (source / 'scripts/learning.py').write_text(
+                    'replacement' if source == identical else source.parents[3].name
+                )
                 if source == failed:
                     self.job.failure = 'bootstrap'
                 lifecycle.activate('opencode')
@@ -563,7 +572,11 @@ class LifecycleTest(unittest.TestCase):
                 if source == failed:
                     self.assertTrue(self.record()['installs'][str(source)]['pending'])
                     self.assertEqual(self.record()['warning'], lifecycle.REFRESH_FAILED)
-        self.assertEqual(self.record()['current'], str(replacement))
+                else:
+                    self.assertNotIn('warning', self.record())
+                    self.assertEqual(self.record()['current'], str(source))
+                if source == identical:
+                    self.assertEqual(self.job.commands.count('bootstrap'), starts)
         self.assertFalse(self.record()['installs'][str(failed)].get('pending'))
         self.assertNotIn('warning', self.record())
 

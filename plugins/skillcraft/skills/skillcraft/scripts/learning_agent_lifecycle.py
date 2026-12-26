@@ -300,6 +300,16 @@ def _remember(record, client, source, version=None, digest=None, registration=No
     return entry
 
 
+def _supersedes(entry, item):
+    if not item.get('pending') or not entry.get('version') or not item.get('version'):
+        return False
+    if entry['version'] != item['version']:
+        return entry['version'] > item['version']
+    # A Git update can change the OpenCode cache without a package version bump.
+    return (item['client'] == entry['client'] == 'opencode' and bool(entry.get('config'))
+            and item.get('config') == entry['config'] and item.get('package') == entry.get('package'))
+
+
 def _installed(record, home, state, source, entry):
     _, args = agent._installed(home / agent.PLIST, home, state)
     if not args:
@@ -319,11 +329,7 @@ def _installed(record, home, state, source, entry):
                 continue
             except ERRORS:
                 continue
-        # Git installs can replace the cache without a package version bump.
-        same_install = (item['client'] == entry['client'] == 'opencode' and entry.get('config')
-                        and item.get('config') == entry['config'] and item.get('package') == entry.get('package'))
-        if (entry['version'] and item.get('version')
-                and (item['version'] < entry['version'] or same_install and item['version'] == entry['version'])):
+        if _supersedes(entry, item):
             item.pop('pending', None)
     _save(state, record)
 
@@ -410,7 +416,10 @@ def _needs_refresh(record, entry, previous, source):
     if entry['client'] == 'opencode' and not (runner / BUNDLE).is_file():
         return True
     if record['digest'] == entry['digest']:
-        return needs_refresh(runner)
+        # A new cache can restore the bytes of the running job. Confirm it
+        # through the idempotent install path before clearing an older failure.
+        return (any(_supersedes(entry, item) for item in record['installs'].values())
+                or needs_refresh(runner))
     current = record['installs'][record['current']]
     if entry.get('config') and entry['config'] == current.get('config'):
         # A Git update can move OpenCode to a fresh cache while retaining the
