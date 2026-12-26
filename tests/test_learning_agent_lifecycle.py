@@ -433,7 +433,9 @@ class LifecycleTest(unittest.TestCase):
         def build(source, stage):
             if source == oc:
                 runner = stage / 'scripts/opencode-runner'
-                (runner / op.BUNDLE).write_bytes((runner / 'src/main.ts').read_bytes())
+                bundle = runner / op.BUNDLE
+                bundle.write_bytes((runner / 'src/main.ts').read_bytes())
+                bundle.chmod(0o600)
 
         self.enterContext(patch.object(op, 'NODE_SEARCH', str(self.home)))
         self.enterContext(patch.object(op, 'NODE_INSTALLATIONS', (self.home,)))
