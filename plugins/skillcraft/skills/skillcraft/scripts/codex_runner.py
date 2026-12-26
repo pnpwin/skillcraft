@@ -142,6 +142,44 @@ def _thread_provider_digest(reply, thread_id):
     return None
 
 
+class _ReflectProgress:
+    """Track only newly received deltas for this structured Reflect turn."""
+
+    def __init__(self, start_ms, thread_id, turn_id):
+        self.start_ms = start_ms
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.seen = 0
+        self.blanks = None  # Do not arm the guard until the first text.
+        self.first_blank_ms = 0
+
+    def stalled(self, receipts):
+        stalled = False
+        for received_ms, event in receipts[self.seen:]:
+            self.seen += 1
+            params = event.get("params") or {}
+            if received_ms < self.start_ms or params.get("threadId") != self.thread_id:
+                continue
+            if event["method"] == "turn/completed" and (params.get("turn") or {}).get("id") == self.turn_id:
+                return False
+            if event["method"] != "item/agentMessage/delta" or params.get("turnId") != self.turn_id:
+                continue
+            delta = params.get("delta")
+            if not isinstance(delta, str):
+                continue
+            if delta.strip():
+                self.blanks = 0
+                stalled = False
+            elif self.blanks is not None:
+                if not self.blanks:
+                    self.first_blank_ms = received_ms
+                self.blanks += 1
+                # Require both volume and elapsed receipt time. Silence after
+                # a burst of indentation cannot turn that burst into a stall.
+                stalled = self.blanks >= 256 and received_ms - self.first_blank_ms >= 15_000
+        return stalled
+
+
 def _request_timing(start_ms, thread_id, turn_id, receipts, fallback=None):
     if start_ms is None:
         return None
@@ -915,10 +953,15 @@ def run_request(r, *, dispatch=None):
             deadline = started + float(r.get("timeout_seconds", 180)) + dispatch_wait
             done = None
             seen_items = set()
+            seen_notifications = 0
+            progress = None
+            if r["mode"] == "optimizer" and r.get("lesson_id") and r.get("output_schema") is not None:
+                progress = _ReflectProgress(request_started_ms, thread_id, turn_id)
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     raise RuntimeError("Codex app-server exited during the turn")
-                for event in list(rpc.notifications):
+                for event in rpc.notifications[seen_notifications:]:
+                    seen_notifications += 1
                     if event.get("method") == "item/completed" and (event.get("params") or {}).get("turnId") == turn_id:
                         item = event["params"].get("item")
                         if isinstance(item, dict) and item.get("id") not in seen_items:
@@ -931,11 +974,22 @@ def run_request(r, *, dispatch=None):
                         break
                 if done:
                     break
+                if progress and progress.stalled(rpc.notification_receipts):
+                    status, error_code = "interrupted", "blank_output"
+                    error = "Codex Reflect stopped after sustained blank output"
+                    # Freeze cancellation before the interrupt. A late success
+                    # cannot supply an answer or replace the local decision.
+                    items = [item for item in items if item.get("type") not in {"agentMessage", "assistantMessage"}]
+                    request_timing = _request_timing(request_started_ms, thread_id, turn_id,
+                                                     rpc.notification_receipts[:progress.seen],
+                                                     (time.monotonic_ns() // 1_000_000, "cancelled"))
+                    break
                 time.sleep(0.1)
             if not done:
-                status = "timeout"
-                request_timing = _request_timing(request_started_ms, thread_id, turn_id, rpc.notification_receipts,
-                                                 (time.monotonic_ns() // 1_000_000, "timeout"))
+                if status == "running":
+                    status = "timeout"
+                    request_timing = _request_timing(request_started_ms, thread_id, turn_id, rpc.notification_receipts,
+                                                     (time.monotonic_ns() // 1_000_000, "timeout"))
                 try:
                     rpc.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
                 except Exception:

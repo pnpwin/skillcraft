@@ -315,6 +315,41 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual({'category': 'interrupted', 'dispatch': 'unknown', 'provider_charge': 'unknown',
                           'retry': 'review_required'}, first['items'][0]['result']['candidate']['model_failure'])
 
+    def test_blank_codex_reflect_keeps_one_attempt_and_no_accepted_lesson(self):
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+
+        def stop(prompt, output, model, **kwargs):
+            self.assertTrue(kwargs['lesson_id'])
+            self.assertTrue(kwargs['output_schema'])
+            run = {'harness': 'codex', 'status': 'interrupted', 'error_code': 'blank_output',
+                   'turn_id': 'turn', 'error': 'private response'}
+            save_run(output, run)
+            (output / 'response.txt').write_text('private response')
+            return run
+
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime._run_once', side_effect=stop) as model):
+            first = run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=self.fail)
+            self.config['automation']['harnesses']['codex']['model'] = 'another-approved-model'
+            for day in (8, 16):
+                run_batch(self.config, self.db, now=self.now + timedelta(days=day), update=self.fail)
+
+        self.assertEqual(1, model.call_count)
+        self.assertEqual(('done', 1), (first['trigger']['queue_status'], first['trigger']['after_turn_attempts']))
+        self.assertEqual('blocked', first['status'])
+        candidate = first['items'][0]['result']['candidate']
+        self.assertEqual({'category': 'interrupted', 'dispatch': 'sent', 'provider_charge': 'unknown',
+                          'retry': 'review_required'}, candidate['model_failure'])
+        self.assertIn('blank output', candidate['reason'])
+        self.assertNotIn('private response', json.dumps(first))
+        for lesson, draft in self.db.execute('SELECT lesson, candidate_id FROM learning_lessons'):
+            self.assertEqual('blocked', json.loads(lesson)['status'])
+            self.assertIsNone(draft)
+            self.assertNotIn('private response', lesson)
+
     def test_missing_node_keeps_the_same_early_lesson_without_spending_an_attempt(self):
         from scripts import learning_dispatch, learning_scheduler, runtime
         from scripts.learning_reflection import FIELDS

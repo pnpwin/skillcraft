@@ -117,8 +117,11 @@ def failed_response(run, *, fresh):
     client = run.get('harness')
     receipt = run.get('prompt_id' if client == 'opencode' else 'turn_id')
     confirmed = fresh and client in ('codex', 'opencode', 'hermes') and isinstance(receipt, str) and receipt.strip()
-    return reflect_failure(category, 'The reflection model did not complete. Inspect the batch and model history '
-                           'before starting new work.', dispatch='sent' if confirmed else 'unknown')
+    reason = 'The reflection model did not complete.'
+    if client == 'codex' and category == 'interrupted' and run.get('error_code') == 'blank_output':
+        reason = 'Codex Reflect stopped after sustained blank output.'
+    return reflect_failure(category, reason + ' Inspect the batch and model history before starting new work.',
+                           dispatch='sent' if confirmed else 'unknown')
 
 
 def reflect_status(saved):

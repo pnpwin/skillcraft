@@ -366,6 +366,8 @@ flowchart TD
     RECHECK -->|Automatic lesson retry| FOLLOWUP
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
+    REFLECT -->|Sustained blank Codex output after text| STOP_BLANK["Interrupt, keep the attempt and ignore late answers"]
+    STOP_BLANK -->|Review required, no automatic retry| WAIT
     OSWAIT --> SERVICE_RETRY{"Retry transient errors?"}
     SERVICE_RETRY -->|Yes, after backoff| RECHECK
     SERVICE_RETRY -->|No| WAIT
