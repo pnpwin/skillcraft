@@ -362,6 +362,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   the idle clock. A native wake also checks approval before proceeding, even
   when its timer registration is pending. Each check of open prompts uses
   the current permissions for every journal, including the worker's own.
+  For an open Codex turn with a matching live reference, this includes
+  [checking its native terminal](learning.md#interactive-use-of-a-shared-provider)
+  in the same profile. No history import is required.
   An automatic worker also checks enrollment under its worker lock and
   again after opening SQLite, before ordinary journal setup or queue reads.
   This includes workers with the timer disabled. The worker rechecks approval

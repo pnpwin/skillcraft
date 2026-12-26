@@ -1455,13 +1455,22 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             return False
         capture = {**config, **scope}
         observed = timer_target(capture)
+    rollout = None
+    if harness == 'codex' and role == 'user' and scope_root and journal.enabled(config):
+        from scripts import learning_codex_terminal
+
+        rollout = learning_codex_terminal.reference(config, session, turn, journal._metadata(capture_facts))
     with connection(capture) as db:
         if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
             return False
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
+        if rollout or (harness == 'codex' and role == 'user' and target_turn):
+            # Wait out rollback-journal readers before confirming rollout consent.
+            db.execute('BEGIN EXCLUSIVE' if rollout else 'BEGIN IMMEDIATE')
+            if rollout and not learning_codex_terminal.approved(config, rollout):
+                return False
         if harness == 'codex' and role == 'user' and target_turn:
             # A recovered answer may have superseded the hook's last assistant pointer.
-            db.execute('BEGIN IMMEDIATE')
             latest = db.execute("SELECT turn,role FROM messages WHERE harness='codex' AND session=? "
                                 "ORDER BY seq DESC LIMIT 1", (session,)).fetchone()
             if latest and (latest['role'] != 'assistant' or latest['turn'] != target_turn):
@@ -1509,6 +1518,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             from scripts.learning_timing_store import begin
 
             request_open = begin(db, message.lastrowid, journal._metadata(capture_facts).get('timing'))
+            if request_open and rollout:
+                learning_codex_terminal.remember(db, message.lastrowid, rollout)
             # Legacy feedback remains adjacent. A durable, same-session link
             # can independently revise a journal result after a later turn.
             if target_turn or (harness == 'codex' and explicit_target):

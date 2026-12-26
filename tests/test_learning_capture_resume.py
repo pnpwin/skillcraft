@@ -470,6 +470,13 @@ print(json.dumps(result))
             self.assertEqual(db.execute('SELECT prompt FROM observed_turns').fetchone()[0],
                              'Explain the plan\n\nSecond request')
 
+    def test_error_terminal_does_not_promote_a_partial_answer(self):
+        rows = self.completed_rows()
+        rows[-1][1]['error'] = {'message': 'failed request'}
+        self.write_rollout(self.rows[:1] + rows)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertEqual(self.counts(), [0] * 5)
+
     def test_scope_and_abort_boundaries(self):
         for marker in ('turn_aborted', 'turn_failed', 'turn_interrupted'):
             self.write_rollout(self.rows + [('event_msg', dict(type=marker, turn_id=self.turn))])

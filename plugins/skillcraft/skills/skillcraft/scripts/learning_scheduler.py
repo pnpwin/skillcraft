@@ -1396,7 +1396,7 @@ def _wake_policy(config, record, *, local_worker=False):
         fresh = _current(record, clock_only=True, local_worker=local_worker) if record else None
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return None
-    if (fresh is None or config is None or fresh.get('fingerprint') != config.get('fingerprint')
+    if (fresh is None or config is None or not priority.same_enrollment(fresh, config)
             or fresh.get('_profile_directories') != config.get('_profile_directories')
             or ('_profile_journal' in config and fresh.get('_profile_journal') != config['_profile_journal'])):
         return None
@@ -1748,6 +1748,10 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
     try:
         with _existing_journal(path, config) as db, db:
             db.row_factory = sqlite3.Row
+            if not config.get('task_profile') and priority.enabled(config):
+                from scripts import learning_codex_terminal
+
+                learning_codex_terminal.ended(_inspection(db, config, record), config, retire=True)
             report = _inspect(db, config, record, now, check_linked=not review)
     except registry.InspectionStopped:
         # Roll back any schedule writes before reporting to either timer.

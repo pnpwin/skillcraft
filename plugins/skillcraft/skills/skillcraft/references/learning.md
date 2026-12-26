@@ -1779,11 +1779,21 @@ The command rearms timers for eligible journals. Later plugin launches respect t
 
 Before starting a due worker, SkillCraft checks live prompt receipts in
 registered journals for this local user. Each source needs current enrollment,
-capture, background scheduling and request tracking. The check reads timing
-receipts and numeric workload counts. It never imports another project's
-messages or runs a model.
+capture, background scheduling and request tracking. The check uses timing
+receipts, numeric workload counts and the Codex terminal metadata described
+below. It never imports another project's messages or runs a model.
 Delivery of an old turn cannot reopen a live prompt. A terminal receipt,
 cancellation or removal of the source prompt clears its signal.
+
+If Codex CLI or Desktop misses Stop, SkillCraft can verify the exact turn
+in the local rollout identified at live prompt submission. The private journal
+keeps the start sequence, file timestamp, byte position and a digest bound
+to the file, turn and approval. It stores no extra copy of the conversation.
+A matching completion, failure, cancellation or interruption ends only that
+hold, even when the answer cannot be recovered. Another project or a dry
+run can see the end without writing. Only the source timer advances through
+older records and removes a verified start and its reference. This check
+creates no task result, lesson or latency measurement.
 
 The timer, login job and automatic worker startup defer a competing launch.
 Look for `foreground_active` and `resume_when: foreground_clear` in scheduler
@@ -1970,8 +1980,10 @@ priority. A timer can still miss a short idle gap.
 The signal uses the clock of the current boot. If the OS cannot identify
 the boot, a local receipt timestamp bounds the hold. For an older start
 without either clock, the private scheduler remembers when it first saw
-the unresolved sequence. A dry run leaves this clock untouched. A lost terminal can
-delay work for up to six hours. This expiry protects the queue after a crash.
+the unresolved sequence. A dry run leaves this clock untouched. An
+unverifiable terminal can delay work for up to six hours. This includes
+older Codex starts without a file reference and a changed or unavailable
+rollout. This expiry protects the queue after a crash.
 An exceptionally long turn can outlive the hint. Collection that is disabled
 or unavailable supplies no live receipt. The ordinary idle check still applies.
 

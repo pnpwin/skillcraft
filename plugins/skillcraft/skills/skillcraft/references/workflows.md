@@ -313,7 +313,10 @@ flowchart TD
     RECHECK -->|Other condition unmet| WAIT
     RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
     TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
-    TIMING_SCOPE -->|Match or other client| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
+    TIMING_SCOPE -->|Match or other client| NATIVE_END{"Verified end for an exact live Codex turn?"}
+    NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold. The source timer retires it without recording an outcome."]
+    NATIVE_END -->|No| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
+    RELEASE_ONE --> PROVIDER
     TICK -.-> SAVE_SCOPE{"Same Hermes selection under the registry lock?"}
     SAVE_SCOPE -->|Changed| SKIP_DECISION
     SAVE_SCOPE -->|Match or other client| SAVE_TICK["Record the scheduler decision"]
