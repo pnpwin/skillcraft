@@ -2763,8 +2763,16 @@ def native_inventory(project, harness, model=None, *, include_home=False, codex_
     codex_profile = models.get('codex', {}).get('codex_home')
     if config['managed_defaults'] and codex_home is not None and codex_profile not in (None, str(codex_home.resolve())):
         raise ValueError('Default Learning is enrolled in another Codex profile')
-    if include_home and root != Path.home().resolve():
-        enroll_native_scope(Path.home(), harness, model, codex_home=codex_home, hermes_home=hermes_home)
+    if include_home or root == Path.home().resolve():
+        from scripts.learning_scheduler import reconcile_home
+
+        try:
+            if root != Path.home().resolve():
+                enroll_native_scope(Path.home(), harness, model, codex_home=codex_home, hermes_home=hermes_home)
+            reconcile_home(codex_home=codex_home, hermes_home=hermes_home)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            # A separate Home policy or timer can be unavailable during a project turn.
+            pass
     return {'root': str(config['root']), 'versions': source_inventory(config, hermes=hermes_home is not None),
             'managed_defaults': config['managed_defaults'],
             'auto_import': config['auto_import'],
@@ -3283,6 +3291,9 @@ def main(argv=None):
                 if candidates:
                     print(json.dumps({'candidates': candidates}, ensure_ascii=False))
                     return 0
+            if args.command == 'status' and args.project.resolve() == Path.home().resolve():
+                raise ValueError('Home Learning is unavailable or disabled (policy_unavailable_or_disabled). '
+                                 'Check the Home policy and approval before enabling background work.')
             raise ValueError('Project learning is not enabled')
         if home is not None and 'sessions' not in config['sources'] and args.command not in {'status', 'preview'}:
             raise ValueError('Hermes requires sessions in the learning sources')

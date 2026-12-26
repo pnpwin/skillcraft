@@ -689,7 +689,33 @@ def _retry_journal(config, current, error):
     return bool(_pending_candidate(config) or (state / 'revisions').is_dir())
 
 
-def register(config, *, renewal=None):
+def reconcile_home(*, codex_home, hermes_home):
+    """Restore the shared Home schedule without treating project activity as a Home turn."""
+    from scripts.learning_launchagent import login_environment
+
+    root = Path.home().resolve()
+    config = _load(root, None, clock_only=True)
+    if not config or config['scope'] != 'home':
+        return
+    if config['managed_defaults']:
+        codex = config['automation']['harnesses'].get('codex', {})
+        if codex_home is not None and codex.get('codex_home') not in (None, str(codex_home.resolve())):
+            return
+        if hermes_home is not None and config['hermes_skill_home'] != hermes_home.resolve():
+            return
+    if not _registered_scope(config) and not register(config, missing_only=True):
+        return
+
+    # A previous activation may have registered Home just before the timer exited.
+    # Preserve both the quiet clock and the original registry entry on restart.
+    _journal(config['state'])
+    if _held(config['state'] / 'timer.lock'):
+        return
+    if not ensure_fallback() and _standard_timer_allowed():
+        _start_idle_timer(config, environment=login_environment(root))
+
+
+def register(config, *, renewal=None, missing_only=False):
     """Record a policy selected by enable or a native event, without opening a journal."""
     identity = registry.scope(config) if policy(config) else None
     if identity is None:
@@ -699,6 +725,8 @@ def register(config, *, renewal=None):
     with registry.edit(create=True, registration=config) as scopes:
         item = registry.key(identity)
         previous = scopes.get(item, {})
+        if missing_only and (previous or not _wake_approved(config, identity)):
+            return False
         if any(previous.get(field) != value for field, value in identity.items()):
             scopes[item] = {**identity, 'registered_at': time.time()}
         elif previous.get('root_probe_at'):
@@ -1980,7 +2008,10 @@ def status(config):
         return {'mechanism': mechanism, 'registered': False, 'reason': 'registry_unavailable_or_invalid'}
     if record is None or record.get('state') != identity['state']:
         reason = 'not_registered' if policy(config) else 'policy_unavailable_or_disabled'
-        return {'mechanism': mechanism, 'registered': False, 'reason': reason}
+        result = {'mechanism': mechanism, 'registered': False, 'reason': reason}
+        if identity['journal_kind'] == 'home' and reason == 'not_registered':
+            result['recovery'] = 'Start a fresh turn in a trusted plugin with Home active, then check status again.'
+        return result
     result = {**_public(record), 'mechanism': mechanism, 'registered': True}
     if 'dispatch_resume_when' in result:
         from scripts.learning_dispatch import current

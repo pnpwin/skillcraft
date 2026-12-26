@@ -1580,6 +1580,24 @@ status, `last_message_seq` can trail the journal after recovery or exceed its
 maximum after an excluded turn. Removing the prompt clears its content while
 preserving the fact that the user was active.
 
+A trusted native activation that includes Home also checks its shared
+schedule, even when the project has no lesson for Home. Codex and Hermes
+can include Home in a project inventory. OpenCode uses the independent
+[Home activation](#automatic-learning-after-activation) above. A project
+inventory alone cannot opt OpenCode into Home.
+
+For an approved Home, activation restores a missing registration and can
+restart the standard timer for an existing journal. It preserves the
+journal, the last Home activity time and any existing retry deadline.
+It copies no project messages and grants no additional permissions.
+A disabled, stale or unreadable Home approval cannot authorize the repair.
+
+Use `python3 "$SKILLCRAFT/scripts/learning.py" status "$HOME"` to check the
+shared Home schedule. For `not_registered`, open a fresh turn in a trusted
+client with Home active, then check status again. For
+`policy_unavailable_or_disabled`, check the Home policy, permissions and
+approval first. A dry run only inspects scopes already in the registry.
+
 When a project directory disappears, the scheduler reports `project_missing`
 on the first observation and `project_suspended` on subsequent misses. It
 checks again after 1, 2, 5, 10 and then every 15 minutes while the shared
