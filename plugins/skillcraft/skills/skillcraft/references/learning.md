@@ -1906,6 +1906,36 @@ projects and models. Different aliases for a single endpoint may conceal
 contention. A tick also checks held worker locks before allowing another
 worker for the same provider.
 
+#### Reading a blocked Reflect result
+
+In `status`, check `automation.report.trigger` for the latest batch.
+An `after_turn` trigger records its queue ID, queue status and the number
+of local after-turn attempts charged to that batch. A scheduled batch has
+no trigger in that queue. A `done` queue entry or item means that the
+worker finished handling it. Check `items[].result.status` for the outcome
+and `items[].result.candidate.model_failure` for model failures. The
+scheduler's retry time is a worker check, not a promise to resend a lesson.
+
+| Failure | Next decision |
+| --- | --- |
+| `waiting_for_native_model` | Complete a turn with the enrolled client. Check the managed model list. |
+| `no_approved_model` or `no_common_model` | Restore the approved skill or model. For a connected Hermes profile, verify both approvals. |
+| Preflight failed before dispatch | Follow the local reason. Login and service waits use the existing retry policy. |
+| `interrupted`, an unusable response, an exhausted failure or `unknown` | Inspect the local batch and model history. No automatic replay of this unresolved input. |
+
+`retry` describes eligibility. With `after_approval` or `when_available`,
+ordinary evidence can return on an eligible schedule once the problem is
+resolved. The worker rechecks scope, inputs and permissions. A separate
+pending trigger can run sooner. With `review_required`, do not infer
+that a new model selection will retry this work. Successful items in the
+same batch keep their results.
+
+`dispatch` records a confirmed send, confirmed non-dispatch or uncertainty.
+A local attempt alone cannot establish a provider charge. For a confirmed
+non-dispatch, `provider_charge` is `none`. Otherwise it stays `unknown`.
+An empty response or a failed event without a specific code cannot
+establish an outage or a login failure.
+
 #### Recovering an interrupted Reflect call
 
 The next eligible worker checks current approval and resumes the original
@@ -1917,7 +1947,9 @@ suggestion for review if the worker cannot verify the follow-up answer.
 An answer alone, a native client's preliminary receipt or an older request
 without the lesson ID cannot establish a match. Reflect reports `blocked`
 for that item and keeps any existing charge. It does not send the request
-again. Check the batch in `status`. Compare the run ID in
+again, even after re-enrollment or a change of model. The journal keeps
+the interruption with the batch without treating the answer as a lesson.
+Check the batch in `status`. Compare the run ID in
 `request.json` and `run.json`, then check the provider's history before
 deciding whether to start new work. Leave the saved files in place.
 If approval was withdrawn, restore it only if the work is still wanted.

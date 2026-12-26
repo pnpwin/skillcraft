@@ -310,7 +310,11 @@ def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now
     profiles = settings.get('harnesses') or automation.get('harnesses', {})
     override = settings.get('optimizer')
     if not profiles and override is None:
-        return None, {'status': 'blocked', 'reason': 'Configure an approved model for Reflect'}
+        from scripts.learning_retries import INTERRUPTED, missing_model, reflect_failure
+
+        if db.execute('SELECT 1 FROM after_turn_attempts WHERE witness=?', (witness + ':discovery',)).fetchone():
+            return None, reflect_failure('interrupted', INTERRUPTED)
+        return None, missing_model(config, scheduled=False)
     harness, runner, model = optimizer_profile(profiles, override)
     timeout = settings.get('timeout', automation.get('new_skill', {}).get('timeout', 180))
     attempt = config['state'] / 'batches' / str(attempt_batch_id) / slot / 'experience'

@@ -436,7 +436,7 @@ def reserved_results(db):
 
 
 def _attempted(db, scope_hash, defer_since):
-    from scripts.learning_retries import WAITING_STATUSES
+    from scripts.learning_retries import WAITING_STATUSES, reflect_status
 
     if scope_hash is None or not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_batch_items'").fetchone():
@@ -448,7 +448,7 @@ def _attempted(db, scope_hash, defer_since):
         "WHERE i.scope_hash=? AND i.operation='reflect' AND i.name LIKE 'task-%'",
         (scope_hash,),
     ):
-        result = json.loads(row['result'] or '{}').get('status')
+        result = reflect_status(row['result'])
         if row['status'] in {'pending', 'running'}:
             deferred.update(json.loads(row['row_ids']))
         elif row['status'] == 'done' and result not in {
@@ -475,7 +475,8 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
         db.execute(SCHEMA)
     saved = {row['witness']: row for row in db.execute("SELECT * FROM observations WHERE kind='task'")}
     reviewed, deferred = _attempted(db, scope_hash, defer_since)
-    used = set()
+    from scripts.learning_retries import interrupted_inputs
+    used = interrupted_inputs(db, config.get('state'))
     has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
     lessons = db.execute('SELECT source_rows, lesson FROM learning_lessons') if has_lessons else ()
     from scripts.learning_replay import reconsiderable

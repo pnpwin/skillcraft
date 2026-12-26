@@ -1329,15 +1329,15 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
         if conflict:
             item["skip_reason"] = "ambiguous_existing_skill"
             item["related_skill"] = conflict
-    from scripts.learning_retries import WAITING_STATUSES
+    from scripts.learning_retries import WAITING_STATUSES, reflect_status
 
     processed = {
         (row["operation"], row["name"], row["topic"], row["row_ids"])
         for row in db.execute("SELECT operation,name,topic,row_ids,result FROM learning_batch_items "
                               "WHERE status='done' AND scope_hash=?", (scope_hash,))
         if not (row['operation'] in {'reflect', 'reflect-verify'} and row['result'] and
-                json.loads(row['result']).get('status') in {
-                    'reflection_preflight_error', 'awaiting_review', *WAITING_STATUSES})
+                reflect_status(row['result']) in {
+                    'approval_changed', 'reflection_preflight_error', 'awaiting_review', *WAITING_STATUSES})
     }
     # A suspended batch still owns its evidence until it can resume.
     held = set()
@@ -1424,6 +1424,16 @@ def _rows_for_item(db, item):
         marks = ",".join("?" for _ in chunk)
         rows.extend(db.execute(f"SELECT * FROM {table} WHERE id IN ({marks}) ORDER BY id", chunk).fetchall())
     return sorted(rows, key=lambda row: row["id"])
+
+
+def _trigger(db, batch):
+    queue_id = batch['after_turn_id']
+    if queue_id is None:
+        return {'kind': batch['schedule_kind'] or ('manual' if batch['manual_topic'] else 'scheduled')}
+    queued = db.execute('SELECT status FROM after_turn_queue WHERE id=?', (queue_id,)).fetchone()
+    attempts = db.execute('SELECT COUNT(*) FROM after_turn_attempts WHERE batch_id=?', (batch['id'],)).fetchone()[0]
+    return {'kind': 'after_turn', 'queue_id': queue_id, 'queue_status': queued[0] if queued else 'unknown',
+            'after_turn_attempts': attempts}
 
 
 def _report(batch, items, config=None, db=None):
@@ -1764,8 +1774,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             active_items = db.execute(
                 "SELECT * FROM learning_batch_items WHERE batch_id=? ORDER BY ordinal", (batch_id,)
             ).fetchall()
-            interim = _report({"id": batch_id, "status": "running", "created_at": batch["created_at"],
-                               "updated_at": _stamp()}, active_items, config, db)
+            interim = _report({**dict(batch), "updated_at": _stamp()}, active_items, config, db)
+            interim['trigger'] = _trigger(db, batch)
             db.execute("UPDATE learning_batches SET updated_at=?,report=? WHERE id=?",
                        (_stamp(), _json(interim), batch_id))
             db.commit()
@@ -1809,6 +1819,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 if transfer_check:
                     raise InspectionStopped
                 result = {"status": "approval_changed", "reason": "Item is outside the current automation approval"}
+                if operation == 'reflect' and item_row['status'] == 'running':
+                    from scripts.learning_retries import INTERRUPTED, prior_attempt, reflect_failure
+
+                    # A different grant cannot resolve the interrupted call.
+                    if prior_attempt(db, config['state'], batch_id, item_row['name']):
+                        result['candidate'] = reflect_failure('interrupted', INTERRUPTED)
                 if operation in {"reflect", "reflect-verify"} and _table_exists(db, "learning_lessons"):
                     from scripts.learning_task_review import recover_revoked_item
 
@@ -2017,8 +2033,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             from scripts.learning_after_turn import release_attempt
 
             release_attempt(db, retry_reservation['witness'], batch_id)
-        db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
-                   ('running' if unfinished else status, _stamp(), _json(report), batch_id))
+
         if not unfinished and batch['manual_topic'] is None and batch['schedule_kind'] != 'catchup':
             db.execute("UPDATE learning_automation_schedule SET last_completed_at=?,updated_at=? WHERE id=1",
                        (_stamp(), _stamp()))
@@ -2053,5 +2068,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                               "WHERE CAST(s.value AS INTEGER)=? LIMIT 1", (ids[0],)).fetchone():
                     db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?",
                                (_stamp(), queued['id']))
+        # Report the queue row after settling it, in the same commit as the batch.
+        report['trigger'] = _trigger(db, batch)
+        db.execute("UPDATE learning_batches SET status=?,updated_at=?,report=? WHERE id=?",
+                   ('running' if unfinished else status, _stamp(), _json(report), batch_id))
         db.commit()
         return report
