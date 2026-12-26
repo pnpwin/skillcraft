@@ -27,7 +27,8 @@ class CodexForegroundTests(TestCase):
             stream.write(json.dumps({'type': kind, 'payload': payload}) + '\n')
         path.chmod(0o600)
 
-    def start(self, scope=None, *, source='user', trigger='composer', path=None, cli=False, attribution=None):
+    def start(self, scope=None, *, source='user', trigger='composer', path=None, cli=False, attribution=None,
+              accepted=True):
         scope = scope or self.scope
         scope.update(fingerprint='approved', managed_defaults=False, skills={}, excluded_skills=[],
                      selection='all', excluded_sources={})
@@ -49,7 +50,7 @@ class CodexForegroundTests(TestCase):
                    started_at=self.f.f.now, turn_attribution=attribution or {'turn_trigger': trigger})
         self.write(path, 'turn_context', turn_id=turn, root_turn_id=turn, cwd=str(scope['root']))
         with patch.object(learning, 'config_for', return_value=scope):
-            self.assertTrue(learning.observe(
+            self.assertEqual(accepted, learning.observe(
                 str(scope['root']), 'codex', session, turn, 'user', 'Pending request', [],
                 scope_root=str(scope['root']), defer_feedback=True, artifact_snapshot=False,
                 capture_facts={'journal': capture.prompt_journal(str(path), session, live=True)}))
@@ -154,7 +155,8 @@ class CodexForegroundTests(TestCase):
         two = self.start()
         self.finish(two)
         self.scope['fingerprint'] = 'renewed'
-        self.f.tick('foreground_active')
+        with patch.object(desktop, '_native_rollout', side_effect=AssertionError('read after renewal')):
+            self.f.tick('foreground_active')
         self.assertEqual(self.pending(), {one[1], two[1]})
 
     def test_owner_checks_older_records_outside_the_peer_tail_and_preserves_a_resumed_turn(self):
@@ -232,3 +234,56 @@ class CodexForegroundTests(TestCase):
             self.assertFalse(db.execute('SELECT 1 FROM codex_open_rollouts').fetchone())
         self.finish(pair)
         self.assertFalse(priority.foreground())
+
+    def test_submit_rechecks_consent_after_the_writer_wait(self):
+        import sqlite3
+
+        marker = self.scope['state'] / 'enabled'
+        connect = sqlite3.connect
+        waiting = []
+
+        def withdraw(sql):
+            if sql.startswith(('BEGIN IMMEDIATE', 'INSERT OR IGNORE INTO messages')) and not waiting:
+                marker.unlink()
+                waiting.append(True)
+
+        def watch(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(withdraw)
+            return db
+
+        with patch.object(sqlite3, 'connect', side_effect=watch):
+            self.start(accepted=False)
+        self.assertTrue(waiting)
+        self.assertFalse(self.pending())
+
+    def test_changed_peer_profile_stops_before_reading_the_former_rollout(self):
+        from copy import deepcopy
+
+        pair = self.start()
+        self.finish(pair)
+        fresh = deepcopy(self.scope)
+        fresh['automation']['harnesses']['codex']['codex_home'] = str(self.home / 'elsewhere')
+        key = self.scope['root'], None
+        original = priority.live
+
+        def switch(db, **kwargs):
+            if kwargs['record']['state'] == str(self.scope['state']):
+                self.f.f.configs[key] = fresh
+            return original(db, **kwargs)
+
+        with (patch.object(priority, 'live', side_effect=switch),
+              patch.object(desktop, '_native_rollout', side_effect=AssertionError('stale rollout read'))):
+            self.assertTrue(priority.foreground())
+        self.assertEqual(self.pending(), {pair[1]})
+
+    def test_incompatible_optional_storage_keeps_normal_prompt_and_hold(self):
+        with learning.connection(self.scope) as db:
+            db.execute('CREATE TABLE codex_open_rollouts (seq INTEGER PRIMARY KEY, unknown TEXT)')
+            db.execute("INSERT INTO codex_open_rollouts VALUES(1,'future layout')")
+        pair = self.start()
+        self.finish(pair)
+        self.f.tick('foreground_active')
+        self.assertEqual(self.pending(), {pair[1]})
+        with learning.connection(self.scope) as db:
+            self.assertEqual(db.execute('SELECT unknown FROM codex_open_rollouts').fetchone()[0], 'future layout')

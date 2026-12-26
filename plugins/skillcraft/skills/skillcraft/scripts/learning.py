@@ -1464,9 +1464,12 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
         if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
             return False
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
+        if rollout or (harness == 'codex' and role == 'user' and target_turn):
+            db.execute('BEGIN IMMEDIATE')
+            if rollout and not learning_codex_terminal.approved(config, rollout):
+                return False
         if harness == 'codex' and role == 'user' and target_turn:
             # A recovered answer may have superseded the hook's last assistant pointer.
-            db.execute('BEGIN IMMEDIATE')
             latest = db.execute("SELECT turn,role FROM messages WHERE harness='codex' AND session=? "
                                 "ORDER BY seq DESC LIMIT 1", (session,)).fetchone()
             if latest and (latest['role'] != 'assistant' or latest['turn'] != target_turn):

@@ -18,6 +18,11 @@ def _profile(config):
     return Path(codex.get('codex_home') or Path.home() / '.codex').resolve()
 
 
+def _approval(config):
+    fields = [config['fingerprint'], desktop._approval_stamp(config), str(_profile(config)), str(config['root'])]
+    return sha256(json.dumps(fields).encode()).hexdigest()
+
+
 def _rollout(profile, stamp, session):
     return profile / 'sessions' / stamp[:4] / stamp[5:7] / stamp[8:10] / f'rollout-{stamp}-{session}.jsonl'
 
@@ -50,6 +55,7 @@ def reference(config, session, turn, meta):
         if not _DATE.fullmatch(stamp) or path != _rollout(profile, stamp, session):
             return
         root = str(config['root'])
+        grant = _approval(config)
         with desktop._native_rollout({'transcript_path': path}, session, root, profile,
                                      terminal_only=True) as (stream, size, source):
             # Submit follows the native start and context, before the user text.
@@ -77,19 +83,44 @@ def reference(config, session, turn, meta):
                     if not context:
                         return
             if started and context:
-                grant = config['fingerprint'], desktop._approval_stamp(config)
-                return stamp, size, _token(stream, source, grant, turn, size)
+                return stamp, size, grant, _token(stream, source, grant, turn, size)
     except _INVALID:
         return None
 
 
+def approved(config, ref):
+    """Check under the writer lock without rediscovering skills."""
+    from scripts import learning
+
+    try:
+        current = learning.config_for(config['root'], _clock_only=True)
+        return bool(current and timing.enabled(current) and current['state'] == config['state']
+                    and _approval(current) == ref[2])
+    except _INVALID:
+        return False
+
+
+_TABLE = """CREATE TABLE codex_open_rollouts (
+    seq INTEGER PRIMARY KEY, stamp TEXT NOT NULL, position INTEGER NOT NULL, approval TEXT NOT NULL, token TEXT NOT NULL)"""
+_TRIGGER = """CREATE TRIGGER codex_rollout_removed AFTER DELETE ON request_starts
+    BEGIN DELETE FROM codex_open_rollouts WHERE seq=OLD.seq; END"""
+
+
+def _compatible(db, *, create=False):
+    """Skip an unknown extension without changing ordinary prompt or timing capture."""
+    layout = dict(db.execute("SELECT name,sql FROM sqlite_master "
+                             "WHERE name IN ('codex_open_rollouts','codex_rollout_removed')"))
+    if not layout and create:
+        db.execute(_TABLE)
+        db.execute(_TRIGGER)
+        return True
+    return layout == {'codex_open_rollouts': _TABLE, 'codex_rollout_removed': _TRIGGER}
+
+
 def remember(db, seq, ref):
     """An optional reference expires atomically with the existing live start."""
-    db.execute("""CREATE TABLE IF NOT EXISTS codex_open_rollouts (
-                  seq INTEGER PRIMARY KEY, stamp TEXT NOT NULL, position INTEGER NOT NULL, token TEXT NOT NULL)""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS codex_rollout_removed AFTER DELETE ON request_starts
-                  BEGIN DELETE FROM codex_open_rollouts WHERE seq=OLD.seq; END""")
-    db.execute('INSERT OR REPLACE INTO codex_open_rollouts VALUES(?,?,?,?)', (seq, *ref))
+    if _compatible(db, create=True):
+        db.execute('INSERT OR REPLACE INTO codex_open_rollouts VALUES(?,?,?,?,?)', (seq, *ref))
 
 
 def _scan(stream, size, session, turn):
@@ -142,26 +173,28 @@ def _probe(config, grant, session, turn, stamp, position, token, advance):
 
 def ended(db, config, *, retire=False):
     """A peer can discount an exact terminal. Only the owning timer can persist a change."""
-    if (not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_open_rollouts'").fetchone()
+    if (not _compatible(db)
             or not db.execute('SELECT 1 FROM codex_open_rollouts LIMIT 1').fetchone()
             or not timing._supported(db)):
         return set()
-    rows = db.execute("""SELECT r.seq,m.session,m.turn,r.stamp,r.position,r.token,s.boot
+    rows = db.execute("""SELECT r.seq,m.session,m.turn,r.stamp,r.position,r.token,s.boot,r.approval
                          FROM codex_open_rollouts r JOIN request_starts s ON s.seq=r.seq
                          JOIN messages m ON m.seq=s.seq WHERE m.harness='codex' AND m.role='user'""").fetchall()
     if not rows:
         return set()
     try:
-        grant = config['fingerprint'], desktop._approval_stamp(config)
+        grant = _approval(config)
     except _INVALID:
         return set()
     closed, progress = {}, {}
     boot = clock.boot_id()
-    for seq, session, turn, stamp, position, token, observed in rows:
-        if observed and boot and boot != observed:
+    for seq, session, turn, stamp, position, token, observed, approval in rows:
+        if approval != grant or (observed and boot and boot != observed):
             continue
         db.check()
         try:
+            if _approval(config) != grant:
+                return set()
             result = _probe(config, grant, session, turn, stamp, position, token, retire)
         except _INVALID:
             continue
@@ -175,7 +208,7 @@ def ended(db, config, *, retire=False):
         db.execute('BEGIN IMMEDIATE')
     db.check()
     try:
-        if desktop._approval_stamp(config) != grant[1]:
+        if _approval(config) != grant:
             return set()
     except _INVALID:
         return set()

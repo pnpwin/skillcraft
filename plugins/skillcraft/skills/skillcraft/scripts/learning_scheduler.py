@@ -1396,7 +1396,7 @@ def _wake_policy(config, record, *, local_worker=False):
         fresh = _current(record, clock_only=True, local_worker=local_worker) if record else None
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return None
-    if (fresh is None or config is None or fresh.get('fingerprint') != config.get('fingerprint')
+    if (fresh is None or config is None or not priority.same_enrollment(fresh, config)
             or fresh.get('_profile_directories') != config.get('_profile_directories')
             or ('_profile_journal' in config and fresh.get('_profile_journal') != config['_profile_journal'])):
         return None

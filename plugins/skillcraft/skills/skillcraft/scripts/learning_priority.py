@@ -186,6 +186,24 @@ def _read_scope(record, local_worker):
     return config if config is not None and enabled(config) else None
 
 
+def same_enrollment(fresh, selected):
+    def identity(config):
+        harnesses = (config.get('automation') or {}).get('harnesses') or {}
+        return config.get('fingerprint'), (harnesses.get('codex') or {}).get('codex_home')
+
+    return identity(fresh) == identity(selected)
+
+
+def _still_current(record, local_worker, selected):
+    fresh = _read_scope(record, local_worker)
+    if fresh is None:
+        return False
+    if not same_enrollment(fresh, selected):
+        # The new enrollment may still have active work. Retry with its own profile.
+        raise registry.EnrollmentUnavailable
+    return True
+
+
 def _withdrawn(record, local_worker):
     """Only a confirmed withdrawal can discard an unavailable journal."""
     try:
@@ -234,7 +252,7 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                     source.execute('PRAGMA trusted_schema=OFF')
                 # Opening a snapshot and processing live receipts can each
                 # wait for another process. Recheck before each kind of read.
-                db = registry.Inspection(source, lambda: _read_scope(record, local_worker) is not None)
+                db = registry.Inspection(source, lambda: _still_current(record, local_worker, config))
                 db.check()
                 hints = live(db, record=record, dry_run=dry_run, config=config)
                 if signals is not None:
