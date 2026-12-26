@@ -256,6 +256,10 @@ flowchart TD
     CONTINUOUS -->|Yes| BACKGROUND{"Background work and scheduler enabled?"}
     BACKGROUND -->|No| WAIT
     BACKGROUND -->|Yes| REGISTER["Register the canonical scope and journal"]
+    NATIVE_HOME["Trusted native inventory includes Home"] --> HOME_POLICY{"Shared Home scheduling approved and enabled?"}
+    HOME_POLICY -->|No| WAIT
+    HOME_POLICY -->|Yes| KEEP_HOME["Restore a missing Home entry and preserve the idle clock"]
+    KEEP_HOME --> SYSTEM
     MACSTART["First trusted macOS plugin launch"] --> CHOICE{"User enables autonomous mode?"}
     CHOICE -->|No or dismissed| TIMER
     CHOICE -->|Yes| INSTALLJOB["Install shared agent and verify first tick"]

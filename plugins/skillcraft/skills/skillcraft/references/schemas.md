@@ -96,6 +96,14 @@ usage or gateway reconnect. Without this evidence the charge stands.
 An item with result `dispatch_pending` has unfinished work. Its reason distinguishes
 an unavailable service, journal contention and a full rolling budget.
 
+For the shared Home scope, `status` can report `scheduler.registered: false`
+with `scheduler.reason: not_registered` and a `scheduler.recovery` hint.
+This means scheduling is approved but the entry is missing. A disabled
+or unavailable policy cannot use this recovery path. The private scheduler
+registry can also hold `home_retry` with the Home state path, retry time,
+failure count and worker result metadata. Only a current Home approval
+can restore scheduling. A successful retry clears the saved wait.
+
 `scheduler-agent status` returns `supported`, `installed`, `active` and
 `label`. On macOS, `mode` reports the selected `standard` or `autonomous`
 mode when the private record can be read. An inactive agent may have a
