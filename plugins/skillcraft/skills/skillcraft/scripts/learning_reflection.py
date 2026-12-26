@@ -2205,7 +2205,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
     from scripts.learning_retries import retry_point, saved_preflight
 
-    interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
+    try:
+        interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
+    except (OSError, ValueError, TypeError):
+        # The previous submission is unresolved. Retain the same hold even
+        # when its retry marker cannot be matched to the current inputs.
+        return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
     saved_attempt = attempt.exists() and interrupted_retry is None
     text_only = bool(tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed)
     response = None

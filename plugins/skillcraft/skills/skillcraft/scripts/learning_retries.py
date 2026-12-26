@@ -27,6 +27,8 @@ WAITING_STATUSES = {
 
 # Also recognize blockers written before structured model diagnostics.
 LEGACY_NO_MODEL = 'Configure an approved model for reflection'
+LEGACY_FAILED_RETRY = 'A reflection call failed and its retry could not start. Check the approved model profile.'
+LEGACY_ATTEMPT_USED = 'This affirmed lesson already used its after-turn model attempt'
 INTERRUPTED = ('Interrupted Reflect result is incomplete or differs from the current inputs. '
                'Inspect the local batch and model history before any manual retry.')
 
@@ -81,7 +83,8 @@ def interrupted_inputs(db, state):
         "WHERE operation='reflect' AND status='done' AND source_table='observations' AND json_valid(result) "
         "AND (json_extract(result,'$.candidate.model_failure.category')='interrupted' "
         "OR json_extract(result,'$.candidate.started_attempt')=1 "
-        "OR json_extract(result,'$.candidate.reason') IN (?,?))", (INTERRUPTED, LEGACY_NO_MODEL)):
+        "OR json_extract(result,'$.candidate.reason') IN (?,?,?,?))",
+        (INTERRUPTED, LEGACY_NO_MODEL, LEGACY_FAILED_RETRY, LEGACY_ATTEMPT_USED)):
         if reason != LEGACY_NO_MODEL or prior_attempt(db, state, batch, slot):
             held.update(json.loads(ids))
     return held

@@ -211,13 +211,18 @@ class LearningAfterTurnTests(unittest.TestCase):
             model.assert_called_once()
 
     def test_old_missing_model_diagnostic_cannot_override_a_prior_admission(self):
+        self.check_saved_blocker('Configure an approved model for reflection')
+
+    def test_old_failed_retry_cannot_be_reissued_after_a_model_change(self):
+        self.check_saved_blocker('A reflection call failed and its retry could not start. Check the approved model profile.')
+
+    def check_saved_blocker(self, reason):
         run_batch(self.config, self.db, now=self.now)
         queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
         with patch('scripts.runtime.run_model', side_effect=SystemExit(73)), self.assertRaises(SystemExit):
             run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=self.fail)
         self.db.execute("UPDATE learning_batch_items SET status='done',result=?", (json.dumps({
-            'status': 'blocked', 'candidate': {'status': 'blocked',
-                                               'reason': 'Configure an approved model for reflection'}}),))
+            'status': 'blocked', 'candidate': {'status': 'blocked', 'reason': reason}}),))
         self.db.execute("UPDATE learning_batches SET status='blocked' WHERE status='running'")
         self.db.execute("UPDATE after_turn_queue SET status='done'")
         self.db.commit()

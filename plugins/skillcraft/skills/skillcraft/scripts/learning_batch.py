@@ -2013,6 +2013,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                             and result.get('reason') == 'opencode_unavailable'):
                         waiting_for_node += 1
                     candidate = result.get("candidate")
+                    if (result.get('status') == 'approval_changed' and isinstance(candidate, dict)
+                            and candidate.get('status') == 'blocked'):
+                        result_statuses.append('blocked')
                     started_attempt |= isinstance(candidate, dict) and candidate.get("started_attempt") is True
                 except (TypeError, ValueError):
                     pass
