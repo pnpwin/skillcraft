@@ -1493,7 +1493,7 @@ Check both `installed` and `active`. The job
 `~/Library/Application Support/SkillCraft/Scheduler` and a plist in
 `~/Library/LaunchAgents`. A standalone verifier checks the snapshot digest
 before each scheduled invocation. A modified snapshot blocks startup.
-The first trusted launch of an updated plugin refreshes the private copy.
+The first trusted launch of an updated plugin checks the private copy.
 The helper checks the active Codex cache registration, the OpenCode Home Git
 package and settings, or the owner-controlled Hermes profile. A project copy
 cannot opt in. Each client's first trusted profile supplies its updates.
@@ -1504,6 +1504,27 @@ and checks every minute. It can recheck deferred work between regular passes.
 During sleep or logout, work waits in the journal. The job uses a minimal
 environment without shell-only credentials. Check the provider login in
 each enrolled profile before relying on unattended work.
+
+After a Codex Marketplace update, review the updated hooks in **Hooks**.
+Start a new session and send its first message. A resume after restarting
+the client can also deliver `SessionStart`. An already open conversation
+can continue without this event. Updating the cache or accepting the
+hooks alone does not run the installer. The installed job can notify you
+once when an enabled, previously registered Codex package disappears and
+a newer package replaces it. This check never executes the replacement.
+Two versions can coexist in the cache even when the older release remains
+selected. In that case the job waits for trusted activation. Use status
+from the updated package to check for drift even without a notification.
+Jobs predating this notification need a trusted client launch first.
+
+Run `scheduler-agent status` **from the updated package**. Compare
+`refresh.installed_version` with `refresh.running_version`. An active job
+can still be running an earlier release. For `activation_required`, open
+the updated client as described above. For `refresh_failed`, check the
+previous copy, review due work and use the install and status commands
+above from the trusted, updated copy. Check for `active: true`, a recent
+successful tick and `refresh.stage: current`. A pinned sibling can report
+`newer_running`. Do not install an older copy to repair that difference.
 
 The shared job can update and run Codex and Hermes work without Node.js.
 OpenCode needs Node.js 22 or later. Its plugin installs the runner dependencies.
@@ -1523,9 +1544,17 @@ sending a request to OpenCode.
 Check `opencode.available` separately from `active` in `scheduler-agent status`.
 A refresh can keep a verified bundle with matching sources, manifest,
 lockfile and integrity data. The snapshot excludes `node_modules`.
-If the bundle cannot be built or reused, open the updated OpenCode plugin
-with its dependencies installed. On a standalone installation, run
-`scheduler-agent install` again after installing the dependencies.
+If the runner changed, SkillCraft can also use dependencies from a
+previously verified OpenCode installation still registered at the same
+Git target in its profile. After changing a pin or upgrading an older
+installation record that lacks the pin, open OpenCode to confirm the new
+target. The new runner's lockfile and integrity checks apply to every
+dependency. An incompatible dependency set is skipped.
+If OpenCode is unavailable, install Node.js 22+ first, update the OpenCode
+plugin with its locked dependencies to the same or a newer release and
+open it. On a standalone installation, run `scheduler-agent install` again
+after installing the dependencies. Check for `opencode.available: true`.
+The shared job continues serving other clients during this recovery.
 An automatic item waiting for the local runner reports `opencode_unavailable`.
 It keeps its place without charging an unsent call. Other items can finish.
 The next eligible pass retries the unfinished work. If Node disappears

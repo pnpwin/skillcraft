@@ -354,6 +354,266 @@ class LifecycleTest(unittest.TestCase):
         shutil.rmtree(self.source.parents[1])
         self.assertFalse(lifecycle._last_missing(self.record()))
 
+    def test_marketplace_replacement_waits_for_activation_and_recovers_after_failure(self):
+        lifecycle.activate('codex')
+        old = self.entry()
+        update = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.4', '0.1.4')
+        (update / 'scripts/learning.py').write_text('updated')
+        # A second cached version alone does not identify a Marketplace upgrade.
+        with patch.object(agent, 'SOURCE', old.parents[1]):
+            lifecycle._maintenance(self.home, self.state)
+        self.notify.assert_not_called()
+        shutil.rmtree(self.source.parents[1])
+        with patch.object(agent, 'SOURCE', update):
+            status = agent.manage('status')
+            self.assertTrue(status['active'])
+            self.assertNotIn('warning', status)
+            self.assertEqual(status['refresh']['installed_version'], '0.1.4')
+            self.assertEqual(status['refresh']['running_version'], '0.1.3')
+            self.assertEqual(status['refresh']['stage'], 'activation_required')
+        with patch.object(agent, 'SOURCE', old.parents[1]):
+            self.toml.write_text('[plugins."skillcraft@fixture"]\nenabled = false\n')
+            lifecycle._maintenance(self.home, self.state)
+            self.notify.assert_not_called()
+            self.toml.write_text('[plugins."skillcraft@fixture"]\nenabled = true\n')
+            for _ in range(2):
+                lifecycle._maintenance(self.home, self.state)
+        self.notify.assert_called_once()
+        self.assertIn('Codex', self.notify.call_args.args[0])
+        self.assertEqual(self.entry(), old)
+        self.assertNotIn(str(update), self.record()['installs'])
+        with patch.object(agent, 'SOURCE', update):
+            for _ in range(2):
+                self.job.failure = 'bootstrap'
+                lifecycle.activate('codex')
+            self.assertEqual(self.notify.call_count, 2)
+            self.assertEqual(self.entry(), old)
+            self.assertTrue(agent.active())
+            refresh = agent.manage('status')['refresh']
+            self.assertEqual(refresh['stage'], 'refresh_failed')
+            self.assertEqual(refresh['running_version'], '0.1.3')
+            self.assertIn('scheduler-agent install', refresh['reason'])
+            record = self.record()
+            del record['warning']
+            lifecycle._save(self.state, record)
+            self.assertEqual(agent.manage('status')['refresh']['stage'], 'refresh_pending')
+        newer = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.5', '0.1.5')
+        (newer / 'scripts/learning.py').write_text('recovered')
+        shutil.rmtree(update.parents[1])
+        with patch.object(agent, 'SOURCE', newer):
+            lifecycle.activate('codex')
+            self.assertEqual(self.entry().read_text(), 'recovered')
+            self.assertNotIn('warning', self.record())
+            self.assertEqual(set(self.record()['installs']), {str(newer)})
+            refresh = agent.manage('status')['refresh']
+            self.assertEqual(refresh['stage'], 'current')
+            self.assertEqual(refresh['running_version'], '0.1.5')
+            self.job.loaded = None
+            self.assertIsNone(agent.manage('status')['refresh']['running_version'])
+
+    def test_update_builds_new_inputs_only_with_registered_opencode_dependencies(self):
+        from scripts import scheduler_opencode as op
+
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        spec = 'github:example/skillcraft'
+        config.write_text(json.dumps({'plugins': [spec]}))
+        oc = self.package('.cache/opencode/npm/fixture/1/node_modules/opencode-skillcraft')
+        newer = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.4', '0.1.4')
+        for package in (oc, newer):
+            runner = package / 'scripts/opencode-runner'
+            (runner / 'src').mkdir(parents=True)
+            (runner / 'src/main.ts').write_text('old' if package == oc else 'updated')
+            for name in ('package.json', 'package-lock.json', op.INTEGRITY):
+                (runner / name).write_text('{}')
+        node = self.home / 'node'
+        node.write_bytes(b'node')
+        node.chmod(0o700)
+
+        def build(source, stage):
+            if source == oc:
+                runner = stage / 'scripts/opencode-runner'
+                bundle = runner / op.BUNDLE
+                bundle.write_bytes((runner / 'src/main.ts').read_bytes())
+                bundle.chmod(0o600)
+
+        self.enterContext(patch.object(op, 'NODE_SEARCH', str(self.home)))
+        self.enterContext(patch.object(op, 'NODE_INSTALLATIONS', (self.home,)))
+        self.enterContext(patch.object(op, '_check_node'))
+        self.enterContext(patch.object(op, '_build_bundle', side_effect=build))
+        with (patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec),
+              patch.object(agent, 'SOURCE', oc)):
+            lifecycle.activate('opencode')
+            self.assertTrue(agent.manage('status')['opencode']['available'])
+        with patch.object(agent, 'SOURCE', newer):
+            lifecycle.activate('codex')
+            current = self.entry()
+            self.assertTrue(agent.manage('status')['opencode']['available'])
+            self.assertEqual((current.parent / 'opencode-runner' / op.BUNDLE).read_text(),
+                             (newer / 'scripts/opencode-runner/src/main.ts').read_text())
+        with patch.object(agent, 'SOURCE', oc):
+            lifecycle.activate('opencode')
+            self.assertEqual(self.entry(), current)
+            self.assertEqual(agent.manage('status')['refresh']['stage'], 'newer_running')
+        # A registered client that changed on disk cannot provide dependencies
+        # until it has been checked at its next trusted launch.
+        original = (oc / 'scripts/learning.py').read_bytes()
+        (oc / 'scripts/learning.py').write_text('changed')
+        with patch.object(agent, 'SOURCE', newer):
+            (newer / 'scripts/opencode-runner/src/main.ts').write_text('next')
+            lifecycle.activate('codex')
+            lifecycle.activate('codex')
+            self.assertTrue(agent.active())
+            self.assertFalse(agent.manage('status')['opencode']['available'])
+            self.assertNotEqual(self.entry(), current)
+            agent._verify_runtime(current)
+            self.assertIsNotNone(op.snapshot_command(current.parent / 'opencode-runner'))
+            self.notify.assert_called_once()
+            self.assertIn('OpenCode', self.notify.call_args.args[0])
+            (oc / 'scripts/learning.py').write_bytes(original)
+            (newer / 'scripts/opencode-runner/src/main.ts').write_text('recovered')
+            lifecycle.activate('codex')
+            self.assertTrue(agent.manage('status')['opencode']['available'])
+            self.assertNotIn('warning', self.record())
+        config.write_text('{"plugins":[]}')
+        with patch.object(agent, 'SOURCE', newer):
+            (newer / 'scripts/opencode-runner/src/main.ts').write_text('without OpenCode')
+            lifecycle.activate('codex')
+            self.assertTrue(agent.active())
+            self.assertFalse(agent.manage('status')['opencode']['available'])
+        self.notify.assert_called_once()
+
+    def test_manual_install_reports_version_only_for_a_matching_loaded_snapshot(self):
+        agent.manage('install')
+        self.assertEqual(agent.manage('status')['refresh']['running_version'], '0.1.3')
+        record = self.record()
+        record['runtime'] = 'runtime-' + '0' * 64
+        lifecycle._save(self.state, record)
+        status = agent.manage('status')
+        self.assertTrue(status['active'])
+        self.assertEqual(status['refresh']['stage'], 'unverified')
+        self.assertIsNone(status['refresh']['running_version'])
+        self.entry().chmod(0o644)
+        status = agent.manage('status')
+        self.assertFalse(status['active'])
+        self.assertNotIn(str(self.home), json.dumps(status))
+
+    def test_dependency_search_keeps_the_git_revision_and_retries_other_verified_sources(self):
+        from scripts import scheduler_opencode as op
+
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        spec = 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'
+        config.write_text(json.dumps({'plugins': [spec]}))
+        sources = [self.package(f'.cache/opencode/npm/fixture/{n}/node_modules/opencode-skillcraft')
+                   for n in ('a', 'b')]
+        for source in sources:
+            with (patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec),
+                  patch.object(agent, 'SOURCE', source)):
+                lifecycle.activate('opencode')
+        previous = self.entry()
+        stage = self.home / 'stage'
+        runner = stage / 'scripts/opencode-runner'
+        runner.mkdir(parents=True)
+        (runner / 'package-lock.json').write_text('{}')
+        bundle = runner / op.BUNDLE
+
+        def build(source, target):
+            if source in (self.source, sources[0]):
+                self.assertFalse(bundle.exists())
+                bundle.write_text('partial')
+                raise ValueError('incompatible dependencies')
+            if source == sources[1]:
+                self.assertFalse(bundle.exists())
+                bundle.write_text('verified')
+
+        with patch.object(op, '_build_bundle', side_effect=build), patch.object(op, '_find_node', return_value={}):
+            op.prepare_bundle(self.source, stage, previous)
+        self.assertTrue(bundle.exists())
+        self.assertEqual(bundle.read_text(), 'verified')
+        config.write_text(json.dumps({'plugins': [spec.replace('#main', '#' + 'a' * 40)]}))
+        self.assertEqual(list(lifecycle.runner_dependencies(previous)), [])
+        legacy = self.record()
+        for item in legacy['installs'].values():
+            item.pop('target', None)
+        lifecycle._save(self.state, legacy)
+        config.write_text(json.dumps({'plugins': [spec.split('#')[0]]}))
+        self.assertEqual(list(lifecycle.runner_dependencies(previous)), [])
+
+    def test_same_version_opencode_replacement_clears_superseded_failure(self):
+        from scripts import scheduler_opencode as op
+
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        spec = 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'
+        config.write_text(json.dumps({'plugins': [spec]}))
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec))
+        self.enterContext(patch.object(op, 'snapshot_command', return_value=['node']))
+        def bundle(source, stage, previous):
+            runner = stage / 'scripts/opencode-runner'
+            runner.mkdir(mode=0o700)
+            (runner / op.BUNDLE).touch(mode=0o600)
+
+        self.enterContext(patch.object(op, 'prepare_bundle', side_effect=bundle))
+        first, failed, replacement, identical = [
+            self.package(f'.cache/opencode/npm/fixture/{name}/node_modules/opencode-skillcraft')
+            for name in ('first', 'failed', 'replacement', 'identical')
+        ]
+        for source in (first, failed, replacement, failed, identical):
+            starts = self.job.commands.count('bootstrap')
+            with patch.object(agent, 'SOURCE', source):
+                (source / 'scripts/learning.py').write_text(
+                    'replacement' if source == identical else source.parents[3].name
+                )
+                if source == failed:
+                    self.job.failure = 'bootstrap'
+                lifecycle.activate('opencode')
+                self.assertTrue(agent.active())
+                if source == failed:
+                    self.assertTrue(self.record()['installs'][str(source)]['pending'])
+                    self.assertEqual(self.record()['warning'], lifecycle.REFRESH_FAILED)
+                else:
+                    self.assertNotIn('warning', self.record())
+                    self.assertEqual(self.record()['current'], str(source))
+                if source == identical:
+                    self.assertEqual(self.job.commands.count('bootstrap'), starts)
+        self.assertFalse(self.record()['installs'][str(failed)].get('pending'))
+        self.assertNotIn('warning', self.record())
+
+    def test_bad_prior_runner_can_be_rebuilt_without_reusing_it(self):
+        from scripts import scheduler_opencode as op
+
+        stage = self.home / 'stage'
+        runner = stage / 'scripts/opencode-runner'
+        runner.mkdir(parents=True)
+        bundle = runner / op.BUNDLE
+
+        def failed_retention(*args):
+            bundle.write_text('partial')
+            raise ValueError('prior receipt unavailable')
+
+        def build(source, target):
+            self.assertFalse(bundle.exists())
+            bundle.write_text('rebuilt')
+
+        with (patch.object(op, '_retain_bundle', side_effect=failed_retention),
+              patch.object(op, '_build_bundle', side_effect=build), patch.object(op, '_find_node', return_value={})):
+            op.prepare_bundle(self.source, stage, self.job.entry)
+            self.assertEqual(bundle.read_text(), 'rebuilt')
+            with self.assertRaisesRegex(ValueError, 'Reserved scheduler snapshot file'):
+                op.prepare_bundle(self.source, stage, self.job.entry)
+
+    def test_status_does_not_forward_paths_from_plist_or_launchctl(self):
+        lifecycle.activate('codex')
+        with patch.object(agent, '_launchctl', side_effect=OSError(str(self.home))):
+            with self.assertRaises(ValueError) as failed:
+                agent.manage('status')
+            self.assertNotIn(str(self.home), str(failed.exception))
+        self.job.plist.write_bytes(b'unknown plist')
+        with self.assertRaises(ValueError) as failed:
+            agent.manage('status')
+        self.assertNotIn(str(self.home), str(failed.exception))
+
     def test_unregistered_package_cannot_replace_installed_job(self):
         lifecycle.activate('codex')
         first = self.entry()

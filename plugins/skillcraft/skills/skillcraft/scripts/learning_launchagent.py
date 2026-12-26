@@ -420,7 +420,17 @@ def _change(action, home, state, plist, domain, *, expected=None):
         raise
 
 
-def manage(action):
+def manage(action, *, details=True):
+    try:
+        return _manage(action, details)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if action != 'status':
+            raise
+        raise ValueError('Cannot verify the scheduler plist or launchd service. '
+                         'Check the login session and installation before retrying.') from None
+
+
+def _manage(action, details):
     if action not in {'install', 'status', 'remove'}:
         raise ValueError(f'Unknown scheduler-agent action: {action}')
     result = {'supported': sys.platform == 'darwin', 'installed': False, 'active': False, 'label': LABEL}
@@ -433,21 +443,24 @@ def manage(action):
     domain = f'gui/{os.getuid()}'
     probe = _launchctl('print', domain)
     if action == 'status':
-        from scripts.learning_agent_lifecycle import _read
+        from scripts.learning_agent_lifecycle import ACTIVATE_CODEX, REFRESH_FAILED, _read, refresh_status
 
         content, args = _installed(plist, home, state)
         result['installed'] = content is not None
+        record = None
         try:
             record = _read(state)
             mode = record['mode']
             result['mode'] = ('autonomous' if result['installed'] else 'standard') if mode == 'new' else mode
             if record.get('warning'):
-                result['warning'] = 'Check the LaunchAgent and retry installation from a trusted copy'
+                warning = record['warning']
+                result['warning'] = (warning if warning in (ACTIVATE_CODEX, REFRESH_FAILED) else
+                                     'Check the LaunchAgent and retry installation from a trusted copy')
         except (OSError, ValueError):
             result['warning'] = 'The private scheduler installation record is unavailable'
         if probe.returncode:
-            return {**result, 'reason': f'LaunchAgent requires access to the macOS {domain} login session'}
-        if _loaded(f'{domain}/{LABEL}', plist, args, health=result):
+            result['reason'] = f'LaunchAgent requires access to the macOS {domain} login session'
+        elif _loaded(f'{domain}/{LABEL}', plist, args, health=result):
             try:
                 _validate_job(args)
                 if not _recent(Path(args[-2])):
@@ -460,11 +473,16 @@ def manage(action):
                 except RuntimeError as error:
                     result['opencode'] = {'available': False, 'reason': str(error)}
             except (OSError, ValueError) as error:
-                result['reason'] = f'Scheduler runtime is unavailable: {error}'
+                # Filesystem exceptions may contain private installation paths.
+                problem = 'Snapshot changed' if str(error).startswith('Snapshot changed.') else 'Verification failed'
+                result['reason'] = f'Scheduler runtime is unavailable. {problem}. Reinstall from a trusted copy.'
         elif content is not None:
             result['reason'] = 'LaunchAgent is installed but not loaded'
         elif result.get('mode') == 'autonomous':
             result['reason'] = 'The selected LaunchAgent is missing'
+        if details and record is not None:
+            runtime = Path(args[-2]).parents[1].name if result['active'] else None
+            result['refresh'] = refresh_status(record, runtime)
         return result
 
     _require(probe, f'Access macOS {domain} login session')
@@ -495,7 +513,7 @@ def active():
         # Keep hooks on unenrolled machines out of launchctl.
         if sys.platform != 'darwin' or not (_home() / PLIST).is_file():
             return False
-        return manage('status')['active']
+        return manage('status', details=False)['active']
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
