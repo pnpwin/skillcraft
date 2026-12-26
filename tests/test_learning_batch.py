@@ -8,13 +8,16 @@ from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import isolated_home
 from scripts.learning_batch import batch_status, due, run_batch
 
 
 class LearningBatchTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_home())
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.state = Path(self.temp.name) / "state"

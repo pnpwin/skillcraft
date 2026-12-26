@@ -13,6 +13,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests import isolated_home
+
 
 CAPTURE = Path(__file__).parents[1] / 'plugins/skillcraft/hooks/learning_capture.py'
 IMPLEMENTATION = CAPTURE.parents[1] / 'src/codex/learning_capture.py'
@@ -22,10 +27,48 @@ SPEC.loader.exec_module(capture)
 
 
 class LearningCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(isolated_home())
+
+    def test_repeated_disposable_learning_keeps_the_callers_journal_and_registration(self):
+        from scripts import learning, learning_scheduler_registry
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = root / 'project'
+        project.mkdir()
+        owner = root / 'caller'
+        owner.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(owner), CODEX_HOME=str(owner / '.codex')))
+
+        def capture(turn):
+            learning.native_inventory(project, 'codex', 'test-model')
+            self.assertTrue(learning.observe(project, 'codex', 'session', turn, 'user', 'Fixture', []))
+            self.assertTrue((learning_scheduler_registry.directory() / 'registry.json').is_file())
+            return learning.learning_state(project) / 'journal.sqlite'
+
+        def snapshot():
+            return {p: p.read_bytes() for p in owner.rglob('*') if p.is_file()}
+
+        self.assertTrue(capture('original').is_file())
+        original = snapshot()
+        self.enterContext(mock.patch.dict(os.environ, SKILLCRAFT_LEARNING_INTERNAL='1'))
+        for _ in range(2):
+            with isolated_home() as home:
+                self.assertNotIn('CODEX_HOME', os.environ)
+                journal = capture('disposable')
+                self.assertTrue(journal.is_relative_to(home))
+                with closing(sqlite3.connect(journal)) as db:
+                    self.assertEqual(db.execute('SELECT turn FROM messages').fetchall(), [('disposable',)])
+            self.assertFalse(home.exists())
+            self.assertEqual(Path.home(), owner)
+            self.assertEqual(os.environ['CODEX_HOME'], str(owner / '.codex'))
+            self.assertEqual(os.environ['SKILLCRAFT_LEARNING_INTERNAL'], '1')
+            self.assertEqual(snapshot(), original)
+
     def test_only_installed_root_session_start_dispatches_scheduler_check(self):
         root = CAPTURE.parents[1].resolve()
         event = {'cwd': '/fixture/project', 'session_id': 's', 'hook_event_name': 'SessionStart'}
-        with mock.patch.dict(os.environ, {'PLUGIN_ROOT': str(root)}, clear=True), \
+        with mock.patch.dict(os.environ, {'HOME': str(Path.home()), 'PLUGIN_ROOT': str(root)}, clear=True), \
                 mock.patch.object(capture, 'installed_user_plugin', return_value=True) as installed, \
                 mock.patch.object(capture, 'start_scheduler_lifecycle') as start:
             for source in ('startup', 'resume'):

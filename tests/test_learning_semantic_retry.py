@@ -12,10 +12,12 @@ from scripts import learning_history_repeated as repeated, learning_retries as r
 from scripts.learning_batch import _scope_hash
 from scripts.learning_semantics import comparisons
 from scripts.utils import write_json
+from tests import isolated_home
 
 
 class ProcedureComparisonRetryTests(TestCase):
     def setUp(self):
+        self.enterContext(isolated_home())
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.config = {
             'root': root, 'state': root / 'state', 'scope': 'project',

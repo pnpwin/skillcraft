@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -10,9 +9,13 @@ from scripts.aggregate_benchmark import aggregate
 from scripts.grade import grade_run
 from scripts.run_quality_eval import run_quality
 from scripts.utils import digest, read_json, write_json
+from tests import isolated_home
 
 
 class PromptAB(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(isolated_home())
+
     def setup_inputs(self, root):
         a, b = root / 'a.md', root / 'b.md'
         a.write_text('Instruction set A: inspect all records.\n', encoding='utf-8')

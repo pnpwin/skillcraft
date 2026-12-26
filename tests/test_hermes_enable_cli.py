@@ -14,10 +14,12 @@ from unittest.mock import Mock, patch
 
 from plugins import skillcraft
 from plugins.skillcraft.src.hermes import hermes_learning
+from tests import isolated_home
 
 
 class HermesEnableCliTest(unittest.TestCase):
     def setUp(self):
+        self.owner = self.enterContext(isolated_home())
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         base = Path(self.temp.name)
@@ -63,7 +65,11 @@ class HermesEnableCliTest(unittest.TestCase):
         adapter = sys.modules[name + '.src.hermes.hermes_learning']
         self.assertTrue(adapter.SCRIPT.is_file())
         self.assertEqual(adapter.SCRIPT, plugin / 'skills/skillcraft/scripts/learning.py')
-        status = adapter.run_learning(self.home, 'status', str(self.project))
+        with patch.object(adapter.subprocess, 'run', wraps=subprocess.run) as launch:
+            status = adapter.run_learning(self.home, 'status', str(self.project))
+        env = launch.call_args.kwargs['env']
+        self.assertEqual(env['HOME'], str(self.owner))
+        self.assertEqual(env['HERMES_HOME'], str(self.home.resolve()))
         self.assertEqual(status['approvals']['profile_approval']['status'], 'missing')
 
     def test_enable_forwards_linked_root_approval_options_and_json(self):
