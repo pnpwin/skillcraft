@@ -7,9 +7,13 @@ import unittest
 from unittest.mock import patch
 
 from scripts import learning_candidates
+from tests import isolated_home
 
 
 class HermesCatalogImportIsolationTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(isolated_home())
+
     def test_probe_uses_isolated_python_and_trusted_cwd(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "enrolled-project"

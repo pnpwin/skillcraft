@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -21,12 +20,13 @@ from plugins.skillcraft.src.hermes.hermes_learning import Learning, Turn
 from scripts import learning
 from scripts.learning_automation import automatic_policy
 from scripts.utils import tree_hash, write_json
+from tests import isolated_home
 
 
 class HermesLearningTest(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(TemporaryDirectory())
-        base = Path(directory).resolve()
+        # Clear inherited profile paths before choosing a separate owner and Hermes profile.
+        base = self.enterContext(isolated_home())
         self.home = base / 'profile'
         self.owner = base / 'owner'
         self.owner.mkdir()

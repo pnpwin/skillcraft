@@ -10,9 +10,13 @@ from scripts.run_quality_eval import run_quality
 from scripts.scheduling import bounded_dispatch
 from scripts.utils import write_json, read_json
 from scripts.aggregate_benchmark import aggregate
+from tests import isolated_home
 
 
 class PilotGate(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(isolated_home())
+
     def run_case(self, root, fault=None, *, previous=False, repeats=2):
         skill = root / 'example'
         skill.mkdir()

@@ -12,10 +12,14 @@ from scripts import learning_candidates
 from scripts.learning_metadata import stamp_skill, timestamp_text
 from scripts.learning_revision_review import review_revision, verify_receipt
 from scripts.utils import frontmatter, parse_frontmatter
+from tests import isolated_home
 from tests.revision_review_fixtures import approve
 
 
 class LearningCandidates(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(isolated_home())
+
     def test_skillcraft_metadata_is_in_the_published_snapshot_and_restored_on_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

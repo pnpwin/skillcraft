@@ -8,14 +8,16 @@ import unittest
 from unittest.mock import patch
 
 if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import isolated_home
 from scripts import learning_curator as curator
 from scripts.utils import tree_hash
 
 
 class LearningCuratorTest(unittest.TestCase):
     def setUp(self):
+        self.owner = self.enterContext(isolated_home())
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "project"
@@ -97,6 +99,17 @@ class LearningCuratorTest(unittest.TestCase):
             self.assertEqual('restored', restored['status'])
             self.assertEqual(expected, tree_hash(self.source))
             self.assertIn('generated-skill', learning.config_for(self.root)['skills'])
+
+    def test_owner_preference_protects_the_generated_package(self):
+        from scripts.learning_defaults import PREFERENCES
+        from scripts.utils import write_json
+
+        self.applied_candidate()
+        write_json(self.owner / PREFERENCES, {'skills': {self.source.name: {'protect_from_archive': True}}})
+        with self.assertRaisesRegex(ValueError, 'curator_protected_from_archive'):
+            curator.dispatch('archive', root=self.root, skill=self.source.name,
+                             source='.agents/skills/generated-skill', state_dir=self.state)
+        self.assertTrue(self.source.is_dir())
 
     def test_archive_protection_is_inherited_and_accepts_explicit_false(self):
         from scripts import learning

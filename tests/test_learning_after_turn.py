@@ -12,8 +12,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins/skillcraft/skills/skillcraft"))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import isolated_home
 from scripts.learning_after_turn import (
     budget_available, enqueue_observations, ensure_schema, reserve_attempt, status, witness_key,
 )
@@ -35,6 +37,7 @@ def save_run(output, run):
 
 class LearningAfterTurnTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_home())
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "project"
@@ -298,7 +301,7 @@ class LearningAfterTurnTests(unittest.TestCase):
 
         with (patch('scripts.runtime.require_model_consent'),
               patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
-              patch.dict(os.environ, {'CODEX_API_KEY': 'fixture'}, clear=True),
+              patch.dict(os.environ, {'HOME': str(Path.home()), 'CODEX_API_KEY': 'fixture'}, clear=True),
               patch.object(codex_runner.shutil, 'which', return_value='/test/codex'),
               patch.object(codex_runner, '_OtelCollector', **{'return_value.server_port': 9000}),
               patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(

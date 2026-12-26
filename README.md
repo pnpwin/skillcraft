@@ -392,6 +392,30 @@ npm --prefix "$SKILLCRAFT/scripts/opencode-runner" run check
 "$SKILLCRAFT/scripts/opencode-runner/node_modules/.bin/tsx" --test tests/opencode/*.test.mts
 ```
 
+For an offline check of an installed Codex hook, run this test from the
+repository root. It copies the plugin into a disposable profile, submits a
+synthetic turn through the hook and verifies both messages in the journal.
+
+```sh
+"$SKILLCRAFT_VENV/bin/python" -B -m unittest \
+  tests.test_learning_capture.LearningCaptureTests.test_installed_hooks_collect_a_turn_without_python_dependencies
+```
+
+For Python tests, import `isolated_home` from `tests` and call
+`self.enterContext(isolated_home())` before enrollment or launching a client.
+A temporary project or a client profile alone still shares the caller's
+scheduler and preferences.
+
+For a [native client check](tests/macos_scheduler.md#a-native-turn-between-two-reflect-requests),
+start the client and its children with `env -i`, a trusted `PATH` and a private
+test directory containing `HOME`, client profiles, XDG directories and a fresh
+project. For Codex CLI, run `codex plugin marketplace add /absolute/checkout`
+and `codex plugin add skillcraft@pnpwin` in that environment. In `/hooks`,
+review and trust the test plugin's hooks. Use the local provider for one synthetic
+turn. Match the client's completion event to the assistant message in the
+test journal. Stop test processes before cleanup.
+For launchd checks use the [dedicated macOS test account](tests/macos_scheduler.md).
+
 After updating the OpenCode runner lockfile, run
 `python3 scripts/generate_scheduler_opencode_integrity.py` from the repository
 root. The generator downloads the pinned npm archives and verifies their

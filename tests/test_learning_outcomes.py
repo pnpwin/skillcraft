@@ -15,6 +15,7 @@ from scripts.learning_observations import SCHEMA, write_observation
 from scripts.learning_outcomes import continuous_controls, publication_outcomes, status
 from scripts.learning_promotion import tree_modes
 from scripts.utils import tree_hash, write_json
+from tests import isolated_home
 
 
 OLD = 'a' * 64
@@ -23,6 +24,7 @@ NEW = 'b' * 64
 
 class JournalFixture(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_home())
         self.db = self.enterContext(closing(sqlite3.connect(':memory:')))
         self.db.row_factory = sqlite3.Row
         self.db.executescript(learning.SCHEMA + SCHEMA)
