@@ -698,9 +698,14 @@ def reconcile_home(*, codex_home, hermes_home):
     config = _load(root, None, clock_only=True)
     if not config or config['scope'] != 'home':
         return
-    if config['managed_defaults'] and not matches_home_profile(root, codex_home, hermes_home):
-        return
-    if not _registered_scope(config) and not register(config, missing_only=True):
+
+    def profile_matches():
+        return not config['managed_defaults'] or matches_home_profile(root, codex_home, hermes_home)
+
+    if _registered_scope(config):
+        if not profile_matches():
+            return
+    elif not register(config, restore_if=profile_matches):
         return
 
     # A previous activation may have registered Home just before the timer exited.
@@ -712,7 +717,7 @@ def reconcile_home(*, codex_home, hermes_home):
         _start_idle_timer(config, environment=login_environment(root))
 
 
-def register(config, *, renewal=None, missing_only=False):
+def register(config, *, renewal=None, restore_if=None):
     """Record a policy selected by enable or a native event, without opening a journal."""
     identity = registry.scope(config) if policy(config) else None
     if identity is None:
@@ -722,7 +727,7 @@ def register(config, *, renewal=None, missing_only=False):
     with registry.edit(create=True, registration=config) as scopes:
         item = registry.key(identity)
         previous = scopes.get(item, {})
-        if missing_only and (previous or not _wake_approved(config, identity)):
+        if restore_if is not None and (previous or not _wake_approved(config, identity) or not restore_if()):
             return False
         if any(previous.get(field) != value for field, value in identity.items()):
             scopes[item] = {**identity, 'registered_at': time.time()}

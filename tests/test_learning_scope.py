@@ -346,9 +346,27 @@ class LearningScopeTests(unittest.TestCase):
             entries.clear()
         self.configure(self.project, selection='all')
         self.enable(self.project)
-        for profile in (other, original):
+
+        def activate(profile):
             learning.native_inventory(self.project, 'codex', include_home=True, codex_home=profile)
-            self.assertEqual(profile == original, scheduler.status(config)['registered'])
+            return scheduler.status(config)['registered']
+
+        self.assertFalse(activate(other))
+        current = scheduler.registry.edit
+
+        @contextmanager
+        def switch_profile(**kwargs):
+            from scripts.learning_defaults import RECORD
+
+            with current(**kwargs) as entries:
+                marker = config['state'] / RECORD
+                record = json.loads(marker.read_text())
+                write_json(marker, {**record, 'codex_profile': str(other)})
+                yield entries
+
+        with patch.object(scheduler.registry, 'edit', switch_profile):
+            self.assertFalse(activate(original))
+        self.assertTrue(activate(other))
 
     def test_native_default_scopes_cover_home_git_and_markerless_projects(self):
         from scripts.learning_defaults import RECORD, enroll_native_scope
