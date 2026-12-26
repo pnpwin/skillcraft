@@ -463,7 +463,9 @@ def manage(action, *, details=True):
                 except RuntimeError as error:
                     result['opencode'] = {'available': False, 'reason': str(error)}
             except (OSError, ValueError) as error:
-                result['reason'] = f'Scheduler runtime is unavailable: {error}'
+                # Filesystem exceptions may contain private installation paths.
+                problem = 'Snapshot changed' if str(error).startswith('Snapshot changed.') else 'Verification failed'
+                result['reason'] = f'Scheduler runtime is unavailable. {problem}. Reinstall from a trusted copy.'
         elif content is not None:
             result['reason'] = 'LaunchAgent is installed but not loaded'
         elif result.get('mode') == 'autonomous':

@@ -491,6 +491,46 @@ class LifecycleTest(unittest.TestCase):
         self.assertTrue(status['active'])
         self.assertEqual(status['refresh']['stage'], 'unverified')
         self.assertIsNone(status['refresh']['running_version'])
+        self.entry().chmod(0o644)
+        status = agent.manage('status')
+        self.assertFalse(status['active'])
+        self.assertNotIn(str(self.home), json.dumps(status))
+
+    def test_dependency_search_keeps_the_git_revision_and_retries_other_verified_sources(self):
+        from scripts import scheduler_opencode as op
+
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        spec = 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'
+        config.write_text(json.dumps({'plugins': [spec]}))
+        sources = [self.package(f'.cache/opencode/npm/fixture/{n}/node_modules/opencode-skillcraft')
+                   for n in ('a', 'b')]
+        for source in sources:
+            with (patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec),
+                  patch.object(agent, 'SOURCE', source)):
+                lifecycle.activate('opencode')
+        previous = self.entry()
+        stage = self.home / 'stage'
+        runner = stage / 'scripts/opencode-runner'
+        runner.mkdir(parents=True)
+        (runner / 'package-lock.json').write_text('{}')
+        bundle = runner / op.BUNDLE
+
+        def build(source, target):
+            if source in (self.source, sources[0]):
+                self.assertFalse(bundle.exists())
+                bundle.write_text('partial')
+                raise ValueError('incompatible dependencies')
+            if source == sources[1]:
+                self.assertFalse(bundle.exists())
+                bundle.write_text('verified')
+
+        with patch.object(op, '_build_bundle', side_effect=build), patch.object(op, '_find_node', return_value={}):
+            op.prepare_bundle(self.source, stage, previous)
+        self.assertTrue(bundle.exists())
+        self.assertEqual(bundle.read_text(), 'verified')
+        config.write_text(json.dumps({'plugins': [spec.replace('#main', '#' + 'a' * 40)]}))
+        self.assertEqual(list(lifecycle.runner_dependencies(previous)), [])
 
     def test_unregistered_package_cannot_replace_installed_job(self):
         lifecycle.activate('codex')

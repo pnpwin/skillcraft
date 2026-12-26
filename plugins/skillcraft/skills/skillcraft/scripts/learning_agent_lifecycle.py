@@ -208,7 +208,7 @@ def _timers(enabled):
         pass
 
 
-def _opencode_config(path):
+def _opencode_config(path, *, exact=False):
     # The native remover leaves the package in the npm cache. Read only the
     # installation list, and only if activation established its authority.
     agent._directory(path.parent)
@@ -221,7 +221,8 @@ def _opencode_config(path):
         target = item[0] if isinstance(item, list) and item else item
         if not isinstance(target, str):
             raise ValueError('Unknown OpenCode plugin registration')
-        specs.add(target.split('#', 1)[0].lower())
+        name, separator, revision = target.partition('#')
+        specs.add(name.lower() + (separator + revision if exact else ''))
     return specs
 
 
@@ -229,14 +230,16 @@ def _registration(client):
     if client != 'opencode':
         return {}
     spec = os.environ.get('SKILLCRAFT_PLUGIN_SPEC', '')
-    name = spec.split('#', 1)[0].lower()
+    repo, separator, revision = spec.partition('#')
+    name = repo.lower()
+    target = name + separator + revision
     if not re.fullmatch(r'github:[a-z0-9._-]+/skillcraft', name):
         return {}
     root = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
     path = root / 'opencode/opencode.json'
     try:
-        if name in _opencode_config(path):
-            return {'config': str(path), 'package': name}
+        if target in _opencode_config(path, exact=True):
+            return {'config': str(path), 'package': name, 'target': target}
     except ERRORS:
         pass
     return {}
@@ -450,7 +453,10 @@ def runner_dependencies(previous):
         return
     for source, entry in _opencode_sources(record):
         try:
-            if (_source_version(source, 'opencode') == entry.get('version')
+            # Older receipts stored just the repository. A pinned target must
+            # first be confirmed by a launch that records the full selection.
+            if (entry.get('target', entry.get('package')) in _opencode_config(Path(entry['config']), exact=True)
+                    and _source_version(source, 'opencode') == entry.get('version')
                     and agent._snapshot_tree(source, source=True) == entry.get('digest')):
                 yield source
         except ERRORS:

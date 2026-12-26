@@ -1545,8 +1545,11 @@ Check `opencode.available` separately from `active` in `scheduler-agent status`.
 A refresh can keep a verified bundle with matching sources, manifest,
 lockfile and integrity data. The snapshot excludes `node_modules`.
 If the runner changed, SkillCraft can also use dependencies from a
-previously verified OpenCode installation still registered in its profile.
-The new runner's lockfile and integrity checks apply to every dependency.
+previously verified OpenCode installation still registered at the same
+Git target in its profile. After changing a pin or upgrading an older
+installation record that lacks the pin, open OpenCode to confirm the new
+target. The new runner's lockfile and integrity checks apply to every
+dependency. An incompatible dependency set is skipped.
 If OpenCode is unavailable, install Node.js 22+ first, update the OpenCode
 plugin with its locked dependencies to the same or a newer release and
 open it. On a standalone installation, run `scheduler-agent install` again
