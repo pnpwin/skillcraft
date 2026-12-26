@@ -56,7 +56,7 @@ def missing_model(config, *, scheduled=True):
     return reflect_failure(category, reason + ' Inspect the original review before new work.', dispatch='not_sent')
 
 
-def prior_attempt(db, state, batch, slot):
+def prior_attempt(db, state, batch, slot, *, retry_only=False):
     """Never infer zero attempts from a missing response or a withdrawn grant."""
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='after_turn_attempts'").fetchone() and db.execute(
             "SELECT 1 FROM after_turn_attempts WHERE batch_id=?", (batch,)).fetchone():
@@ -66,7 +66,8 @@ def prior_attempt(db, state, batch, slot):
     folder = Path(state) / 'batches' / str(batch) / slot
     try:
         # A temporarily unreadable slot cannot prove that the call never started.
-        return any(entry.name == 'reflector' or entry.name.startswith('reflector.retry-') for entry in folder.iterdir())
+        return any(entry.name.startswith('reflector.retry-') or (not retry_only and entry.name == 'reflector')
+                   for entry in folder.iterdir())
     except FileNotFoundError:
         return False
     except OSError:
@@ -78,14 +79,24 @@ def interrupted_inputs(db, state):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_batch_items'").fetchone():
         return set()
     held = set()
-    for batch, slot, ids, reason in db.execute(
-        "SELECT batch_id,name,row_ids,json_extract(result,'$.candidate.reason') FROM learning_batch_items "
-        "WHERE operation='reflect' AND status='done' AND source_table='observations' AND json_valid(result) "
-        "AND (json_extract(result,'$.candidate.model_failure.category')='interrupted' "
-        "OR json_extract(result,'$.candidate.started_attempt')=1 "
-        "OR json_extract(result,'$.candidate.reason') IN (?,?,?,?))",
-        (INTERRUPTED, LEGACY_NO_MODEL, LEGACY_FAILED_RETRY, LEGACY_ATTEMPT_USED)):
-        if reason != LEGACY_NO_MODEL or prior_attempt(db, state, batch, slot):
+    for batch, slot, ids, item_status, saved in db.execute(
+        "SELECT batch_id,name,row_ids,status,result FROM learning_batch_items "
+        "WHERE operation='reflect' AND source_table='observations' AND (status='blocked' OR "
+        "(status='done' AND json_valid(result) AND json_extract(result,'$.status') IN "
+        "('blocked','approval_changed','reflection_preflight_error','authorization_required',"
+        "'service_unavailable','opencode_unavailable')))"):
+        result = json.loads(saved) if item_status == 'done' else {}
+        candidate = result.get('candidate') or {}
+        failure = candidate.get('model_failure') or {}
+        reason = candidate.get('reason')
+        unresolved = (failure.get('category') == 'interrupted' or candidate.get('started_attempt')
+                      or reason in (INTERRUPTED, LEGACY_FAILED_RETRY, LEGACY_ATTEMPT_USED))
+        if not unresolved and not failure:
+            # Older workers could leave only an item error, or report only
+            # the last preflight while a previous retry slot still held a call.
+            preflight = result.get('status') in ('reflection_preflight_error', *WAITING_STATUSES)
+            unresolved = prior_attempt(db, state, batch, slot, retry_only=preflight)
+        if unresolved:
             held.update(json.loads(ids))
     return held
 

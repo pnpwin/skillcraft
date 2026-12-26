@@ -232,6 +232,44 @@ class LearningAfterTurnTests(unittest.TestCase):
             run_batch(self.config, self.db, now=self.now + timedelta(days=8), update=self.fail)
             model.assert_not_called()
 
+    def test_old_scheduled_retry_preflight_cannot_hide_a_started_call(self):
+        self.check_saved_scheduled_attempt('reflection_preflight_error')
+
+    def test_old_unmatched_retry_error_still_holds_the_input(self):
+        self.check_saved_scheduled_attempt('blocked')
+
+    def test_old_scheduled_login_without_a_started_retry_remains_eligible(self):
+        self.check_saved_scheduled_attempt('authorization_required')
+
+    def check_saved_scheduled_attempt(self, status):
+        self.add_observation()
+        with patch('scripts.runtime.run_model', side_effect=SystemExit(73)) as call, self.assertRaises(SystemExit):
+            run_batch(self.config, self.db, now=self.now, update=self.fail)
+        slot = call.call_args.args[1]
+        failed = {'status': 'failed', 'error_code': 'transient_transport'}
+        # The previous worker either stopped while validating the retry,
+        # or retained the first failure and started only the next preflight.
+        if status == 'blocked':
+            save_run(slot, failed)
+            (slot / 'retry-pending.json').write_text('{}')
+            self.db.execute("UPDATE learning_batch_items SET status='blocked',error=?",
+                            ('Interrupted Learning retry no longer matches its input or previous result',))
+        else:
+            if status != 'authorization_required':
+                save_run(slot.with_name('reflector.retry-1'), failed)
+            save_run(slot, {'status': 'preflight_error'})
+            self.db.execute("UPDATE learning_batch_items SET status='done',result=?", (json.dumps({
+                'status': status, 'candidate': {'status': status,
+                                                'reason': 'Reflection did not start; check the approved model profile'}}),))
+        self.db.execute("UPDATE learning_batches SET status='blocked'")
+        self.db.commit()
+        self.add_observation(topic='independent', session='other', excerpt='Correction: Always list new files.')
+        with patch('scripts.runtime.run_model', return_value={'status': 'preflight_error'}) as model:
+            report = run_batch(self.config, self.db, now=self.now + timedelta(days=8), update=self.fail)
+            expected = ['meeting-actions', 'independent'] if status == 'authorization_required' else ['independent']
+            self.assertEqual(expected, [item['topic'] for item in report['items']])
+            self.assertEqual(len(expected), model.call_count)
+
     def test_issued_interruption_survives_reapproval_and_keeps_unrelated_feedback(self):
         from scripts.learning_reflection import FIELDS
 
