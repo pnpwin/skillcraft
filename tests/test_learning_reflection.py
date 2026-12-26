@@ -416,6 +416,10 @@ class LearningReflectionTests(unittest.TestCase):
                 self.assertEqual(run["status"], "preflight_error")
                 self.assertEqual(result["status"], expected)
                 self.assertNotIn(run["error"], json.dumps(result))
+                self.assertEqual('not_sent', result['model_failure']['dispatch'])
+                self.assertEqual('none', result['model_failure']['provider_charge'])
+                self.assertEqual('authorization_required' if batch != 19 else 'preflight_error',
+                                 result['model_failure']['category'])
 
     def test_reapproved_holdout_does_not_reenter_reflection_via_a_prior_lesson(self):
         earlier = self.add_turn(index=1, prompt="Build the proprietary fixture with independent blue notes.")
@@ -1583,6 +1587,105 @@ class LearningReflectionTests(unittest.TestCase):
         conflict = self.reflect_with_model(second, self.proposal(second, decision="conflict"), calls, batch_id=18)
         self.assertTrue(conflict["contradiction"])
         self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
+
+    def test_approved_skill_model_can_return_without_a_new_scope(self):
+        from scripts.learning_batch import _scope_hash, run_batch
+
+        name = 'meeting-actions'
+        source = self.root / '.agents/skills' / name
+        source.mkdir(parents=True)
+        (source / 'SKILL.md').write_text('---\nname: meeting-actions\ndescription: Check owners.\n---\nKeep owners.\n')
+        harnesses = self.config['automation'].pop('harnesses')
+        row = self.add_turn(skill=name, version=tree_hash(source))
+        scope = _scope_hash(self.config)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with patch('scripts.runtime.run_model') as model:
+            for day in (1, 9):
+                missing = run_batch(self.config, self.db, now=now.replace(day=day), update=self.fail)
+                self.assertEqual('reflection_preflight_error', missing['items'][0]['result']['status'])
+            model.assert_not_called()
+        # The same correction may already have the old, unclassified blocker in a local journal.
+        self.db.execute("UPDATE learning_batch_items SET result=?", (json.dumps({
+            'status': 'blocked', 'candidate': {'status': 'blocked',
+                                               'reason': 'Configure an approved model for reflection'}}),))
+        self.config['skills'][name] = {'source': '.agents/skills/meeting-actions', 'harnesses': harnesses}
+        self.assertEqual(scope, _scope_hash(self.config))
+        calls = []
+        with patch('scripts.runtime.run_model', side_effect=self.fake_model(self.proposal(row, decision='skip'), calls)):
+            recovered = run_batch(self.config, self.db, now=now.replace(day=17), update=self.fail)
+            self.assertEqual('nothing_to_save', recovered['items'][0]['result']['status'])
+            self.assertEqual([], run_batch(self.config, self.db, now=now.replace(day=25), update=self.fail)['items'])
+        self.assertEqual(['offline-test-model'], [call[2] for call in calls])
+
+    def test_model_diagnostics_distinguish_discovery_and_joint_approval(self):
+        row = self.add_turn()
+        self.config['automation']['harnesses'] = {}
+        self.config['managed_defaults'] = True
+        missing = self.reflect_with_model(row, {}, [])
+        self.assertEqual('waiting_for_native_model', missing['model_failure']['category'])
+        self.config.update(managed_defaults=False, task_profile=self.home, profile_harnesses={
+            'codex': {'model': 'different-model'}})
+        self.config['automation']['harnesses'] = {'codex': {'model': 'project-model'}}
+        blocked = self.reflect_with_model(row, {}, [])
+        self.assertEqual('no_common_model', blocked['model_failure']['category'])
+        self.assertEqual('not_sent', blocked['model_failure']['dispatch'])
+        self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+
+    def test_failed_responses_persist_only_safe_recovery_advice(self):
+        from scripts.learning_batch import batch_status, run_batch
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.config['automation']['max_candidates_per_batch'] = 5
+        for index in range(5):
+            self.add_turn(index=index, topic=f'case-{index}')
+        calls = []
+
+        def model(prompt, output, model, **kwargs):
+            calls.append(model)
+            output.mkdir(parents=True)
+            index = len(calls) - 1
+            if index == 0:
+                return {'status': 'failed', 'error': 'private detail 401', 'error_code': 'private-code'}
+            if index == 1:
+                return {'status': 'timed_out', 'harness': 'codex', 'turn_id': 'private-turn', 'error': 'private detail'}
+            if index == 2:
+                return {'status': 'completed'}
+            (output / 'response.txt').write_text('' if index == 3 else 'private detail')
+            return {'status': 'completed'}
+
+        with patch('scripts.runtime.run_model', side_effect=model):
+            result = run_batch(self.config, self.db, now=now, update=self.fail)
+            self.assertEqual('blocked', result['status'])
+            lessons = learning_reflection.lesson_view(self.config, self.db)
+            self.assertEqual(5, len(lessons))
+            reports = [item['result']['candidate'] for item in result['items']]
+            self.assertEqual(['unknown', 'timeout', 'missing_response', 'empty_response', 'invalid_response'],
+                             [item['model_failure']['category'] for item in reports])
+            self.assertTrue(all(item['model_failure']['retry'] == 'review_required'
+                                and item['model_failure']['provider_charge'] == 'unknown'
+                                and 'inspect' in item['reason'].lower() for item in lessons))
+            view = json.dumps([lessons, batch_status(self.config, self.db, now=now)])
+            self.assertNotIn('private detail', view)
+            self.assertNotIn('private-code', view)
+            self.assertNotIn('private-turn', view)
+            self.assertEqual('unknown', reports[0]['model_failure']['dispatch'])
+            self.assertEqual('sent', reports[1]['model_failure']['dispatch'])
+            self.config['automation']['harnesses']['codex']['model'] = 'changed'
+            self.assertEqual([], run_batch(self.config, self.db, now=now.replace(day=9), update=self.fail)['items'])
+            self.assertEqual(5, len(calls))
+
+    def test_model_exception_does_not_expose_provider_text_or_justify_a_retry(self):
+        from scripts.learning_batch import run_batch
+
+        self.add_turn()
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with patch('scripts.runtime.run_model', side_effect=RuntimeError('sensitive provider detail')) as model:
+            report = run_batch(self.config, self.db, now=now, update=self.fail)
+            self.assertEqual('blocked', report['status'])
+            self.assertEqual('interrupted', report['items'][0]['result']['candidate']['model_failure']['category'])
+            self.assertNotIn('sensitive provider detail', json.dumps(report))
+            run_batch(self.config, self.db, now=now.replace(day=9), update=self.fail)
+            model.assert_called_once()
 
     def test_preflight_failure_does_not_consume_feedback(self):
         from scripts.learning_batch import run_batch

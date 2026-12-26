@@ -1495,7 +1495,10 @@ class HermesWakeTests(unittest.TestCase):
                         cleanup.enter_context(self.displaced_journal(replace=True))
                     return hints
 
-                def hint(db, *, record, dry_run):
+                def hint(db, *, record, dry_run, config):
+                    self.assertEqual(str(config['state']), record['state'])
+                    self.assertEqual(str(config['task_profile']) if config.get('task_profile') else None,
+                                     record['profile'])
                     return {None} if record['profile'] else set()
 
                 with (patch.object(scheduler.priority, 'foreground', scan),

@@ -1455,13 +1455,22 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             return False
         capture = {**config, **scope}
         observed = timer_target(capture)
+    rollout = None
+    if harness == 'codex' and role == 'user' and scope_root and journal.enabled(config):
+        from scripts import learning_codex_terminal
+
+        rollout = learning_codex_terminal.reference(config, session, turn, journal._metadata(capture_facts))
     with connection(capture) as db:
         if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
             return False
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
+        if rollout or (harness == 'codex' and role == 'user' and target_turn):
+            # Wait out rollback-journal readers before confirming rollout consent.
+            db.execute('BEGIN EXCLUSIVE' if rollout else 'BEGIN IMMEDIATE')
+            if rollout and not learning_codex_terminal.approved(config, rollout):
+                return False
         if harness == 'codex' and role == 'user' and target_turn:
             # A recovered answer may have superseded the hook's last assistant pointer.
-            db.execute('BEGIN IMMEDIATE')
             latest = db.execute("SELECT turn,role FROM messages WHERE harness='codex' AND session=? "
                                 "ORDER BY seq DESC LIMIT 1", (session,)).fetchone()
             if latest and (latest['role'] != 'assistant' or latest['turn'] != target_turn):
@@ -1509,6 +1518,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             from scripts.learning_timing_store import begin
 
             request_open = begin(db, message.lastrowid, journal._metadata(capture_facts).get('timing'))
+            if request_open and rollout:
+                learning_codex_terminal.remember(db, message.lastrowid, rollout)
             # Legacy feedback remains adjacent. A durable, same-session link
             # can independently revise a journal result after a later turn.
             if target_turn or (harness == 'codex' and explicit_target):
@@ -2763,8 +2774,16 @@ def native_inventory(project, harness, model=None, *, include_home=False, codex_
     codex_profile = models.get('codex', {}).get('codex_home')
     if config['managed_defaults'] and codex_home is not None and codex_profile not in (None, str(codex_home.resolve())):
         raise ValueError('Default Learning is enrolled in another Codex profile')
-    if include_home and root != Path.home().resolve():
-        enroll_native_scope(Path.home(), harness, model, codex_home=codex_home, hermes_home=hermes_home)
+    if include_home or root == Path.home().resolve():
+        from scripts.learning_scheduler import reconcile_home
+
+        try:
+            if root != Path.home().resolve():
+                enroll_native_scope(Path.home(), harness, model, codex_home=codex_home, hermes_home=hermes_home)
+            reconcile_home(codex_home=codex_home, hermes_home=hermes_home)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            # A separate Home policy or timer can be unavailable during a project turn.
+            pass
     return {'root': str(config['root']), 'versions': source_inventory(config, hermes=hermes_home is not None),
             'managed_defaults': config['managed_defaults'],
             'auto_import': config['auto_import'],
@@ -3283,6 +3302,9 @@ def main(argv=None):
                 if candidates:
                     print(json.dumps({'candidates': candidates}, ensure_ascii=False))
                     return 0
+            if args.command == 'status' and args.project.resolve() == Path.home().resolve():
+                raise ValueError('Home Learning is unavailable or disabled (policy_unavailable_or_disabled). '
+                                 'Check the Home policy and approval before enabling background work.')
             raise ValueError('Project learning is not enabled')
         if home is not None and 'sessions' not in config['sources'] and args.command not in {'status', 'preview'}:
             raise ValueError('Hermes requires sessions in the learning sources')

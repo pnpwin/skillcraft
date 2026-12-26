@@ -96,6 +96,14 @@ usage or gateway reconnect. Without this evidence the charge stands.
 An item with result `dispatch_pending` has unfinished work. Its reason distinguishes
 an unavailable service, journal contention and a full rolling budget.
 
+For the shared Home scope, `status` can report `scheduler.registered: false`
+with `scheduler.reason: not_registered` and a `scheduler.recovery` hint.
+This means scheduling is approved but the entry is missing. A disabled
+or unavailable policy cannot use this recovery path. The private scheduler
+registry can also hold `home_retry` with the Home state path, retry time,
+failure count and worker result metadata. Only a current Home approval
+can restore scheduling. A successful retry clears the saved wait.
+
 `scheduler-agent status` returns `supported`, `installed`, `active` and
 `label`. On macOS, `mode` reports the selected `standard` or `autonomous`
 mode when the private record can be read. An inactive agent may have a
@@ -104,6 +112,16 @@ unsuccessful refresh. The private installation record contains client paths,
 the mode and verified hashes. It is separate from project policies and the
 journal registry. A scheduler receipt identifies the runtime that completed
 the check. It conveys no permission to run a task.
+
+With a readable macOS installation record, `refresh.installed_version`
+identifies the package used to run status. `refresh.running_version`
+identifies the active, verified job only when its runtime matches the
+installation record. Either value can be null, for example when running
+a standalone copy. `refresh.stage` is `inactive`, `unverified`,
+`activation_required`, `refresh_pending`, `refresh_failed`, `current` or
+`newer_running`. A pending refresh has no confirmed failure yet.
+Read `refresh.reason` when present. Check `opencode.available` and
+`opencode.reason` separately. The shared job can run without this module.
 
 Automatic promotions record the directory identity alongside tree hashes
 and modes. An automatic creation can also include `promotion.origin`.
@@ -372,6 +390,14 @@ Statuses:
 - `execution_error`: provider/model/agent execution failed.
 - `permission_blocked`, `question_blocked`: interactive execution cannot proceed.
 - `timeout`, `cancelled`, `interrupted`: incomplete execution, cancellation recorded.
+  For [sustained blank output](learning.md#reading-a-blocked-reflect-result)
+  during Codex Reflect, `interrupted` includes `error_code: "blank_output"`.
+  Timing records `cancelled` even if a late terminal arrives.
+  The answer, message list and transcript omit the interrupted payload.
+  The original local request remains available for recovery checks.
+  `usage.json` keeps any reported counters under `partial_executor`.
+  The final `executor` and `root_executor` stay null, so partial readings
+  do not enter final totals. Unreported counters and cost stay null.
 - `transport_error`, `attachment_error`: protocol/collection/attachment failure.
 - `snapshot_error`: the executor modified a frozen skill or input fixture.
 - `artifact_error`: output collection failed (for example, an output symlink).

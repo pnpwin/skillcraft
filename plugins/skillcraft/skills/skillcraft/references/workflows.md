@@ -144,6 +144,9 @@ flowchart TD
     INTAKE -->|Excluded source, including disputed reads| SKIP_EXCLUDED["Discard the pending prompt and block OpenCode replay"]
     INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
+    INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Same approved rollout and completed eligible turn?"}
+    GAP -->|Yes, direct capture first| TEXT_ONLY["Fill missing text once for task planning without crediting tools or feedback"]
+    GAP -->|No| WAIT
     INTAKE -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
     INTAKE -->|Confirmed cancellation| CANCEL["Record abandonment without a completed task"]
     G --> TRACK{"Local reuse tracking allowed?"}
@@ -256,12 +259,21 @@ flowchart TD
     CONTINUOUS -->|Yes| BACKGROUND{"Background work and scheduler enabled?"}
     BACKGROUND -->|No| WAIT
     BACKGROUND -->|Yes| REGISTER["Register the canonical scope and journal"]
+    NATIVE_HOME["Trusted native inventory includes Home"] --> HOME_POLICY{"Shared Home scheduling approved and enabled?"}
+    HOME_POLICY -->|No| WAIT
+    HOME_POLICY -->|Yes| KEEP_HOME["Restore a missing Home entry and preserve the idle clock"]
+    KEEP_HOME --> SYSTEM
     MACSTART["First trusted macOS plugin launch"] --> CHOICE{"User enables autonomous mode?"}
     CHOICE -->|No or dismissed| TIMER
     CHOICE -->|Yes| INSTALLJOB["Install shared agent and verify first tick"]
-    UPDATEJOB["Trusted plugin starts after a plugin or Node update"] -->|Previously opted in| INSTALLJOB
+    UPGRADE["Marketplace replaces an enabled Codex package"] -->|Registered job detects a newer version| NOTICE["Notify once. Review hooks and start a fresh turn"]
+    NOTICE --> UPDATEJOB["Trusted plugin starts after a plugin or Node update"]
+    UPDATEJOB -->|Previously opted in| INSTALLJOB
+    INSTALLJOB -->|Refresh fails| RESTOREJOB["Verify previous job and check refresh status before retrying"]
     INSTALLJOB --> OPTIONAL_OC["Verify compatible OpenCode bundle and Node.js 22+ separately"]
-    OPTIONAL_OC -->|Unavailable| OC_LOCAL["Defer only work requiring the local OpenCode runner"]
+    OPTIONAL_OC -->|Changed inputs| LOCKED_OC["Rebuild with verified locked dependencies from the plugin or registered OpenCode"]
+    LOCKED_OC -->|Unavailable| OC_LOCAL["Defer only work requiring the local OpenCode runner"]
+    OPTIONAL_OC -->|Node unavailable| OC_LOCAL
     INSTALLJOB --> SYSTEM
     REGISTER --> SYSTEM{"macOS login agent selected?"}
     SYSTEM -->|Yes| VERIFYJOB{"Verified copy and recent successful check?"}
@@ -301,7 +313,10 @@ flowchart TD
     RECHECK -->|Other condition unmet| WAIT
     RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
     TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
-    TIMING_SCOPE -->|Match or other client| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
+    TIMING_SCOPE -->|Match or other client| NATIVE_END{"Verified end for an exact live Codex turn?"}
+    NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold. The source timer retires it without recording an outcome."]
+    NATIVE_END -->|No| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
+    RELEASE_ONE --> PROVIDER
     TICK -.-> SAVE_SCOPE{"Same Hermes selection under the registry lock?"}
     SAVE_SCOPE -->|Changed| SKIP_DECISION
     SAVE_SCOPE -->|Match or other client| SAVE_TICK["Record the scheduler decision"]
@@ -351,6 +366,8 @@ flowchart TD
     RECHECK -->|Automatic lesson retry| FOLLOWUP
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
+    REFLECT -->|Sustained blank Codex output after text| STOP_BLANK["Interrupt, keep the attempt and ignore late answers"]
+    STOP_BLANK -->|Review required, no automatic retry| WAIT
     OSWAIT --> SERVICE_RETRY{"Retry transient errors?"}
     SERVICE_RETRY -->|Yes, after backoff| RECHECK
     SERVICE_RETRY -->|No| WAIT
@@ -385,7 +402,11 @@ flowchart TD
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON
-    RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Block this item and keep its charge without resending"]
+    RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Keep any local charge and hold the unresolved inputs across model changes"]
+    REFLECT -->|No approved model before dispatch| REFLECT_WAIT["Recheck eligible work on a later approved schedule"]
+    REFLECT -->|Exhausted failure or unusable answer| REFLECT_BLOCKED
+    REFLECT_BLOCKED --> REFLECT_REPORT["Record the queue outcome and lesson decision separately"]
+    REFLECT_WAIT --> REFLECT_REPORT
     RECEIPT_MATCH -->|Approval withdrawn| BG_STOP
     REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW

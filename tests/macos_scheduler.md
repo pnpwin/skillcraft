@@ -27,6 +27,14 @@ necessary for these checks.
    and the first check completed. Starting an older pinned sibling must
    preserve the new runtime. Test an invalid update separately and confirm
    the last verified job remains available.
+   For Codex, record the installed Marketplace version and hook trust
+   before and after the update. Check an existing conversation, a fresh
+   session and a resume after restart. Send the first message and correlate
+   the `SessionStart` completion with the lifecycle process. Check status
+   from the new package before activation and after a successful refresh.
+   Run both client orders with and without matching OpenCode runner inputs.
+   Verify `opencode.available`, the pending queue and a single eligible tick.
+   Keep the timer and its approved client profiles isolated throughout.
 4. With the synthetic batch below and the standby timer active, unload
    only the disposable job using `launchctl bootout "$DOMAIN/$LABEL"`.
    Leave the plist intact. Do not invoke a tick, arm a timer or open a

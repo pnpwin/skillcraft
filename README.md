@@ -546,6 +546,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── history_sources.py        # Common local history intake
 │           ├── history_report.py         # Versioned CLI receipts
 │           ├── codex_history.py
+│           ├── learning_codex_terminal.py  # Live prompt reconciliation
 │           ├── opencode_history.py
 │           ├── hermes_session_history.py
 │           └── _vendor/                 # Bundled pure Python dependency

@@ -166,6 +166,190 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
         self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM learning_batches").fetchone()[0])
 
+    def test_missing_model_closes_only_the_trigger_and_rechecks_approved_work(self):
+        from scripts.learning_batch import batch_status
+        from scripts.learning_reflection import FIELDS
+
+        approved = self.config['automation'].pop('harnesses')
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        with patch('scripts.runtime.run_model') as model:
+            first = run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=self.fail)
+            self.assertEqual('blocked', first['status'])
+            self.assertEqual({'kind': 'after_turn', 'queue_id': queued['id'], 'queue_status': 'done',
+                              'after_turn_attempts': 0}, first['trigger'])
+            self.assertEqual(first, batch_status(self.config, self.db, now=self.now)['report'])
+            outcome = first['items'][0]['result']['candidate']
+            self.assertEqual({'category': 'no_approved_model', 'dispatch': 'not_sent', 'provider_charge': 'none',
+                              'retry': 'after_approval'}, outcome['model_failure'])
+            self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+            self.assertEqual('no_evidence', run_batch(self.config, self.db, after_turn_id=queued['id'],
+                                                     now=self.now, update=self.fail)['status'])
+            self.config['automation']['harnesses'] = approved
+            later = self.now + timedelta(days=8)
+            # Merely finding a model cannot authorize a launch after withdrawal.
+            revoked = {**self.config, 'automation': {**self.config['automation'], 'reflect': False}}
+            result = run_batch(self.config, self.db, now=later, update=self.fail, reload_config=lambda: revoked)
+            self.assertEqual('approval_changed', result['items'][0]['result']['status'])
+            model.assert_not_called()
+
+        def completed(prompt, output, model, **kwargs):
+            self.assertEqual('offline-test-model', model)
+            proposal = dict.fromkeys(FIELDS, '')
+            proposal.update(decision='skip', reason='No reusable change', matches=[], source_ids=[])
+            save_run(output, {'status': 'completed'})
+            (output / 'response.txt').write_text(json.dumps(proposal))
+            return {'status': 'completed'}
+
+        with patch('scripts.runtime.run_model', side_effect=completed) as model:
+            recovered = run_batch(self.config, self.db, now=later + timedelta(days=8), update=self.fail)
+            self.assertEqual('scheduled', recovered['trigger']['kind'])
+            self.assertNotIn('queue_id', recovered['trigger'])
+            self.assertEqual('nothing_to_save', recovered['items'][0]['result']['status'])
+            self.assertEqual(outcome['lesson_id'], self.db.execute('SELECT id FROM learning_lessons').fetchone()[0])
+            self.assertEqual([], run_batch(self.config, self.db, now=later + timedelta(days=16), update=self.fail)['items'])
+            model.assert_called_once()
+
+    def test_old_missing_model_diagnostic_cannot_override_a_prior_admission(self):
+        self.check_saved_blocker('Configure an approved model for reflection')
+
+    def test_old_failed_retry_cannot_be_reissued_after_a_model_change(self):
+        self.check_saved_blocker('A reflection call failed and its retry could not start. Check the approved model profile.')
+
+    def check_saved_blocker(self, reason):
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        with patch('scripts.runtime.run_model', side_effect=SystemExit(73)), self.assertRaises(SystemExit):
+            run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=self.fail)
+        self.db.execute("UPDATE learning_batch_items SET status='done',result=?", (json.dumps({
+            'status': 'blocked', 'candidate': {'status': 'blocked', 'reason': reason}}),))
+        self.db.execute("UPDATE learning_batches SET status='blocked' WHERE status='running'")
+        self.db.execute("UPDATE after_turn_queue SET status='done'")
+        self.db.commit()
+        self.assertEqual(1, status(self.db, now=self.now)['attempts_24h'])
+        self.config['automation']['harnesses']['codex']['model'] = 'another-approved-model'
+        with patch('scripts.runtime.run_model') as model:
+            run_batch(self.config, self.db, now=self.now + timedelta(days=8), update=self.fail)
+            model.assert_not_called()
+
+    def test_old_scheduled_retry_preflight_cannot_hide_a_started_call(self):
+        self.check_saved_scheduled_attempt('reflection_preflight_error')
+
+    def test_old_unmatched_retry_error_still_holds_the_input(self):
+        self.check_saved_scheduled_attempt('blocked')
+
+    def test_old_scheduled_login_without_a_started_retry_remains_eligible(self):
+        self.check_saved_scheduled_attempt('authorization_required')
+
+    def check_saved_scheduled_attempt(self, status):
+        self.add_observation()
+        with patch('scripts.runtime.run_model', side_effect=SystemExit(73)) as call, self.assertRaises(SystemExit):
+            run_batch(self.config, self.db, now=self.now, update=self.fail)
+        slot = call.call_args.args[1]
+        failed = {'status': 'failed', 'error_code': 'transient_transport'}
+        # The previous worker either stopped while validating the retry,
+        # or retained the first failure and started only the next preflight.
+        if status == 'blocked':
+            save_run(slot, failed)
+            (slot / 'retry-pending.json').write_text('{}')
+            self.db.execute("UPDATE learning_batch_items SET status='blocked',error=?",
+                            ('Interrupted Learning retry no longer matches its input or previous result',))
+        else:
+            if status != 'authorization_required':
+                save_run(slot.with_name('reflector.retry-1'), failed)
+            save_run(slot, {'status': 'preflight_error'})
+            self.db.execute("UPDATE learning_batch_items SET status='done',result=?", (json.dumps({
+                'status': status, 'candidate': {'status': status,
+                                                'reason': 'Reflection did not start; check the approved model profile'}}),))
+        self.db.execute("UPDATE learning_batches SET status='blocked'")
+        self.db.commit()
+        self.add_observation(topic='independent', session='other', excerpt='Correction: Always list new files.')
+        with patch('scripts.runtime.run_model', return_value={'status': 'preflight_error'}) as model:
+            report = run_batch(self.config, self.db, now=self.now + timedelta(days=8), update=self.fail)
+            expected = ['meeting-actions', 'independent'] if status == 'authorization_required' else ['independent']
+            self.assertEqual(expected, [item['topic'] for item in report['items']])
+            self.assertEqual(len(expected), model.call_count)
+
+    def test_issued_interruption_survives_reapproval_and_keeps_unrelated_feedback(self):
+        from scripts.learning_reflection import FIELDS
+
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+        calls = []
+
+        def interrupt(prompt, output, model, **kwargs):
+            calls.append(model)
+            output.mkdir(parents=True)
+            (output / 'request.json').write_text('{}')
+            raise SystemExit(73)
+
+        def resume():
+            return run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=self.fail)
+
+        with patch('scripts.runtime.run_model', side_effect=interrupt), self.assertRaises(SystemExit):
+            resume()
+        first = resume()
+        self.assertEqual('blocked', first['status'])
+        self.assertEqual('no_evidence', resume()['status'])
+        self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+        self.assertEqual(1, status(self.db, now=self.now)['attempts_24h'])
+        self.config['automation']['harnesses']['codex']['model'] = 'another-approved-model'
+        other = self.add_observation(topic='other', session='unrelated', excerpt='Correction: Always list new files.')
+
+        def completed(prompt, output, model, **kwargs):
+            calls.append(model)
+            self.assertNotIn('Always preserve the unresolved owner', prompt)
+            proposal = dict.fromkeys(FIELDS, '')
+            proposal.update(decision='skip', reason='No reusable change', matches=[], source_ids=[])
+            save_run(output, {'status': 'completed'})
+            (output / 'response.txt').write_text(json.dumps(proposal))
+            return {'status': 'completed'}
+
+        with patch('scripts.runtime.run_model', side_effect=completed):
+            for day in (8, 16):
+                run_batch(self.config, self.db, now=self.now + timedelta(days=day), update=self.fail)
+        self.assertEqual(['offline-test-model', 'another-approved-model'], calls)
+        self.assertEqual([[other['id']]], [json.loads(row[0]) for row in self.db.execute(
+            'SELECT source_rows FROM learning_lessons')])
+        self.assertEqual(1, first['trigger']['after_turn_attempts'])
+        self.assertEqual({'category': 'interrupted', 'dispatch': 'unknown', 'provider_charge': 'unknown',
+                          'retry': 'review_required'}, first['items'][0]['result']['candidate']['model_failure'])
+
+    def test_blank_codex_reflect_keeps_one_attempt_and_no_accepted_lesson(self):
+        self.config['automation']['scheduler'] = {'enabled': True, 'retry_transient_errors': True}
+        run_batch(self.config, self.db, now=self.now)
+        queued, = enqueue_observations(self.db, [self.add_observation()], now=self.now)
+
+        def stop(prompt, output, model, **kwargs):
+            self.assertTrue(kwargs['lesson_id'])
+            self.assertTrue(kwargs['output_schema'])
+            run = {'harness': 'codex', 'status': 'interrupted', 'error_code': 'blank_output',
+                   'turn_id': 'turn', 'error': 'private response'}
+            save_run(output, run)
+            (output / 'response.txt').write_text('private response')
+            return run
+
+        with (patch('scripts.runtime.require_model_consent'),
+              patch('scripts.learning_worker.approved_runner', return_value=nullcontext()),
+              patch('scripts.runtime._run_once', side_effect=stop) as model):
+            first = run_batch(self.config, self.db, after_turn_id=queued['id'], now=self.now, update=self.fail)
+            self.config['automation']['harnesses']['codex']['model'] = 'another-approved-model'
+            for day in (8, 16):
+                run_batch(self.config, self.db, now=self.now + timedelta(days=day), update=self.fail)
+
+        self.assertEqual(1, model.call_count)
+        self.assertEqual(('done', 1), (first['trigger']['queue_status'], first['trigger']['after_turn_attempts']))
+        self.assertEqual('blocked', first['status'])
+        candidate = first['items'][0]['result']['candidate']
+        self.assertEqual({'category': 'interrupted', 'dispatch': 'sent', 'provider_charge': 'unknown',
+                          'retry': 'review_required'}, candidate['model_failure'])
+        self.assertIn('blank output', candidate['reason'])
+        self.assertNotIn('private response', json.dumps(first))
+        for lesson, draft in self.db.execute('SELECT lesson, candidate_id FROM learning_lessons'):
+            self.assertEqual('blocked', json.loads(lesson)['status'])
+            self.assertIsNone(draft)
+            self.assertNotIn('private response', lesson)
+
     def test_missing_node_keeps_the_same_early_lesson_without_spending_an_attempt(self):
         from scripts import learning_dispatch, learning_scheduler, runtime
         from scripts.learning_reflection import FIELDS
@@ -240,6 +424,8 @@ class LearningAfterTurnTests(unittest.TestCase):
             self.assertEqual('authorization_required', first['items'][0]['result']['status'])
             self.assertNotIn('private fixture', json.dumps(first))
             self.assertEqual(('pending', None), state())
+            self.assertEqual('pending', first['trigger']['queue_status'])
+            self.assertEqual('when_available', first['items'][0]['result']['candidate']['model_failure']['retry'])
             self.assertEqual(0, status(self.db, now=self.now)['attempts_24h'])
 
             second = run_batch(self.config, self.db, after_turn_id=queue_id, now=self.now, update=unexpected_update)
@@ -386,6 +572,11 @@ class LearningAfterTurnTests(unittest.TestCase):
         self.assertEqual('service_unavailable', report['status'], report)
         self.assertEqual([queued['witness']], [row[0] for row in self.db.execute('SELECT witness FROM after_turn_attempts')])
         self.assertEqual('done', self.db.execute('SELECT status FROM after_turn_queue').fetchone()[0])
+        failure = report['items'][0]['result']['candidate']['model_failure']
+        self.assertEqual(('unknown', 'review_required'), (failure['provider_charge'], failure['retry']))
+        with patch('scripts.runtime.run_model') as later:
+            run_batch(self.config, self.db, now=self.now + timedelta(days=8), update=self.fail)
+            later.assert_not_called()
 
     def test_scheduled_reflect_resumes_only_the_waiting_item_and_bounds_artifacts(self):
         self.check_scheduled_preflight('service_unavailable')

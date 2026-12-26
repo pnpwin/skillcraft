@@ -362,6 +362,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   the idle clock. A native wake also checks approval before proceeding, even
   when its timer registration is pending. Each check of open prompts uses
   the current permissions for every journal, including the worker's own.
+  For an open Codex turn with a matching live reference, this includes
+  [checking its native terminal](learning.md#interactive-use-of-a-shared-provider)
+  in the same profile. No history import is required.
   An automatic worker also checks enrollment under its worker lock and
   again after opening SQLite, before ordinary journal setup or queue reads.
   This includes workers with the timer disabled. The worker rechecks approval
@@ -444,11 +447,15 @@ inherits periodic Improve when `periodic_review` is omitted.
   `retry_transient_errors` allows up to three optimizer or judge attempts with
   minimum delays of 2 and 8 seconds for transient runner or provider errors. This
   includes confirmed Codex connection failures and stream interruptions.
+  Stopping sustained blank output during structured Codex Reflect keeps
+  the admitted attempt and does not trigger a retry.
   A generic failed turn, a permission denial or a validation error does
   not authorize a retry. Each retry of an early or automatically replayed
   lesson needs a remaining attempt and current consent.
   An incomplete or mismatched [Reflect receipt](learning.md#recovering-an-interrupted-reflect-call)
-  does not authorize another submission.
+  does not authorize another submission, even after a model change.
+  [Blocked Reflect results](learning.md#reading-a-blocked-reflect-result)
+  show the queue outcome, local attempts and eligibility for reconsideration.
   For a scheduled Reflect item waiting for login before a model call,
   this setting also keeps the original item pending until the next eligible
   check after 15 minutes. Disabling it preserves the normal batch interval.
@@ -808,12 +815,12 @@ for the full current option list.
 | `learning.py import-hermes` | Project path and `--from-profile` | Imports verified feedback from the specified Hermes profile into shared Learning. |
 | `learning.py import-history` | Exact enrolled scope and one or more `--session` IDs | Select local Codex, OpenCode V2 or Hermes history with `--source` and `--profile`. Repeat `--turn` to select completed turns. `--preview` counts locally, `--run` processes the selected queue and `--reflect-repeated` compares 2–12 selected turns. See [source profiles and privacy](learning.md#historical-dialogues) and the [unattended JSON contract](learning.md#unattended-history-import) for `--json` and exit codes. Saved excerpts can expose undetected secrets to the configured LLM provider. |
 | `learning.py ingest` | Evaluation workspace | `--project` selects the Learning scope. `--feedback` imports reviewed feedback. `--selection` selects the grading attempt and requires `--feedback`. |
-| `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history. |
+| `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history and suggests recovery for an approved Home with a missing scheduler registration. |
 | `learning.py repair-exchanges` | Enrolled project path | Archives verified exchange copies from previous releases outside the native skill catalog. Reports unverified matches. |
 | `learning.py work` | Project path | Checks the due time in scheduled mode. In the checkpoint workflow, `--retry-blocked` queues validation of a saved proposal. |
 | `learning.py scheduler-tick` | None | Inspect registered scopes once. A missing project reports `project_missing`, then `project_suspended`, with the next check in `next_due_at`. A directory link loop or a file in place of a project or profile parent gives `scope_or_journal_invalid` and preserves any existing retry deadline. `--dry-run` leaves journals, locks and the registry untouched and never starts a worker. |
 | `learning.py confirm-project PROJECT` | None | Verify that the original canonical path still holds the same project before reconnecting its journal. Required for older project enrollments without a saved directory identity and for restored copies. Add `--hermes-home PROFILE` before the command to reconnect a Hermes journal separately. Normal permission checks still apply. |
-| `learning.py scheduler-agent` | `install`, `status` or `remove` | Switch to autonomous mode, inspect the optional macOS job, or return to the standard timer. The first trusted plugin launch offers the choice once per user. Status checks registration, runtime integrity and recent successful execution. For a verified job, `opencode.available` reports local runner readiness separately. Only OpenCode needs Node.js 22+. [Lifecycle and recovery](learning.md#resuming-after-login). |
+| `learning.py scheduler-agent` | `install`, `status` or `remove` | Switch to autonomous mode, inspect the optional macOS job, or return to the standard timer. The first trusted plugin launch offers the choice once per user. Status checks registration, runtime integrity and recent successful execution. Compare the package and active versions under `refresh` and follow `refresh.reason` when present. For a verified job, `opencode.available` reports local runner readiness separately. Only OpenCode needs Node.js 22+. [Lifecycle and recovery](learning.md#resuming-after-login). |
 | `learning.py work` | Project path | `--retry-lesson ID` reconsiders one saved ordinary task suggestion with status `needs_review`. Supply the original 64-character lesson ID. Requires current task evidence, the same approved scope and `ab_before_apply: false`. Cannot combine with a profile hook or other work modes. Repeating a completed retry returns `already_reflected`. |
 | `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |

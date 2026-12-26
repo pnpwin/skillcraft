@@ -201,7 +201,7 @@ def _approval_stamp(config):
 
 
 @contextmanager
-def _native_rollout(event, session, project, profile, *, allow_archive=False):
+def _native_rollout(event, session, project, profile, *, allow_archive=False, terminal_only=False):
     path = Path(event['transcript_path'])
     archived = profile / 'archived_sessions'
     root = archived if allow_archive and path.parent == archived else profile / 'sessions'
@@ -216,9 +216,12 @@ def _native_rollout(event, session, project, profile, *, allow_archive=False):
         header = stream.readline(256 * 1024)
         first = json.loads(header)
         meta = first['payload']
+        origin = meta.get('originator'), meta.get('source')
+        desktop = origin == ('Codex Desktop', 'vscode')
         if (first['type'] != 'session_meta' or meta['id'] != session or meta['cwd'] != project
-                or meta.get('originator') != 'Codex Desktop' or meta.get('source') != 'vscode'
-                or meta.get('thread_source') != 'user' or meta.get('parent_thread_id')):
+                or meta.get('parent_thread_id') or (terminal_only and meta.get('session_id', session) != session)
+                or (not terminal_only and (not desktop or meta.get('thread_source') != 'user'))
+                or (terminal_only and not desktop and origin not in {('codex_exec', 'exec'), ('codex_cli_rs', 'cli')})):
             raise ValueError('Unrecognized rollout source')
         source = sha256(b'\0'.join([os.fsencode(path), str(info.st_dev).encode(), str(info.st_ino).encode(), header]))
         yield stream, info.st_size, source.hexdigest()
@@ -386,8 +389,10 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, pro
                         or data.get('root_turn_id', active.identity) != active.identity):
                     active.valid = False
                     continue
-                # A completed current turn remains the regular Stop hook's responsibility.
+                # Only a Submit reserves its current turn for the direct Stop.
                 latest = active.identity
+                if event == 'task_complete' and data.get('error') is not None:
+                    active.valid = False
                 if event == 'task_complete' and active.identity != current:
                     finished, active = active, None
                     pair = finished.complete(stream, stream.tell())
@@ -453,8 +458,11 @@ def reconcile(project, event):
                     cursor if cursor and start <= cursor['position'] <= size else (start, None, '{}'))
                 progress = json.loads(saved_progress)
                 targets = {}
+                # A resume can name the last turn. A late or empty Stop can arrive
+                # after task_complete. Neither is waiting for a future direct Stop.
+                current = event.get('turn_id') if event['hook_event_name'] == 'UserPromptSubmit' else None
                 offset, latest, pairs, skipped, more = _scan(
-                    stream, size, position, latest, stamp, session, project, event.get('turn_id'),
+                    stream, size, position, latest, stamp, session, project, current,
                     progress=progress, targets=targets)
                 if not _begin_recovery(db, config, profile, stamp, pairs=bool(pairs)):
                     return {'status': 'policy_inactive'}

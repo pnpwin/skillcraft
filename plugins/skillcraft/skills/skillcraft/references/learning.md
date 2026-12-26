@@ -1197,11 +1197,17 @@ when the client supplies no origin metadata. Existing journal rows stay intact.
 
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
-session. Large transcripts resume in slices on later callbacks. Recovery
+session. Only Submit reserves the current turn for direct capture. A late
+or empty Stop and a session restart can recover an already completed turn
+even when the callback names that turn. A matching Stop saves its direct
+evidence first and retries an incomplete Submit scan. Large transcripts
+resume in slices on later callbacks. Recovery
 checks the local profile, project, native thread, identifiers, completion
 and enrollment time. It skips ambiguous turns and scopes with exclusions.
 It cannot recover attachments, tool results, skill use or feedback verdicts.
-A session with no further callback needs an explicit recovery.
+Opening a thread alone may deliver no callback. With no trusted callback,
+use explicit recovery. A recovered pair can enter task planning, but does
+not by itself start a worker or count as a new live exchange.
 Recovered links use native turn order for new observations. Recovery does
 not retroactively change already materialized evidence or regrade old lessons.
 
@@ -1493,7 +1499,7 @@ Check both `installed` and `active`. The job
 `~/Library/Application Support/SkillCraft/Scheduler` and a plist in
 `~/Library/LaunchAgents`. A standalone verifier checks the snapshot digest
 before each scheduled invocation. A modified snapshot blocks startup.
-The first trusted launch of an updated plugin refreshes the private copy.
+The first trusted launch of an updated plugin checks the private copy.
 The helper checks the active Codex cache registration, the OpenCode Home Git
 package and settings, or the owner-controlled Hermes profile. A project copy
 cannot opt in. Each client's first trusted profile supplies its updates.
@@ -1504,6 +1510,27 @@ and checks every minute. It can recheck deferred work between regular passes.
 During sleep or logout, work waits in the journal. The job uses a minimal
 environment without shell-only credentials. Check the provider login in
 each enrolled profile before relying on unattended work.
+
+After a Codex Marketplace update, review the updated hooks in **Hooks**.
+Start a new session and send its first message. A resume after restarting
+the client can also deliver `SessionStart`. An already open conversation
+can continue without this event. Updating the cache or accepting the
+hooks alone does not run the installer. The installed job can notify you
+once when an enabled, previously registered Codex package disappears and
+a newer package replaces it. This check never executes the replacement.
+Two versions can coexist in the cache even when the older release remains
+selected. In that case the job waits for trusted activation. Use status
+from the updated package to check for drift even without a notification.
+Jobs predating this notification need a trusted client launch first.
+
+Run `scheduler-agent status` **from the updated package**. Compare
+`refresh.installed_version` with `refresh.running_version`. An active job
+can still be running an earlier release. For `activation_required`, open
+the updated client as described above. For `refresh_failed`, check the
+previous copy, review due work and use the install and status commands
+above from the trusted, updated copy. Check for `active: true`, a recent
+successful tick and `refresh.stage: current`. A pinned sibling can report
+`newer_running`. Do not install an older copy to repair that difference.
 
 The shared job can update and run Codex and Hermes work without Node.js.
 OpenCode needs Node.js 22 or later. Its plugin installs the runner dependencies.
@@ -1523,9 +1550,17 @@ sending a request to OpenCode.
 Check `opencode.available` separately from `active` in `scheduler-agent status`.
 A refresh can keep a verified bundle with matching sources, manifest,
 lockfile and integrity data. The snapshot excludes `node_modules`.
-If the bundle cannot be built or reused, open the updated OpenCode plugin
-with its dependencies installed. On a standalone installation, run
-`scheduler-agent install` again after installing the dependencies.
+If the runner changed, SkillCraft can also use dependencies from a
+previously verified OpenCode installation still registered at the same
+Git target in its profile. After changing a pin or upgrading an older
+installation record that lacks the pin, open OpenCode to confirm the new
+target. The new runner's lockfile and integrity checks apply to every
+dependency. An incompatible dependency set is skipped.
+If OpenCode is unavailable, install Node.js 22+ first, update the OpenCode
+plugin with its locked dependencies to the same or a newer release and
+open it. On a standalone installation, run `scheduler-agent install` again
+after installing the dependencies. Check for `opencode.available: true`.
+The shared job continues serving other clients during this recovery.
 An automatic item waiting for the local runner reports `opencode_unavailable`.
 It keeps its place without charging an unsent call. Other items can finish.
 The next eligible pass retries the unfinished work. If Node disappears
@@ -1550,6 +1585,31 @@ It treats older journals without this metadata conservatively. In scheduler
 status, `last_message_seq` can trail the journal after recovery or exceed its
 maximum after an excluded turn. Removing the prompt clears its content while
 preserving the fact that the user was active.
+
+A trusted native activation that includes Home also checks its shared
+schedule, even when the project has no lesson for Home. Codex and Hermes
+can include Home in a project inventory. OpenCode uses the independent
+[Home activation](#automatic-learning-after-activation) above. A project
+inventory alone cannot opt OpenCode into Home.
+
+For an approved Home, activation restores a missing registration and can
+restart the standard timer for an existing journal. It preserves the
+journal, the last Home activity time and any existing retry deadline.
+It copies no project messages and grants no additional permissions.
+A disabled, stale or unreadable Home approval cannot authorize the repair.
+Managed profiles must match their enrollment even before a model is known.
+
+The registry retains the shared Home retry deadline and failure count
+separately from its scheduling entry. Losing only that entry preserves an
+active wait recorded by this version. Removing the whole registry or losing
+a legacy entry before its wait was saved leaves only journal deadlines
+available. Avoid deleting the registry to repair a missing entry.
+
+Use `python3 "$SKILLCRAFT/scripts/learning.py" status "$HOME"` to check the
+shared Home schedule. For `not_registered`, open a fresh turn in a trusted
+client with Home active, then check status again. For
+`policy_unavailable_or_disabled`, check the Home policy, permissions and
+approval first. A dry run only inspects scopes already in the registry.
 
 When a project directory disappears, the scheduler reports `project_missing`
 on the first observation and `project_suspended` on subsequent misses. It
@@ -1719,11 +1779,21 @@ The command rearms timers for eligible journals. Later plugin launches respect t
 
 Before starting a due worker, SkillCraft checks live prompt receipts in
 registered journals for this local user. Each source needs current enrollment,
-capture, background scheduling and request tracking. The check reads timing
-receipts and numeric workload counts. It never imports another project's
-messages or runs a model.
+capture, background scheduling and request tracking. The check uses timing
+receipts, numeric workload counts and the Codex terminal metadata described
+below. It never imports another project's messages or runs a model.
 Delivery of an old turn cannot reopen a live prompt. A terminal receipt,
 cancellation or removal of the source prompt clears its signal.
+
+If Codex CLI or Desktop misses Stop, SkillCraft can verify the exact turn
+in the local rollout identified at live prompt submission. The private journal
+keeps the start sequence, file timestamp, byte position and a digest bound
+to the file, turn and approval. It stores no extra copy of the conversation.
+A matching completion, failure, cancellation or interruption ends only that
+hold, even when the answer cannot be recovered. Another project or a dry
+run can see the end without writing. Only the source timer advances through
+older records and removes a verified start and its reference. This check
+creates no task result, lesson or latency measurement.
 
 The timer, login job and automatic worker startup defer a competing launch.
 Look for `foreground_active` and `resume_when: foreground_clear` in scheduler
@@ -1836,6 +1906,49 @@ projects and models. Different aliases for a single endpoint may conceal
 contention. A tick also checks held worker locks before allowing another
 worker for the same provider.
 
+#### Reading a blocked Reflect result
+
+In `status`, check `automation.report.trigger` for the latest batch.
+An `after_turn` trigger records its queue ID, queue status and the number
+of local after-turn attempts charged to that batch. A scheduled batch has
+no trigger in that queue. A `done` queue entry or item means that the
+worker finished handling it. Check `items[].result.status` for the outcome
+and `items[].result.candidate.model_failure` for model failures. The
+scheduler's retry time is a worker check, not a promise to resend a lesson.
+
+| Failure | Next decision |
+| --- | --- |
+| `waiting_for_native_model` | Complete a turn with the enrolled client. Check the managed model list. |
+| `no_approved_model` or `no_common_model` | Restore the approved skill or model. For a connected Hermes profile, verify both approvals. |
+| Preflight failed before dispatch | Follow the local reason. Login and service waits use the existing retry policy. |
+| `interrupted`, an unusable response, an exhausted failure or `unknown` | Inspect the local batch and model history. No automatic replay of this unresolved input. |
+
+`retry` describes eligibility. With `after_approval` or `when_available`,
+ordinary evidence can return on an eligible schedule once the problem is
+resolved. The worker rechecks scope, inputs and permissions. A separate
+pending trigger can run sooner. With `review_required`, do not infer
+that a new model selection will retry this work. Successful items in the
+same batch keep their results.
+
+`dispatch` records a confirmed send, confirmed non-dispatch or uncertainty.
+A local attempt alone cannot establish a provider charge. For a confirmed
+non-dispatch, `provider_charge` is `none`. Otherwise it stays `unknown`.
+An empty response or a failed event without a specific code cannot
+establish an outage or a login failure.
+
+For a structured Codex Reflect request, the runner watches for sustained
+blank output after text has begun. It requests an interrupt when at least
+256 consecutive empty or whitespace-only text events for that turn span
+at least 20 seconds. New nonblank text resets the count. Silence and a
+quick burst of indentation do not qualify. A terminal already received
+takes precedence. An unusually long run of valid JSON whitespace can
+also meet both conditions. The runner cannot predict what would follow.
+
+If the runner stops the stream, `run.json` records `interrupted` and
+`blank_output`. The timing receipt records local cancellation. Inspect the
+batch and the provider history. A late answer cannot supply a lesson, and
+the local stop does not prove that the provider stopped or charged nothing.
+
 #### Recovering an interrupted Reflect call
 
 The next eligible worker checks current approval and resumes the original
@@ -1847,7 +1960,9 @@ suggestion for review if the worker cannot verify the follow-up answer.
 An answer alone, a native client's preliminary receipt or an older request
 without the lesson ID cannot establish a match. Reflect reports `blocked`
 for that item and keeps any existing charge. It does not send the request
-again. Check the batch in `status`. Compare the run ID in
+again, even after re-enrollment or a change of model. The journal keeps
+the interruption with the batch without treating the answer as a lesson.
+Check the batch in `status`. Compare the run ID in
 `request.json` and `run.json`, then check the provider's history before
 deciding whether to start new work. Leave the saved files in place.
 If approval was withdrawn, restore it only if the work is still wanted.
@@ -1910,8 +2025,10 @@ priority. A timer can still miss a short idle gap.
 The signal uses the clock of the current boot. If the OS cannot identify
 the boot, a local receipt timestamp bounds the hold. For an older start
 without either clock, the private scheduler remembers when it first saw
-the unresolved sequence. A dry run leaves this clock untouched. A lost terminal can
-delay work for up to six hours. This expiry protects the queue after a crash.
+the unresolved sequence. A dry run leaves this clock untouched. An
+unverifiable terminal can delay work for up to six hours. This includes
+older Codex starts without a file reference and a changed or unavailable
+rollout. This expiry protects the queue after a crash.
 An exceptionally long turn can outlive the hint. Collection that is disabled
 or unavailable supplies no live receipt. The ordinary idle check still applies.
 

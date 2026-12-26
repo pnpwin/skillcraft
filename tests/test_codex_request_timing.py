@@ -340,6 +340,144 @@ class BackgroundTimingTests(unittest.TestCase):
     def notification(method, **params):
         return {'method': method, 'params': {'threadId': 'thread', 'turnId': 'turn', **params}}
 
+    def reflect_stream(self, chunks, *, late_events=(), **options):
+        """Advance the receipt clock only when the runner polls the local server."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        output = root / 'result'
+        rpc = mock.Mock(notifications=[], notification_receipts=[])
+        clock = mock.Mock()
+        clock.monotonic.return_value = clock.monotonic_ns.return_value = 0
+        stream = iter(chunks)
+        calls = []
+
+        def deliver(ms, events):
+            clock.monotonic.return_value = ms / 1000
+            clock.monotonic_ns.return_value = ms * 1_000_000
+            rpc.notifications.extend(events)
+            rpc.notification_receipts.extend((ms, e) for e in events if e['method'] in codex_runner._TIMING_METHODS)
+
+        def request(method, params, **kwargs):
+            if method == 'config/read':
+                return {'config': {'web_search': 'disabled', 'mcp_servers': {},
+                                   'features': dict.fromkeys(codex_runner._TEXT_FEATURES, False)}}
+            if method == 'experimentalFeature/list':
+                return {'data': [{'name': k, 'enabled': False} for k in codex_runner._TEXT_FEATURES]}
+            if method == 'mcpServerStatus/list':
+                return {'data': []}
+            if method == 'turn/start':
+                calls.append(method)
+                deliver(*next(stream))
+                return {'turn': {'id': 'turn'}}
+            if method == 'turn/interrupt':
+                calls.append((method, params))
+                deliver(clock.monotonic_ns.return_value // 1_000_000 + 1, [*late_events, *self.finished('late answer')])
+            return {'skills': [], 'thread': {'id': 'thread'}}
+
+        rpc.request.side_effect = request
+        clock.sleep.side_effect = lambda _: deliver(*next(stream, (181_000, [])))
+        with (mock.patch.dict(os.environ, {'CODEX_API_KEY': 'fixture'}, clear=True),
+              mock.patch.object(codex_runner, 'time', clock),
+              mock.patch.object(codex_runner, '_OtelCollector', return_value=mock.Mock(records=[], server_port=0)),
+              mock.patch.object(codex_runner.shutil, 'which', return_value='/test/codex'),
+              mock.patch.object(codex_runner, '_read_cli_version', return_value='fixture'),
+              mock.patch.object(codex_runner.subprocess, 'Popen', return_value=mock.Mock(**{'poll.return_value': None})),
+              mock.patch.object(codex_runner, '_Rpc', return_value=rpc)):
+            run = codex_runner.run_request({'schema_version': 1, 'mode': 'optimizer', 'lesson_id': 'lesson',
+                                            'output_schema': {'type': 'object'}, 'directory': str(root),
+                                            'output': str(output), 'model': {'id': 'fixture'}, **options})
+        self.assertEqual(['turn/start'], [c for c in calls if c == 'turn/start'])
+        timing = json.loads((output / 'timing.json').read_text())['request']
+        return run, timing, calls[1:], output
+
+    def finished(self, text):
+        return [self.notification('item/completed', item={'type': 'agentMessage', 'id': 'final', 'text': text}),
+                self.notification('turn/completed', turn={'id': 'turn', 'status': 'completed'})]
+
+    def test_reflect_interrupts_only_sustained_blank_output_and_rejects_late_success(self):
+        for blank in ('', ' \n\t'):
+            with self.subTest(blank=blank):
+                start = self.notification('item/agentMessage/delta', delta='private-partial')
+                event = self.notification('item/agentMessage/delta', delta=blank)
+                partial = self.finished('private-partial')[0]
+                run, timing, calls, output = self.reflect_stream([
+                    (100, [start, partial]), (200, [event] * 255), (20_199, [event]), (20_201, [event])])
+                self.assertEqual('interrupted', run['status'])
+                self.assertEqual('blank_output', run['error_code'])
+                self.assertEqual([('turn/interrupt', {'threadId': 'thread', 'turnId': 'turn'})], calls)
+                self.assertEqual(('cancelled', 100, 20_201),
+                                 (timing['outcome'], timing['last_text_ms'], timing['end_ms']))
+                self.assertEqual('', (output / 'response.txt').read_text())
+                self.assertIsNone(json.loads((output / 'usage.json').read_text())['executor'])
+                for path in output.iterdir():
+                    self.assertNotIn('private-partial', path.read_text())
+                    self.assertNotIn('late answer', path.read_text())
+
+    def test_interrupted_reflect_omits_tool_output_and_keeps_usage_partial(self):
+        from scripts import learning_resources
+
+        start = self.notification('item/agentMessage/delta', delta='{')
+        tool = self.notification('item/completed', item={'type': 'commandExecution', 'id': 'tool',
+                                 'command': 'private command', 'aggregatedOutput': 'private output'})
+        spaces = [self.notification('item/agentMessage/delta', delta=' ')] * 300
+        usage = self.notification('thread/tokenUsage/updated', tokenUsage={'total': {'inputTokens': 17, 'totalTokens': 23}})
+        for text_only in (False, True):
+            with self.subTest(text_only=text_only):
+                run, timing, calls, output = self.reflect_stream(
+                    [(0, [start, tool] + spaces), (21_000, spaces)], late_events=[usage],
+                    prompt='private prompt', text_only=text_only)
+                self.assertEqual(('interrupted', 'cancelled', 1), (run['status'], timing['outcome'], len(calls)))
+                self.assertEqual(text_only, 'tool call' in run['error'])
+                for path in output.iterdir():
+                    self.assertNotIn('private', path.read_text(), path.name)
+                observed = json.loads((output / 'usage.json').read_text())
+                attempts = list(learning_resources._attempts(output, output.parent.resolve(), 'reflection', 'codex'))
+                summary = learning_resources._summary(attempts)
+                self.assertEqual(1, summary['model_runs'])
+                self.assertIsNone(summary['tokens']['total'])
+                self.assertIsNone(observed['executor'])
+                self.assertIsNone(observed['root_executor'])
+                partial = observed['partial_executor']
+                self.assertEqual(17, partial['tokens']['input'])
+                self.assertEqual(23, partial['total_tokens'])
+                self.assertIsNone(partial['tokens']['output'])
+                self.assertIsNone(partial['cost'])
+
+    def test_reflect_preserves_progress_formatted_json_and_matching_terminal(self):
+        def delta(text, **ids):
+            return self.notification('item/agentMessage/delta', delta=text, **ids)
+
+        final = '{\n  "ok": true\n}'
+        done = self.finished(final)
+        spaces = [delta(' ')] * 300
+        for name, chunks in {
+            'before first text': [(0, spaces), (21_000, spaces), (30_000, [delta(final)] + done)],
+            'silence after burst': [(0, [delta('{')] + spaces), (30_000, []), (50_000, done)],
+            'sparse and foreign': [(0, [delta('{'), delta('\n')]),
+                                   (30_000, [delta(' ')] * 254 + [delta(' ', threadId='x'), delta(' ', turnId='x')]),
+                                   (40_000, done)],
+            'progress resets': [(0, [delta('{')] + spaces), (10_000, [delta('"ok":')] + spaces),
+                                (20_000, spaces), (25_000, [delta('true\n}')] + done)],
+            'long indentation': [(0, [delta('{')] + spaces), (18_000, spaces), (18_500, done)],
+            'snapshot before terminal': [(0, [delta(final), done[0]] + spaces), (19_000, spaces),
+                                         (19_500, [done[1]])],
+            'finished before poll': [(0, [delta(final)] + spaces), (21_000, spaces + done)],
+        }.items():
+            with self.subTest(name=name):
+                run, timing, calls, output = self.reflect_stream(chunks)
+                self.assertEqual(('completed', 'completed', []), (run['status'], timing['outcome'], calls))
+                self.assertEqual(final, (output / 'response.txt').read_text())
+
+    def test_blank_stream_guard_does_not_change_other_requests_or_the_normal_deadline(self):
+        start = self.notification('item/agentMessage/delta', delta='{')
+        spaces = [self.notification('item/agentMessage/delta', delta=' ')] * 300
+        stream = [(0, [start] + spaces), (21_000, spaces), (23_000, self.finished('{}'))]
+        for options in ({'lesson_id': None}, {'mode': 'judge'}, {'output_schema': None}):
+            with self.subTest(options=options):
+                run, timing, calls, _ = self.reflect_stream(stream, **options)
+                self.assertEqual(('completed', 'completed', []), (run['status'], timing['outcome'], calls))
+        run, timing, calls, _ = self.reflect_stream([(0, [start])])
+        self.assertEqual(('timeout', 'timeout', 1), (run['status'], timing['outcome'], len(calls)))
+
     def test_monotonic_read_receipts_bind_only_nonblank_text_deltas_and_terminal(self):
         delta = self.notification('item/agentMessage/delta', delta='text')
         events = [self.notification('item/reasoning/textDelta', delta='reasoning'),

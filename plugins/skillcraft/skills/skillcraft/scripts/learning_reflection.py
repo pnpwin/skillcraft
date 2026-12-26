@@ -593,8 +593,10 @@ def plan(db, config, existing, *, initialize=True):
     ).fetchall()
     # A checked turn materialized for task comparison must not also
     # produce a second proposal through the ordinary feedback queue.
+    from scripts.learning_retries import interrupted_inputs
     from scripts.learning_tasks import reserved_results
     reserved = reserved_results(db) if automation.get('ab_before_apply') is False else set()
+    interrupted = interrupted_inputs(db, config['state'])
     rows = [row for row in source_rows if row['kind'] != 'failure' and row['id'] not in reserved]
     has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
     lessons = db.execute('SELECT * FROM learning_lessons ORDER BY rowid').fetchall() if has_lessons else []
@@ -624,7 +626,7 @@ def plan(db, config, existing, *, initialize=True):
         if row['skill']:
             pending_skills.add(row['skill'])
     for row in eligible:
-        if row['topic'] in occupied or row['skill'] in occupied:
+        if row['topic'] in occupied or row['skill'] in occupied or row['id'] in interrupted:
             continue
         key = _key(row)
         if key not in seen and _evidence(row) is not None:
@@ -1659,6 +1661,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         if repeated is not None:
             return {**json.loads(previous['lesson']), 'lesson_id': identity, 'candidate_id': previous['candidate_id']}
         return {'status': 'already_reflected', 'lesson_id': identity, 'candidate_id': previous['candidate_id']}
+    from scripts.learning_retries import (INTERRUPTED, failed_response, interrupted_inputs, missing_model,
+                                          prior_attempt, reflect_failure)
+
+    if early_witness and not seed and not interrupted_inputs(db, config['state']).isdisjoint(row['id'] for row in rows):
+        # A scheduled pass can be interrupted with its original trigger still queued.
+        return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
     bindings = {(item['skill'], item['version']) for item in evidence if item['skill']}
     multiple = {}
     if tasks and config.get('continuous_v1') and any(item['ambiguous_use'] for item in evidence):
@@ -1874,11 +1882,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
 
     harnesses = reflection_harnesses(config, skill_settings, skill_name=skill_name)
     override = reflection_optimizer(config, skill_settings, skill_name=skill_name)
+    attempt = config['state'] / 'batches' / str(attempt_batch_id) / slot / 'reflector'
     if not harnesses and override is None:
-        return {'status': 'blocked', 'reason': 'Configure an approved model for reflection'}
+        if prior_attempt(db, config['state'], attempt_batch_id, slot):
+            return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
+        return {'lesson_id': identity, **missing_model(config, scheduled=not (seed or retry))}
     harness, optimizer_settings, optimizer_model = optimizer_profile(harnesses, override)
     catalog_is_empty = not catalog and not bound and not truncated
-    attempt = config['state'] / 'batches' / str(attempt_batch_id) / slot / 'reflector'
     material = {'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior}
     if tasks:
         sessions = {}
@@ -2195,7 +2205,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
     from scripts.learning_retries import retry_point, saved_preflight
 
-    interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
+    try:
+        interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
+    except (OSError, ValueError, TypeError):
+        # The previous submission is unresolved. Retain the same hold even
+        # when its retry marker cannot be matched to the current inputs.
+        return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
     saved_attempt = attempt.exists() and interrupted_retry is None
     text_only = bool(tasks or home_inference or script_files or new_scripts or reference_files or historical_context or seed)
     response = None
@@ -2213,9 +2228,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             elif run['status'] == 'preflight_error' and not saved_preflight(attempt, run, config['state']):
                 raise ValueError('Unconfirmed Reflect response')
         except (OSError, ValueError):
-            return {'status': 'blocked', 'lesson_id': identity,
-                    'reason': 'Interrupted Reflect result is incomplete or differs from the current inputs. '
-                              'Inspect the local batch and model history before any manual retry.'}
+            return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
     elif resume_only:
         return {'status': 'awaiting_review', 'lesson_id': identity,
                 'reason': 'The Home transfer queue owns this pending review'}
@@ -2231,8 +2244,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     return {'status': 'deferred_budget', 'lesson_id': identity,
                             'reason': 'The rolling 24-hour Reflect model-attempt limit is full'}
                 if reservation != 'reserved':
-                    return {'status': 'blocked', 'lesson_id': identity,
-                            'reason': 'This affirmed lesson already used its after-turn model attempt'}
+                    return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
             run_options = {'mode': 'optimizer', 'harness': harness, 'timeout': timeout,
                            'output_schema': output_schema, 'lesson_id': identity}
             if text_only:
@@ -2249,8 +2261,16 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
 
                         if current() is not None:
                             raise Deferred('approval_changed') from error
-                return {'status': 'blocked' if error.previous_attempts else 'reflection_preflight_error',
-                        'lesson_id': identity, 'reason': str(error)}
+                if error.previous_attempts:
+                    return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
+                return {'lesson_id': identity, **reflect_failure(
+                    'approval_changed', 'Check the current Learning approval before another Reflect pass.',
+                    status='reflection_preflight_error', dispatch='not_sent', retry='after_approval')}
+            except TransferPaused:
+                raise
+            except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+                # Runner exceptions can contain private text and do not prove non-dispatch.
+                return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
     if run.get('status') == 'preflight_error':
         from scripts.learning_retries import WAITING_STATUSES, preflight_wait, release_unstarted_attempt
 
@@ -2268,20 +2288,24 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     reservation_batch_id = owner[0]
             started = release_unstarted_attempt(db, early_witness, reservation_batch_id, attempt)
             if not (early_witness and started and waiting == 'authorization_required'):
-                return {'status': waiting, 'lesson_id': identity, 'reason': WAITING_STATUSES[waiting],
-                        **({'started_attempt': True} if started else {})}
-        if early_witness and any(attempt.parent.glob(f'{attempt.name}.retry-*')):
+                return {'lesson_id': identity, **reflect_failure(
+                    waiting, WAITING_STATUSES[waiting], status=waiting,
+                    dispatch='unknown' if started else 'not_sent',
+                    retry='review_required' if started else 'when_available'),
+                    **({'started_attempt': True} if started else {})}
+        if any(attempt.parent.glob(f'{attempt.name}.retry-*')):
             # The first call ran. A later preflight cannot make the whole lesson unstarted.
-            return {'status': 'blocked', 'lesson_id': identity,
-                    'reason': 'A reflection call failed and its retry could not start. Check the approved model profile.'}
+            return {'lesson_id': identity, **reflect_failure(
+                'interrupted', 'A reflection call failed and its retry could not start. Inspect the approved model history.')}
         if early_witness and not saved_attempt:
             from scripts.learning_after_turn import release_attempt
 
             release_attempt(db, early_witness, attempt_batch_id if saved_attempt else batch_id)
-        return {'status': 'reflection_preflight_error', 'lesson_id': identity,
-                'reason': 'Reflection did not start; check the approved model profile'}
+        return {'lesson_id': identity, **reflect_failure(
+            'preflight_error', 'Reflection did not start. Check the approved model profile before the next schedule.',
+            status='reflection_preflight_error', dispatch='not_sent', retry='when_available')}
     if run.get('status') != 'completed':
-        result = {'status': 'blocked', 'reason': 'The reflection model did not complete', 'lesson_id': identity}
+        result = {'lesson_id': identity, **failed_response(run, fresh=not saved_attempt)}
         _persist(db, identity, topic, rows, result)
         return result
     try:
@@ -2322,8 +2346,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 and set(value['source_ids']) <= source_ids)
 
     if not valid_proposal(proposal, allowed_proposals, catalog):
-        result = {'status': 'blocked', 'reason': 'Reflection response does not match the evidence or schema',
-                  'lesson_id': identity}
+        category = ('missing_response' if response is None else
+                    'empty_response' if not response.strip() else 'invalid_response')
+        result = {'lesson_id': identity, **reflect_failure(
+            category, 'No usable Reflect response matched the evidence and schema. Inspect the batch and model history.',
+            dispatch='sent')}
         _persist(db, identity, topic, rows, result)
         return result
 

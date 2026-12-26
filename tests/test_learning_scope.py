@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -175,6 +175,198 @@ class LearningScopeTests(unittest.TestCase):
         write_json(preferences, {'skills': {'project-skill': {'protect_from_archive': 1}}})
         with self.assertRaisesRegex(ValueError, 'protect_from_archive must be boolean'):
             learning.config_for(self.project)
+
+    def scheduled_home(self):
+        from scripts import learning_scheduler as scheduler
+
+        self.configure(self.home, scope='home', selection='all', automation={
+            'create': True, 'reflect': True, 'harnesses': {'codex': {'model': 'test-model'}},
+            'scheduler': {'idle_minutes': 1}})
+        self.enable(self.home)
+        config = learning.config_for(self.home)
+        with learning.connection(config) as db:
+            scheduler.record_live_stop(db)
+        with scheduler.registry.edit() as entries:
+            entries.pop(scheduler.registry.key(scheduler.registry.scope(config)))
+        return config
+
+    def test_native_home_repair_preserves_idle_time_and_needs_no_lesson(self):
+        from scripts import learning_scheduler as scheduler
+
+        clock = self.enterContext(patch.object(scheduler.time, 'time', return_value=1800000000))
+        self.enterContext(patch.object(scheduler, '_launchagent_active', return_value=True))
+        self.enterContext(patch.object(scheduler, 'ensure_fallback', return_value=False))
+        wake = self.enterContext(patch.object(learning, 'wake', return_value=object()))
+        config = self.scheduled_home()
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        status = scheduler.status(config)
+        self.assertEqual('not_registered', status['reason'])
+        self.assertEqual([], scheduler.tick(dry_run=True)['scopes'])
+        files = [config['state'] / name for name in ('enabled', 'journal.sqlite')]
+        original = [p.read_bytes() for p in files]
+        clock.return_value += 59
+        learning.native_inventory(self.project, 'codex', include_home=True)
+        for role in ('user', 'assistant'):
+            learning.observe(self.project, 'codex', 'test', '1', role, 'fixture', [], arm_on_completion=True)
+        self.assertEqual(1, len(scheduler.registry.read()))
+        record, = scheduler.registry.read().values()
+        self.assertEqual('home', record['journal_kind'])
+        self.assertIn('Home', status['recovery'])
+        self.assertEqual('idle_wait', scheduler.tick(dry_run=True)['scopes'][0]['reason'])
+        clock.return_value += 1
+        learning.native_inventory(self.project, 'codex', include_home=True)
+        self.assertEqual([record], list(scheduler.registry.read().values()))
+        self.assertEqual('would_start', scheduler.tick(dry_run=True)['scopes'][0]['reason'])
+        self.assertEqual(original, [p.read_bytes() for p in files])
+        self.assertEqual('started', scheduler.tick()['scopes'][0]['reason'])
+        wake.assert_called_once_with(config, scheduler=True)
+
+    def test_native_home_repair_rearms_standard_timer_without_writing_activity(self):
+        from scripts import learning_scheduler as scheduler
+        from scripts.learning_defaults import PREFERENCES, RECORD
+
+        write_json(self.home / PREFERENCES, {'permissions': {'publication': False}})
+        learning.native_inventory(self.home, 'opencode', 'provider/model')
+        config = learning.config_for(self.home)
+        with learning.connection(config):
+            pass
+        with scheduler.registry.edit() as entries:
+            entries.clear()
+        marker = config['state'] / RECORD
+        original = marker.read_bytes()
+        self.enterContext(patch.object(scheduler, '_launchagent_active', return_value=False))
+        self.enterContext(patch.object(scheduler, 'ensure_fallback', return_value=False))
+        self.enterContext(patch('scripts.learning_agent_lifecycle.scheduler_mode', return_value='standard'))
+        with patch.object(scheduler, '_start_idle_timer') as timer:
+            learning.native_inventory(self.project, 'opencode', 'provider/model')
+            self.assertFalse(scheduler.status(config)['registered'])
+            timer.assert_not_called()
+            for _ in range(2):
+                learning.native_inventory(self.home, 'opencode', 'provider/model')
+                timer.assert_called_once()
+                self.assertEqual(self.home, timer.call_args.args[0]['root'])
+                timer.reset_mock()  # A new activation after the previous timer exited.
+        self.assertEqual(original, marker.read_bytes())
+        status = scheduler.status(config)
+        self.assertTrue(status['registered'])
+        self.assertIsNone(status['last_activity_at'])
+
+    def test_optional_home_repair_requires_current_shared_approval(self):
+        from scripts import learning_scheduler as scheduler
+        from scripts.learning_defaults import PREFERENCES
+
+        config = self.scheduled_home()
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        marker = config['state'] / 'enabled'
+        prefs = self.home / PREFERENCES
+        timer = self.enterContext(patch.object(scheduler, '_start_idle_timer'))
+        for case in ('disabled', 'withdrawn', 'mismatched', 'unavailable'):
+            with self.subTest(case=case):
+                if case == 'disabled':
+                    write_json(prefs, {'continuous_learning': False})
+                elif case == 'withdrawn':
+                    prefs.unlink()
+                    marker.unlink()
+                elif case == 'mismatched':
+                    marker.write_text('0' * 64)
+                else:
+                    marker.unlink()
+                    marker.mkdir()
+                self.assertEqual(str(self.project),
+                                 learning.native_inventory(self.project, 'codex', include_home=True)['root'])
+                self.assertFalse(scheduler.registry.read())
+                self.assertEqual('policy_unavailable_or_disabled',
+                                 scheduler.status(learning.config_for(self.home))['reason'])
+                timer.assert_not_called()
+
+    def test_native_home_repair_rechecks_approval_after_waiting_for_registry(self):
+        from scripts import learning_scheduler as scheduler
+
+        config = self.scheduled_home()
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        current = scheduler.registry.edit
+
+        @contextmanager
+        def withdraw(**kwargs):
+            with current(**kwargs) as entries:
+                (config['state'] / 'enabled').unlink()
+                yield entries
+
+        with patch.object(scheduler.registry, 'edit', withdraw):
+            learning.native_inventory(self.project, 'codex', include_home=True)
+        self.assertFalse((config['state'] / 'enabled').exists())
+        self.assertFalse(scheduler.registry.read())
+
+    def test_native_home_repair_preserves_retry_after_losing_only_the_entry(self):
+        from scripts import learning_scheduler as scheduler
+
+        clock = self.enterContext(patch.object(scheduler.time, 'time', return_value=1800000000))
+        self.enterContext(patch.object(scheduler, '_launchagent_active', return_value=True))
+        self.enterContext(patch.object(scheduler, 'ensure_fallback', return_value=False))
+        config = self.scheduled_home()
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+        scheduler.register(config)
+        clock.return_value += 120
+
+        def lose_entry():
+            path = scheduler.registry.directory() / 'registry.json'
+            data = json.loads(path.read_text())
+            data['scopes'].pop(scheduler.registry.key(scheduler.registry.scope(config)))
+            path.write_text(json.dumps(data))
+            learning.native_inventory(self.project, 'codex', include_home=True)
+
+        for delay in (60, 120):
+            scheduler.record_worker(config, {'status': 'service_unavailable'})
+            lose_entry()
+            clock.return_value += delay - 1
+            self.assertEqual('retry_wait', scheduler.tick(dry_run=True)['scopes'][0]['reason'])
+            clock.return_value += 1
+            self.assertEqual('would_start', scheduler.tick(dry_run=True)['scopes'][0]['reason'])
+        scheduler.record_worker(config, {'status': 'done', 'resources': {
+            'phases': {'reflection': {'runner_attempts': 1}}}})
+        lose_entry()
+        self.assertIsNone(scheduler.status(config)['retry_at'])
+
+    def test_home_repair_checks_the_enrolled_profile_even_without_a_codex_model(self):
+        from scripts import learning_scheduler as scheduler
+        from scripts.learning_defaults import PREFERENCES, enroll_native_scope
+
+        write_json(self.home / PREFERENCES, {'permissions': {'publication': False}})
+        original, other = self.home / 'codex-a', self.home / 'codex-b'
+        original.mkdir(mode=0o700)
+        other.mkdir(mode=0o700)
+        enroll_native_scope(self.home, 'opencode', 'provider/model')
+        enroll_native_scope(self.home, 'codex', codex_home=original)
+        config = learning.config_for(self.home)
+        with scheduler.registry.edit() as entries:
+            entries.clear()
+        self.configure(self.project, selection='all')
+        self.enable(self.project)
+
+        def activate(profile):
+            learning.native_inventory(self.project, 'codex', include_home=True, codex_home=profile)
+            return scheduler.status(config)['registered']
+
+        self.assertFalse(activate(other))
+        current = scheduler.registry.edit
+
+        @contextmanager
+        def switch_profile(**kwargs):
+            from scripts.learning_defaults import RECORD
+
+            with current(**kwargs) as entries:
+                marker = config['state'] / RECORD
+                record = json.loads(marker.read_text())
+                write_json(marker, {**record, 'codex_profile': str(other)})
+                yield entries
+
+        with patch.object(scheduler.registry, 'edit', switch_profile):
+            self.assertFalse(activate(original))
+        self.assertTrue(activate(other))
 
     def test_native_default_scopes_cover_home_git_and_markerless_projects(self):
         from scripts.learning_defaults import RECORD, enroll_native_scope

@@ -689,7 +689,35 @@ def _retry_journal(config, current, error):
     return bool(_pending_candidate(config) or (state / 'revisions').is_dir())
 
 
-def register(config, *, renewal=None):
+def reconcile_home(*, codex_home, hermes_home):
+    """Restore the shared Home schedule without treating project activity as a Home turn."""
+    from scripts.learning_defaults import matches_home_profile
+    from scripts.learning_launchagent import login_environment
+
+    root = Path.home().resolve()
+    config = _load(root, None, clock_only=True)
+    if not config or config['scope'] != 'home':
+        return
+
+    def profile_matches():
+        return not config['managed_defaults'] or matches_home_profile(root, codex_home, hermes_home)
+
+    if _registered_scope(config):
+        if not profile_matches():
+            return
+    elif not register(config, restore_if=profile_matches):
+        return
+
+    # A previous activation may have registered Home just before the timer exited.
+    # Preserve both the quiet clock and the original registry entry on restart.
+    _journal(config['state'])
+    if _held(config['state'] / 'timer.lock'):
+        return
+    if not ensure_fallback() and _standard_timer_allowed():
+        _start_idle_timer(config, environment=login_environment(root))
+
+
+def register(config, *, renewal=None, restore_if=None):
     """Record a policy selected by enable or a native event, without opening a journal."""
     identity = registry.scope(config) if policy(config) else None
     if identity is None:
@@ -699,6 +727,8 @@ def register(config, *, renewal=None):
     with registry.edit(create=True, registration=config) as scopes:
         item = registry.key(identity)
         previous = scopes.get(item, {})
+        if restore_if is not None and (previous or not _wake_approved(config, identity) or not restore_if()):
+            return False
         if any(previous.get(field) != value for field, value in identity.items()):
             scopes[item] = {**identity, 'registered_at': time.time()}
         elif previous.get('root_probe_at'):
@@ -1366,7 +1396,7 @@ def _wake_policy(config, record, *, local_worker=False):
         fresh = _current(record, clock_only=True, local_worker=local_worker) if record else None
     except (OSError, ValueError, registry.EnrollmentUnavailable):
         return None
-    if (fresh is None or config is None or fresh.get('fingerprint') != config.get('fingerprint')
+    if (fresh is None or config is None or not priority.same_enrollment(fresh, config)
             or fresh.get('_profile_directories') != config.get('_profile_directories')
             or ('_profile_journal' in config and fresh.get('_profile_journal') != config['_profile_journal'])):
         return None
@@ -1718,6 +1748,10 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
     try:
         with _existing_journal(path, config) as db, db:
             db.row_factory = sqlite3.Row
+            if not config.get('task_profile') and priority.enabled(config):
+                from scripts import learning_codex_terminal
+
+                learning_codex_terminal.ended(_inspection(db, config, record), config, retire=True)
             report = _inspect(db, config, record, now, check_linked=not review)
     except registry.InspectionStopped:
         # Roll back any schedule writes before reporting to either timer.
@@ -1980,7 +2014,10 @@ def status(config):
         return {'mechanism': mechanism, 'registered': False, 'reason': 'registry_unavailable_or_invalid'}
     if record is None or record.get('state') != identity['state']:
         reason = 'not_registered' if policy(config) else 'policy_unavailable_or_disabled'
-        return {'mechanism': mechanism, 'registered': False, 'reason': reason}
+        result = {'mechanism': mechanism, 'registered': False, 'reason': reason}
+        if identity['journal_kind'] == 'home' and reason == 'not_registered':
+            result['recovery'] = 'Start a fresh turn in a trusted plugin with Home active, then check status again.'
+        return result
     result = {**_public(record), 'mechanism': mechanism, 'registered': True}
     if 'dispatch_resume_when' in result:
         from scripts.learning_dispatch import current

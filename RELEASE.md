@@ -1,5 +1,38 @@
 # SkillCraft releases
 
+## SkillCraft 0.2.6
+
+This release combines the six phase 2.6 fixes for automatic Learning.
+It adds no settings or permissions.
+
+- [macOS scheduler updates](https://github.com/pnpwin/skillcraft/pull/212)
+  distinguish the installed plugin from the running LaunchAgent. The shared
+  scheduler can update even when the optional OpenCode runner is unavailable.
+- [Home recovery](https://github.com/pnpwin/skillcraft/pull/213) restores a
+  missing registration on trusted activation when Home already allows
+  background work. OpenCode needs its own Home activation.
+- [Desktop capture](https://github.com/pnpwin/skillcraft/pull/214) can
+  recover a completed pair on a later eligible callback. It does not import
+  the entire chat history.
+- [Foreground tracking](https://github.com/pnpwin/skillcraft/pull/215)
+  can release waiting work when a matching native Codex completion confirms
+  that an interactive turn ended without a Stop hook. Live turns keep priority.
+- [Reflect recovery](https://github.com/pnpwin/skillcraft/pull/216) separates
+  the queue result from the lesson decision. Eligible work that never reached
+  a model can return after approval is restored. Unresolved submitted work
+  stays blocked for review.
+- [Codex Reflect](https://github.com/pnpwin/skillcraft/pull/217) stops a
+  prolonged stream of blank output after text begins. Stopping retains
+  the admitted attempt and cannot trigger an automatic retry. An unusually
+  long stretch of valid JSON whitespace can also trigger the stop.
+
+Follow the [installation instructions](https://github.com/pnpwin/skillcraft/blob/v0.2.6/README.md#install-and-configure)
+for your client. Start a fresh session and check the approved hooks. For
+the optional macOS job, [check its active version](https://github.com/pnpwin/skillcraft/blob/v0.2.6/plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login).
+Review [blocked Reflect items](https://github.com/pnpwin/skillcraft/blob/v0.2.6/plugins/skillcraft/skills/skillcraft/references/learning.md#reading-a-blocked-reflect-result)
+before starting new work. A local interruption cannot establish provider
+charges.
+
 ## SkillCraft 0.2.0
 
 SkillCraft gives interactive turns priority over new background calls on
@@ -78,7 +111,15 @@ after the updated plugin starts.
 
 The Codex manifest, Hermes manifest and OpenCode package share a version.
 The private OpenCode runner and the Hermes evaluation plugin keep their
-own versions. Each ordinary pull request advances the patch by one.
+own versions. Each ordinary release pull request into `main` advances the
+patch by one.
+
+For a grouped release, branch from the current `main`. Review and test
+each fix in a separate pull request into that integration branch. Keep
+the three manifests at the base version while merging the fixes. Once
+the combined work passes acceptance, bump the version once on the
+integration branch and open one release pull request into `main`.
+The release workflow runs on pushes to `main` only.
 
 Update the pull request branch from main, then run these commands from the
 repository root and commit the resulting manifest changes.

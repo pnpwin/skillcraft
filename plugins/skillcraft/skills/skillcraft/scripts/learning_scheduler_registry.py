@@ -334,12 +334,33 @@ def lock(name, *, create=False, blocking=False):
             yield True
 
 
+def _home_retry(data, item, *, restoring):
+    """Keep the one shared Home backoff across loss of its discovery entry."""
+    record = data['scopes'].get(item)
+    if not record:
+        return
+    fields = ('retry_at', 'consecutive_failures', 'last_worker_result', 'last_worker_result_at')
+    saved = data.get('home_retry')
+    if restoring and isinstance(saved, dict) and saved.get('state') == record['state']:
+        retry = {k: saved[k] for k in fields if k in saved}
+        if (_valid_record(item, {**record, **retry}) and isinstance(retry.get('last_worker_result', ''), str)
+                and (retry.get('retry_at') or 0) > time.time()):
+            record.update(retry)
+    if record.get('retry_at'):
+        data['home_retry'] = {k: record[k] for k in ('state', *fields) if k in record}
+    else:
+        data.pop('home_retry', None)
+
+
 @contextmanager
 def edit(*, create=False, registration=None):
     with _edit_registry(create=create) as data:
         if registration:
             _bind(data, Path(registration['root']), Path(registration['state']), registration.get('_project_identity'))
+        home = key({'root': str(Path.home().resolve()), 'journal_kind': 'home', 'profile': None})
+        missing = home not in data['scopes']
         yield data['scopes']
+        _home_retry(data, home, restoring=missing)
 
 
 @contextmanager
