@@ -986,6 +986,46 @@ class DurableDispatchTests(TestCase):
         self.assertEqual(1, after.status(self.db)['attempts_24h'])
         self.assertEqual(['reflect'], self.case.calls)
 
+    def test_reapproved_task_cannot_repeat_an_interrupted_model_call(self):
+        self.check_reapproved_task(restore_first=True)
+
+    def test_reapproval_before_recovery_cannot_repeat_an_interrupted_model_call(self):
+        self.check_reapproved_task(restore_first=False)
+
+    def check_reapproved_task(self, *, restore_first):
+        self.interrupt_reflect('admitted')
+        if restore_first:
+            self.assertEqual('blocked', self.batch()['status'])
+        self.case.config['automation']['harnesses']['codex']['model'] = 'another-approved-model'
+        if not restore_first:
+            batch = self.batch()
+            self.assertEqual('blocked', batch['status'])
+            result = batch['items'][0]['result']
+            self.assertEqual('approval_changed', result['status'])
+            self.assertEqual('interrupted', result['candidate']['model_failure']['category'])
+        self.db.execute('UPDATE learning_automation_schedule SET last_started_at=NULL,next_due_at=NULL')
+        self.db.commit()
+        self.batch(scheduled=True)
+        self.assertEqual([], self.case.calls)
+        self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+
+    def test_unmatched_interrupted_retry_cannot_start_a_new_batch_attempt(self):
+        from scripts.utils import write_json
+
+        output = self.interrupt_reflect('admitted')
+        write_json(output / 'run.json', {'status': 'timeout'})
+        write_json(output / 'retry-pending.json', {'index': 0, 'binding': 'different', 'response': 'different'})
+        first = self.batch()
+        self.assertEqual('blocked', first['status'])
+        self.db.execute('UPDATE learning_automation_schedule SET last_started_at=NULL,next_due_at=NULL')
+        self.db.commit()
+        self.batch(scheduled=True)
+        self.assertEqual([], self.case.calls)
+        failure = first['items'][0]['result']['candidate']['model_failure']
+        self.assertEqual(('interrupted', 'review_required'), (failure['category'], failure['retry']))
+        self.assertEqual(1, after.status(self.db)['attempts_24h'])
+
     def test_response_without_receipt_is_not_a_lesson(self):
         self.interrupt_reflect('response')
         self.assert_interrupted_reflection_blocked()

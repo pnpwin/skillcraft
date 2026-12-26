@@ -25,6 +25,112 @@ WAITING_STATUSES = {
 }
 
 
+# Also recognize blockers written before structured model diagnostics.
+LEGACY_NO_MODEL = 'Configure an approved model for reflection'
+LEGACY_FAILED_RETRY = 'A reflection call failed and its retry could not start. Check the approved model profile.'
+LEGACY_ATTEMPT_USED = 'This affirmed lesson already used its after-turn model attempt'
+INTERRUPTED = ('Interrupted Reflect result is incomplete or differs from the current inputs. '
+               'Inspect the local batch and model history before any manual retry.')
+
+
+def reflect_failure(category, reason, *, status='blocked', dispatch='unknown', retry='review_required'):
+    """Only pass local categories and advice. A budget entry is not a provider receipt."""
+    return {'status': status, 'reason': reason,
+            'model_failure': {'category': category, 'dispatch': dispatch, 'retry': retry,
+                              'provider_charge': 'none' if dispatch == 'not_sent' else 'unknown'}}
+
+
+def missing_model(config, *, scheduled=True):
+    if config.get('task_profile') is not None:
+        category = 'no_common_model'
+        reason = 'Check that the project and the Hermes profile approve the same Reflect model.'
+    elif config.get('managed_defaults'):
+        category = 'waiting_for_native_model'
+        reason = 'No native model recorded. Complete a turn in the enrolled client and check Learning status.'
+    else:
+        category = 'no_approved_model'
+        reason = 'Configure a Reflect model and re-enable Learning for this project.'
+    if scheduled:
+        return reflect_failure(category, reason + ' Eligible evidence can return on the next approved schedule.',
+                               status='reflection_preflight_error', dispatch='not_sent', retry='after_approval')
+    return reflect_failure(category, reason + ' Inspect the original review before new work.', dispatch='not_sent')
+
+
+def prior_attempt(db, state, batch, slot, *, retry_only=False):
+    """Never infer zero attempts from a missing response or a withdrawn grant."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='after_turn_attempts'").fetchone() and db.execute(
+            "SELECT 1 FROM after_turn_attempts WHERE batch_id=?", (batch,)).fetchone():
+        return True
+    if state is None or not slot or slot in {'.', '..'} or Path(slot).name != slot:
+        return True
+    folder = Path(state) / 'batches' / str(batch) / slot
+    try:
+        # A temporarily unreadable slot cannot prove that the call never started.
+        return any(entry.name.startswith('reflector.retry-') or (not retry_only and entry.name == 'reflector')
+                   for entry in folder.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def interrupted_inputs(db, state):
+    """An incomplete result is a batch receipt, never a lesson. A new approval must not replay it."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_batch_items'").fetchone():
+        return set()
+    held = set()
+    for batch, slot, ids, item_status, saved in db.execute(
+        "SELECT batch_id,name,row_ids,status,result FROM learning_batch_items "
+        "WHERE operation='reflect' AND source_table='observations' AND (status='blocked' OR "
+        "(status='done' AND json_valid(result) AND json_extract(result,'$.status') IN "
+        "('blocked','approval_changed','reflection_preflight_error','authorization_required',"
+        "'service_unavailable','opencode_unavailable')))"):
+        result = json.loads(saved) if item_status == 'done' else {}
+        candidate = result.get('candidate') or {}
+        failure = candidate.get('model_failure') or {}
+        reason = candidate.get('reason')
+        unresolved = (failure.get('category') == 'interrupted' or candidate.get('started_attempt')
+                      or reason in (INTERRUPTED, LEGACY_FAILED_RETRY, LEGACY_ATTEMPT_USED))
+        if not unresolved and not failure:
+            # Older workers could leave only an item error, or report only
+            # the last preflight while a previous retry slot still held a call.
+            preflight = result.get('status') in ('reflection_preflight_error', *WAITING_STATUSES)
+            unresolved = prior_attempt(db, state, batch, slot, retry_only=preflight)
+        if unresolved:
+            held.update(json.loads(ids))
+    return held
+
+
+def failed_response(run, *, fresh):
+    status = run.get('status')
+    category = 'unknown'
+    if status in ('timeout', 'timed_out'):
+        category = 'timeout'
+    elif status in ('interrupted', 'cancelled', 'canceled'):
+        category = 'interrupted'
+    elif status == 'rate_limited' or run.get('error_code') == 'rate_limited':
+        category = 'rate_limited'
+    elif status == 'failed' and run.get('harness') == 'codex' and run.get('error_code') == 'transient_transport':
+        category = 'transient_transport'
+    # Only a current native turn acknowledgement demonstrates dispatch. A
+    # session, a local grant or an unverified saved failure alone cannot.
+    client = run.get('harness')
+    receipt = run.get('prompt_id' if client == 'opencode' else 'turn_id')
+    confirmed = fresh and client in ('codex', 'opencode', 'hermes') and isinstance(receipt, str) and receipt.strip()
+    return reflect_failure(category, 'The reflection model did not complete. Inspect the batch and model history '
+                           'before starting new work.', dispatch='sent' if confirmed else 'unknown')
+
+
+def reflect_status(saved):
+    """Old clients recorded an unavailable model as a completed, blocked item."""
+    result = json.loads(saved or '{}')
+    candidate = result.get('candidate')
+    if (result.get('status') == 'blocked' and isinstance(candidate, dict)
+            and candidate.get('reason') == LEGACY_NO_MODEL):
+        return 'reflection_preflight_error'
+    return result.get('status')
+
+
 def waiting_status(statuses):
     return next((status for status in WAITING_STATUSES if status in statuses), None)
 

@@ -451,7 +451,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   not authorize a retry. Each retry of an early or automatically replayed
   lesson needs a remaining attempt and current consent.
   An incomplete or mismatched [Reflect receipt](learning.md#recovering-an-interrupted-reflect-call)
-  does not authorize another submission.
+  does not authorize another submission, even after a model change.
+  [Blocked Reflect results](learning.md#reading-a-blocked-reflect-result)
+  show the queue outcome, local attempts and eligibility for reconsideration.
   For a scheduled Reflect item waiting for login before a model call,
   this setting also keeps the original item pending until the next eligible
   check after 15 minutes. Disabling it preserves the normal batch interval.
