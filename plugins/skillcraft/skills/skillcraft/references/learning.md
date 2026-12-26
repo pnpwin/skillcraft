@@ -292,6 +292,12 @@ Retries while a grant is missing leave the rule pending. An existing
 `needs_review` decision stays in place. Workers and completed turns can
 skip a paused route to deliver later approved corrections. A paused owner
 or profile does not stop independent work in an approved project.
+The shared project scheduler also checks for pending Home corrections.
+It can wake the project worker when the original directory and approvals
+return. Home receives the correction in its own queue and applies its own
+schedule. If automatic draining is off, the correction can wait for an
+eligible Home turn. Profile-only records and corrections awaiting manual
+review stay local.
 
 A `forwarded` rule reached the owner. If approval changes immediately
 after delivery, the status stays `forwarded` and the reason records the skipped
@@ -332,6 +338,15 @@ committing a group of inferred lessons. A concurrent project journal write
 can postpone the group until another eligible project wake. With a timer,
 only a confirmed handoff is eligible for automatic Home processing. Without
 a timer, an unfinished lesson stays eligible for the next project wake.
+If the project disappears before delivery, its journal keeps the lesson and
+the evidence. After a verified return the running shared scheduler checks the
+existing Home receipts. A stopped per-project timer needs another client event
+or an explicit `scheduler-tick`. A missing receipt or an
+unfinished timer handoff can wake the project worker without another chat
+turn. Home rechecks the original evidence and target before accepting the
+lesson. A timer-driven delivery leaves review to the enabled Home timer
+under its own quiet period and budget. A manual receipt or review decision
+stops automatic delivery.
 
 Through 0.1.16, a pending timerless import and a manual import could both
 have the same `received` receipt. Home keeps these ambiguous entries manual

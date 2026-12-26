@@ -1,5 +1,5 @@
 """A withdrawn route is not a decision on the contents of a Home lesson."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import json
@@ -119,6 +119,45 @@ class HomeIntakeTests(unittest.TestCase):
             for moment in ('entry', 'catalog', 'outbox', 'proof', 'queue', 'receipt'):
                 with self.subTest(side=side, moment=moment):
                     self.check_withdrawal(side, moment)
+
+    def test_project_timer_retries_only_an_unacknowledged_handoff(self):
+        with staged() as (case, witness), patch.object(transfer, 'verify_task_review'):
+            def pending():
+                with learning.connection(case.config) as origin:
+                    return transfer.pending_home_delivery(origin, case.config, dry_run=True)
+
+            self.assertTrue(pending())
+            with patch.object(scheduler, 'start', return_value=False):
+                case.run_routed_worker(witness)
+            self.assertEqual(rows(case.owner), (['awaiting_timer'], 1, 1, 1, 0))
+            self.assertTrue(pending())
+            with patch.object(scheduler, 'service_queue_allowed', return_value=False):
+                case.run_routed_worker(witness)
+            self.assertFalse(pending())
+            self.assertEqual(rows(case.owner), (['received_automatic'], 1, 1, 1, 0))
+
+    def test_project_timer_preview_does_not_ignore_live_home_receipts(self):
+        with staged() as (case, witness), learning.connection(case.config) as origin:
+            path = case.owner['state'] / 'journal.sqlite'
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute(transfer.TASK_INTAKE)
+                db.execute("INSERT INTO received_home_task_status VALUES(?,'received',NULL)", (witness,))
+                db.commit()
+                with self.assertRaises(scheduler.WalSnapshotUnavailable):
+                    transfer.pending_home_delivery(origin, case.config, dry_run=True)
+                self.assertFalse(transfer.pending_home_delivery(origin, case.config))
+
+    def test_project_timer_leaves_manual_and_rejected_receipts_alone(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), staged() as (case, _):
+                if changed:
+                    (case.source / 'SKILL.md').write_text('Changed owner version')
+                self.assertEqual(case.receive()[0]['status'], 'needs_review' if changed else 'received')
+                with learning.connection(case.config) as origin:
+                    self.assertFalse(transfer.pending_home_delivery(origin, case.config))
+                count = int(not changed)
+                self.assertEqual(rows(case.owner)[1:], (count, count, count, 0))
 
     def test_a_withdrawn_origin_cannot_wake_home(self):
         with staged() as (case, witness):

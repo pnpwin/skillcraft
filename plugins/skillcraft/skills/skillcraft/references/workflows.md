@@ -416,6 +416,10 @@ flowchart TD
     COVERAGE -->|Personal skill| OWNER_CHECK{"Both scopes allow background work, current version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
     OWNER_CHECK -->|Yes| HANDOFF["Release the project lock and wait for Home if busy"]
+    PROJECT_TIMER["Approved project timer after verified return"] --> WAITING_HOME{"Home receipt missing or awaiting timer?"}
+    WAITING_HOME -->|Yes, after idle and retry checks| HANDOFF
+    WAITING_HOME -->|No| HOME_KEEP
+    PROJECT_TIMER -->|Pending correction with current grants| OWNER_RETRY["Project worker rechecks the Home correction and delivers it once"]
     HANDOFF --> HOME_GRANTS{"Project and Home still approved before reading and saving?"}
     HOME_GRANTS -->|No| HOME_RETRY["Roll back unfinished intake. Recheck on a later approved project wake"]
     HOME_GRANTS -->|Yes| HOME_RECEIPT{"Existing manual receipt or review decision?"}
@@ -428,7 +432,8 @@ flowchart TD
     HOME_INTAKE -->|Timer disabled| HOME_DIRECT["Service a due regular pass first, then handle each transfer under the same lock"]
     HOME_DIRECT -->|Deferred| HOME_PENDING
     HOME_DIRECT -->|Eligible| HOME_TASK
-    HOME_PENDING --> HOME_GRANTS
+    HOME_PENDING -->|Project scheduler active| WAITING_HOME
+    HOME_PENDING -->|Next eligible project wake| HOME_GRANTS
     HOME_TASK -.->|Every automatic submission| BG_CHECK
     HOME_TASK --> PREFLIGHT
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}

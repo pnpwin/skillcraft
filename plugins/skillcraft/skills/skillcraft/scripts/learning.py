@@ -1121,7 +1121,7 @@ def profile_arguments(config):
     return args
 
 
-def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler=False):
+def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler=False, home_delivery=False):
     from scripts.learning_automation import permits
     if config.get('automation_needs_approval') or not permits(config, 'background'):
         return
@@ -1136,6 +1136,8 @@ def wake(config, *, home_lesson_origin=None, home_lesson_witness=None, scheduler
         args.extend(('--hermes-wake', worker_purpose(config)))
     if scheduler:
         args.append('--scheduler')
+    if home_delivery:
+        args.append('--home-delivery')
     if home_lesson_origin is not None:
         args.extend(('--home-lesson-origin', str(home_lesson_origin)))
         if home_lesson_witness is not None:
@@ -2976,6 +2978,7 @@ def main(argv=None):
             mode.add_argument('--periodic-review-now', action='store_true',
                               help='Run one periodic review now without changing its deadline')
             mode.add_argument('--home-lesson-origin', type=Path, help=argparse.SUPPRESS)
+            mode.add_argument('--home-delivery', action='store_true', help=argparse.SUPPRESS)
             mode.add_argument('--hermes-wake', choices=('approved', 'revoked'), help=argparse.SUPPRESS)
             parser.add_argument('--home-lesson-witness', help=argparse.SUPPRESS)
     for verb in ('curate', 'pin', 'unpin', 'archive', 'restore'):
@@ -3084,6 +3087,16 @@ def main(argv=None):
                 return 0
             serve(args.project, home, args.descriptor, journal_id=journal_id, renewal=args.renewal,
                   origin=args.hermes_origin)
+            return 0
+        if args.command == 'work' and args.home_delivery:
+            from scripts.learning_home import deliver_home
+
+            if home is not None or not args.scheduler or args.home_lesson_witness is not None:
+                raise ValueError('Home delivery requires a scheduled shared project worker')
+            config = config_for(args.project)
+            if not config or config['scope'] != 'project' or config['root'] != args.project.resolve():
+                raise ValueError('Home delivery requires the enrolled project root')
+            _run_worker(args, None, deliver_home, config, worker_config=config, lock_fd=args.lock_fd)
             return 0
         if args.command == 'work' and home is not None:
             if (args.lock_fd is None or args.retry_blocked or args.reflect_topic is not None
@@ -3307,7 +3320,7 @@ def main(argv=None):
                 if home is not None or config['scope'] != 'home' or config['root'] != args.project.resolve():
                     raise ValueError('Only the enrolled Home worker may review routed project rules')
                 report = process_task_lessons(config, args.home_lesson_origin.resolve(), lock_fd=args.lock_fd,
-                                              witness=args.home_lesson_witness)
+                                              witness=args.home_lesson_witness, scheduled=args.scheduler)
                 print(json.dumps(report, ensure_ascii=False))
                 return 0
             if args.retry_blocked:
