@@ -319,7 +319,11 @@ def _installed(record, home, state, source, entry):
                 continue
             except ERRORS:
                 continue
-        if entry['version'] and item.get('version') and item['version'] < entry['version']:
+        # Git installs can replace the cache without a package version bump.
+        same_install = (item['client'] == entry['client'] == 'opencode' and entry.get('config')
+                        and item.get('config') == entry['config'] and item.get('package') == entry.get('package'))
+        if (entry['version'] and item.get('version')
+                and (item['version'] < entry['version'] or same_install and item['version'] == entry['version'])):
             item.pop('pending', None)
     _save(state, record)
 

@@ -540,6 +540,33 @@ class LifecycleTest(unittest.TestCase):
         config.write_text(json.dumps({'plugins': [spec.split('#')[0]]}))
         self.assertEqual(list(lifecycle.runner_dependencies(previous)), [])
 
+    def test_same_version_opencode_replacement_clears_superseded_failure(self):
+        from scripts import scheduler_opencode as op
+
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        spec = 'github:pnpwin/skillcraft#main::path:plugins/skillcraft'
+        config.write_text(json.dumps({'plugins': [spec]}))
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec))
+        self.enterContext(patch.object(op, 'snapshot_command', return_value=['node']))
+        first, failed, replacement = [
+            self.package(f'.cache/opencode/npm/fixture/{name}/node_modules/opencode-skillcraft')
+            for name in ('first', 'failed', 'replacement')
+        ]
+        for source in (first, failed, replacement):
+            with patch.object(agent, 'SOURCE', source):
+                (source / 'scripts/learning.py').write_text(source.parents[3].name)
+                if source == failed:
+                    self.job.failure = 'bootstrap'
+                lifecycle.activate('opencode')
+                self.assertTrue(agent.active())
+                if source == failed:
+                    self.assertTrue(self.record()['installs'][str(source)]['pending'])
+                    self.assertEqual(self.record()['warning'], lifecycle.REFRESH_FAILED)
+        self.assertEqual(self.record()['current'], str(replacement))
+        self.assertFalse(self.record()['installs'][str(failed)].get('pending'))
+        self.assertNotIn('warning', self.record())
+
     def test_bad_prior_runner_can_be_rebuilt_without_reusing_it(self):
         from scripts import scheduler_opencode as op
 
