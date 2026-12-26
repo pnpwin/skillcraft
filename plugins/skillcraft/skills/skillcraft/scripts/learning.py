@@ -1465,7 +1465,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             return False
         uid = sha256(hermes_uid.encode()).hexdigest() if hermes_home and isinstance(hermes_uid, str) and hermes_uid else None
         if rollout or (harness == 'codex' and role == 'user' and target_turn):
-            db.execute('BEGIN IMMEDIATE')
+            # Wait out rollback-journal readers before confirming rollout consent.
+            db.execute('BEGIN EXCLUSIVE' if rollout else 'BEGIN IMMEDIATE')
             if rollout and not learning_codex_terminal.approved(config, rollout):
                 return False
         if harness == 'codex' and role == 'user' and target_turn:

@@ -205,7 +205,8 @@ def ended(db, config, *, retire=False):
     if not closed and not progress:
         return set()
     if retire:
-        db.execute('BEGIN IMMEDIATE')
+        # A rollback-journal reader could otherwise delay COMMIT past the grant check.
+        db.execute('BEGIN EXCLUSIVE')
     db.check()
     try:
         if _approval(config) != grant:

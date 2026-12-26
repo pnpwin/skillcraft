@@ -204,7 +204,7 @@ class CodexForegroundTests(TestCase):
         record = scheduler.registry.scope(self.scope)
         with learning.connection(self.scope) as db:
             def withdraw(sql):
-                if sql.startswith('BEGIN IMMEDIATE'):
+                if sql.startswith('BEGIN EXCLUSIVE'):
                     self.f.f.configs.pop(key)
             db.set_trace_callback(withdraw)
             with self.assertRaises(scheduler.registry.InspectionStopped):
@@ -235,6 +235,39 @@ class CodexForegroundTests(TestCase):
         self.finish(pair)
         self.assertFalse(priority.foreground())
 
+    def test_rollback_reader_wait_precedes_recording_and_retirement(self):
+        from contextlib import closing
+        import sqlite3
+
+        pair = self.start()
+        self.finish(pair)
+        path = self.scope['state'] / 'journal.sqlite'
+        connect = sqlite3.connect
+        changes = []
+
+        def observe(sql):
+            if sql.startswith(('INSERT OR REPLACE INTO codex_open_rollouts', 'DELETE FROM request_starts')):
+                changes.append(sql.split()[0])
+
+        def watch(*args, **kwargs):
+            db = connect(*args, **{**kwargs, 'timeout': 0})
+            db.set_trace_callback(observe)
+            return db
+
+        with closing(connect(path)) as reader, patch.object(sqlite3, 'connect', side_effect=watch):
+            reader.execute('PRAGMA journal_mode=DELETE')
+            reader.execute('BEGIN')
+            reader.execute('SELECT COUNT(*) FROM request_starts').fetchone()
+            with self.assertRaises(sqlite3.OperationalError):
+                self.start()
+            with self.assertRaises(sqlite3.OperationalError), closing(watch(path)) as db, db:
+                record = scheduler.registry.scope(self.scope)
+                terminal.ended(scheduler._inspection(db, self.scope, record), self.scope, retire=True)
+        self.assertEqual(changes, [])
+        self.assertEqual(self.pending(), {pair[1]})
+        self.f.tick('started')
+        self.assertFalse(self.pending())
+
     def test_submit_rechecks_consent_after_the_writer_wait(self):
         import sqlite3
 
@@ -243,7 +276,7 @@ class CodexForegroundTests(TestCase):
         waiting = []
 
         def withdraw(sql):
-            if sql.startswith(('BEGIN IMMEDIATE', 'INSERT OR IGNORE INTO messages')) and not waiting:
+            if sql.startswith('BEGIN EXCLUSIVE') and not waiting:
                 marker.unlink()
                 waiting.append(True)
 
