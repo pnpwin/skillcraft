@@ -223,7 +223,10 @@ def _dependency_sources(source, runner, previous):
     if previous and (runner / 'package-lock.json').is_file():
         from scripts.learning_agent_lifecycle import runner_dependencies
 
-        yield from (path for path in runner_dependencies(previous) if path != source)
+        try:
+            yield from (path for path in runner_dependencies(previous) if path != source)
+        except RUNNER_ERRORS:
+            return
 
 
 def prepare_bundle(source, stage, previous=None):
@@ -234,19 +237,19 @@ def prepare_bundle(source, stage, previous=None):
             raise ValueError(f'Reserved scheduler snapshot file present in source: {generated}')
     try:
         recorded = _retain_bundle(previous, stage) if previous else None
-        if recorded is None:
-            for supplier in _dependency_sources(source, runner, previous):
-                try:
-                    _build_bundle(supplier, stage)
-                except RUNNER_ERRORS:
-                    (runner / BUNDLE).unlink(missing_ok=True)
-                    continue
-                if (runner / BUNDLE).is_file():
-                    break
     except RUNNER_ERRORS:
-        # Never publish a partial build or fall back to a different source tree.
+        # Discard partial copies. Only a fresh build can supply the runner now.
         (runner / BUNDLE).unlink(missing_ok=True)
-        return
+        recorded = None
+    if recorded is None:
+        for supplier in _dependency_sources(source, runner, previous):
+            try:
+                _build_bundle(supplier, stage)
+            except RUNNER_ERRORS:
+                (runner / BUNDLE).unlink(missing_ok=True)
+                continue
+            if (runner / BUNDLE).is_file():
+                break
     if not (runner / BUNDLE).is_file():
         return
     # Only a trusted installation can approve new bytes. Keep the verified

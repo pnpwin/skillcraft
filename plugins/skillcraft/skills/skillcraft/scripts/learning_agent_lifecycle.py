@@ -455,7 +455,7 @@ def runner_dependencies(previous):
         try:
             # Older receipts stored just the repository. A pinned target must
             # first be confirmed by a launch that records the full selection.
-            if (entry.get('target', entry.get('package')) in _opencode_config(Path(entry['config']), exact=True)
+            if (entry.get('target') in _opencode_config(Path(entry['config']), exact=True)
                     and _source_version(source, 'opencode') == entry.get('version')
                     and agent._snapshot_tree(source, source=True) == entry.get('digest')):
                 yield source

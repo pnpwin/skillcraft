@@ -421,6 +421,16 @@ def _change(action, home, state, plist, domain, *, expected=None):
 
 
 def manage(action, *, details=True):
+    try:
+        return _manage(action, details)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if action != 'status':
+            raise
+        raise ValueError('Cannot verify the scheduler plist or launchd service. '
+                         'Check the login session and installation before retrying.') from None
+
+
+def _manage(action, details):
     if action not in {'install', 'status', 'remove'}:
         raise ValueError(f'Unknown scheduler-agent action: {action}')
     result = {'supported': sys.platform == 'darwin', 'installed': False, 'active': False, 'label': LABEL}

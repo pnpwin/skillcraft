@@ -533,6 +533,46 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(bundle.read_text(), 'verified')
         config.write_text(json.dumps({'plugins': [spec.replace('#main', '#' + 'a' * 40)]}))
         self.assertEqual(list(lifecycle.runner_dependencies(previous)), [])
+        legacy = self.record()
+        for item in legacy['installs'].values():
+            item.pop('target', None)
+        lifecycle._save(self.state, legacy)
+        config.write_text(json.dumps({'plugins': [spec.split('#')[0]]}))
+        self.assertEqual(list(lifecycle.runner_dependencies(previous)), [])
+
+    def test_bad_prior_runner_can_be_rebuilt_without_reusing_it(self):
+        from scripts import scheduler_opencode as op
+
+        stage = self.home / 'stage'
+        runner = stage / 'scripts/opencode-runner'
+        runner.mkdir(parents=True)
+        bundle = runner / op.BUNDLE
+
+        def failed_retention(*args):
+            bundle.write_text('partial')
+            raise ValueError('prior receipt unavailable')
+
+        def build(source, target):
+            self.assertFalse(bundle.exists())
+            bundle.write_text('rebuilt')
+
+        with (patch.object(op, '_retain_bundle', side_effect=failed_retention),
+              patch.object(op, '_build_bundle', side_effect=build), patch.object(op, '_find_node', return_value={})):
+            op.prepare_bundle(self.source, stage, self.job.entry)
+            self.assertEqual(bundle.read_text(), 'rebuilt')
+            with self.assertRaisesRegex(ValueError, 'Reserved scheduler snapshot file'):
+                op.prepare_bundle(self.source, stage, self.job.entry)
+
+    def test_status_does_not_forward_paths_from_plist_or_launchctl(self):
+        lifecycle.activate('codex')
+        with patch.object(agent, '_launchctl', side_effect=OSError(str(self.home))):
+            with self.assertRaises(ValueError) as failed:
+                agent.manage('status')
+            self.assertNotIn(str(self.home), str(failed.exception))
+        self.job.plist.write_bytes(b'unknown plist')
+        with self.assertRaises(ValueError) as failed:
+            agent.manage('status')
+        self.assertNotIn(str(self.home), str(failed.exception))
 
     def test_unregistered_package_cannot_replace_installed_job(self):
         lifecycle.activate('codex')
