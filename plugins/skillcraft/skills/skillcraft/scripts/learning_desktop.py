@@ -386,7 +386,7 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, pro
                         or data.get('root_turn_id', active.identity) != active.identity):
                     active.valid = False
                     continue
-                # A completed current turn remains the regular Stop hook's responsibility.
+                # Only a Submit reserves its current turn for the direct Stop.
                 latest = active.identity
                 if event == 'task_complete' and active.identity != current:
                     finished, active = active, None
@@ -453,8 +453,11 @@ def reconcile(project, event):
                     cursor if cursor and start <= cursor['position'] <= size else (start, None, '{}'))
                 progress = json.loads(saved_progress)
                 targets = {}
+                # A resume can name the last turn. A late or empty Stop can arrive
+                # after task_complete. Neither is waiting for a future direct Stop.
+                current = event.get('turn_id') if event['hook_event_name'] == 'UserPromptSubmit' else None
                 offset, latest, pairs, skipped, more = _scan(
-                    stream, size, position, latest, stamp, session, project, event.get('turn_id'),
+                    stream, size, position, latest, stamp, session, project, current,
                     progress=progress, targets=targets)
                 if not _begin_recovery(db, config, profile, stamp, pairs=bool(pairs)):
                     return {'status': 'policy_inactive'}
