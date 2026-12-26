@@ -105,6 +105,16 @@ the mode and verified hashes. It is separate from project policies and the
 journal registry. A scheduler receipt identifies the runtime that completed
 the check. It conveys no permission to run a task.
 
+With a readable macOS installation record, `refresh.installed_version`
+identifies the package used to run status. `refresh.running_version`
+identifies the active, verified job only when its runtime matches the
+installation record. Either value can be null, for example when running
+a standalone copy. `refresh.stage` is `inactive`, `unverified`,
+`activation_required`, `refresh_pending`, `refresh_failed`, `current` or
+`newer_running`. A pending refresh has no confirmed failure yet.
+Read `refresh.reason` when present. Check `opencode.available` and
+`opencode.reason` separately. The shared job can run without this module.
+
 Automatic promotions record the directory identity alongside tree hashes
 and modes. An automatic creation can also include `promotion.origin`.
 Recovery of an unfinished scheduled creation checks the recorded directory

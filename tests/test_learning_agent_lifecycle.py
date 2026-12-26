@@ -354,6 +354,144 @@ class LifecycleTest(unittest.TestCase):
         shutil.rmtree(self.source.parents[1])
         self.assertFalse(lifecycle._last_missing(self.record()))
 
+    def test_marketplace_replacement_waits_for_activation_and_recovers_after_failure(self):
+        lifecycle.activate('codex')
+        old = self.entry()
+        update = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.4', '0.1.4')
+        (update / 'scripts/learning.py').write_text('updated')
+        # A second cached version alone does not identify a Marketplace upgrade.
+        with patch.object(agent, 'SOURCE', old.parents[1]):
+            lifecycle._maintenance(self.home, self.state)
+        self.notify.assert_not_called()
+        shutil.rmtree(self.source.parents[1])
+        with patch.object(agent, 'SOURCE', update):
+            status = agent.manage('status')
+            self.assertTrue(status['active'])
+            self.assertNotIn('warning', status)
+            self.assertEqual(status['refresh']['installed_version'], '0.1.4')
+            self.assertEqual(status['refresh']['running_version'], '0.1.3')
+            self.assertEqual(status['refresh']['stage'], 'activation_required')
+        with patch.object(agent, 'SOURCE', old.parents[1]):
+            self.toml.write_text('[plugins."skillcraft@fixture"]\nenabled = false\n')
+            lifecycle._maintenance(self.home, self.state)
+            self.notify.assert_not_called()
+            self.toml.write_text('[plugins."skillcraft@fixture"]\nenabled = true\n')
+            for _ in range(2):
+                lifecycle._maintenance(self.home, self.state)
+        self.notify.assert_called_once()
+        self.assertIn('Codex', self.notify.call_args.args[0])
+        self.assertEqual(self.entry(), old)
+        self.assertNotIn(str(update), self.record()['installs'])
+        with patch.object(agent, 'SOURCE', update):
+            for _ in range(2):
+                self.job.failure = 'bootstrap'
+                lifecycle.activate('codex')
+            self.assertEqual(self.notify.call_count, 2)
+            self.assertEqual(self.entry(), old)
+            self.assertTrue(agent.active())
+            refresh = agent.manage('status')['refresh']
+            self.assertEqual(refresh['stage'], 'refresh_failed')
+            self.assertEqual(refresh['running_version'], '0.1.3')
+            self.assertIn('scheduler-agent install', refresh['reason'])
+            record = self.record()
+            del record['warning']
+            lifecycle._save(self.state, record)
+            self.assertEqual(agent.manage('status')['refresh']['stage'], 'refresh_pending')
+        newer = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.5', '0.1.5')
+        (newer / 'scripts/learning.py').write_text('recovered')
+        shutil.rmtree(update.parents[1])
+        with patch.object(agent, 'SOURCE', newer):
+            lifecycle.activate('codex')
+            self.assertEqual(self.entry().read_text(), 'recovered')
+            self.assertNotIn('warning', self.record())
+            self.assertEqual(set(self.record()['installs']), {str(newer)})
+            refresh = agent.manage('status')['refresh']
+            self.assertEqual(refresh['stage'], 'current')
+            self.assertEqual(refresh['running_version'], '0.1.5')
+            self.job.loaded = None
+            self.assertIsNone(agent.manage('status')['refresh']['running_version'])
+
+    def test_update_builds_new_inputs_only_with_registered_opencode_dependencies(self):
+        from scripts import scheduler_opencode as op
+
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        spec = 'github:example/skillcraft'
+        config.write_text(json.dumps({'plugins': [spec]}))
+        oc = self.package('.cache/opencode/npm/fixture/1/node_modules/opencode-skillcraft')
+        newer = self.package('.codex/plugins/cache/fixture/skillcraft/0.1.4', '0.1.4')
+        for package in (oc, newer):
+            runner = package / 'scripts/opencode-runner'
+            (runner / 'src').mkdir(parents=True)
+            (runner / 'src/main.ts').write_text('old' if package == oc else 'updated')
+            for name in ('package.json', 'package-lock.json', op.INTEGRITY):
+                (runner / name).write_text('{}')
+        node = self.home / 'node'
+        node.write_bytes(b'node')
+        node.chmod(0o700)
+
+        def build(source, stage):
+            if source == oc:
+                runner = stage / 'scripts/opencode-runner'
+                (runner / op.BUNDLE).write_bytes((runner / 'src/main.ts').read_bytes())
+
+        self.enterContext(patch.object(op, 'NODE_SEARCH', str(self.home)))
+        self.enterContext(patch.object(op, 'NODE_INSTALLATIONS', (self.home,)))
+        self.enterContext(patch.object(op, '_check_node'))
+        self.enterContext(patch.object(op, '_build_bundle', side_effect=build))
+        with (patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent.parent), SKILLCRAFT_PLUGIN_SPEC=spec),
+              patch.object(agent, 'SOURCE', oc)):
+            lifecycle.activate('opencode')
+            self.assertTrue(agent.manage('status')['opencode']['available'])
+        with patch.object(agent, 'SOURCE', newer):
+            lifecycle.activate('codex')
+            current = self.entry()
+            self.assertTrue(agent.manage('status')['opencode']['available'])
+            self.assertEqual((current.parent / 'opencode-runner' / op.BUNDLE).read_text(),
+                             (newer / 'scripts/opencode-runner/src/main.ts').read_text())
+        with patch.object(agent, 'SOURCE', oc):
+            lifecycle.activate('opencode')
+            self.assertEqual(self.entry(), current)
+            self.assertEqual(agent.manage('status')['refresh']['stage'], 'newer_running')
+        # A registered client that changed on disk cannot provide dependencies
+        # until it has been checked at its next trusted launch.
+        original = (oc / 'scripts/learning.py').read_bytes()
+        (oc / 'scripts/learning.py').write_text('changed')
+        with patch.object(agent, 'SOURCE', newer):
+            (newer / 'scripts/opencode-runner/src/main.ts').write_text('next')
+            lifecycle.activate('codex')
+            lifecycle.activate('codex')
+            self.assertTrue(agent.active())
+            self.assertFalse(agent.manage('status')['opencode']['available'])
+            self.assertNotEqual(self.entry(), current)
+            agent._verify_runtime(current)
+            self.assertIsNotNone(op.snapshot_command(current.parent / 'opencode-runner'))
+            self.notify.assert_called_once()
+            self.assertIn('OpenCode', self.notify.call_args.args[0])
+            (oc / 'scripts/learning.py').write_bytes(original)
+            (newer / 'scripts/opencode-runner/src/main.ts').write_text('recovered')
+            lifecycle.activate('codex')
+            self.assertTrue(agent.manage('status')['opencode']['available'])
+            self.assertNotIn('warning', self.record())
+        config.write_text('{"plugins":[]}')
+        with patch.object(agent, 'SOURCE', newer):
+            (newer / 'scripts/opencode-runner/src/main.ts').write_text('without OpenCode')
+            lifecycle.activate('codex')
+            self.assertTrue(agent.active())
+            self.assertFalse(agent.manage('status')['opencode']['available'])
+        self.notify.assert_called_once()
+
+    def test_manual_install_reports_version_only_for_a_matching_loaded_snapshot(self):
+        agent.manage('install')
+        self.assertEqual(agent.manage('status')['refresh']['running_version'], '0.1.3')
+        record = self.record()
+        record['runtime'] = 'runtime-' + '0' * 64
+        lifecycle._save(self.state, record)
+        status = agent.manage('status')
+        self.assertTrue(status['active'])
+        self.assertEqual(status['refresh']['stage'], 'unverified')
+        self.assertIsNone(status['refresh']['running_version'])
+
     def test_unregistered_package_cannot_replace_installed_job(self):
         lifecycle.activate('codex')
         first = self.entry()

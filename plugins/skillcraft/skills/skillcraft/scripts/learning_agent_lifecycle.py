@@ -55,6 +55,14 @@ FAILURE = (
     'The SkillCraft LaunchAgent is unavailable. Learning will use the built-in timer. '
     'Check scheduler-agent status or run scheduler-agent install from a trusted copy to repair it.'
 )
+ACTIVATE_CODEX = (
+    'A newer SkillCraft package is waiting. Review the updated Codex hooks and start a fresh '
+    'Codex session, then check scheduler-agent status.'
+)
+REFRESH_FAILED = (
+    'SkillCraft could not refresh the LaunchAgent. The previous verified copy is still active. '
+    'Run scheduler-agent install from the updated trusted plugin to retry.'
+)
 
 
 def _personal(home):
@@ -108,7 +116,7 @@ def _read(state):
         return {'schema': 1, 'mode': 'new', 'installs': {}}
     if (not isinstance(record, dict) or record.get('schema') != 1
             or record.get('mode') not in ('new', 'standard', 'autonomous')
-            or not isinstance(record.get('installs'), dict)):
+            or not isinstance(record.get('installs'), dict) or not isinstance(record.get('origins', {}), dict)):
         raise ValueError('Invalid SkillCraft scheduler installation record')
     if ('runtime' in record and (not isinstance(record['runtime'], str)
                                 or not agent.RUNTIME.fullmatch(record['runtime'])
@@ -118,6 +126,7 @@ def _read(state):
         if (not Path(key).is_absolute() or '..' in Path(key).parts or not isinstance(entry, dict)
                 or entry.get('client') not in ('codex', 'hermes', 'opencode', 'manual')):
             raise ValueError('Invalid SkillCraft scheduler installation identity')
+    for entry in (record, *record['installs'].values()):
         version = entry.get('version')
         if version is not None and (not isinstance(version, list) or len(version) != 3
                                     or any(type(n) is not int or n < 0 for n in version)):
@@ -281,6 +290,7 @@ def _remember(record, client, source, version=None, digest=None, registration=No
     if client == 'manual' and str(source) in record['installs']:
         entry = record['installs'][str(source)]
         entry['digest'] = digest
+        entry['version'] = version
     record['installs'][str(source)] = entry
     record.pop('missing_since', None)
     record.pop('kept', None)
@@ -294,7 +304,20 @@ def _installed(record, home, state, source, entry):
     entry.pop('pending', None)
     record.update(mode='autonomous', current=str(source), version=entry['version'],
                   digest=entry['digest'], runtime=Path(args[-2]).parents[1].name)
-    record.pop('warning', None)
+    for key, item in list(record['installs'].items()):
+        if key == str(source):
+            continue
+        if (item['client'] == entry['client'] == 'codex' and item.get('codex_name') == entry.get('codex_name')
+                and item.get('profile') == entry.get('profile')):
+            try:
+                agent._directory(Path(key))
+            except FileNotFoundError:
+                del record['installs'][key]
+                continue
+            except ERRORS:
+                continue
+        if entry['version'] and item.get('version') and item['version'] < entry['version']:
+            item.pop('pending', None)
     _save(state, record)
 
 
@@ -309,7 +332,8 @@ def manual(action, home, state, plist, domain):
         attached = agent._change(action, home, state, plist, domain, expected=digest)
         if attached:
             source = agent.SOURCE
-            entry = _remember(record, 'manual', source, digest=digest)
+            entry = _remember(record, 'manual', source, _package_version(source), digest)
+            record.pop('warning', None)
             _installed(record, home, state, source, entry)
         else:
             _save(state, {'schema': 1, 'mode': 'standard', 'installs': {}})
@@ -318,10 +342,18 @@ def manual(action, home, state, plist, domain):
     return attached
 
 
+def _package_version(source):
+    """A standalone skill need not have an enclosing plugin manifest."""
+    try:
+        return _source_version(source, 'manual')
+    except ERRORS:
+        return None
+
+
 def _source_version(source, client):
     """Check the packaged client that actually invoked us, never a path supplied by a project."""
     agent._directory(source)
-    package = source.parents[1]
+    package = source.parent.parent
     if source != package / 'skills/skillcraft':
         raise ValueError('Expected an installed SkillCraft plugin')
     with agent._file(package / 'package.json') as stream:
@@ -330,9 +362,33 @@ def _source_version(source, client):
     if (not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version)
             or metadata.get('name') != 'opencode-skillcraft'):
         raise ValueError('Invalid SkillCraft package')
-    marker = {'codex': 'hooks/learning_capture.py', 'opencode': 'opencode.js', 'hermes': 'plugin.yaml'}[client]
+    marker = {'codex': 'hooks/learning_capture.py', 'opencode': 'opencode.js', 'hermes': 'plugin.yaml',
+              'manual': 'package.json'}[client]
     with agent._file(package / marker), agent._file(source / 'scripts/learning.py'):
         return [int(value) for value in version.split('.')]
+
+
+def refresh_status(record, runtime):
+    """Report the invoking package separately from the verified, loaded runtime."""
+    installed = _package_version(agent.SOURCE)
+    running = record.get('version') if runtime and runtime == record.get('runtime') else None
+    result = {'installed_version': '.'.join(map(str, installed)) if installed else None,
+              'running_version': '.'.join(map(str, running)) if running else None}
+    if not runtime:
+        return dict(result, stage='inactive')
+    if not running or not installed:
+        return dict(result, stage='unverified', reason='Check the package and scheduler installation record.')
+    if record['installs'].get(str(agent.SOURCE), {}).get('pending'):
+        if record.get('warning') == REFRESH_FAILED:
+            return dict(result, stage='refresh_failed', reason=REFRESH_FAILED)
+        return dict(result, stage='refresh_pending', reason='Recheck status after the trusted client finishes '
+                    'updating. If it stays pending, retry scheduler-agent install from that client.')
+    if installed > running:
+        codex = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+        reason = (ACTIVATE_CODEX if agent.SOURCE.is_relative_to(codex / 'plugins/cache') else
+                  'Start the updated trusted plugin, then check scheduler-agent status.')
+        return dict(result, stage='activation_required', reason=reason)
+    return dict(result, stage='current' if installed == running else 'newer_running')
 
 
 def _needs_refresh(record, entry, previous, source):
@@ -374,6 +430,33 @@ def _trusted_update(record, home, client, registration, digest):
     return True
 
 
+def _opencode_sources(record):
+    """Only native installations previously accepted from the selected profile."""
+    origin = record.get('origins', {}).get('opencode')
+    for key, entry in record['installs'].items():
+        if (entry['client'] == 'opencode' and entry.get('config')
+                and origin == [entry.get('profile'), entry.get('package')]):
+            try:
+                if _present(Path(key), entry):
+                    yield Path(key), entry
+            except ERRORS:
+                continue
+
+
+def runner_dependencies(previous):
+    """A trusted sibling may supply dependencies, never the new runner sources."""
+    record = _read(previous.parents[2])
+    if record.get('runtime') != previous.parents[1].name or record['mode'] != 'autonomous':
+        return
+    for source, entry in _opencode_sources(record):
+        try:
+            if (_source_version(source, 'opencode') == entry.get('version')
+                    and agent._snapshot_tree(source, source=True) == entry.get('digest')):
+                yield source
+        except ERRORS:
+            continue
+
+
 def _activate(home, state, client, domain, registration):
     source = agent.SOURCE
     record = _read(state)
@@ -406,10 +489,15 @@ def _activate(home, state, client, domain, registration):
     if refresh:
         agent._change('install', home, state, plist, domain, expected=digest)
         _installed(record, home, state, source, entry)
-    if not agent.active():
+    status = agent.manage('status', details=False)
+    if not status['active']:
         _warn(state, record)
         return False
-    if 'warning' in record and not any(item.get('pending') for item in record['installs'].values()):
+    if not status['opencode']['available'] and any(_opencode_sources(record)):
+        _warn(state, record, status['opencode']['reason'])
+        return True
+    if ('warning' in record and not any(item.get('pending') for item in record['installs'].values())
+            and (record['warning'] != ACTIVATE_CODEX or not _needs_activation(record))):
         del record['warning']
         _save(state, record)
     return True
@@ -442,12 +530,53 @@ def activate(client):
         active = agent.active()
         if active:
             with agent._lock(state):
-                _warn(state, _read(state), 'SkillCraft could not refresh the LaunchAgent. '
-                      'The previous verified copy is still active. Run scheduler-agent install to retry.')
+                _warn(state, _read(state), REFRESH_FAILED)
         else:
             report_failure(unavailable=not _read(state).get('runtime'))
     if active is not None and watch_allowed() and _read(state).get('runtime'):
         _timers(True)
+
+
+def _codex_replacements(source):
+    # Discover an update only. No package is activated from the cache scan.
+    versions = source.parents[2]
+    if versions.name != 'skillcraft':
+        return
+    try:
+        agent._directory(versions)
+        for package in versions.iterdir():
+            if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', package.name):
+                continue
+            try:
+                version = _source_version(package / 'skills/skillcraft', 'codex')
+                if package.name == '.'.join(map(str, version)):
+                    yield version
+            except FileNotFoundError:
+                continue
+    except FileNotFoundError:
+        return
+
+
+def _needs_activation(record):
+    origin = record.get('origins', {}).get('codex')
+    for key, entry in record['installs'].items():
+        if (entry['client'] != 'codex' or not entry.get('codex_config') or not entry.get('codex_name')
+                or origin != [entry.get('profile'), entry.get('codex_name')]):
+            continue
+        try:
+            agent._directory(Path(key))
+        except FileNotFoundError:
+            config = Path(entry['codex_config'])
+            try:
+                if (Path(key).is_relative_to(config.parent / 'plugins/cache')
+                        and _codex_registered(config, entry['codex_name'], active=True)
+                        and any(version > record['version'] for version in _codex_replacements(Path(key)))):
+                    return True
+            except ERRORS:
+                continue
+        except ERRORS:
+            continue
+    return False
 
 
 def _present(source, entry):
@@ -480,20 +609,7 @@ def _present(source, entry):
         if entry['client'] == 'codex':
             # Marketplace upgrades can switch cache version directories
             # before a client has opened the replacement plugin.
-            versions = source.parents[2]
-            if versions.name == 'skillcraft':
-                try:
-                    agent._directory(versions)
-                    for version in versions.iterdir():
-                        if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version.name):
-                            continue
-                        try:
-                            _source_version(version / 'skills/skillcraft', 'codex')
-                            return True
-                        except FileNotFoundError:
-                            continue
-                except FileNotFoundError:
-                    pass
+            return any(_codex_replacements(source))
         return False
 
 
@@ -564,6 +680,12 @@ def _maintenance(home, state):
             changed = True
         if changed:
             _save(state, record)
+        if (record.get('version') and not record.get('kept')
+                and record.get('warning') in (None, ACTIVATE_CODEX)):
+            if _needs_activation(record):
+                _warn(state, record, ACTIVATE_CODEX)
+            elif record.pop('warning', None):
+                _save(state, record)
 
 
 def after_tick(report):

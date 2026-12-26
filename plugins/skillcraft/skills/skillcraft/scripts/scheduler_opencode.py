@@ -228,6 +228,14 @@ def prepare_bundle(source, stage, previous=None):
         recorded = _retain_bundle(previous, stage) if previous else None
         if recorded is None:
             _build_bundle(source, stage)
+            if previous and not (runner / BUNDLE).exists() and (runner / 'package-lock.json').is_file():
+                from scripts.learning_agent_lifecycle import runner_dependencies
+
+                for sibling in runner_dependencies(previous):
+                    if sibling != source:
+                        _build_bundle(sibling, stage)
+                        if (runner / BUNDLE).is_file():
+                            break
     except RUNNER_ERRORS:
         # Never publish a partial build or fall back to a different source tree.
         (runner / BUNDLE).unlink(missing_ok=True)

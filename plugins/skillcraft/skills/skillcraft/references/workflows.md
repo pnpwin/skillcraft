@@ -259,9 +259,14 @@ flowchart TD
     MACSTART["First trusted macOS plugin launch"] --> CHOICE{"User enables autonomous mode?"}
     CHOICE -->|No or dismissed| TIMER
     CHOICE -->|Yes| INSTALLJOB["Install shared agent and verify first tick"]
-    UPDATEJOB["Trusted plugin starts after a plugin or Node update"] -->|Previously opted in| INSTALLJOB
+    UPGRADE["Marketplace replaces an enabled Codex package"] -->|Registered job detects a newer version| NOTICE["Notify once. Review hooks and start a fresh turn"]
+    NOTICE --> UPDATEJOB["Trusted plugin starts after a plugin or Node update"]
+    UPDATEJOB -->|Previously opted in| INSTALLJOB
+    INSTALLJOB -->|Refresh fails| RESTOREJOB["Verify previous job and check refresh status before retrying"]
     INSTALLJOB --> OPTIONAL_OC["Verify compatible OpenCode bundle and Node.js 22+ separately"]
-    OPTIONAL_OC -->|Unavailable| OC_LOCAL["Defer only work requiring the local OpenCode runner"]
+    OPTIONAL_OC -->|Changed inputs| LOCKED_OC["Rebuild with verified locked dependencies from the plugin or registered OpenCode"]
+    LOCKED_OC -->|Unavailable| OC_LOCAL["Defer only work requiring the local OpenCode runner"]
+    OPTIONAL_OC -->|Node unavailable| OC_LOCAL
     INSTALLJOB --> SYSTEM
     REGISTER --> SYSTEM{"macOS login agent selected?"}
     SYSTEM -->|Yes| VERIFYJOB{"Verified copy and recent successful check?"}
