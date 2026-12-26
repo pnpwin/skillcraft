@@ -331,6 +331,72 @@ class HomeTaskRouteTest(unittest.TestCase):
         self.assertIsNone(self.stage_delivery(vocabulary_recheck=True, reject=True))
         self.assertEqual(self.receive(), [])
 
+    def test_project_timer_recovers_one_verified_home_lesson_after_return(self):
+        from scripts import learning_scheduler as scheduler
+        from tests.test_learning_home_intake import rows
+
+        # Finish ordinary work so nothing else can drive the handoff.
+        path = self.project / learning.CONFIG
+        policy = json.loads(path.read_text())
+        policy['automation']['periodic_review'] = {'enabled': False}
+        write_json(path, policy)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.config = learning.config_for(self.project)
+        witness = self.stage_delivery()
+        self.wake.reset_mock()
+        now = scheduler.time.time()
+
+        def check(expected, *, preview=False):
+            records = {k: v for k, v in scheduler.registry.read().items() if v['root'] == str(self.project)}
+            report, = scheduler._tick(records, dry_run=preview)
+            self.assertEqual(report['reason'], expected)
+
+        with (patch.object(scheduler.time, 'time', side_effect=lambda: now),
+              patch('scripts.runtime.run_model') as send):
+            check('idle_wait')
+            away = self.project.rename(self.project.with_name('offline'))
+            now += 3600
+            check('project_missing')
+            now += 60
+            check('project_suspended')
+            self.project.mkdir()
+            now += 120
+            check('project_confirmation_required')
+            self.project.rmdir()
+            away.rename(self.project)
+            now += scheduler.RETRY_DELAYS[-1]
+            marker = self.owner['state'] / 'enabled'
+            held = marker.rename(marker.with_name('withheld'))
+            check('not_due')
+            held.rename(marker)
+            self.assertTrue(scheduler.start(self.owner))
+            self.assertEqual(rows(self.owner), ([], 0, 0, 0, 0))
+            owner_db = self.owner['state'] / 'journal.sqlite'
+            before = owner_db.read_bytes()
+            check('would_start', preview=True)
+            self.assertEqual(before, owner_db.read_bytes())
+            self.wake.assert_not_called()
+            check('started')
+            self.wake.assert_called_once_with(self.config, scheduler=True, home_delivery=True)
+            self.wake.reset_mock()
+            with learning.private_worker_file(self.config['state'] / 'worker.lock') as lock:
+                self.assertEqual(learning.main(['work', str(self.project), '--scheduler', '--home-delivery',
+                                                '--lock-fd', str(os.dup(lock.fileno()))]), 0)
+            self.wake.assert_called_once_with(self.owner, home_lesson_origin=self.project, scheduler=True)
+            self.wake.reset_mock()
+            result = self.run_routed_worker(None, scheduled=True)
+            self.assertEqual(result['review'], [])
+            received, = result['intake']
+            self.assertEqual(received['witness'], witness)
+            self.assertEqual(rows(self.owner), (['received_automatic'], 1, 1, 1, 0))
+            self.assertNotIn('Private project', self.owner_rows()[0]['details'])
+            for _ in range(2):
+                now += 1800
+                check('not_due')
+            self.wake.assert_not_called()
+            send.assert_not_called()
+
     def test_owner_requires_current_sources_and_an_independent_project_review(self):
         self.stage_delivery()
         self.receive()
@@ -350,8 +416,10 @@ class HomeTaskRouteTest(unittest.TestCase):
     def test_owner_worker_reviews_exact_bounded_change_in_disposable_home(self):
         self.check_publication(interrupt=False)
 
-    def run_routed_worker(self, witness, *, background=True):
+    def run_routed_worker(self, witness, *, background=True, scheduled=False):
         args = ['work', str(self.home), '--home-lesson-origin', str(self.project)]
+        if scheduled:
+            args.append('--scheduler')
         if witness:
             args.extend(['--home-lesson-witness', witness])
         with learning.private_worker_file(self.owner['state'] / 'worker.lock') as lock:

@@ -428,8 +428,13 @@ inherits periodic Improve when `periodic_review` is omitted.
   An ordinary Home worker skips unconfirmed transfers, even when it drains
   other queued work. Without a timer, Home runs an already due regular pass
   first, under the same worker lock and budget. Each project wake stays
-  retryable until its own queue entry finishes. Recovery after a deferral
-  still needs another eligible wake.
+  retryable until its own queue entry finishes. The shared scheduler can
+  resume an outstanding Home handoff after a verified return, even when the
+  next regular project batch is days away. A delivery-only worker leaves
+  other project queues alone. The normal idle period, permissions and retry
+  policy still apply. If the local timer stopped while the project was
+  missing, a new turn or an explicit `scheduler-tick` can resume checks.
+  With project scheduling disabled, delivery needs another eligible project wake.
   With `drain_queue: false`, the worker
   waits for the competing turn. After a service outage, an allowed retry can
   resume that specific transfer without draining the rest of the queue.

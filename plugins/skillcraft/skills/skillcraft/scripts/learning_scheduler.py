@@ -1560,9 +1560,10 @@ def preflight_deferred(db, config, *, routed=False):
         return True
 
 
-def _inspect(db, config, record, now, *, check_linked=True):
+def _inspect(db, config, record, now, *, check_linked=True, dry_run=False):
     from scripts.learning_batch import _utc
     from scripts.learning_activity import PREFIX
+    from scripts.learning_home import pending_home_delivery
 
     db = _inspection(db, config, record)
     seq, last_activity, idle_until, retry_at = _wake_times(db, config, record, now)
@@ -1594,6 +1595,8 @@ def _inspect(db, config, record, now, *, check_linked=True):
     db.check()
     pending = ready(db, config, now=current, include_queue=include_queue) or (
         check_linked and (Path(config['state']) / 'linked-pending.json').is_file())
+    home_only = not pending and include_queue and pending_home_delivery(db, config, dry_run=dry_run)
+    pending = pending or home_only
     if pending:
         deadlines.append(now)
     elif budget_resume is None and oldest and include_queue and policy(config)['drain_queue']:
@@ -1607,6 +1610,7 @@ def _inspect(db, config, record, now, *, check_linked=True):
     if next_due is not None:
         next_due = max(next_due, idle_until, retry_at)
     return {
+        '_home_delivery': home_only,
         'last_message_seq': seq,
         'last_activity_at': last_activity,
         'oldest_task_age_seconds': max(0, int((current - _utc(oldest)).total_seconds())) if oldest else None,
@@ -1719,9 +1723,10 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
         # Roll back any schedule writes before reporting to either timer.
         return {'reason': 'policy_unavailable_or_disabled'}
     report['publication_recovery'] = review
+    home_only = report.pop('_home_delivery', False)
     if not _admit(report, config, record, now, occupied, active):
         return report
-    if wake(config, scheduler=True) is None:
+    if wake(config, scheduler=True, **({'home_delivery': True} if home_only else {})) is None:
         report['reason'] = 'worker_busy' if _wake_approved(config, record) else 'policy_unavailable_or_disabled'
     else:
         report.update(reason='started', last_started_at=now)
@@ -1750,7 +1755,7 @@ def _tick_scope(record, config, path, *, dry_run, occupied, now, active=None):
         with _snapshot(path, approved=lambda: _wake_approved(config, record), config=config) as db:
             if db is None:
                 return {'reason': 'policy_unavailable_or_disabled'}
-            report = _inspect(db, config, record, now)
+            report = _inspect(db, config, record, now, dry_run=True)
             admitted = _admit(report, config, record, now, occupied, active)
             if admitted or report['reason'] == 'tick_capacity':
                 if _held(state / 'worker.lock'):

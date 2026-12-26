@@ -1,5 +1,5 @@
 """Route attributable, portable project corrections to an enrolled home skill."""
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -104,13 +104,13 @@ def _policy_identity(config, *, check=None):
     return _recorded_identity(config)
 
 
-def home_configuration(config):
+def home_configuration(config, *, clock_only=False):
     from scripts.learning import config_for
 
     if config.get('scope') != 'project' or not _enabled(config):
         return None
     try:
-        home = config_for(Path.home(), trusted_internal=True)
+        home = config_for(Path.home(), trusted_internal=True, _clock_only=clock_only)
     except (OSError, KeyError, TypeError, ValueError):
         return None
     return home if _enabled(home) and home.get('scope') == 'home' else None
@@ -570,12 +570,14 @@ def _acknowledge_intake(db, intake, status, check):
     db.commit()
 
 
-def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
+def process_task_lessons(home, project_root, *, lock_fd=None, witness=None, scheduled=False):
     from scripts.learning import connection, wake
     from scripts.learning_dispatch import automatic
     from scripts.learning_scheduler import policy, preflight_deferred, service_queue_allowed, start
     from scripts.learning_worker import project_lock, work_imported_history
 
+    if scheduled and (lock_fd is None or policy(home) is None):
+        raise ValueError('A scheduled Home handoff requires an approved timer and its worker lock')
     with project_lock(home, lock_fd):
         from scripts.learning_experience_publish import recover_interrupted
 
@@ -606,6 +608,10 @@ def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
                             return {'intake': intake, 'review': [], 'status': 'not_due',
                                     'reason': 'scheduler_unavailable', 'preflight_deferred': True}
                         _acknowledge_intake(db, intake, 'received_automatic', transfer.confirm)
+                        if scheduled:
+                            # A timer-driven retry owns intake only. The Home timer
+                            # now owns review, including its quiet time and budget.
+                            return {'intake': intake, 'review': []}
                         if not service_queue_allowed(home) or preflight_deferred(db, home, routed=True):
                             return {'intake': intake, 'review': [], 'status': 'not_due', 'preflight_deferred': True}
                     check()
@@ -637,29 +643,52 @@ def process_task_lessons(home, project_root, *, lock_fd=None, witness=None):
     return {'intake': intake, 'review': review}
 
 
-def wake_task_destination(project, *, witness=None):
-    from scripts.learning import wake
+def _task_destination(project, *, witness=None, scheduled_db=None, dry_run=False):
+    """Compare project witnesses with Home receipts without claiming the transfer."""
+    from scripts.learning_scheduler import JournalSnapshotUnavailable, _held, _journal, _snapshot
 
-    home = home_configuration(project)
+    home = home_configuration(project, clock_only=scheduled_db is not None)
     if home is None or not permits(project, 'background') or not permits(home, 'background'):
         return
     check = _task_grants(home, project)
     try:
-        with _origin_outbox(project, check=check) as origin:
+        source = (_origin_outbox(project, check=check) if scheduled_db is None
+                  else nullcontext(Inspection(scheduled_db, check)))
+        with source as origin:
             if not origin.execute("SELECT 1 FROM sqlite_master WHERE name='home_task_lessons'").fetchone():
                 return
-            pending = {row['witness'] for row in origin.execute(
+            pending = {row[0] for row in origin.execute(
                 'SELECT witness FROM home_task_lessons WHERE ? IS NULL OR witness=?', (witness, witness))}
+        if not pending or (scheduled_db is not None and _held(home['state'] / 'worker.lock')):
+            return
         if (home['state'] / 'journal.sqlite').is_file():
-            with _origin_outbox(home, check=check) as owner:
+            check()
+            receipts = (_snapshot(_journal(home['state']), read_only=True) if dry_run
+                        else _origin_outbox(home))
+            with receipts as db:
+                owner = Inspection(db, check)
                 if owner.execute("SELECT 1 FROM sqlite_master WHERE name='received_home_task_status'").fetchone():
-                    pending.difference_update(row['witness'] for row in owner.execute(
-                        "SELECT witness FROM received_home_task_status WHERE status!='awaiting_timer'"))
+                    pending.difference_update(row[0] for row in owner.execute(
+                        "SELECT witness FROM received_home_task_status WHERE status!='awaiting_timer' "
+                        "AND witness IN (SELECT value FROM json_each(?))", (json.dumps(list(pending)),)))
         check()
-    except (InspectionStopped, OSError, sqlite3.Error):
+    except JournalSnapshotUnavailable:
+        # A preview must not report a live Home journal as an empty queue.
+        raise
+    except (InspectionStopped, OSError, ValueError, sqlite3.Error):
         return
-    if pending:
-        wake(home, home_lesson_origin=project['root'], **({'home_lesson_witness': witness} if witness else {}))
+    return home if pending else None
+
+
+def wake_task_destination(project, *, witness=None, scheduled=False):
+    from scripts.learning import wake
+    from scripts.learning_scheduler import policy
+
+    if home := _task_destination(project, witness=witness):
+        options = {'home_lesson_witness': witness} if witness else {}
+        if scheduled and policy(home):
+            options['scheduler'] = True
+        wake(home, home_lesson_origin=project['root'], **options)
 
 
 class TransferPaused(ValueError):
@@ -1157,7 +1186,45 @@ def _pending_corrections(project, *, worker):
         cursor = rows[-1]['rowid']
 
 
-def dispatch(project, *, worker=False):
+def pending_home_delivery(db, project, *, dry_run=False):
+    """Check the shared project outbox without claiming any work."""
+    if (project.get('scope') != 'project' or project.get('hermes') or project.get('task_profile')
+            or not _enabled(project) or not permits(project, 'capture') or not permits(project, 'background')):
+        return False
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('home_task_lessons','home_lesson_routes')")}
+    if 'home_task_lessons' in tables and _task_destination(project, scheduled_db=db, dry_run=dry_run):
+        return True
+    if 'home_lesson_routes' in tables:
+        for harness, target, rule in db.execute(
+                "SELECT harness,target,rule FROM home_lesson_routes WHERE status='pending'"):
+            try:
+                target = json.loads(target)
+                if 'owner_root' in target or target['project_root'] != str(project['root']):
+                    continue
+                _check_target(None, {'target': target, 'rule': rule},
+                              check_version=True, harness=harness, origin=project)
+            except (EnrollmentUnavailable, OSError, KeyError, TypeError, ValueError):
+                continue
+            return True
+    return False
+
+
+def deliver_home(project, *, lock_fd):
+    """A transfer alone must not drain local tasks or wake linked projects."""
+    from scripts.learning_scheduler import launch_approved, service_queue_allowed
+    from scripts.learning_worker import project_lock
+
+    with project_lock(project, lock_fd):
+        if not launch_approved(project, scheduled=True) or not service_queue_allowed(project):
+            return
+        dispatch(project, worker=True, home_only=True)
+    # Never wait for the Home worker while holding the project lock.
+    if launch_approved(project, scheduled=True):
+        wake_task_destination(project, scheduled=True)
+
+
+def dispatch(project, *, worker=False, home_only=False):
     from scripts.learning import connection, require_worker_enrollment, wake
 
     # Only the shared outbox has passed session import and can be verified
@@ -1175,6 +1242,9 @@ def dispatch(project, *, worker=False):
         remaining -= 1
         try:
             target = json.loads(entry['target'])
+            if home_only and isinstance(target, dict) and 'owner_root' in target:
+                remaining += 1
+                continue
             if not isinstance(target, dict) or target.get('project_root') != str(project['root']):
                 raise ValueError('The lesson does not match the originating project')
             owner_root = target.get('owner_root')
@@ -1215,7 +1285,14 @@ def dispatch(project, *, worker=False):
                 previous = status = 'forwarded'
                 reason = 'Delivered. Skipped worker wake because approval or the skill changed.'
             else:
-                wake(home)
+                if home_only:
+                    # The correction is durable. Let Home apply its own schedule
+                    # instead of waking an unrelated item at the head of its queue.
+                    from scripts.learning_scheduler import start
+
+                    start(home)
+                else:
+                    wake(home)
                 continue
         with connection(project, worker=worker) as origin:
             origin.execute('UPDATE home_lesson_routes SET status=?,reason=? WHERE witness=? AND status=? AND target=?',

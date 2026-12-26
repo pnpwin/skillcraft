@@ -118,13 +118,13 @@ class HomeLearningTest(unittest.TestCase):
         self.assertEqual(self.routes(), [])
         self.assertEqual(self.home_rows(), [])
 
-    def test_allowed_alias_routes_to_an_independently_enrolled_project_owner(self):
+    def enroll_linked_owner(self, name):
         owner = self.home / 'work' / 'owner'
-        owned = owner / '.agents/skills' / self.source.name
+        owned = owner / '.agents/skills' / name
         owned.mkdir(parents=True)
         markdown = owned / 'SKILL.md'
-        markdown.write_bytes((self.source / 'SKILL.md').read_bytes())
-        link = self.project / '.agents/skills' / self.source.name
+        markdown.write_text((self.source / 'SKILL.md').read_text().replace(self.source.name, name))
+        link = self.project / '.agents/skills' / name
         link.parent.mkdir(parents=True)
         link.symlink_to(owned, target_is_directory=True)
         policy_path = self.project / learning.CONFIG
@@ -134,7 +134,10 @@ class HomeLearningTest(unittest.TestCase):
         raw['linked_skill_roots'] = [str(owned.parent)]
         write_json(policy_path, raw)
         self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        return owner, markdown, link
 
+    def test_allowed_alias_routes_to_an_independently_enrolled_project_owner(self):
+        owner, markdown, link = self.enroll_linked_owner(self.source.name)
         active = learning.config_for(self.project)
         loaded = [entry for entry in learning.source_inventory(active) if Path(entry['path']) == markdown]
         self.assertEqual(len(loaded), 1)
@@ -154,6 +157,71 @@ class HomeLearningTest(unittest.TestCase):
         (owner_policy['state'] / 'enabled').unlink()
         with self.assertRaisesRegex(ValueError, 'Destination Learning approval changed'):
             learning_home.validate_routes(owner_policy, rows)
+
+    def test_project_timer_limits_home_delivery_to_its_own_queue(self):
+        from scripts import learning_after_turn, learning_batch, learning_scheduler as scheduler, learning_worker
+
+        path = self.project / learning.CONFIG
+        raw = json.loads(path.read_bytes())
+        raw['automation'].update(scheduler={'drain_queue': False}, periodic_review={'enabled': False})
+        write_json(path, raw)
+        write_json(self.home / learning.CONFIG, {**raw, 'scope': 'home'})
+        self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        home = learning.config_for(self.home)
+        owner, _, _ = self.enroll_linked_owner('report-other')
+        config = learning.config_for(self.project)
+        with patch.object(learning_home, 'dispatch'):
+            self.use_and_correct(session='other', bind_home=False)
+            self.use_and_correct(session='personal')
+        now = scheduler.time.time()
+        stamp = scheduler._timestamp(now).isoformat()
+        with learning.connection(home) as db:
+            learning_batch.due(db, home['automation'])
+            db.execute('UPDATE learning_automation_schedule SET last_started_at=? WHERE id=1', (stamp,))
+            learning_after_turn.ensure_schema(db)
+            db.execute("INSERT INTO after_turn_queue(witness,topic,row_ids,source_harness,source_session,"
+                       "source_turn,created_at,updated_at) VALUES('older','sample','[]','codex','a','1',?,?)",
+                       (stamp, stamp))
+            self.assertFalse(scheduler.ready(db, home))
+        with learning.connection(config) as db:
+            learning_batch.due(db, config['automation'])
+            db.execute('UPDATE learning_automation_schedule SET last_started_at=? WHERE id=1', (stamp,))
+            self.assertTrue(scheduler.next_queued(db, config))
+            self.assertFalse(scheduler.ready(db, config))
+            marker = learning.learning_state(self.home) / 'enabled'
+            held = marker.rename(marker.with_name('withheld'))
+            self.assertFalse(learning_home.pending_home_delivery(db, config))
+            held.rename(marker)
+            self.assertTrue(learning_home.pending_home_delivery(db, config))
+        self.wake.reset_mock()
+        records = {k: v for k, v in scheduler.registry.read().items() if v['root'] == str(self.project)}
+        scheduler._tick(records, dry_run=False)
+        with (patch.object(scheduler.time, 'time', return_value=now + 3600),
+              patch.object(scheduler, '_launchagent_active', return_value=True),
+              patch.object(scheduler, 'start', wraps=scheduler.start) as arm,
+              patch.object(learning_worker, 'work') as ordinary):
+            records = {k: v for k, v in scheduler.registry.read().items() if v['root'] == str(self.project)}
+            scheduler._tick(records, dry_run=False)
+            self.wake.assert_called_once_with(config, scheduler=True, home_delivery=True)
+            self.wake.reset_mock()
+            with learning.private_worker_file(config['state'] / 'worker.lock') as lock:
+                self.assertEqual(learning.main(['work', str(self.project), '--scheduler', '--home-delivery',
+                                                '--lock-fd', str(os.dup(lock.fileno()))]), 0)
+            ordinary.assert_not_called()
+            arm.assert_called_once_with(home)
+        self.wake.assert_not_called()
+        self.assertEqual(len(self.home_rows()), 1)
+        with learning.connection(home) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT status FROM after_turn_queue')], ['pending', 'pending'])
+            self.assertEqual(scheduler.next_queued(db, home)['witness'], 'older')
+            self.assertFalse(scheduler.ready(db, home))
+        with learning.connection(config) as db:
+            self.assertFalse(learning_home.pending_home_delivery(db, config))
+            self.assertEqual(dict(db.execute('SELECT session,status FROM home_lesson_routes')),
+                             {'personal': 'forwarded', 'other': 'pending'})
+            self.assertTrue(scheduler.next_queued(db, config))
+        with learning.connection(learning.config_for(owner)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 0)
 
     def test_cannot_forward_after_origin_changes_or_retarget_after_source_changes(self):
         self.use_and_correct()
