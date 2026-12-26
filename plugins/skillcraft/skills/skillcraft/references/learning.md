@@ -1939,8 +1939,10 @@ establish an outage or a login failure.
 For a structured Codex Reflect request, the runner watches for sustained
 blank output after text has begun. It requests an interrupt when at least
 256 consecutive empty or whitespace-only text events for that turn span
-15 seconds. New nonblank text resets the count. Silence and a quick burst
-of indentation do not qualify. A terminal already received takes precedence.
+at least 20 seconds. New nonblank text resets the count. Silence and a
+quick burst of indentation do not qualify. A terminal already received
+takes precedence. An unusually long run of valid JSON whitespace can
+also meet both conditions. The runner cannot predict what would follow.
 
 If the runner stops the stream, `run.json` records `interrupted` and
 `blank_output`. The timing receipt records local cancellation. Inspect the

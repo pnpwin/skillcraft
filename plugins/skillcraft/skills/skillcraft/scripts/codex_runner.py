@@ -176,7 +176,7 @@ class _ReflectProgress:
                 self.blanks += 1
                 # Require both volume and elapsed receipt time. Silence after
                 # a burst of indentation cannot turn that burst into a stall.
-                stalled = self.blanks >= 256 and received_ms - self.first_blank_ms >= 15_000
+                stalled = self.blanks >= 256 and received_ms - self.first_blank_ms >= 20_000
         return stalled
 
 
@@ -810,6 +810,7 @@ def run_request(r, *, dispatch=None):
     status, error, error_code = "preflight_error", None, None
     thread_id = turn_id = None
     messages = []
+    prompt = r.get("prompt", "")
     explicit_confirmed = None
     telemetry = {"status": "unavailable", "skill_invocations": [], "transport_health": []}
     collector = None
@@ -933,7 +934,6 @@ def run_request(r, *, dispatch=None):
             if "trigger_context" in r:
                 rpc.request("thread/inject_items", {"threadId": thread_id,
                                                     "items": _history_items(r["trigger_context"])})
-            prompt = r.get("prompt", "")
             user_input = [{"type": "text", "text": prompt}]
             if r.get("attach_skill"):
                 user_input.append({"type": "skill", "name": candidate["id"], "path": str(staged_path)})
@@ -979,7 +979,6 @@ def run_request(r, *, dispatch=None):
                     error = "Codex Reflect stopped after sustained blank output"
                     # Freeze cancellation before the interrupt. A late success
                     # cannot supply an answer or replace the local decision.
-                    items = [item for item in items if item.get("type") not in {"agentMessage", "assistantMessage"}]
                     request_timing = _request_timing(request_started_ms, thread_id, turn_id,
                                                      rpc.notification_receipts[:progress.seen],
                                                      (time.monotonic_ns() // 1_000_000, "cancelled"))
@@ -999,9 +998,16 @@ def run_request(r, *, dispatch=None):
             else:
                 status = done.get("status") or "turn_error"
                 error = "Codex turn did not complete successfully"
-            messages = _messages(r, items, thread_id, turn_id)
+            observed = _messages(r, items, thread_id, turn_id)
+            if error_code == "blank_output":
+                # Check the tool policy without copying the interrupted
+                # payload into messages, the response or the transcript.
+                items.clear()
+                prompt = ""
+            else:
+                messages = observed
             if r.get("text_only") and any(part.get("type") == "tool"
-                                          for message in messages for part in message["content"]):
+                                          for message in observed for part in message["content"]):
                 raise ValueError("Text-only Codex turn emitted a tool call")
             if r.get("attach_skill"):
                 durable = []
@@ -1052,7 +1058,7 @@ def run_request(r, *, dispatch=None):
         response_text = _final_response(items)
         (output / "response.txt").write_text(response_text, encoding="utf-8")
         (output / "transcript.md").write_text(
-            "## Eval Prompt\n\n" + r.get("prompt", "") + "\n\n## Messages\n\n" +
+            "## Eval Prompt\n\n" + prompt + "\n\n## Messages\n\n" +
             "\n\n".join(f"### {m['type']}\n\n```json\n{json.dumps(m, ensure_ascii=False, indent=2)}\n```" for m in messages),
             encoding="utf-8")
         if r.get("attach_skill") and not (output / "codex_attachment.json").exists():
@@ -1124,8 +1130,10 @@ def run_request(r, *, dispatch=None):
     # A client that lost its parent before admission has no response or usage.
     # Keep the diagnostic receipt distinct from an issued turn.
     if dispatch is None or request_started_ms is not None:
-        _json(output / "usage.json", _usage_report(rpc.notifications if rpc else [], thread_id, turn_id,
-                                                   r.get("mode"), telemetry))
+        usage = _usage_report(rpc.notifications if rpc else [], thread_id, turn_id, r.get("mode"), telemetry)
+        if error_code == "blank_output" and usage["executor"] is not None:
+            usage["partial"] = True
+        _json(output / "usage.json", usage)
     _json(output / "telemetry.json", telemetry)
     model = r.get("model", {})
     result = {"schema_version": 1, "harness": "codex", "run_id": run_id,
