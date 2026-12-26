@@ -413,11 +413,13 @@ class BackgroundTimingTests(unittest.TestCase):
                     self.assertNotIn('late answer', path.read_text())
 
     def test_interrupted_reflect_omits_tool_output_and_keeps_usage_partial(self):
+        from scripts import learning_resources
+
         start = self.notification('item/agentMessage/delta', delta='{')
         tool = self.notification('item/completed', item={'type': 'commandExecution', 'id': 'tool',
                                  'command': 'private command', 'aggregatedOutput': 'private output'})
         spaces = [self.notification('item/agentMessage/delta', delta=' ')] * 300
-        usage = self.notification('thread/tokenUsage/updated', tokenUsage={'total': {'inputTokens': 17}})
+        usage = self.notification('thread/tokenUsage/updated', tokenUsage={'total': {'inputTokens': 17, 'totalTokens': 23}})
         for text_only in (False, True):
             with self.subTest(text_only=text_only):
                 run, timing, calls, output = self.reflect_stream(
@@ -428,10 +430,17 @@ class BackgroundTimingTests(unittest.TestCase):
                 for path in output.iterdir():
                     self.assertNotIn('private', path.read_text(), path.name)
                 observed = json.loads((output / 'usage.json').read_text())
-                self.assertTrue(observed['partial'])
-                self.assertEqual(17, observed['executor']['tokens']['input'])
-                self.assertIsNone(observed['executor']['tokens']['output'])
-                self.assertIsNone(observed['executor']['cost'])
+                attempts = list(learning_resources._attempts(output, output.parent.resolve(), 'reflection', 'codex'))
+                summary = learning_resources._summary(attempts)
+                self.assertEqual(1, summary['model_runs'])
+                self.assertIsNone(summary['tokens']['total'])
+                self.assertIsNone(observed['executor'])
+                self.assertIsNone(observed['root_executor'])
+                partial = observed['partial_executor']
+                self.assertEqual(17, partial['tokens']['input'])
+                self.assertEqual(23, partial['total_tokens'])
+                self.assertIsNone(partial['tokens']['output'])
+                self.assertIsNone(partial['cost'])
 
     def test_reflect_preserves_progress_formatted_json_and_matching_terminal(self):
         def delta(text, **ids):

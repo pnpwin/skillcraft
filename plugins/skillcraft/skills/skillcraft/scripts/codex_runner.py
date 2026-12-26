@@ -1132,7 +1132,10 @@ def run_request(r, *, dispatch=None):
     if dispatch is None or request_started_ms is not None:
         usage = _usage_report(rpc.notifications if rpc else [], thread_id, turn_id, r.get("mode"), telemetry)
         if error_code == "blank_output" and usage["executor"] is not None:
-            usage["partial"] = True
+            # Preserve the observation without feeding incomplete counts
+            # into resource totals or timing samples as a final reading.
+            usage["partial_executor"] = usage["executor"]
+            usage["executor"] = usage["root_executor"] = None
         _json(output / "usage.json", usage)
     _json(output / "telemetry.json", telemetry)
     model = r.get("model", {})

@@ -395,8 +395,9 @@ Statuses:
   Timing records `cancelled` even if a late terminal arrives.
   The answer, message list and transcript omit the interrupted payload.
   The original local request remains available for recovery checks.
-  If Codex reports token counters, `usage.json` marks them as `partial: true`.
-  Unreported counters and cost stay null.
+  `usage.json` keeps any reported counters under `partial_executor`.
+  The final `executor` and `root_executor` stay null, so partial readings
+  do not enter final totals. Unreported counters and cost stay null.
 - `transport_error`, `attachment_error`: protocol/collection/attachment failure.
 - `snapshot_error`: the executor modified a frozen skill or input fixture.
 - `artifact_error`: output collection failed (for example, an output symlink).
