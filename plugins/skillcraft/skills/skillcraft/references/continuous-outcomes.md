@@ -88,9 +88,10 @@ A compatible turn journal remains usable.
   recovered transcript alone, replay or history import cannot start the
   clock. A Hermes mirror preserves the original sample and timestamps.
   `pending_foreground` counts unmatched admissions on the current system
-  boot and stays null when that boot cannot be identified. A lost terminal
-  can leave one pending. This count cannot tell
-  whether the user is still waiting.
+  boot and stays null when that boot cannot be identified. After a missed
+  Stop, the source timer can clear a verified Codex terminal without adding
+  a timing sample. Unverified starts can remain pending. This count cannot
+  tell whether the user is still waiting.
 - `background` counts runner launches in eligible automation jobs, including
   procedure comparison and periodic review. `sent` counts local dispatch
   attempts at the client API, including calls rejected by the client or

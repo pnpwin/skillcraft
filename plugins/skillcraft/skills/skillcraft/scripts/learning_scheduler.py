@@ -1748,6 +1748,10 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
     try:
         with _existing_journal(path, config) as db, db:
             db.row_factory = sqlite3.Row
+            if not config.get('task_profile') and priority.enabled(config):
+                from scripts import learning_codex_terminal
+
+                learning_codex_terminal.ended(_inspection(db, config, record), config, retire=True)
             report = _inspect(db, config, record, now, check_linked=not review)
     except registry.InspectionStopped:
         # Roll back any schedule writes before reporting to either timer.

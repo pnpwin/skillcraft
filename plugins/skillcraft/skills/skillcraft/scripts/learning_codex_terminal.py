@@ -1,0 +1,189 @@
+"""Close an approved Codex foreground hint using only the bound rollout's terminal metadata."""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+
+from scripts import learning_desktop as desktop, learning_timing as clock, learning_timing_store as timing
+
+
+_DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}')
+_TAIL = 1024 * 1024
+_INVALID = (AttributeError, KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError)
+
+
+def _profile(config):
+    codex = config['automation']['harnesses']['codex']
+    return Path(codex.get('codex_home') or Path.home() / '.codex').resolve()
+
+
+def _rollout(profile, stamp, session):
+    return profile / 'sessions' / stamp[:4] / stamp[5:7] / stamp[8:10] / f'rollout-{stamp}-{session}.jsonl'
+
+
+def _matches(data, session, turn):
+    return (data.get('turn_id') == turn and data.get('root_turn_id', turn) == turn
+            and data.get('thread_id', session) == session and data.get('session_id', session) == session
+            and not data.get('parent_turn_id'))
+
+
+def _token(stream, source, grant, turn, position):
+    # Also bind the last part of the accepted prefix, in case the same file is rewritten.
+    stream.seek(max(0, position - 4096))
+    prefix = stream.read(position - stream.tell())
+    fields = [source, grant, turn, position]
+    return sha256(json.dumps(fields).encode() + prefix).hexdigest()
+
+
+def reference(config, session, turn, meta):
+    """Pin a live, top-level request. Never discover transcripts by directory scan."""
+    try:
+        if (not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn)
+                or not isinstance(meta.get('timing'), dict) or meta['timing'].get('live') is not True):
+            return
+        profile = _profile(config)
+        if profile != Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve():
+            return
+        path = Path(meta['rollout'])
+        stamp = path.name[8:27]
+        if not _DATE.fullmatch(stamp) or path != _rollout(profile, stamp, session):
+            return
+        root = str(config['root'])
+        with desktop._native_rollout({'transcript_path': path}, session, root, profile,
+                                     terminal_only=True) as (stream, size, source):
+            # Submit follows the native start and context, before the user text.
+            start = stream.tell()
+            if size > start + _TAIL:
+                stream.seek(size - _TAIL)
+                stream.readline(_TAIL)
+            started = context = False
+            while stream.tell() < size:
+                line = stream.readline(size - stream.tell())
+                if not line.endswith(b'\n'):
+                    return
+                if b'"task_started"' not in line and b'"turn_context"' not in line:
+                    continue
+                row = json.loads(line)
+                data = row['payload']
+                if row['type'] == 'event_msg' and data.get('type') == 'task_started':
+                    attribution = data.get('turn_attribution') or {}
+                    started = (_matches(data, session, turn) and not attribution.get('parent_turn_id')
+                               and attribution.get('turn_id', turn) == turn
+                               and attribution.get('root_turn_id', turn) == turn)
+                    context = False
+                elif started and row['type'] == 'turn_context':
+                    context = _matches(data, session, turn) and data.get('cwd') == root
+                    if not context:
+                        return
+            if started and context:
+                grant = config['fingerprint'], desktop._approval_stamp(config)
+                return stamp, size, _token(stream, source, grant, turn, size)
+    except _INVALID:
+        return None
+
+
+def remember(db, seq, ref):
+    """An optional reference expires atomically with the existing live start."""
+    db.execute("""CREATE TABLE IF NOT EXISTS codex_open_rollouts (
+                  seq INTEGER PRIMARY KEY, stamp TEXT NOT NULL, position INTEGER NOT NULL, token TEXT NOT NULL)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS codex_rollout_removed AFTER DELETE ON request_starts
+                  BEGIN DELETE FROM codex_open_rollouts WHERE seq=OLD.seq; END""")
+    db.execute('INSERT OR REPLACE INTO codex_open_rollouts VALUES(?,?,?,?)', (seq, *ref))
+
+
+def _scan(stream, size, session, turn):
+    """Stop at a partial line. Only top-level terminal events count, including failures."""
+    key = turn.encode()
+    limit = min(size, stream.tell() + desktop.MAX_RECORD_BYTES)
+    while stream.tell() < limit:
+        before = stream.tell()
+        line = stream.readline(min(desktop.MAX_RECORD_BYTES + 1, size - before))
+        if not line.endswith(b'\n'):
+            stream.seek(before)
+            break
+        if key not in line or b'"event_msg"' not in line:
+            continue
+        row = json.loads(line)
+        data = row['payload']
+        if (row['type'] == 'event_msg' and data.get('type') in desktop.ABORTED | {'task_complete'}
+                and _matches(data, session, turn)):
+            return True
+    return False
+
+
+def _probe(config, grant, session, turn, stamp, position, token, advance):
+    if (not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn) or not _DATE.fullmatch(stamp)
+            or type(position) is not int or position <= 0):
+        return
+    profile = _profile(config)
+    event = {'transcript_path': _rollout(profile, stamp, session)}
+    with desktop._native_rollout(event, session, str(config['root']), profile,
+                                 terminal_only=True) as (stream, size, source):
+        if (position >= size or position < stream.tell()
+                or token != _token(stream, source, grant, turn, position)):
+            return
+        if size - position > _TAIL:
+            # Try the latest terminal first even on a long turn. Peer checks are
+            # read-only and bounded. The owning timer also advances older gaps.
+            stream.seek(size - _TAIL)
+            stream.readline(_TAIL)
+            if _scan(stream, size, session, turn):
+                return True
+            if not advance:
+                return
+            stream.seek(position)
+        if _scan(stream, size, session, turn):
+            return True
+        end = stream.tell()
+        if advance and end - position >= _TAIL:
+            return end, _token(stream, source, grant, turn, end)
+
+
+def ended(db, config, *, retire=False):
+    """A peer can discount an exact terminal. Only the owning timer can persist a change."""
+    if (not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_open_rollouts'").fetchone()
+            or not db.execute('SELECT 1 FROM codex_open_rollouts LIMIT 1').fetchone()
+            or not timing._supported(db)):
+        return set()
+    rows = db.execute("""SELECT r.seq,m.session,m.turn,r.stamp,r.position,r.token,s.boot
+                         FROM codex_open_rollouts r JOIN request_starts s ON s.seq=r.seq
+                         JOIN messages m ON m.seq=s.seq WHERE m.harness='codex' AND m.role='user'""").fetchall()
+    if not rows:
+        return set()
+    try:
+        grant = config['fingerprint'], desktop._approval_stamp(config)
+    except _INVALID:
+        return set()
+    closed, progress = {}, {}
+    boot = clock.boot_id()
+    for seq, session, turn, stamp, position, token, observed in rows:
+        if observed and boot and boot != observed:
+            continue
+        db.check()
+        try:
+            result = _probe(config, grant, session, turn, stamp, position, token, retire)
+        except _INVALID:
+            continue
+        if result is True:
+            closed[seq] = token
+        elif result:
+            progress[seq] = (*result, token)
+    if not closed and not progress:
+        return set()
+    if retire:
+        db.execute('BEGIN IMMEDIATE')
+    db.check()
+    try:
+        if desktop._approval_stamp(config) != grant[1]:
+            return set()
+    except _INVALID:
+        return set()
+    if retire:
+        for seq, token in closed.items():
+            db.execute("""DELETE FROM request_starts WHERE seq=? AND EXISTS (
+                          SELECT 1 FROM codex_open_rollouts WHERE seq=? AND token=?)""", (seq, seq, token))
+        for seq, (position, updated, previous) in progress.items():
+            db.execute('UPDATE codex_open_rollouts SET position=?,token=? WHERE seq=? AND token=?',
+                       (position, updated, seq, previous))
+    return set(closed)

@@ -1455,6 +1455,11 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             return False
         capture = {**config, **scope}
         observed = timer_target(capture)
+    rollout = None
+    if harness == 'codex' and role == 'user' and scope_root and journal.enabled(config):
+        from scripts import learning_codex_terminal
+
+        rollout = learning_codex_terminal.reference(config, session, turn, journal._metadata(capture_facts))
     with connection(capture) as db:
         if journal.opencode_exclusion(db, config, (harness, session, turn), receipt):
             return False
@@ -1509,6 +1514,8 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             from scripts.learning_timing_store import begin
 
             request_open = begin(db, message.lastrowid, journal._metadata(capture_facts).get('timing'))
+            if request_open and rollout:
+                learning_codex_terminal.remember(db, message.lastrowid, rollout)
             # Legacy feedback remains adjacent. A durable, same-session link
             # can independently revise a journal result after a later turn.
             if target_turn or (harness == 'codex' and explicit_target):
