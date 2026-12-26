@@ -292,6 +292,8 @@ flowchart TD
     TICK --> CHECKPATH{"Registered directory validation"}
     CHECKPATH -->|Project directory missing| ROOTPROBE["Keep journal and queue, back off project checks"]
     ROOTPROBE -->|Probe due or renewed enrollment| CHECKPATH
+    CHECKPATH -->|Project replaced or return unverified| CONFIRMROOT["Pause Learning and keep existing history"]
+    CONFIRMROOT -->|Original directory returns or owner confirms the same restored project| CHECKPATH
     CHECKPATH -->|Link loop or file in place of a project or profile parent| INVALIDPATH["Skip this scope and keep the retry deadline and failure count"]
     CHECKPATH -->|Temporary I/O error| PATHRETRY["Defer this scope and retry later"]
     CHECKPATH -->|Valid| RECHECK{"Current approval, quiet interval since live activity and lock available?"}

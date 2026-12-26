@@ -554,9 +554,14 @@ class LearningTest(unittest.TestCase):
             self.enable()
 
     def test_legacy_marker_allows_evidence_but_requires_reenable_for_models(self):
+        from scripts.learning_scheduler_registry import ProjectChanged, confirm_project
+
         marker = self.config['state'] / 'enabled'
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(self.config['fingerprint'] + '\n')
+        with self.assertRaises(ProjectChanged):
+            learning.config_for(self.project)
+        confirm_project(self.project)
         legacy = learning.config_for(self.project)
         self.assertIsNone(legacy['approval'])
         with self.assertRaisesRegex(ValueError, 're-enable'):

@@ -852,6 +852,88 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT turn FROM messages').fetchall(), [('1',)])
             self.assertEqual(db.execute('SELECT topic FROM after_turn_queue').fetchall(), [('sample',)])
 
+    def test_replacement_does_not_run_or_rebind_a_registered_project(self):
+        config = self.config()
+        journal = self.journal(config)
+        scheduler.start(config)
+        root = config['root']
+        original = journal.read_bytes()
+        parked = root.rename(self.home / 'away')
+        self.check('project_missing')
+        root.mkdir()
+        before = registry.read()
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            scheduler.register(config)
+        self.now += 60
+        self.check('project_confirmation_required', dry_run=True)
+        self.assertEqual(before, registry.read())
+        with patch.object(scheduler, '_recovery_scope', side_effect=AssertionError('unexpected recovery')):
+            self.check('project_confirmation_required')
+        self.wake.assert_not_called()
+        self.assertEqual(original, journal.read_bytes())
+        root.rmdir()
+        parked.rename(root)
+        self.now += scheduler.RETRY_DELAYS[-1]
+        self.check('started')
+        self.wake.assert_called_once_with(config, scheduler=True)
+
+    def test_recovery_rechecks_a_replacement_after_waiting_for_the_lock(self):
+        from scripts.learning_experience_publish import recover_interrupted, recovery_scopes
+
+        config = self.config()
+        self.journal(config)
+        scheduler.register(config)
+        (config['state'] / 'linked-pending.json').write_text('{}')
+        scope, = recovery_scopes(config['root'])
+        record, = registry.read().values()
+        config['root'].rename(self.home / 'away')
+        config['root'].mkdir()
+        with patch('scripts.learning_linked_publication.recover_pending', return_value=[]) as rollback:
+            with self.assertRaises(registry.ProjectChanged):
+                recover_interrupted(scope)
+            rollback.assert_not_called()
+        with patch.object(scheduler, '_journal') as opened:
+            with self.assertRaises(registry.ProjectChanged):
+                scheduler._recovery_scope(record)
+            opened.assert_not_called()
+
+    def test_legacy_registration_cannot_guess_continuity_between_ticks(self):
+        replacement = self.home / 'other'
+        replacement.mkdir()
+        config = self.config()
+        self.journal(config)
+        scheduler.start(config)
+        path = registry.directory() / 'registry.json'
+        data = json.loads(path.read_text())
+        data.pop('projects')
+        path.write_text(json.dumps(data))
+        config['root'].rename(self.home / 'away')
+        replacement.rename(config['root'])
+        self.now += 60
+        self.check('project_confirmation_required')
+        self.wake.assert_not_called()
+
+    def test_legacy_registration_cannot_guess_the_identity_after_an_absence(self):
+        config = self.config()
+        journal = self.journal(config)
+        scheduler.start(config)
+        with registry._edit_registry(create=False) as data:
+            data.pop('projects')
+        parked = config['root'].rename(self.home / 'away')
+        self.check('project_missing')
+        parked.rename(config['root'])
+        self.now += 60
+        self.check('project_confirmation_required')
+        self.now += scheduler.RETRY_DELAYS[-1]
+        self.check('project_confirmation_required')
+        self.wake.assert_not_called()
+        original = journal.read_bytes()
+        self.configs.clear()
+        registry.confirm_project(config['root'])
+        self.check('policy_unavailable_or_disabled')
+        self.assertEqual(original, journal.read_bytes())
+        self.wake.assert_not_called()
+
     def test_missing_project_resumes_on_registration_and_preserves_worker_backoff(self):
         config = self.config()
         config['sources'] = ['sessions']

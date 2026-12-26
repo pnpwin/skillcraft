@@ -22,8 +22,15 @@ _rollback_check = ContextVar("scheduled_rollback_check", default=None)
 
 @contextmanager
 def checking_rollback(check):
-    """Bind the scheduler's permission check to this synchronous recovery pass."""
-    token = _rollback_check.set(check)
+    """Keep outer permission checks active during nested recovery."""
+    previous = _rollback_check.get()
+
+    def recheck():
+        if previous is not None:
+            previous()
+        check()
+
+    token = _rollback_check.set(recheck)
     try:
         yield
     finally:

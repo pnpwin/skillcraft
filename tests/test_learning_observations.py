@@ -177,6 +177,12 @@ class SessionObservationsTests(unittest.TestCase):
             return json.loads(out.getvalue())
 
         candidate = action('stage', str(self.project), str(draft))
+        parked = self.project.rename(self.home / 'away')
+        self.project.mkdir()
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            learning.candidate_config(self.project)
+        self.project.rmdir()
+        parked.rename(self.project)
         with patch('scripts.learning_candidates.verify_candidate',
                    return_value={'candidate': candidate, 'trusted_pass': False, 'reason': 'test'}) as verify:
             result = action('verify-now', str(self.project), candidate['id'], '--evals', str(self.home / 'eval.json'),

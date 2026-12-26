@@ -107,12 +107,20 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         after = self.db.execute('SELECT next_due_at FROM periodic_review_schedule').fetchone()[0]
         self.assertEqual(scheduler, after)
 
-    def test_worker_runs_ordinary_learning_before_periodic_batch(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        state = Path(temporary.name) / 'journal'
-        root = state.parent / 'project'
+    def worker_scope(self):
+        from scripts.learning import learning_state
+        from scripts.learning_scheduler_registry import bind_project, project_identity
+
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, 'home', return_value=home))
+        root = home / 'project'
         root.mkdir()
+        state = learning_state(root)
+        bind_project(root, state, project_identity(root, state=state))
+        return root, state
+
+    def test_worker_runs_ordinary_learning_before_periodic_batch(self):
+        root, state = self.worker_scope()
         config = {
             'root': root, 'state': state, 'automation_needs_approval': False,
             'activity_v1': None, 'automation': {
@@ -137,10 +145,8 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         self.assertEqual('empty', report['periodic_review']['status'])
 
     def test_worker_preserves_learning_result_when_periodic_approval_is_stale(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
-        config = {**self.config, 'root': root, 'state': root / 'journal', 'automation_needs_approval': False}
+        root, state = self.worker_scope()
+        config = {**self.config, 'root': root, 'state': state, 'automation_needs_approval': False}
         from scripts.learning import connection
         from unittest.mock import patch
 
@@ -157,11 +163,7 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
             self.assertEqual('pending', active_batch(db)['status'])
 
     def test_worker_wakes_and_dispatches_reflect_queued_by_periodic_review(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        state = Path(temporary.name) / 'journal'
-        root = state.parent / 'project'
-        root.mkdir()
+        root, state = self.worker_scope()
         config = {
             'root': root, 'state': state, 'automation_needs_approval': False,
             'activity_v1': True, 'managed_defaults': True, 'automation': {
@@ -211,11 +213,7 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         self.assertTrue(any(call.get('after_turn_id') is not None for call in batch_calls))
 
     def test_manual_worker_run_dispatches_only_periodic_review(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        state = Path(temporary.name) / 'journal'
-        root = state.parent / 'project'
-        root.mkdir()
+        root, state = self.worker_scope()
         config = {
             'root': root, 'state': state, 'automation_needs_approval': False,
             'activity_v1': None, 'automation': {
@@ -233,11 +231,7 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
         self.assertEqual('done', report['periodic_review']['status'])
 
     def test_explicit_reflection_does_not_dispatch_due_periodic_review(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        state = Path(temporary.name) / 'journal'
-        root = state.parent / 'project'
-        root.mkdir()
+        root, state = self.worker_scope()
         config = {
             'root': root, 'state': state, 'automation_needs_approval': False,
             'activity_v1': None, 'automation': {

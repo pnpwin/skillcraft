@@ -19,7 +19,13 @@ sequence, oldest pending task age in seconds and a worker outcome.
 For a missing project, the registry records a bounded `root_misses` count
 and a separate `root_probe_at` timestamp. `project_missing` and
 `project_suspended` expose this time as `next_due_at` without changing
-the worker's `retry_at`. Missing measurements are null. A registry error can set a top-level
+the worker's `retry_at`. The registry's private `projects` map records the device,
+inode and creation time when available of the project directory for each
+Learning state path. Shared and Hermes journals have separate entries,
+including capture-only enrollments with no scheduled job. Directory
+continuity grants no permissions.
+`project_confirmation_required` keeps the journal and defers the next check.
+Missing measurements are null. A registry error can set a top-level
 `reason` with an empty list. The scope's `status.scheduler` also reports
 `registered`. A successful handoff has reason `started`. Only journal
 receipts establish the actual batch or publication result.

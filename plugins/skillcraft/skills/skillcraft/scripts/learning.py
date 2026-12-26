@@ -21,6 +21,7 @@ if __name__ == '__main__':
 
 from scripts.harness import HARNESSES
 from scripts.learning_editable import EDITABLE_DEFAULTS_APPROVAL_VERSION, effective_editable
+from scripts.learning_scheduler_registry import ProjectChanged, bind_project, project_identity
 from scripts.utils import EXCLUDED, digest, read_json, safe_id, tree_hash
 
 CONFIG = Path('.skillcraft/learning.json')
@@ -475,6 +476,8 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         root, snapshot, managed = source
         from scripts.learning_defaults import preferences
 
+        state = learning_state(root, hermes_home)
+        project_id = project_identity(root, state=state)
         owner_preferences = {} if enrolling else preferences()
         # A local opt-out can suspend an existing grant, never create one.
         continuous_disabled = owner_preferences.get('continuous_learning') is False
@@ -503,7 +506,6 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         sources = raw.get('sources', ['sessions', 'evals'])
         if not isinstance(sources, list) or any(x not in {'sessions', 'evals'} for x in sources):
             raise ValueError('Learning sources must be sessions and/or evals')
-        state = learning_state(root, hermes_home)
         approval = None
         automation_inputs = None
         activity_v1 = None
@@ -605,6 +607,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 and (automation is None or automation.get('reflect') is not True)):
             activity_v1 = None
         return apply_permissions({'root': root, 'state': state, 'skills': skills, 'sources': sources,
+                '_project_identity': project_id,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
                 'linked_publication_approval': linked_publication_approval,
@@ -689,6 +692,7 @@ def approval_record(config):
     grants = {name: grant for name, settings in config['skills'].items() if (grant := source_grant(settings))}
     if grants:
         record['linked_publication'] = grants
+    bind_project(config['root'], config['state'], config.get('_project_identity'))
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
@@ -851,11 +855,19 @@ def connection(config, *, worker=False, route_grants=None):
     guarded = worker or route_grants is not None
 
     def check():
+        if config.get('_project_identity'):
+            from scripts.learning_promotion import directory_identity
+
+            if directory_identity(config['root']) != config['_project_identity']:
+                raise ProjectChanged
         if guarded:
             require_worker_enrollment(config, route_grants=route_grants)
 
     check()
     state = config['state']
+    if config.get('managed_defaults') and config.get('hermes') and not (state / 'journal.sqlite').exists():
+        # A confirmed shared policy can predate the first profile journal.
+        bind_project(config['root'], state, config['_project_identity'])
     if config.get('task_profile') and (worker or '_profile_directories' in config):
         from scripts.learning_profile import profile_database
 
@@ -910,6 +922,8 @@ def connection(config, *, worker=False, route_grants=None):
         with db, recording(db, config, check=check):
             check()
             yield db
+            if not guarded:
+                check()
 
 
 def queue(db, witness):
@@ -2295,6 +2309,7 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None, regist
     root = project.resolve(strict=True)
     if not root.is_dir():
         raise ValueError('Enable Learning from a project or home directory')
+    project_id = project_identity(root, state=learning_state(root))
     scope = 'home' if root == Path.home().resolve() else 'project'
     raw = automatic_policy(scope, harness, model)
     if harness == 'hermes':
@@ -2309,7 +2324,7 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None, regist
     contents = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
     state = learning_state(root)
     config = {
-        'root': root, 'scope': scope, 'state': state, 'selection': 'all',
+        'root': root, 'scope': scope, 'state': state, 'selection': 'all', '_project_identity': project_id,
         'fingerprint': sha256(contents).hexdigest(), 'automation': parse_automation(raw),
         'skills': selected_skills(root, raw, scope, 'all', hermes_home=hermes_home),
     }
@@ -2328,6 +2343,7 @@ def enroll_automatic_policy(project, harness, model, *, hermes_home=None, regist
         result = {'enabled': str(root), 'journal': str(state)}
         if hermes_home is not None:
             profile_state = learning_state(root, hermes_home)
+            bind_project(root, profile_state, project_identity(root, state=profile_state))
             marker = profile_state / 'enabled'
             grants = json.loads(approval)
             enrollment = {'config_sha256': config['fingerprint'], 'auto_import': True,
@@ -2397,6 +2413,7 @@ def hermes_approval_status(project, hermes_home):
             return {'status': 'invalid', 'reason': 'approval record cannot be read or parsed',
                     'config_sha256': None}
 
+    project_identity(root, state=learning_state(root, home))
     shared = inspect(learning_state(root) / 'enabled')
     profile = inspect(learning_state(root, home) / 'enabled', profile_marker=True)
     prefix = f'HERMES_HOME={shlex.quote(str(home))} hermes skillcraft enable {shlex.quote(str(root))}'
@@ -2560,6 +2577,7 @@ def enable_learning(args, home):
         if home is None:
             changes.append((marker, read_regular(marker), (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
         else:
+            bind_project(root, config['state'], config['_project_identity'])
             profile_approval = {'config_sha256': config['fingerprint'], 'auto_import': args.auto_import}
             if args.auto_import and approval.get('activity_v1') is True:
                 profile_approval['activity_v1'] = True
@@ -2598,6 +2616,7 @@ def candidate_action(args, config):
         if args.source:
             supplied = args.source if args.source.is_absolute() else Path.cwd() / args.source
             source = local_path(root, supplied.absolute().relative_to(root).as_posix(), directory=True)
+        bind_project(root, state, config.get('_project_identity'))
         return stage_candidate(content_path=draft, state_dir=state, project_root=root, name=draft.name,
                                kind='revision' if source else 'new', source_path=source,
                                collision_roots=collision_roots, home_root=home_root)
@@ -2662,7 +2681,9 @@ def candidate_config(project):
     root = Path(project).resolve(strict=True)
     if not root.is_dir():
         raise ValueError('Choose an existing project directory')
-    return {'root': root, 'state': learning_state(root), 'scope': 'home' if root == Path.home().resolve() else 'project'}
+    state = learning_state(root)
+    return {'root': root, 'state': state, '_project_identity': project_identity(root, state=state),
+            'scope': 'home' if root == Path.home().resolve() else 'project'}
 
 
 def verify_artifact(project, harness=None, session=None, turn=None, *, topic=None, case_id=None, inspect=None):
@@ -2889,6 +2910,8 @@ def main(argv=None):
     sub.add_parser('observe', help='Read one native message envelope from stdin')
     tick = sub.add_parser('scheduler-tick', help='Check registered journals once and wake due workers')
     tick.add_argument('--dry-run', action='store_true', help='Report eligibility without writing or starting workers')
+    confirm = sub.add_parser('confirm-project', help='Reconnect a restored project to its existing Learning history')
+    confirm.add_argument('project', type=Path, help='Original canonical path of the same project')
     agent = sub.add_parser('scheduler-agent', help='Manage the optional per-user macOS scheduler')
     agent.add_argument('action', choices=('install', 'status', 'remove'))
     watch = sub.add_parser('scheduler-watch', help=argparse.SUPPRESS)
@@ -3025,10 +3048,15 @@ def main(argv=None):
         if (journal_id or args.hermes_origin) and (home is None or args.command not in ('work', 'idle-timer')):
             raise ValueError('A journal identity requires a Hermes worker or timer handoff')
         if home is not None:
-            journal_commands = {'enable', 'inventory', 'native-inventory', 'observe', 'status', 'preview', 'sync-hermes',
-                                'recover-hermes', 'periodic-turn', 'work', 'idle-timer'}
+            journal_commands = {'enable', 'confirm-project', 'inventory', 'native-inventory', 'observe', 'status',
+                                'preview', 'sync-hermes', 'recover-hermes', 'periodic-turn', 'work', 'idle-timer'}
             if not home.is_absolute() or args.command not in journal_commands:
                 raise ValueError('This command requires an absolute Hermes profile path and a supported journal operation')
+        if args.command == 'confirm-project':
+            from scripts.learning_scheduler_registry import confirm_project
+
+            print(json.dumps(confirm_project(args.project, home), ensure_ascii=False))
+            return 0
         if args.command == 'scheduler-tick':
             from scripts.learning_scheduler import tick
             launched = os.environ.pop('SKILLCRAFT_SCHEDULED_ENTRY', None) == __file__

@@ -1,7 +1,6 @@
 """Use only synthetic journals and clock readings. No timing signal authorizes work."""
 from contextlib import closing
 import json
-import shutil
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -146,7 +145,7 @@ class TimingStoreTests(unittest.TestCase):
         self.assertEqual(r['foreground']['metrics']['capture_duration_ms']['p50'], 210)
         self.assertEqual(r['foreground']['metrics']['duration_ms']['p50'], 195)
         clone = self.f.home / 'clone'
-        shutil.copytree(home, clone)
+        self.f.copy_profile(home, clone)
         self.assertEqual(learning.import_hermes(self.f.project, clone)['reason'], 'duplicate_profile')
         with learning.connection(learning.config_for(self.f.project, hermes_home=home)) as db:
             db.execute('DELETE FROM messages')

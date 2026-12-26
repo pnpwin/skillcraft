@@ -77,6 +77,9 @@ class HermesImportTest(unittest.TestCase):
 
         copied_profile = self.profile.with_name('copied Hermes profile')
         shutil.copytree(self.profile, copied_profile)
+        with self.assertRaisesRegex(ValueError, 'confirm-project'):
+            learning.import_hermes(self.project, copied_profile)
+        self.run_cli('--hermes-home', str(copied_profile), 'confirm-project', str(self.project))
         self.assertEqual(learning.import_hermes(self.project, copied_profile),
                          {'imported': 0, 'duplicates': 3, 'skipped': 0})
         self.assertEqual(journal.read_bytes(), source_bytes)

@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from plugins import skillcraft
 from scripts import learning, learning_linked_publication as linked, learning_worker
 from scripts.learning_observations import write_observation
 from scripts.runtime import require_model_consent as actual_consent, run_model as dispatch_model
@@ -419,6 +418,28 @@ class LinkedPublicationTest(unittest.TestCase):
             learning_worker.recover_revoked_scope(self.project)
         self.assertEqual(tree_hash(installed), tree_hash(self.target))
         self.assertTrue((config['state'] / 'linked-pending.json').is_file())
+
+    def test_project_change_while_waiting_for_a_linked_rollback_preserves_the_intent(self):
+        from scripts import learning_promotion
+
+        config = self.enroll(linked.AUTO_APPLY)
+        self.native.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.work(config)
+        pending = config['state'] / 'linked-pending.json'
+        intent = pending.read_bytes()
+        active = tree_hash(self.target)
+        acquire = learning_promotion._lock
+
+        def wait(state):
+            self.project.rename(self.project.with_name('away'))
+            self.project.mkdir()
+            return acquire(state)
+
+        with patch.object(learning_promotion, '_lock', wait), self.assertRaises(learning.ProjectChanged):
+            learning_worker.recover_revoked_scope(self.project)
+        self.assertEqual(tree_hash(self.target), active)
+        self.assertEqual(pending.read_bytes(), intent)
 
     def test_unverified_swap_is_restored_even_after_policy_removal(self):
         config = self.enroll(linked.AUTO_APPLY)

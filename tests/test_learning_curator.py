@@ -7,10 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-REPO = Path(__file__).resolve().parents[1]
-SCRIPT_ROOT = REPO / "plugins/skillcraft/skills/skillcraft"
-if str(SCRIPT_ROOT) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_ROOT))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
 
 from scripts import learning_curator as curator
 from scripts.utils import tree_hash
@@ -87,7 +85,9 @@ class LearningCuratorTest(unittest.TestCase):
                 self.assertEqual(0, learning.main(args))
             return json.loads(output.getvalue())
 
-        with patch.object(learning, 'learning_state', return_value=self.state):
+        with (patch.object(learning, 'learning_state', return_value=self.state),
+              patch.object(Path, 'home', return_value=self.root.parent.resolve())):
+            command('confirm-project', str(self.root.resolve()))
             command('enable', str(self.root))
             archived = command('archive', str(self.root), 'generated-skill',
                                '--source', '.agents/skills/generated-skill')

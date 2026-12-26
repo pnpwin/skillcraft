@@ -67,6 +67,19 @@ class HermesWakeTests(unittest.TestCase):
         self.spawn.assert_not_called()
         opening.assert_not_called()
 
+    def test_replacement_without_policy_cannot_trigger_hermes_recovery(self):
+        with learning.connection(self.config):
+            pass
+        self.project.rename(self.home / 'away')
+        self.project.mkdir()
+        (self.project / '.git').mkdir()
+        with patch.object(learning_profile, 'recover_revoked_tasks') as recovery:
+            learning_profile.wake_profile(self.project, self.profile, recovery_only=True)
+            recovery.assert_not_called()
+        with self.assertRaises(scheduler.registry.ProjectChanged):
+            learning.hermes_approval_status(self.project, self.profile)
+        self.spawn.assert_not_called()
+
     def test_exact_profile_and_project_required_before_any_worker_file(self):
         for path in (self.profile, self.project, self.state):
             for mode in ('native', 'scheduled', 'idle'):
@@ -1970,6 +1983,10 @@ class HermesWakeTests(unittest.TestCase):
             shutil.copy2(saved, journal)
             if case == 'rebuild':
                 (scheduler.registry.directory() / 'registry.json').rename(self.home / 'old-registry')
+                with self.assertRaises(scheduler.registry.ProjectChanged):
+                    learning.config_for(self.project, hermes_home=self.profile)
+                scheduler.registry.confirm_project(self.project)
+                scheduler.registry.confirm_project(self.project, self.profile)
             if case != 'arm_only':
                 with redirect_stdout(StringIO()):
                     self.assertEqual(0, learning.main(['--hermes-home', str(self.profile), 'enable',
