@@ -1197,11 +1197,17 @@ when the client supplies no origin metadata. Existing journal rows stay intact.
 
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
-session. Large transcripts resume in slices on later callbacks. Recovery
+session. Only Submit reserves the current turn for direct capture. A late
+or empty Stop and a session restart can recover an already completed turn
+even when the callback names that turn. A matching Stop saves its direct
+evidence first and retries an incomplete Submit scan. Large transcripts
+resume in slices on later callbacks. Recovery
 checks the local profile, project, native thread, identifiers, completion
 and enrollment time. It skips ambiguous turns and scopes with exclusions.
 It cannot recover attachments, tool results, skill use or feedback verdicts.
-A session with no further callback needs an explicit recovery.
+Opening a thread alone may deliver no callback. With no trusted callback,
+use explicit recovery. A recovered pair can enter task planning, but does
+not by itself start a worker or count as a new live exchange.
 Recovered links use native turn order for new observations. Recovery does
 not retroactively change already materialized evidence or regrade old lessons.
 

@@ -342,6 +342,91 @@ print(json.dumps(result))
                 self.assertEqual(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
         self.assertEqual(capture.read_state(self.state_path), self.pending)
 
+    def test_terminal_callback_recovers_its_own_completed_turn_once(self):
+        from scripts import learning_desktop, learning_scheduler, learning_tasks
+
+        self.write_rollout(self.rows[:1] + self.completed_rows())
+        learning.observe(self.project, 'codex', self.session, self.turn, 'user', 'Explain the plan', [],
+                         artifact_snapshot=False)
+        # A duplicate Submit must still leave the direct Stop first claim.
+        submit = {**self.event, 'hook_event_name': 'UserPromptSubmit'}
+        self.assertEqual(learning_desktop.reconcile(str(self.project), submit)['recovered'], 0)
+        for expected in (1, 0):
+            result = learning_desktop.reconcile(str(self.project), self.event)
+            self.assertEqual((result['status'], result['recovered']), ('reconciled', expected))
+        self.assertEqual(self.counts(), [2, 1, 0, 0, 0])
+        with learning.connection(self.cfg) as db:
+            self.assertEqual(learning_scheduler._message_seq(db), 1)
+            self.assertEqual(len(learning_tasks._entries(db, self.cfg)), 1)
+            self.assertEqual(tuple(db.execute('SELECT origin,reason FROM outcome_attempts').fetchone()),
+                             ('desktop_text', 'text_only'))
+        self.assertEqual(capture.read_state(self.state_path), self.pending)
+
+    def test_resume_with_last_turn_id_skips_continuation_and_recovers_new_composer(self):
+        from scripts import learning_desktop
+
+        first = '21234567-aaaa-7111-bbbb-012345678901'
+        interrupted = self.completed_rows(first)[:3] + [('event_msg', dict(type='turn_interrupted', turn_id=first))]
+        resumed = self.completed_rows('31234567-aaaa-7111-bbbb-012345678901')
+        resumed[0][1]['turn_attribution'] = {'turn_trigger': 'resume_interrupted_task'}
+        self.write_rollout(self.rows[:1] + interrupted + resumed + self.completed_rows())
+        event = {**self.event, 'hook_event_name': 'SessionStart', 'source': 'resume'}
+        result = learning_desktop.reconcile(str(self.project), event)
+        self.assertEqual((result['recovered'], result['skipped']), (1, 1))
+        with learning.connection(self.cfg) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT turn FROM observed_turns')], [self.turn])
+            self.assertIsNone(db.execute('SELECT previous FROM codex_dialogue_order').fetchone()[0])
+
+    def installed_capture(self, **override):
+        from scripts import learning_desktop
+
+        def run(python, script, project, args, stage, timeout, *, payload, receipt):
+            if 'desktop_reconcile' in payload:
+                return learning_desktop.reconcile(project, payload['desktop_reconcile'])
+            result = {}
+            result['inserted'] = learning.observe(**payload, artifact_snapshot=False, receipt=result)
+            return result
+
+        inventory = dict(root=str(self.project), versions=[], automation=True)
+        with mock.patch.object(capture, 'inventory', return_value=inventory), \
+                mock.patch.object(capture, 'run_capture', side_effect=run):
+            self.assertEqual(capture.capture({**self.event, **override}), 0)
+
+    def test_empty_stop_needs_native_completion_and_does_not_invent_live_activity(self):
+        from scripts import learning_scheduler
+
+        self.write_rollout(self.rows)
+        self.installed_capture(hook_event_name='UserPromptSubmit', prompt='Explain the plan')
+        self.installed_capture(last_assistant_message='')
+        self.assertEqual(self.counts()[:2], [1, 0])
+        self.write_rollout(self.completed_rows()[-1:], append=True)
+        self.installed_capture(last_assistant_message='')
+        self.assertEqual(self.counts(), [2, 1, 0, 0, 0])
+        with learning.connection(self.cfg) as db:
+            self.assertEqual(learning_scheduler._message_seq(db), 1)
+
+    def test_live_stop_retries_incomplete_submit_scan_while_keeping_live_evidence(self):
+        from scripts import learning_scheduler
+
+        second = '21234567-aaaa-7111-bbbb-012345678901'
+        self.write_rollout(self.rows[:1] + self.completed_rows() + self.completed_rows(second)[:3])
+        self.installed_capture(hook_event_name='UserPromptSubmit', turn_id=second, transcript_path=None,
+                               prompt='Explain the plan')
+        self.write_rollout(self.completed_rows(second)[3:], append=True)
+        with mock.patch.object(learning, 'wake'):
+            self.installed_capture(turn_id=second)
+        self.assertEqual(self.counts()[:2], [4, 2])
+        self.assertEqual(capture.read_state(self.state_path)['last_assistant_turn'], second)
+        with learning.connection(self.cfg) as db:
+            self.assertEqual(dict(db.execute('SELECT turn,previous FROM codex_dialogue_order')),
+                             {self.turn: None, second: self.turn})
+            self.assertEqual(dict(db.execute('SELECT m.turn,a.origin FROM outcome_attempts a '
+                                             'JOIN messages m ON m.seq=a.answer_seq')),
+                             {self.turn: 'desktop_text', second: 'live'})
+            self.assertEqual(learning_scheduler._message_seq(db),
+                             db.execute("SELECT seq FROM messages WHERE turn=? AND role='assistant'",
+                                        (second,)).fetchone()[0])
+
     def test_matching_partial_receipts_only_and_preserved_existing_answer(self):
         second = '21234567-aaaa-7111-bbbb-012345678901'
         self.write_rollout(self.rows[:1] + self.completed_rows() + self.completed_rows(second))

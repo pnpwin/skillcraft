@@ -1466,7 +1466,9 @@ def capture(event):
         return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         # The journal process verifies the current policy and native source before recovery.
-        reconcile(python, script, project, event)
+        recovered = reconcile(python, script, project, event)
+        if recovered and recovered.get('latest') == turn:
+            return 0
         if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
                 and state.get('last_assistant_turn') != turn):
             observe(python, script, {'project': project, 'desktop_stop': event})
@@ -1541,6 +1543,7 @@ def capture(event):
                 **({'turn_python': check.verified} if check and check.verified else {}),
                 **({'learning_root': project} if automatic else {}),
                 'pending_turn': turn,
+                'retry_reconcile': not backfill or backfill.get('status') != 'reconciled',
                 'completed_model_requests': {},
                 'versions': versions,
                 'automation': automation_active,
@@ -1550,7 +1553,11 @@ def capture(event):
         text = event.get('last_assistant_message')
         # Only accept a Stop for the prompt currently pending. Delayed or
         # duplicate Stops must not replace a newer pending turn or its target.
-        if not isinstance(text, str) or not text or state.get('pending_turn') != turn:
+        if state.get('pending_turn') != turn:
+            return 0
+        if not isinstance(text, str) or not text.strip():
+            if automatic:
+                reconcile(python, script, project, event)
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
@@ -1594,6 +1601,10 @@ def capture(event):
                 'prompt_turns': prompt_turns,
             })
             discard_tool_state(state_path, turn)
+            # Finish direct capture first. Retry a missed or partial Submit scan
+            # while we still have a trusted Desktop event and rollout path.
+            if automatic and state.get('retry_reconcile', True) and journal.get('client') == 'codex_desktop':
+                reconcile(python, script, project, event)
     return 0
 
 
