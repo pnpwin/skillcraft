@@ -107,9 +107,14 @@ def _fallback_open(record, estimates, now, dry_run):
     return any(stamp and 0 <= now - stamp < MAX_OPEN_SECONDS for stamp in seen.values())
 
 
-def live(db, *, record=None, dry_run=True):
-    """Read only timing columns, including unresolved starts from the previous release."""
+def live(db, *, record=None, dry_run=True, config=None):
+    """Read live receipts, including unresolved starts from the previous release."""
     starts = store.open_starts(db)
+    if starts and config is not None and not config.get('task_profile'):
+        from scripts import learning_codex_terminal
+
+        ended = learning_codex_terminal.ended(db, config)
+        starts = [row for row in starts if row[0] not in ended]
     boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     active = set()
     fallback = {}
@@ -231,7 +236,7 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                 # wait for another process. Recheck before each kind of read.
                 db = registry.Inspection(source, lambda: _read_scope(record, local_worker) is not None)
                 db.check()
-                hints = live(db, record=record, dry_run=dry_run)
+                hints = live(db, record=record, dry_run=dry_run, config=config)
                 if signals is not None:
                     db.check()
                     signals.observe(db)
