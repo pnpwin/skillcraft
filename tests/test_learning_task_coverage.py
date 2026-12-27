@@ -1,0 +1,286 @@
+"""Catalog coverage of a new task proposal, using local synthetic results only."""
+import json
+from unittest import TestCase
+from unittest.mock import patch
+
+from tests import test_learning_task_review as fixtures
+from scripts import learning, learning_after_turn, learning_dispatch, learning_reflection
+from scripts.utils import write_json
+
+
+class TaskCoverageTests(TestCase):
+    def prepare(self, count=1, *, mode='covered', create=True, retry=True, target=-1, padding=''):
+        f = fixtures.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.f = f
+        self.names = [f'guide-{i:03d}' for i in range(count)]
+        self.target = self.names[target]
+        self.pages = []
+        self.paths = {}
+        self.change = None
+        self.answer = None
+        for name in self.names:
+            path = f.skill.parent / name / 'SKILL.md'
+            path.parent.mkdir(parents=True)
+            description = 'Process daily records.'
+            body = 'Translate vocabulary.'
+            if name == self.target:
+                if mode == 'related':
+                    description = 'Write a report of current owners from a ledger.'
+                if mode in ('covered', 'related', 'gap'):
+                    body = f.old + (' ' + f.step if mode != 'gap' else '')
+                if mode == 'near':
+                    description = 'Translate ledger terms.'
+            path.write_text(f'---\nname: {name}\ndescription: {description}\n---\n{body}\n{padding}')
+            self.paths[name] = path
+        f.policy['automation'].update(create=create, auto_apply=False, periodic_review={'enabled': False},
+                                      continuous_learning={'reconsider_on_new_evidence': retry})
+        f.enable(case_name=self.target)
+        for label in ('west', 'east', 'north'):
+            f.capture(label)
+        self.enterContext(patch('scripts.runtime.run_model', side_effect=self.propose))
+        return f
+
+    def propose(self, prompt, output, model, **kwargs):
+        self.assertTrue(kwargs['text_only'])
+        self.assertNotIn('supplied ledger: held.', prompt)
+        self.assertLessEqual(len(prompt.encode()), 256_000)
+        data, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
+        self.assertLessEqual(len(data['catalog']), learning_reflection.MAX_CATALOG)
+        bodies = {e['name']: part['excerpt'] for e in data['catalog']
+                  for part in e['skills'] if part.get('complete')}
+        self.pages.append(list(bodies))
+        if self.change:
+            self.change(len(self.pages))
+        f = self.f
+        matched = f.old in bodies.get(self.target, '')
+        covered = matched and f.step in bodies[self.target]
+        examples = [dict(id=t['id'], input=t['request'].split(': ')[-1].rstrip('.'),
+                         result='The report matched the ledger.', failure='', basis='native') for t in data['turns']]
+        reply = dict(decision='skip' if covered else 'draft', reason='already_covered' if covered else 'Missing step.',
+                     rule=f.step, applies_when='When reporting owners from a ledger.',
+                     source_ids=[item['id'] for item in examples], examples=[] if covered else examples,
+                     matches=[self.target] if matched else [], name='' if matched else 'report-owners',
+                     skill_md='' if matched else f.document(f.step), old_text=f.old if matched else '',
+                     new_text=f.old + ' ' + f.step if matched else '')
+        if self.answer:
+            self.answer(reply, len(self.pages))
+        output.mkdir(parents=True)
+        write_json(output / 'response.txt', reply)
+        return {'status': 'completed'}
+
+    def finish(self, f, expected):
+        f.batch()
+        self.assertEqual([(c['name'], c['kind']) for c in learning.staged_candidates(f.config['state'])], expected)
+        self.assertEqual(f.calls, [])
+        return f.lesson()
+
+    def test_incomplete_catalog_cannot_establish_absence_of_a_covering_rule(self):
+        for count in (80, 81, 101):
+            with self.subTest(count=count):
+                f = self.prepare(count)
+                lesson = self.finish(f, [])
+                self.assertEqual('nothing_to_save', lesson['status'])
+                self.assertEqual(self.pages[0], [])
+                self.assertEqual([k for page in self.pages[1:] for k in page], self.names)
+                self.assertEqual(len(self.pages), 2 if count == 80 else 3)
+
+    def test_first_cover_stops_early_and_priority_description_can_match_on_first_call(self):
+        for mode, calls in (('covered', 2), ('related', 1)):
+            with self.subTest(mode=mode):
+                f = self.prepare(81, mode=mode, target=0 if mode == 'covered' else -1)
+                self.assertEqual('nothing_to_save', self.finish(f, [])['status'])
+                self.assertEqual(len(self.pages), calls)
+                self.assertIn(self.target, self.pages[-1])
+
+    def test_update_without_creation_and_no_write_without_approval(self):
+        f = self.prepare(mode='gap', create=False)
+        before = self.paths[self.target].read_bytes()
+        self.assertEqual('awaiting_checks', self.finish(f, [(self.target, 'revision')])['status'])
+        self.assertEqual(before, self.paths[self.target].read_bytes())
+        self.assertEqual(self.pages, [[], [self.target]])
+
+    def test_similar_description_does_not_prevent_a_new_procedure(self):
+        f = self.prepare(81, mode='near')
+        self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
+        self.assertEqual(self.pages[1][0], self.target)
+        self.assertCountEqual([k for page in self.pages for k in page], self.names)
+        f.batch()
+        self.assertEqual(len(self.pages), 3)
+
+    def test_no_retry_or_unavailable_instructions_do_not_clear_a_new_draft(self):
+        for options in ({'retry': False}, {'padding': 'a' * 160_001}):
+            with self.subTest(option=next(iter(options))):
+                f = self.prepare(**options)
+                self.assertEqual('needs_review', self.finish(f, [])['status'])
+                self.assertEqual(self.pages, [[]])
+
+    def test_changed_sources_never_authorize_creation_or_revision(self):
+        for change_at in (1, 2):
+            with self.subTest(change_at=change_at):
+                f = self.prepare(mode='near')
+                path = self.paths[self.target]
+                self.change = lambda i: path.write_text(path.read_text() + f.step) if i == change_at else None
+                self.assertEqual('needs_review', self.finish(f, [])['status'])
+                self.assertEqual(len(self.pages), change_at)
+
+    def test_unrelated_response_or_unavailable_model_keeps_the_decision_open(self):
+        for bad in ({'name': 'something-else'}, {'matches': ['unavailable']}, {'source_ids': []}):
+            with self.subTest(bad=bad):
+                f = self.prepare(mode='near')
+                self.answer = lambda reply, n: reply.update(bad) if n == 2 else None
+                self.assertEqual('needs_review', self.finish(f, [])['status'])
+                self.assertEqual(len(self.pages), 2)
+
+    def dispatched(self, *, interrupt=None):
+        from scripts import learning_priority, runtime
+        from scripts.utils import digest
+
+        def client(command, request, output, model, **kwargs):
+            learning_dispatch.current().grant(lambda: (output / 'request.pending.json').replace(output / 'request.json'))
+            self.propose(request['prompt'], output / 'fixture', model, text_only=request['text_only'])
+            (output / 'fixture/response.txt').replace(output / 'response.txt')
+            receipt = {key: request[key] for key in ('run_id', 'harness', 'model', 'mode')}
+            receipt.update(status='completed', evidence_hashes={'response.txt': digest(output / 'response.txt')})
+            write_json(output / 'run.json', receipt)
+            return None, '', 1
+
+        def run(*args, **kwargs):
+            kwargs.pop('retry_transient', None)
+            result = runtime._run_once(*args, **kwargs)
+            self.assertEqual('completed', result['status'])
+            if len(self.pages) == interrupt:
+                raise KeyboardInterrupt
+            return result
+
+        f = self.f
+        with (learning_dispatch.automatic(f.config, f.db, background=True),
+              patch.object(learning_priority, 'foreground', return_value=set()),
+              patch.dict('os.environ', SKILLCRAFT_TEMP=str(f.project.parent)),
+              patch.object(learning_dispatch, 'run', side_effect=client),
+              patch.object(runtime, 'run_model', side_effect=run)):
+            return f.batch()
+
+    def test_budget_resume_rechecks_only_a_changed_entry_and_counts_every_call(self):
+        from scripts import learning_scheduler
+
+        f = self.prepare(81, mode='near')
+        with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(learning_dispatch.Deferred, 'deferred_budget'):
+                self.dispatched()
+            self.assertEqual(len(self.pages), 2)
+            self.assertIsNotNone(learning_scheduler._dispatch_budget_at(f.db, None))
+            self.assertFalse(learning_scheduler.ready(f.db, f.config))
+            self.assertFalse(learning.staged_candidates(f.config['state']))
+            self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 1)
+        changed = self.names[5]
+        file = self.paths[changed]
+        file.write_text(file.read_text() + 'Keep the accents.\n')
+        report = self.dispatched()
+        self.assertEqual(f.lesson()['status'], 'awaiting_checks')
+        self.assertEqual(len(self.pages), 3)
+        self.assertCountEqual(self.pages[2], [changed, self.names[-2]])
+        self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 2)
+        self.assertEqual(report['resources']['phases']['catalog-coverage']['model_runs'], 2)
+
+    def test_completed_page_is_resumed_once_and_reuses_the_original_request(self):
+        f = self.prepare(81, mode='near')
+        with self.assertRaises(KeyboardInterrupt):
+            self.dispatched(interrupt=2)
+        self.assertEqual(len(self.pages), 2)
+        self.dispatched()
+        self.assertEqual(len(self.pages), 3)
+        self.assertEqual(self.pages[2], [self.names[-2]])
+        self.assertEqual(f.lesson()['status'], 'awaiting_checks')
+        self.assertEqual(len(learning.staged_candidates(f.config['state'])), 1)
+
+    def test_description_change_during_budget_pause_does_not_repeat_the_whole_search(self):
+        f = self.prepare(81, mode='near')
+        with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(learning_dispatch.Deferred, 'deferred_budget'):
+                self.dispatched()
+        changed = self.names[5]
+        file = self.paths[changed]
+        file.write_text(file.read_text().replace('Process daily records.', 'Process shipment labels.'))
+        self.dispatched()
+        self.assertEqual(len(self.pages), 3)
+        self.assertCountEqual(self.pages[2], [changed, self.names[-2]])
+        self.assertEqual('awaiting_checks', f.lesson()['status'])
+        self.assertEqual(f.db.execute('SELECT COUNT(*) FROM learning_catalog_progress').fetchone()[0], 0)
+
+    def test_new_skill_while_waiting_is_checked_without_starting_over(self):
+        f = self.prepare(81, mode='near')
+        with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(learning_dispatch.Deferred, 'deferred_budget'):
+                self.dispatched()
+        self.target = 'added-guide'
+        path = f.skill.parent / self.target / 'SKILL.md'
+        path.parent.mkdir()
+        path.write_text(f'---\nname: {self.target}\ndescription: Check rows.\n---\n{f.old} {f.step}\n')
+        self.dispatched()
+        self.assertEqual(len(self.pages), 3)
+        self.assertCountEqual(self.pages[2], [self.target, self.names[-2]])
+        self.assertEqual(f.lesson()['status'], 'nothing_to_save')
+        self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_omitted_personal_skill_never_enters_the_project_as_a_local_target(self):
+        f = self.prepare(80, mode='near')
+        path = f.project.parent / '.agents/skills/zz-private/SKILL.md'
+        path.parent.mkdir(parents=True)
+        path.write_text(f'---\nname: zz-private\ndescription: Check rows.\n---\n{f.old} {f.step}\n')
+        self.target = 'zz-private'
+        self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
+        self.assertCountEqual(self.names, [n for page in self.pages for n in page])
+
+    def test_a_failed_or_changed_primary_receipt_cannot_resume_a_scan(self):
+        f = self.prepare(81, mode='near')
+        with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(learning_dispatch.Deferred, 'deferred_budget'):
+                self.dispatched()
+        response, = (f.config['state'] / 'batches').glob('*/*/reflector/response.txt')
+        response.write_text('{}')
+        self.assertEqual(self.dispatched()['status'], 'blocked')
+        self.assertEqual(len(self.pages), 2)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_pages_obey_the_shared_body_limit(self):
+        f = self.prepare(2, mode='near', padding='n' * 105_000)
+        self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
+        self.assertEqual(self.pages, [[], [self.target], [self.names[0]]])
+
+    def test_request_overhead_splits_pages_before_spending_an_attempt(self):
+        f = self.prepare(2, mode='near', padding='n' * 45_000)
+        with patch('scripts.learning_task_target.MAX_PROMPT_BYTES', 80_000):
+            self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
+        self.assertEqual(self.pages, [[], [self.target], [self.names[0]]])
+
+    def test_revoked_approval_during_comparison_blocks_further_calls_and_creation(self):
+        for change_at in (1, 2):
+            with self.subTest(change_at=change_at):
+                f = self.prepare(81, mode='near')
+
+                def revoke(i):
+                    if i == change_at:
+                        f.policy['automation']['reflect'] = False
+                        write_json(f.project / learning.CONFIG, f.policy)
+
+                self.change = revoke
+                self.assertEqual(self.finish(f, [])['status'], 'needs_review')
+                self.assertEqual(len(self.pages), change_at)
+
+    def test_a_late_conflict_or_invalid_confirmation_stops_before_another_page(self):
+        for bad in ({'decision': 'conflict'}, {'examples': []}, {'old_text': 'another skill'}):
+            with self.subTest(field=next(iter(bad))):
+                f = self.prepare(81, mode='near')
+                self.answer = lambda reply, n: reply.update(bad) if n == 2 else None
+                self.assertEqual(self.finish(f, [])['status'], 'needs_review')
+                self.assertEqual(len(self.pages), 2)
+
+    def test_no_follow_up_for_a_withheld_example_or_a_malformed_draft(self):
+        for bad in ({'examples': []}, {'decision': 'conflict'}, {'rule': 'Write a report of account owners from the supplied ledger: held.'}):
+            with self.subTest(field=next(iter(bad))):
+                f = self.prepare(mode='near')
+                self.answer = lambda reply, n: reply.update(bad) if n == 1 else None
+                self.assertEqual(self.finish(f, [])['status'], 'needs_review')
+                self.assertEqual(self.pages, [[]])

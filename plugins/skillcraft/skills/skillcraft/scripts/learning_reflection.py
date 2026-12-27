@@ -1010,7 +1010,7 @@ def _candidate_has_reference_changes(candidate, snapshot):
 
 
 def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False,
-             task_gaps=None, focus=None,
+             task_gaps=None, focus=None, scan=None, page=None,
              tasks=False, codex_only=False, reserved_names=None, source_receipts=None, preferred=(), linked_proposals=()):
     from scripts.learning import config_for, read_regular, sanitize, skill_source
     from scripts.learning_history import _excerpt
@@ -1030,7 +1030,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     # A visible personal skill can govern a project task but is read-only here.
     if scope == 'project' and Path.home().resolve() != root:
         homes.append((Path.home().resolve(), 'home', config.get('task_profile')))
-    wanted = {focus} if focus is not None else bound if only_bound else None
+    wanted = page if page is not None else {focus} if focus is not None else bound if only_bound else None
     gaps = []
     for base, scope_name, profile in homes:
         for path, linked in _scope_candidates(base, scope_name, include_links=False, hermes_home=profile,
@@ -1080,9 +1080,12 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     home_protected = None
     excerpts = 0
     remaining = TASK_CATALOG_BODY_BYTES
-    for name in sorted(choices, key=lambda name: (name not in bound, name not in preferred,
-                                                  name not in mentioned_skills, name)):
-        if len(catalog) == MAX_CATALOG:
+    ordered = sorted(choices, key=lambda name: (name not in bound, name not in preferred,
+                                                name not in mentioned_skills, name))
+    for name in (ordered if page is None else page):
+        if name not in choices:
+            continue
+        if len(catalog) == MAX_CATALOG and scan is None:
             break
         uncertain = None in unresolved or name in unresolved
         if uncertain or name in config.get('excluded_skills', ()):
@@ -1178,12 +1181,14 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             related = words & set(re.findall(r'[^\W\d_]{3,}', (name + ' ' + description).casefold()))
             # Unbound tasks can name a skill directly, including across languages.
             named = name in mentioned_skills
+            if scan is not None:
+                scan.rank[name] = (not named, -len(related))
             owner_only = tasks and source != selected_source and owner_protected is not None
             if owner_only:
                 # The project can route an approved Home match, but the
                 # Home instructions belong in the owner's own Reflect run.
                 description = ''
-            include_body = name in bound or (
+            include_body = page is not None or name in bound or (
                 (name in selected or (tasks and owner_protected is not None))
                 and (name == focus or name in preferred or named or len(related) >= 2) and excerpts < MAX_TURNS)
             if (tasks or repeated_lesson) and include_body:
@@ -1306,6 +1311,9 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                 targets[name] = (source, tree_hash(source))
             except (OSError, ValueError):
                 catalog[name]['editable'] = False
+    if scan is not None:
+        reserved_names.update(choices)
+        catalog = scan.first(config, catalog, task_gaps, source_receipts, targets, unresolved)
     return catalog, targets, None in unresolved or len(choices) > MAX_CATALOG
 
 
@@ -1876,6 +1884,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     route_targets = {}
     source_receipts = {}
     task_gaps = {}
+    scan = None
     rebase_source = None
     if tasks:
         if retry and retry.get('recovery') == 'rebase' and len(bound) == 1:
@@ -1915,6 +1924,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         catalog_checks['linked_proposals'] = linked_proposals
         catalog_checks['source_receipts'] = source_receipts
         catalog_checks['task_gaps'] = task_gaps
+        if not (bound or multiple or draft_only) and (not retry or learning_replay.retry_creation(retry)):
+            from scripts.learning_task_coverage import CatalogScan
+
+            scan = catalog_checks['scan'] = CatalogScan()
         if multiple:
             catalog_checks['preferred'] = sorted(multiple)
         if retry:
@@ -2336,6 +2349,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             if not isinstance(run, dict) or not isinstance(run.get('status'), str):
                 raise ValueError('Missing Reflect receipt')
             if run.get('status') == 'completed':
+                if scan is not None:
+                    prompt = scan.resume_prompt(db, identity, attempt, prompt, material)
                 run, response = completed_optimizer(attempt, prompt, harness, optimizer_model,
                                                     output_schema=output_schema, text_only=text_only, lesson_id=identity)
             elif run['status'] == 'preflight_error' and not saved_preflight(attempt, run, config['state']):
@@ -2556,6 +2571,32 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                             targets.update(available)
                         proposal, examples = focused, focused_examples
 
+    coverage_issue = None
+    if (scan is not None and scan.pending and proposal['decision'] == 'draft' and not reported_matches
+            and NAME.fullmatch(proposal['name']) and len(proposal['name']) <= 64
+            and proposal['rule'].strip() and proposal['applies_when'].strip()):
+        # Empty matches only describe the material in the first request.
+        # Check citations before spending any further attempts on this task.
+        try:
+            learning_task_review.check_examples(rows, proposal, examples)
+            learning_tasks.validate(db, config, rows)
+        except ValueError:
+            pass  # The ordinary evidence checks below retain the exact reason.
+        else:
+            try:
+                proposal, examples, coverage_issue = scan.compare(
+                    db, config, rows, material, proposal, examples, catalog, targets, valid_proposal,
+                    prompt=prompt, attempt=attempt, harness=harness, settings=optimizer_settings, model=optimizer_model,
+                    timeout=timeout, lesson_id=identity, batch_id=batch_id, now=now, resume_only=resume_only or bool(retry),
+                    protected=protected, protect_text=catalog_checks['protect_text'], codex_only=codex_only)
+            except (OSError, KeyError, TypeError, ValueError):
+                coverage_issue = 'version'
+            if not coverage_issue:
+                truncated = False
+            if scan.started:
+                # Commit removal together with the terminal lesson, never on a deferred page.
+                db.execute('DELETE FROM learning_catalog_progress WHERE lesson_id=?', (identity,))
+
     if draft_only:
         try:
             learning_tasks.validate(db, config, rows)
@@ -2733,6 +2774,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         lesson['reason'] = citation_error
         if tasks and not omitted and citation_error == 'Example quotes do not match the cited request and outcome':
             lesson.update(recovery='quote', task_policy=config['fingerprint'])
+    elif coverage_issue:
+        from scripts.learning_task_coverage import REASONS
+
+        status = 'needs_review'
+        lesson.update(catalog_issue=coverage_issue, reason=REASONS[coverage_issue])
     elif proposal['decision'] == 'skip' and (tasks or not incomplete_coverage):
         status = 'nothing_to_save'
     elif proposal['decision'] == 'conflict' or len(matches) > 1:

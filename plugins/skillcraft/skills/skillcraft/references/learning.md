@@ -1214,6 +1214,33 @@ review of a long skill can receive the complete source and an exact
 replacement with character offsets, within a 256,000-byte request. The
 review still covers the full change. These limits do not grant edit rights.
 
+#### Checking the rest of the catalog
+
+For an ordinary task with no recorded skill, Reflect prioritizes named
+skills and relevant descriptions. If a proposal with checked examples
+names no match, an incomplete first request cannot justify a new skill.
+With `reconsider_on_new_evidence`, Reflect checks the remaining names and
+omitted local instructions in text-only pages of up to 80 names. Each page
+keeps the same evidence, model permissions and body limits. Reflect splits
+a page before sending if the whole request would exceed 256,000 bytes.
+This does not enroll other skills or grant access to personal or linked
+instructions.
+
+Existing coverage ends the search. An exact edit to one eligible local
+skill follows the ordinary revision checks, even when creation is disabled.
+Creation needs a confirmed absence of matches on every remaining page.
+Conflicting answers, unavailable local instructions or changed versions
+during comparison leave the draft for review. A quote retry cannot start
+another search.
+
+Each additional page uses a separate model reservation. When the budget
+is full, the batch waits. SQLite stores version fingerprints for the checked
+entries. On resumption Reflect verifies the original request and evidence,
+then compares new, changed and remaining entries. The batch reports page
+usage under `catalog-coverage`.
+
+#### Checking task examples
+
 For a task draft, cite each source ID once and supply exactly one example
 per source. Include a short verbatim input and result. A skip or conflict
 can have an empty examples array. A skip records `nothing_to_save` without

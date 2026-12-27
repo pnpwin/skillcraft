@@ -434,6 +434,15 @@ flowchart TD
     CONTEXT -->|Yes| COMPARE_ONE{"One fresh decision with complete instructions and checked version"}
     COMPARE_ONE -->|Unique exact edit| TASK_CHECK
     COMPARE_ONE -->|Skip, conflict or incomplete| PREVIEW
+    COVERAGE -->|Unbound task draft, no matches, catalog incomplete| PAGES{"Approved comparison and checked examples?"}
+    PAGES -->|No| PREVIEW
+    PAGES -->|Yes| CHECK_PAGE{"Compare the next page of current local instructions"}
+    CHECK_PAGE -->|Budget full| WAIT_PAGE["Defer and resume with changed and unchecked entries"]
+    WAIT_PAGE --> PAGES
+    CHECK_PAGE -->|No match, more entries| CHECK_PAGE
+    CHECK_PAGE -->|Already covered| NO_TASK_EDIT
+    CHECK_PAGE -->|One eligible edit or all pages clear| TASK_CHECK
+    CHECK_PAGE -->|Conflict or incomplete check| PREVIEW
     COVERAGE -->|Linked| LINKED["Verify source grant, patch and independent review"]
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK
