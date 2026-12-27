@@ -173,6 +173,9 @@ def _item_attempts(item, state, batch_id, db=None):
         yield from _attempts(batch / name / 'experience', state, 'experience-discovery', None)
         yield from _attempts(batch / name / 'reflector', state, 'reflection', None)
         yield from _attempts(batch / name / 'reflector-target', state, 'target-selection', None)
+        if _inside_state(batch / name, state) == batch / name:
+            for folder in sorted((batch / name).glob('reflector-page-*')):
+                yield from _attempts(folder, state, 'catalog-coverage', None)
         reviews = batch / name / 'linked-reviews'
         if _inside_state(reviews, state) == reviews:
             for folder in sorted(reviews.glob('reflect-*/review')):

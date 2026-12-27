@@ -481,9 +481,13 @@ inherits periodic Improve when `periodic_review` is omitted.
   skill whose body was omitted, this setting also permits one fresh
   text-only decision using that skill's full instructions. The early path
   reserves a separate model attempt for this decision. A transient failure
-  ends this additional comparison without another attempt. Disabling
-  `reconsider_on_new_evidence` skips this extra request. Early model
-  reservations have a shared rolling limit of 100.
+  ends this additional comparison without another attempt.
+  For an unbound task proposing a new skill with no matches, the same
+  setting permits [checking the rest of the catalog](learning.md#checking-the-rest-of-the-catalog)
+  before staging. Each additional page reserves one attempt from the shared
+  rolling limit of 100 in 24 hours. An exhausted budget defers the page.
+  Disabling `reconsider_on_new_evidence` prevents both kinds of extra request.
+  A proposal with incomplete coverage then stays open for review.
   Independent checks and procedure comparison add usage to the batch report.
 - With session capture and an approved automation policy,
   `learning.py status PROJECT` reports [turn coverage](continuous-outcomes.md#turn-capture)
