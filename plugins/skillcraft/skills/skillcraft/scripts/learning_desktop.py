@@ -441,7 +441,7 @@ class DesktopTurn:
             stream.seek(end)
 
 
-def _scan(stream, size, offset, latest, stamp, session, project, current, *, strict=False, reserved=(),
+def _scan(stream, size, offset, latest, stamp, session, project, current, *, strict=False, reserved=(), context_only=False,
           progress=None, targets=None, reasons=None):
     """Scan a bounded slice. The optional checkpoint contains byte positions, never message text."""
     stop = monotonic() + SCAN_SLICE_SECONDS
@@ -489,8 +489,17 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 skip('transcript_rejected')
             continue
         try:
+            if context_only and b'"turn_context"' not in line:
+                continue
             row = json.loads(line)
             kind, data = row['type'], row['payload']
+            if context_only:
+                # Exclusions permit a foreground reservation but no text
+                # recovery. Remember only whether the workspace changed.
+                if kind == 'turn_context' and data.get('cwd') != project:
+                    moved = True
+                    return checkpoint(size, False)
+                continue
             event = data.get('type') if kind == 'event_msg' else None
             if event == 'task_started':
                 if active:
@@ -579,13 +588,10 @@ def reconcile(project, event):
         with _desktop_rollout(event, session, project, profile, route=route) as (stream, size, source, strict):
             from scripts.learning_codex_terminal import scoped_activity
 
-            if config.get('timing_only'):
-                if strict:
-                    with learning.connection(config) as db:
-                        if _begin_recovery(db, config, profile, stamp, pairs=False):
-                            scoped_activity(db, config, event, route['provider'])
-                return {'status': 'policy_inactive'}
-            suffix = ':scoped-text' if strict else ''
+            context_only = bool(config.get('timing_only'))
+            # Older cursors could skip over a move without recording it.
+            # Separate timing-only metadata from authorized text scans.
+            suffix = f':workspace-v1:{strict}:{context_only}'
             source = sha256(f'{source}:{config["fingerprint"]}:{stamp}{suffix}'.encode()).hexdigest()
             with learning.connection(config) as db:
                 db.execute(CURSOR)
@@ -602,15 +608,18 @@ def reconcile(project, event):
                 current = event.get('turn_id') if event['hook_event_name'] == 'UserPromptSubmit' else None
                 offset, latest, pairs, skipped, more = _scan(
                     stream, size, position, latest, stamp, session, project, current,
-                    strict=strict, reserved=route.get('reserved', ()), progress=progress, targets=targets, reasons=reasons)
+                    strict=strict, reserved=route.get('reserved', ()), context_only=context_only,
+                    progress=progress, targets=targets, reasons=reasons)
+                require_typed = strict or more or bool(progress.get('moved'))
                 if not _begin_recovery(db, config, profile, stamp, pairs=bool(pairs)):
-                    return {'status': 'policy_inactive'}
-                if strict or progress.get('moved'):
-                    scoped_activity(db, config, event, route['provider'])
+                    return {'status': 'policy_inactive', 'require_typed': True}
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
-                if saved and saved['position'] > offset:
-                    return {'status': 'scan_pending'}
+                stale = bool(saved and saved['position'] > offset)
+                if require_typed or stale or event['hook_event_name'] == 'Stop':
+                    scoped_activity(db, config, event, route['provider'])
+                if stale:
+                    return {'status': 'scan_pending', 'require_typed': True}
                 recovered = attachments = 0
                 for identity, prompt, answer, attachment, timing in pairs:
                     if _insert_pair(db, config, session, identity, prompt, answer, allow_partial=True,
@@ -622,9 +631,11 @@ def reconcile(project, event):
                            (source, offset, latest, json.dumps(progress)))
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return {'status': 'transcript_rejected'}
+    if context_only:
+        return {'status': 'policy_inactive', 'require_typed': require_typed}
     return {'status': 'scan_pending' if more else 'reconciled', 'recovered': recovered,
             'skipped': skipped, 'attachments': attachments, 'latest': latest,
-            **({'require_typed': True} if progress.get('moved') else {}),
+            **({'require_typed': True} if require_typed else {}),
             **({'skip_reasons': reasons} if reasons else {})}
 
 
@@ -648,6 +659,8 @@ def _desktop_prompt(event, session, turn, project, profile, stamp, details, *, p
             # A clipped start is ambiguous. Do not recover it from adjacent turns.
             window = 8 * 1024 * 1024
             if size - stream.tell() > window:
+                # The clipped prefix cannot establish an unchanged workspace.
+                strict = True
                 stream.seek(-window, os.SEEK_END)
                 stream.readline()
             lines = stream.read(window).splitlines()
@@ -671,6 +684,8 @@ def _desktop_prompt(event, session, turn, project, profile, stamp, details, *, p
                         details['reason'] = reason
                         return None
             elif not started:
+                if kind == 'turn_context' and data.get('cwd') != project:
+                    strict = True
                 continue
             elif kind == 'event_msg' and data.get('type') in (
                     'task_complete', 'turn_aborted', 'turn_failed', 'turn_interrupted'):

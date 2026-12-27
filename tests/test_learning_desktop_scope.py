@@ -211,6 +211,98 @@ class DesktopScopeTests(TestCase):
         self.hook(self.event(a, turn=returned, name='Stop'))
         self.assertEqual(self.collected(), [[returned], []])
 
+    def test_pre_upgrade_checkpoint_cannot_hide_a_workspace_change(self):
+        a, b = self.projects
+        moved, returned = self.turns[:2]
+        self.add_turn(b, moved)
+        self.finish(moved)
+        cfg = self.configs[0]
+        with desktop._native_rollout(self.event(a), self.session, str(a), self.profile) as (_, position, source):
+            old = capture.hashlib.sha256(
+                f'{source}:{cfg["fingerprint"]}:{desktop._approval_stamp(cfg)}'.encode()).hexdigest()
+        with learning.connection(cfg) as db:
+            db.execute(desktop.CURSOR)
+            db.execute('INSERT INTO codex_recovery_cursor VALUES(?,?,?,?)', (old, position, moved, '{}'))
+        self.add_turn(a, returned, metadata=False)
+        self.finish(returned)
+        report = desktop.reconcile(str(a), self.event(a))
+        self.assertEqual(report['recovered'], 0)
+        self.assertEqual(report['skip_reasons']['prompt_provenance_unverified'], 1)
+
+    def test_unfinished_scan_cannot_authorize_raw_submit_or_untyped_stop(self):
+        a, b = self.projects
+        moved, returned = self.turns[:2]
+        capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+        self.add_turn(b, moved)
+        self.finish(moved)
+        with mock.patch.object(desktop, 'SCAN_SLICE_SECONDS', 0), \
+                mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.add_turn(a, returned, submit=True, metadata=False)
+            with learning.connection(self.configs[0]) as db:
+                self.assertTrue(priority.live(db))
+            self.hook(self.event(a, turn=returned, name='Stop'))
+        self.finish(returned)
+        desktop.reconcile(str(a), self.event(a))
+        self.assertEqual(self.collected(), [[], []])
+        with learning.connection(self.configs[0]) as db:
+            self.assertFalse(priority.live(db))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+
+    def test_return_under_exclusions_never_converts_recovery_to_direct_capture(self):
+        a, b = self.projects
+        path = a / learning.CONFIG
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'exclude': ['private']}))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(a)]), 0)
+        config = learning.config_for(a)
+        moved, returned = self.turns[:2]
+        self.add_turn(b, moved)
+        self.finish(moved)
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.add_turn(a, returned, submit=True, metadata=False)
+            with learning.connection(config) as db:
+                self.assertTrue(priority.live(db))
+            self.hook(self.event(a, turn=returned, name='Stop'))
+        with learning.connection(config) as db:
+            self.assertFalse(priority.live(db))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+
+    def test_legacy_pending_turn_cannot_override_a_move_without_a_readable_source(self):
+        a, b = self.projects
+        pending = self.turns[0]
+        state = {'learning_root': str(a), 'pending_turn': pending, 'prompt_turns': [pending]}
+        capture.write_state(self.state, state)
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.hook({**self.event(b, turn=pending, name='Stop'), 'transcript_path': None})
+        self.assertEqual(capture.read_state(self.state), state)
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_scan_timeout_cannot_enable_direct_capture_on_a_desktop_return(self):
+        a, b = self.projects
+        turn = self.turns[1]
+        self.add_turn(b, self.turns[0])
+        self.finish(self.turns[0])
+        capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+        with mock.patch.object(capture, 'reconcile', return_value={'status': 'scan_pending'}), \
+                mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.add_turn(a, turn, submit=True, metadata=False)
+            self.hook(self.event(a, turn=turn, name='Stop'))
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_ordinary_composer_under_exclusions_can_still_use_direct_capture(self):
+        a = self.projects[0]
+        path = a / learning.CONFIG
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'exclude': ['private']}))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(a)]), 0)
+        config = learning.config_for(a)
+        event = self.event(a, turn=self.turns[0], name='UserPromptSubmit')
+        with mock.patch.object(capture, 'inventory', return_value={'root': str(a), 'versions': [], 'automation': True}):
+            self.hook({**event, 'prompt': 'Allowed live request.'})
+        with learning.connection(config) as db:
+            self.assertTrue(priority.live(db))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 1)
+
     def test_nested_directory_uses_its_own_policy_before_inheriting_a_project(self):
         a = self.projects[0]
         nested = a / 'nested'

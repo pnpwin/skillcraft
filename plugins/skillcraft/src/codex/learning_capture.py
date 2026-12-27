@@ -23,6 +23,7 @@ from scripts import python_runtime
 
 SUBPROCESS_TIMEOUT_SECONDS = 4
 RECONCILE_TIMEOUT_SECONDS = 1.25
+NATIVE_SESSION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 DIAGNOSTIC_BYTES = 128 * 1024
 TRANSCRIPT_BYTES = 8 * 1024 * 1024
 ABORTED = {'turn_aborted', 'turn_failed', 'turn_interrupted'}
@@ -455,7 +456,7 @@ def observe(python, script, payload, *, receipt=None):
 def reconcile(python, script, project, event):
     transcript = event.get('transcript_path')
     session = event.get('session_id')
-    if not isinstance(session, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
+    if not isinstance(session, str) or not NATIVE_SESSION.fullmatch(session):
         return None
     if not isinstance(transcript, str):
         diagnostic(project, 'reconcile', 'transcript_unavailable')
@@ -560,32 +561,42 @@ def same_project(project, prior_root):
     return False
 
 
-def desktop_recovery_only(path, session, project, prior_root, same):
-    """Identify a recovery-only Desktop callback, or return None for an unverified source."""
-    if not isinstance(path, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
+def capture_route(path, session, project, prior_root, same):
+    """Distinguish a verified Desktop callback from CLI or unrecognized sources."""
+    if not isinstance(path, str) or not NATIVE_SESSION.fullmatch(session):
         return None
     try:
         rollout = Path(path)
         directory = codex_profile().resolve() / 'sessions'
-        if (not rollout.is_absolute() or not rollout.is_relative_to(directory)
-                or not rollout.name.startswith('rollout-') or not rollout.name.endswith(f'-{session}.jsonl')
-                or rollout.resolve(strict=True) != rollout):
+        if not rollout.is_absolute() or not rollout.is_relative_to(directory):
             return None
+        if (not rollout.name.startswith('rollout-') or not rollout.name.endswith(f'-{session}.jsonl')
+                or rollout.resolve(strict=True) != rollout):
+            return 'scoped'
         with os.fdopen(os.open(rollout, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                return None
+                return 'scoped'
             header = rollout_header(stream)
         if not header or header.get('id') != session:
-            return True
+            return 'scoped'
         client = turn_client(header)
         if client == 'codex_desktop':
-            return (not same or header.get('thread_source') != 'user' or bool(header.get('parent_thread_id'))
-                    or not header.get('cwd') or header.get('cwd') not in (project, prior_root))
+            if (not same or header.get('thread_source') != 'user' or header.get('parent_thread_id')
+                    or not header.get('cwd') or header.get('cwd') not in (project, prior_root)):
+                return 'scoped'
+            return 'desktop'
         if client == 'codex_cli':
-            return False
-    except (OSError, RuntimeError, ValueError):
+            return 'cli'
+    except FileNotFoundError:
         return None
+    except (OSError, RuntimeError, ValueError):
+        return 'scoped'
+
+
+def requires_typed(route, result):
+    return bool(result and (result.get('require_typed') or
+                            (route == 'desktop' and result.get('status') == 'scan_pending')))
 
 
 def rollout_tail(path):
@@ -1458,11 +1469,11 @@ def capture(event):
     automatic = installed_user_plugin(plugin_root) and not child
     prior_root = state.get('learning_root')
     same = not automatic or same_project(project, prior_root)
-    recovery_only = (desktop_recovery_only(event.get('transcript_path'), session, project, prior_root, same)
-                     if automatic else False)
-    unresolved_move = (recovery_only is None and not same
-                       and (event_name in {'SessionStart', 'UserPromptSubmit'} or state.get('pending_turn') != turn))
-    scoped_desktop = recovery_only is True or unresolved_move
+    route = capture_route(event.get('transcript_path'), session, project, prior_root, same) if automatic else None
+    unresolved_move = (route is None and not same
+                       and (NATIVE_SESSION.fullmatch(session) or state.get('pending_turn') != turn
+                            or event_name in {'SessionStart', 'UserPromptSubmit'}))
+    scoped_desktop = route == 'scoped' or unresolved_move
     anchor = None
     closing = event_name == 'Stop' and state.get('pending_turn') == turn
     if not child and not scoped_desktop and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
@@ -1555,7 +1566,7 @@ def capture(event):
         return 0
 
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
-    if backfill and backfill.get('require_typed'):
+    if requires_typed(route, backfill):
         return 0
     path = event.get('transcript_path')
     live = state_path is not None and not (event.get('agent_id') or event.get('agent_type'))
