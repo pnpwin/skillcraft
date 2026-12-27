@@ -11,7 +11,7 @@ SKIP_REASONS = {
     'already_covered': 'Reflect found the procedure already covered. Revisit only if a specific gap appears.',
     'needs_repeat': 'Wait for an independent success with a different input before reusing this procedure.',
     'unverified_result': 'Provide a verifiable result or a correction that demonstrates what worked.',
-    'not_reusable': 'No reusable step identified. Revisit if the task reveals a transferable procedure.',
+    'no_reusable_change': 'No reusable step identified. Revisit if the task reveals a transferable procedure.',
 }
 
 
@@ -31,7 +31,7 @@ used the same useful procedure successfully. Directly inspectable work follows t
 A repair that is merely reported still needs an independent success on another input. Treat retries,
 paraphrases of the same input and follow-ups to one job as one example. Skip isolated requests,
 unresolved failures and uncertain results. For a skip, set reason to exactly one of
-already_covered, needs_repeat, unverified_result or not_reusable. Omit private details.
+already_covered, needs_repeat, unverified_result or no_reusable_change. Omit private details.
 A checked_input_number identifies distinct input content within this comparison only. Equal
 wording can describe different checked inputs. Different inputs alone do not prove independent
 tasks or a useful lesson. A request with request_origin "checked_condition" is a generated

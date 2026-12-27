@@ -2611,9 +2611,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     if tasks:
         lesson['considered_task_ids'] = [row['id'] for row in rows]
         if proposal['decision'] == 'skip':
-            # A skip may echo private evidence in the model's free-form explanation.
+            # Accept older plain labels such as "Already covered." only in full.
+            # A free-form explanation can echo private evidence.
+            reason = proposal['reason'].strip().removesuffix('.').lower().replace(' ', '_')
             lesson['reason'] = learning_task_review.SKIP_REASONS.get(
-                proposal['reason'].strip(),
+                reason,
                 'Reflect skipped this task without a recognized reason. Check for an unmet need and verifiable results.')
     if tasks and proposal['decision'] == 'draft':
         try:

@@ -238,6 +238,20 @@ class DeliverableTests(unittest.TestCase):
         self.assertNotIn('independent success', lesson['reason'])
         self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
 
+    def test_existing_skip_responses_keep_their_distinct_reasons(self):
+        for reason, expected in (('Already covered.', 'already covered'),
+                                 ('No reusable change', 'No reusable step'),
+                                 ('Already covered. ' + self.answer, 'without a recognized reason')):
+            with self.subTest(reason=reason):
+                case = DeliverableTests()
+                case.setUp()
+                try:
+                    lesson = case.incomplete(decision='skip', source_ids=[], examples=[], reason=reason)
+                finally:
+                    case.doCleanups()
+                self.assertIn(expected, lesson['reason'])
+                self.assertNotIn(self.answer, lesson['reason'])
+
     def stage_original_rebase(self):
         self.enable(existing=True, native=False)
         self.rotate_source = True
