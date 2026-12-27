@@ -160,10 +160,11 @@ def focused_proposal(config, material, schema, attempt, harness, settings, model
         instructions = (
             'Check every catalog entry against the completed tasks and the proposed procedure in coverage. '
             'Return skip if already covered or unsupported, conflict for a contradiction or uncertain ownership. '
-            'If one skill owns a missing step, return draft with that single match. Only eligible_targets can '
-            'receive an edit. Leave name and skill_md empty and quote one unique old_text from the body and '
-            'a minimal new_text replacement. Only if none covers the procedure, confirm draft with the exact '
-            'proposed name, empty matches and the original source_ids. Do not write another skill. '
+            'If one skill owns a missing step, return draft with that single match. Only an entry marked '
+            'editable can receive an edit. Leave name and skill_md empty and quote one unique old_text '
+            'from the body and a minimal new_text replacement. If the evidence supports the proposed '
+            'new procedure and this page has no overlap, confirm draft with the exact proposed name, '
+            'empty matches and the original source_ids. Leave skill_md, old_text and new_text empty. '
             'For every draft cite supporting examples. Leave unused fields empty.\n'
         )
     else:

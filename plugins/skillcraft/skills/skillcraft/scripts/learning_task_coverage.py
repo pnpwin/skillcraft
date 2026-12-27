@@ -10,7 +10,7 @@ from scripts.learning_history import _excerpt
 from scripts.learning_profile import reflection_harnesses, reflection_optimizer, reload_policy
 from scripts.learning_task_target import PageTooLarge, focused_proposal, has_targeted_edit, instruction_destinations
 from scripts.learning_worker import source_identity
-from scripts.runtime import require_model_consent
+from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs, require_model_consent
 from scripts.utils import tree_hash
 
 
@@ -36,6 +36,7 @@ def _digest(value):
 class CatalogScan:
     def __init__(self):
         self.rank = {}
+        self.omitted = {}
         self.started = False
 
     def resume_prompt(self, db, lesson_id, attempt, prompt, material):
@@ -74,7 +75,7 @@ class CatalogScan:
         self.local = {n: s for n, s in config['skills'].items()
                       if 'linked_target' not in s and n not in config.get('excluded_skills', ())}
         self.unknown = bool(unresolved) or not self.local.keys() <= catalog.keys()
-        self.gaps = gaps
+        self.gaps = {**gaps, **self.omitted}
         self.complete = {n: r for n, r in receipts.items()
                          if n in self.local and any(e.get('complete') for e in catalog[n]['skills'])}
         self.first_names = set(ordered[:MAX_CATALOG])
@@ -114,7 +115,6 @@ class CatalogScan:
         return keys, None
 
     def _current(self, config, keys):
-        require_model_consent()
         current = reload_policy(config)
         if (not current or current.get('automation_needs_approval')
                 or current.get('learning_permissions', {}).get('background') is False
@@ -145,6 +145,7 @@ class CatalogScan:
                or '[redacted]' in suggested[k]
                for k, limit in (('rule', 700), ('applies_when', 350), ('name', 64))):
             return stop('policy')
+        require_model_consent()
         if not self._current(config, ()):
             return stop('policy')
         versions, issue = self._versions(config)
@@ -206,8 +207,11 @@ class CatalogScan:
                             if config['automation']['improve'] else {})
             compared = {n: versions[n] for n in entries}
             page_id = _digest([inputs, compared])
-            payload = {'turns': material['turns'], 'catalog': list(entries.values()),
-                       'coverage': {**suggested, 'page': page_id}, 'eligible_targets': sorted(destinations)}
+            # This is an open coverage decision, not a choice between existing
+            # targets. Only the exact eligible edit destinations stay writable.
+            payload = {'turns': material['turns'],
+                       'catalog': [{**entry, 'editable': n in destinations} for n, entry in entries.items()],
+                       'coverage': suggested}
             if _contains_holdout_text(payload, protect_text):
                 return stop('policy')
             folder = attempt.with_name('reflector-page-' + page_id)
@@ -219,10 +223,23 @@ class CatalogScan:
                     raise learning_dispatch.Deferred('deferred_budget')
                 return status == 'reserved'
 
+            def recheck(_):
+                # Automatic admission can wait for foreground work. Check the
+                # exact inputs again when the runner is about to send them.
+                try:
+                    learning_tasks.validate(db, config, rows)
+                    if self._current(config, compared):
+                        return
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
+                raise ModelLaunchDenied('Task catalog inputs changed before dispatch')
+
             try:
-                answer = focused_proposal(
-                    config, payload, learning_task_review.with_examples(RESPONSE_SCHEMA), folder, harness,
-                    settings, model, timeout=min(timeout, 180), skill_name=None, lesson_id=lesson_id, reserve=reserve)
+                with model_inputs():
+                    guard_model_input(recheck)
+                    answer = focused_proposal(
+                        config, payload, learning_task_review.with_examples(RESPONSE_SCHEMA), folder, harness,
+                        settings, model, timeout=min(timeout, 180), skill_name=None, lesson_id=lesson_id, reserve=reserve)
             except PageTooLarge:
                 if len(names) == 1:
                     return stop('context')
@@ -232,13 +249,16 @@ class CatalogScan:
             quotes = answer.pop('examples', None) if isinstance(answer, dict) else None
             if not valid_proposal(answer, {frozenset(FIELDS)}, entries):
                 return stop('decision')
-            if not self._current(config, compared):
+            edit = has_targeted_edit(answer, destinations)
+            final = answer['decision'] in ('skip', 'conflict') or edit
+            require_model_consent()
+            if not self._current(config, versions if final else compared):
                 return stop('version')
-            if answer['decision'] in ('skip', 'conflict'):
-                return answer, quotes, None
-            if has_targeted_edit(answer, destinations):
-                catalog.update(entries)
-                targets.update(available)
+            if final:
+                learning_tasks.validate(db, config, rows)
+                if edit:
+                    catalog.update(entries)
+                    targets.update(available)
                 return answer, quotes, None
             if (answer['matches'] or answer['name'] != proposal['name'] or answer['old_text'] or answer['new_text']
                     or set(answer['source_ids']) != set(proposal['source_ids'])):

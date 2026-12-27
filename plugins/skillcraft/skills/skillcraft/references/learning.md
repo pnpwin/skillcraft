@@ -1228,6 +1228,8 @@ instructions.
 
 Existing coverage ends the search. An exact edit to one eligible local
 skill follows the ordinary revision checks, even when creation is disabled.
+With creation enabled and improvement disabled, comparison can still
+read an enrolled local skill. It cannot turn that comparison into an edit.
 Creation needs a confirmed absence of matches on every remaining page.
 Conflicting answers, unavailable local instructions or changed versions
 during comparison leave the draft for review. A quote retry cannot start

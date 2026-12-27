@@ -1296,6 +1296,16 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     if not editable:
                         catalog[name]['linked_proposal'] = True
             if task_gaps is not None and name not in targets:
+                # Reading an enrolled body to rule out overlap and authorizing
+                # an edit are separate decisions. Keep the original read gap.
+                if (gap and gap.source is not None and source == gap.source and len(choices[name]) == 1
+                        and 'linked_target' not in opts and source.is_relative_to(root)
+                        and source not in protected_sources and not config.get('automation_needs_approval')):
+                    if scan is not None:
+                        scan.omitted[name] = gap
+                    if page is not None:
+                        task_gaps[name] = gap
+                        continue
                 if len(choices[name]) != 1:
                     gap = TargetGap('ambiguous')
                 elif source is None or 'linked_target' in opts or not source.is_relative_to(root):
@@ -2579,11 +2589,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         # Check citations before spending any further attempts on this task.
         try:
             learning_task_review.check_examples(rows, proposal, examples)
-            learning_tasks.validate(db, config, rows)
         except ValueError:
             pass  # The ordinary evidence checks below retain the exact reason.
         else:
             try:
+                learning_tasks.validate(db, config, rows)
                 proposal, examples, coverage_issue = scan.compare(
                     db, config, rows, material, proposal, examples, catalog, targets, valid_proposal,
                     prompt=prompt, attempt=attempt, harness=harness, settings=optimizer_settings, model=optimizer_model,

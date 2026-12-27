@@ -9,7 +9,7 @@ from scripts.utils import write_json
 
 
 class TaskCoverageTests(TestCase):
-    def prepare(self, count=1, *, mode='covered', create=True, retry=True, target=-1, padding=''):
+    def prepare(self, count=1, *, mode='covered', create=True, improve=True, retry=True, target=-1, padding=''):
         f = fixtures.TaskReviewTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
@@ -34,7 +34,8 @@ class TaskCoverageTests(TestCase):
                     description = 'Translate ledger terms.'
             path.write_text(f'---\nname: {name}\ndescription: {description}\n---\n{body}\n{padding}')
             self.paths[name] = path
-        f.policy['automation'].update(create=create, auto_apply=False, periodic_review={'enabled': False},
+        f.policy['automation'].update(create=create, improve=improve, auto_apply=False,
+                                      periodic_review={'enabled': False},
                                       continuous_learning={'reconsider_on_new_evidence': retry})
         f.enable(case_name=self.target)
         for label in ('west', 'east', 'north'):
@@ -48,6 +49,9 @@ class TaskCoverageTests(TestCase):
         self.assertLessEqual(len(prompt.encode()), 256_000)
         data, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
         self.assertLessEqual(len(data['catalog']), learning_reflection.MAX_CATALOG)
+        if 'coverage' in data:
+            if not self.f.policy['automation']['improve']:
+                self.assertFalse(any(entry['editable'] for entry in data['catalog']))
         bodies = {e['name']: part['excerpt'] for e in data['catalog']
                   for part in e['skills'] if part.get('complete')}
         self.pages.append(list(bodies))
@@ -133,11 +137,13 @@ class TaskCoverageTests(TestCase):
                 self.assertEqual('needs_review', self.finish(f, [])['status'])
                 self.assertEqual(len(self.pages), 2)
 
-    def dispatched(self, *, interrupt=None):
+    def dispatched(self, *, interrupt=None, before_page=None):
         from scripts import learning_priority, runtime
         from scripts.utils import digest
 
         def client(command, request, output, model, **kwargs):
+            if before_page and output.name.startswith('reflector-page-'):
+                before_page()
             learning_dispatch.current().grant(lambda: (output / 'request.pending.json').replace(output / 'request.json'))
             self.propose(request['prompt'], output / 'fixture', model, text_only=request['text_only'])
             (output / 'fixture/response.txt').replace(output / 'response.txt')
@@ -233,6 +239,61 @@ class TaskCoverageTests(TestCase):
         self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
         self.assertCountEqual(self.names, [n for page in self.pages for n in page])
 
+    def test_approval_is_rechecked_at_the_actual_page_dispatch(self):
+        for changed in ('instruction', 'task'):
+            with self.subTest(changed=changed):
+                f = self.prepare(mode='near')
+
+                def before_page():
+                    if changed == 'instruction':
+                        path = self.paths[self.target]
+                        path.write_text(path.read_text() + 'Keep accents.')
+                    else:
+                        f.db.execute("UPDATE observations SET excerpt='Superseded outcome'")
+
+                self.dispatched(before_page=before_page)
+                self.assertEqual(self.pages, [[]])
+                self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 0)
+                self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_expired_evidence_never_clears_an_incomplete_catalog(self):
+        for change_at in (1, 2):
+            with self.subTest(change_at=change_at):
+                f = self.prepare(mode='near')
+
+                def expire(i):
+                    if i == change_at:
+                        f.db.execute("UPDATE observations SET excerpt='Superseded outcome'")
+
+                self.change = expire
+                lesson = self.finish(f, [])
+                self.assertEqual(lesson['status'], 'needs_review')
+                self.assertEqual(len(self.pages), change_at)
+
+    def test_a_change_on_an_earlier_page_invalidates_a_late_skip_or_edit(self):
+        for mode in ('covered', 'gap'):
+            with self.subTest(mode=mode):
+                f = self.prepare(101, mode=mode)
+                first = self.paths[self.names[0]]
+                self.change = lambda i: first.write_text(first.read_text() + 'Keep accents.') if i == 3 else None
+                lesson = self.finish(f, [])
+                self.assertEqual(list(map(len, self.pages)), [0, 80, 21])
+                self.assertEqual((lesson['status'], lesson['catalog_issue']), ('needs_review', 'version'))
+
+    def test_create_only_can_compare_approved_bodies_without_granting_an_edit(self):
+        for mode, status in (('near', 'awaiting_checks'), ('covered', 'nothing_to_save'), ('gap', 'needs_review')):
+            with self.subTest(mode=mode):
+                f = self.prepare(mode=mode, improve=False)
+                expected = [('report-owners', 'new')] if mode == 'near' else []
+                self.assertEqual(self.finish(f, expected)['status'], status)
+                self.assertEqual(self.pages, [[], [self.target]])
+
+    def test_catalog_page_allows_a_distinct_new_procedure_and_keeps_real_skips_final(self):
+        f = self.prepare(mode='near')
+        self.answer = lambda reply, n: reply.update(decision='skip', reason='no_reusable_change') if n == 2 else None
+        self.assertEqual(self.finish(f, [])['status'], 'nothing_to_save')
+        self.assertEqual(len(self.pages), 2)
+
     def test_a_failed_or_changed_primary_receipt_cannot_resume_a_scan(self):
         f = self.prepare(81, mode='near')
         with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
@@ -278,7 +339,8 @@ class TaskCoverageTests(TestCase):
                 self.assertEqual(len(self.pages), 2)
 
     def test_no_follow_up_for_a_withheld_example_or_a_malformed_draft(self):
-        for bad in ({'examples': []}, {'decision': 'conflict'}, {'rule': 'Write a report of account owners from the supplied ledger: held.'}):
+        for bad in ({'examples': []}, {'decision': 'conflict'},
+                    {'rule': 'Write a report of account owners from the supplied ledger: held.'}):
             with self.subTest(field=next(iter(bad))):
                 f = self.prepare(mode='near')
                 self.answer = lambda reply, n: reply.update(bad) if n == 1 else None
