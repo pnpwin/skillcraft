@@ -1,5 +1,6 @@
 """Reconsider ambiguous or incomplete task coverage before one skill body edit."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -133,6 +134,28 @@ def has_targeted_edit(proposal, destinations):
 
 class PageTooLarge(ValueError):
     """Split this catalog page before reserving a model attempt."""
+
+
+@contextmanager
+def comparison_inputs(config, db, rows, material, *, current=None):
+    """Recheck only this comparison's inputs at admission, including after a wait."""
+    from scripts import learning_tasks
+    from scripts.learning_reflection import _contains_holdout_text, _holdout_cases, _holdout_text_matches
+    from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs
+
+    def recheck(_):
+        try:
+            learning_tasks.validate(db, config, rows)
+            withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
+            if not _contains_holdout_text(material, withheld) and (current is None or current()):
+                return
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
+        raise ModelLaunchDenied('Task catalog inputs changed before dispatch')
+
+    with model_inputs():
+        guard_model_input(recheck)
+        yield
 
 
 def focused_proposal(config, material, schema, attempt, harness, settings, model, *, timeout, skill_name, lesson_id=None,

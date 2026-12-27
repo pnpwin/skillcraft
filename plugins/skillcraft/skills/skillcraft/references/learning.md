@@ -1199,6 +1199,10 @@ unverified edit as an instruction.
 
 Reflect checks the file identity, ownership and current permission before
 including the body. It binds the fresh proposal to the checked version.
+Before sending a follow-up, including after a wait, Reflect checks the
+tasks and comparison text against the current protected examples. If the
+tasks are no longer eligible or the text now contains a protected example,
+Reflect stops the comparison. This also applies when choosing between skills.
 If the comparison fails, the first suggestion cannot change the skill.
 The lesson can distinguish missing context, an unverified version,
 ambiguous ownership, policy and filesystem restrictions in
