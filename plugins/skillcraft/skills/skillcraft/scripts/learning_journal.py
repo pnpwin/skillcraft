@@ -129,6 +129,12 @@ def opencode_exclusion(db, config, key, receipt, *, remember=False):
         db.execute('INSERT OR IGNORE INTO opencode_exclusions VALUES(?)', (witness,))
     elif not db.execute('SELECT 1 FROM opencode_exclusions WHERE witness=?', (witness,)).fetchone():
         return False
+    elif config.get('automation') is None:
+        # A previous close may have found the artifact ledger busy. On a
+        # restart this receipt can be the only remaining exclusion evidence.
+        from scripts.learning_observations import close_artifact_turn
+
+        close_artifact_turn(config, *key)
     if receipt is not None:
         receipt.update(status='rejected', reason='excluded')
     return True

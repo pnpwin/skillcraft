@@ -526,29 +526,36 @@ def _artifact_turn_key(config, harness, session, turn):
 
 def close_artifact_turn(config, harness, session, turn):
     """Retire the known turn while preserving overlap marks on its peers."""
-    from scripts.learning_artifact_windows import close_window, retire_uncertain_window, window_transaction
+    from scripts.learning_artifact_windows import (_checked_database_path, close_window,
+                                                   retire_uncertain_window, window_transaction)
 
     shared = _artifact_config(config)
     if shared is None:
         return True
     key = _artifact_turn_key(config, harness, session, turn)
     try:
-        with window_transaction(shared) as ledger:
-            if ledger is None:
-                return False
-            close_window(ledger, key)
+        # A capture-only journal can retain old inspection rows without a ledger.
+        if shared.get('automation') is not None or _checked_database_path(shared).is_file():
+            with window_transaction(shared) as ledger:
+                if ledger is None:
+                    return False
+                close_window(ledger, key)
         retire_uncertain_window(shared, key)
     except (OSError, sqlite3.Error, ValueError):
         return False  # An unclosed window is safer than accepting ambiguous attribution.
     return True
 
 
-def clear_artifact_inspection(db, harness, session, turn):
+def clear_artifact_inspection(db, harness, session, turn, *, tables=None):
     key = (harness, session, turn)
-    pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? AND status IN ('pending','watching')",
-                         key).rowcount
-    return pending + db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
-                                key).rowcount
+    pending = 0
+    if tables is None or 'task_checks' in tables:
+        pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? "
+                             "AND status IN ('pending','watching')", key).rowcount
+    if tables is None or 'artifact_inspection_windows' in tables:
+        pending += db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                              key).rowcount
+    return pending
 
 
 def _approved_inspection_topics(config):
