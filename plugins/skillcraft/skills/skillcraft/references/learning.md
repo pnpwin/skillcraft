@@ -1211,6 +1211,8 @@ workspace needs its own approval before the turn starts. When the start is
 given only to the second, a start in the same second as a new approval may be
 skipped as `timestamps_unverified` in these threads. For example, after
 moving a thread from A to B and back to A, the recovered B turns belong to B.
+Nested directories follow the usual enrollment rules. A repository inside
+another repository can have its own managed approval without a local policy file.
 If an older hook recorded the turn under a different project, a surviving
 capture receipt prevents a second copy. No other journal is searched or
 changed. Resume callbacks or new turns can recover missing pairs in their

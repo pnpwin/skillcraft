@@ -383,6 +383,30 @@ class DesktopScopeTests(TestCase):
         with learning.connection(self.configs[0]) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 1)
 
+    def test_managed_nested_repository_is_a_separate_live_workspace(self):
+        outer = self.home / 'managed'
+        inner = outer / 'child'
+        for project in (outer, inner):
+            (project / '.git').mkdir(parents=True)
+            learning.native_inventory(project, 'codex', 'offline', codex_home=self.profile)
+        self.add_header(cwd=outer)
+        capture.write_state(self.state, {'learning_root': str(outer), 'prompt_turns': []})
+        turn = self.turns[0]
+
+        def inventory(python, script, project, **kwargs):
+            return learning.native_inventory(project, 'codex', 'offline', codex_home=self.profile)
+
+        with mock.patch.object(capture, 'inventory', side_effect=inventory), mock.patch.object(learning, 'wake'), \
+                mock.patch('scripts.learning_scheduler.arm'):
+            self.add_turn(inner, turn, submit=True)
+            self.hook(self.event(inner, turn=turn, name='Stop'))
+        self.finish(turn)
+        for project, expected in ((outer, 0), (inner, 2)):
+            config = learning.config_for(project)
+            self.assertTrue(config['managed_defaults'])
+            with learning.connection(config) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], expected)
+
     def test_missed_scoped_stop_releases_only_the_finished_request(self):
         _, b = self.projects
         old, fresh = self.turns[:2]

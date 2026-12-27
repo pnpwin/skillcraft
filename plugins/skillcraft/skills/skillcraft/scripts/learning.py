@@ -20,13 +20,13 @@ if __name__ == '__main__':
     require_supported()
 
 from scripts.harness import HARNESSES
+from scripts.learning_defaults import PROJECT_MARKERS
 from scripts.learning_editable import EDITABLE_DEFAULTS_APPROVAL_VERSION, effective_editable
 from scripts.learning_scheduler_registry import ProjectChanged, bind_project, project_identity
 from scripts.utils import EXCLUDED, digest, read_json, safe_id, tree_hash
 
 CONFIG = Path('.skillcraft/learning.json')
 INTERNAL = 'SKILLCRAFT_LEARNING_INTERNAL'
-PROJECT_MARKERS = ('.git', '.hg', '.svn', 'AGENTS.md')
 MESSAGE_INTERVAL = 15
 MODEL_STEP_INTERVAL = 15
 ACTIVITY_INTERVAL = 10

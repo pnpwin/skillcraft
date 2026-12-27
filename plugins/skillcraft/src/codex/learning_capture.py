@@ -545,20 +545,31 @@ def same_project(project, prior_root):
     """A child directory may have its own enrollment, including an explicit opt-out."""
     if not isinstance(prior_root, str) or project == prior_root:
         return True
+    from scripts.learning_defaults import native_root
+
     directory = Path(project)
-    if not directory.is_relative_to(prior_root) or '..' in directory.parts:
+    prior = Path(prior_root)
+    if not directory.is_relative_to(prior) or '..' in directory.parts:
         return False
-    for root in (directory, *directory.parents):
-        if root == Path(prior_root):
-            return True
-        try:
-            (root / '.skillcraft/learning.json').lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
+    try:
+        if directory.resolve(strict=True) != directory:
             return False
+        # Match enrollment precedence. An authored policy wins. Without one,
+        # a nested repository can have its own managed approval.
+        home = Path.home().resolve()
+        for root in (directory, *directory.parents):
+            if root == home:
+                break
+            try:
+                (root / '.skillcraft/learning.json').lstat()
+            except FileNotFoundError:
+                if root == prior:
+                    break
+                continue
+            return root == prior
+        return native_root(directory) == prior
+    except (OSError, RuntimeError, ValueError):
         return False
-    return False
 
 
 def capture_route(path, session, project, prior_root, same):
