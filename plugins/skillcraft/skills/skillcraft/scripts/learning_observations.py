@@ -526,17 +526,20 @@ def _artifact_turn_key(config, harness, session, turn):
 
 def close_artifact_turn(config, harness, session, turn):
     """Retire the known turn while preserving overlap marks on its peers."""
-    from scripts.learning_artifact_windows import close_window, retire_uncertain_window, window_transaction
+    from scripts.learning_artifact_windows import (_checked_database_path, close_window,
+                                                   retire_uncertain_window, window_transaction)
 
     shared = _artifact_config(config)
     if shared is None:
         return True
     key = _artifact_turn_key(config, harness, session, turn)
     try:
-        with window_transaction(shared) as ledger:
-            if ledger is None:
-                return False
-            close_window(ledger, key)
+        # A capture-only journal can retain old inspection rows without a ledger.
+        if shared.get('automation') is not None or _checked_database_path(shared).is_file():
+            with window_transaction(shared) as ledger:
+                if ledger is None:
+                    return False
+                close_window(ledger, key)
         retire_uncertain_window(shared, key)
     except (OSError, sqlite3.Error, ValueError):
         return False  # An unclosed window is safer than accepting ambiguous attribution.

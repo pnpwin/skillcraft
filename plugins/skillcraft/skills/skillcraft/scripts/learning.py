@@ -1406,8 +1406,6 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                 tables = {r[0] for r in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
                     "('artifact_turn_snapshots','task_checks','artifact_inspection_windows')")}
-                if not tables:
-                    return False
                 had_snapshot = 'artifact_turn_snapshots' in tables and db.execute(
                     'DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?', key
                 ).rowcount

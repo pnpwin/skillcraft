@@ -682,7 +682,8 @@ class LearningScopeTests(unittest.TestCase):
                 wake.assert_not_called()
 
     def test_capture_only_exclusion_cleans_existing_artifacts_for_just_one_turn(self):
-        from scripts.learning_observations import SCHEMA
+        from scripts.learning_artifact_windows import open_window, window_transaction
+        from scripts.learning_observations import SCHEMA, _artifact_turn_key
 
         self.make_skill(self.project, 'skip')
         self.configure(self.project, selection='all', exclude=['skip'])
@@ -703,6 +704,17 @@ class LearningScopeTests(unittest.TestCase):
             self.assertFalse(db.execute('SELECT 1 FROM messages').fetchone())
             for table in ('artifact_turn_snapshots', 'task_checks', 'artifact_inspection_windows'):
                 self.assertEqual([r[0] for r in db.execute(f'SELECT turn FROM {table}')], ['other'])
+        self.assertEqual(list(config['state'].glob('artifact-*')), [])
+
+        # A window left by an earlier enrollment still needs to be retired.
+        key = _artifact_turn_key(config, 'codex', 'session', 'other')
+        with window_transaction(config) as ledger:
+            self.assertTrue(open_window(ledger, key, ['item.txt'], epoch='initial'))
+        self.assertFalse(learning.observe(*scope, 'other', 'assistant', 'Private.',
+                                          learning.source_inventory(config)))
+        with window_transaction(config) as ledger:
+            status = ledger.execute('SELECT status FROM artifact_windows WHERE turn_key=?', (key,)).fetchone()
+            self.assertEqual(status, ('closed',))
 
     def test_excluded_prompt_cleanup_preserves_idle_time_across_recovery_orders(self):
         from scripts import learning_scheduler as scheduler
