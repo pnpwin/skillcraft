@@ -2300,11 +2300,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             prompt += ('\nA covering entry marked linked_proposal may receive a checked text patch for its owner. '
                        'When that source fits, return one exact old_text and its replacement in the body.')
         if route_targets:
-            from scripts.learning_task_target import HOME_GUIDANCE
+            from scripts.learning_task_target import HOME_REVIEW_HINT
 
-            prompt += ('\nAn entry marked home_review can receive a proposal for review by its owner. '
-                       'When it owns the missing procedure, provide the rule and condition and leave '
-                       'name, skill_md, old_text, and new_text empty.' + HOME_GUIDANCE)
+            prompt += HOME_REVIEW_HINT
         if any('previous_dialogue' in turn for turn in evidence):
             from scripts.learning_dialogue import TASK_INSTRUCTIONS as DIALOGUE_INSTRUCTIONS
 

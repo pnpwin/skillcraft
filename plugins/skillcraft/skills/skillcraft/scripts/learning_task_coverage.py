@@ -8,7 +8,9 @@ from scripts.learning_after_turn import reserve_attempt
 from scripts.learning_automation import options
 from scripts.learning_history import _excerpt
 from scripts.learning_profile import reflection_harnesses, reflection_optimizer, reload_policy
-from scripts.learning_task_target import PageTooLarge, focused_proposal, has_targeted_edit, instruction_destinations
+from scripts.learning_task_target import (
+    HOME_REVIEW_HINT, PageTooLarge, focused_proposal, has_targeted_edit, instruction_destinations,
+)
 from scripts.learning_worker import source_identity
 from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs, require_model_consent
 from scripts.utils import tree_hash
@@ -53,20 +55,23 @@ class CatalogScan:
         if _digest(prompt) == self.prior:
             return prompt
         # The catalog can change while a batch waits for budget. Reconstruct
-        # the old request with ONLY its catalog restored. completed_optimizer
-        # still verifies the exact request, schema, runner and response.
+        # the old request with its catalog and the corresponding Home hint.
+        # completed_optimizer still verifies the exact request and response.
         if attempt.resolve() != attempt:
             raise ValueError('Unverified catalog request')
         saved = read_regular(attempt / 'request.json')
         request = json.loads(saved[0]) if saved else None
         old = request.get('prompt') if isinstance(request, dict) else None
         prefix, marker, suffix = prompt.partition(json.dumps(material, ensure_ascii=False))
-        if (not marker or not isinstance(old, str) or _digest(old) != self.prior
-                or not old.startswith(prefix) or not old.endswith(suffix)):
+        if not marker or not isinstance(old, str) or _digest(old) != self.prior or not old.startswith(prefix):
             raise ValueError('Catalog request changed')
-        original = json.loads(old[len(prefix):len(old) - len(suffix)])
+        original, end = json.JSONDecoder().raw_decode(old, len(prefix))
         if not isinstance(original, dict) or {**original, 'catalog': material['catalog']} != material:
             raise ValueError('Catalog evidence changed')
+        # The hint is conditional on the visible catalog. It cannot grant
+        # Home access when the project rechecks the remaining entries.
+        if old[end:].replace(HOME_REVIEW_HINT, '', 1) != suffix.replace(HOME_REVIEW_HINT, '', 1):
+            raise ValueError('Catalog instructions changed')
         return old
 
     def first(self, config, catalog, gaps, receipts, targets, unresolved):

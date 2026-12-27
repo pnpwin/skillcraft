@@ -46,6 +46,7 @@ class TaskCoverageTests(TestCase):
     def propose(self, prompt, output, model, **kwargs):
         self.assertTrue(kwargs['text_only'])
         self.assertNotIn('supplied ledger: held.', prompt)
+        self.assertNotIn('Owner notes.', prompt)
         self.assertLessEqual(len(prompt.encode()), 256_000)
         data, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
         self.assertLessEqual(len(data['catalog']), learning_reflection.MAX_CATALOG)
@@ -238,6 +239,34 @@ class TaskCoverageTests(TestCase):
         self.target = 'zz-private'
         self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
         self.assertCountEqual(self.names, [n for page in self.pages for n in page])
+
+    def test_change_in_home_eligibility_does_not_restart_the_project_search(self):
+        import io
+        from contextlib import redirect_stdout
+
+        f = self.prepare(2, mode='near', padding='n' * 105_000)
+        home = f.project.parent
+        source = home / '.agents/skills/personal-guide/SKILL.md'
+        source.parent.mkdir(parents=True)
+        source.write_text('---\nname: personal-guide\ndescription: Report owners in the ledger.\n---\nOwner notes.\n')
+        owner = {'schema_version': 1, 'selection': 'all', 'enabled': True, 'scope': 'home',
+                 'automation': {'reflect': True, 'improve': True, 'auto_apply': False,
+                                'ab_before_apply': False, 'harnesses': f.policy['automation']['harnesses']}}
+        write_json(home / learning.CONFIG, owner)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(home)]), 0)
+        with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(learning_dispatch.Deferred, 'deferred_budget'):
+                self.dispatched()
+        original, = (f.config['state'] / 'batches').glob('*/*/reflector/request.json')
+        prompt = json.loads(original.read_text())['prompt']
+        self.assertIn('"home_review": true', prompt)
+        self.assertNotIn('Owner notes.', prompt)
+        write_json(home / learning.CONFIG, {**owner, 'enabled': False})
+        self.assertEqual(self.dispatched()['status'], 'awaiting_checks')
+        self.assertEqual(f.lesson()['status'], 'awaiting_checks')
+        self.assertCountEqual([n for page in self.pages for n in page], self.names)
+        self.assertEqual(source.read_text().splitlines()[-1], 'Owner notes.')
 
     def test_removing_the_last_skills_during_a_budget_pause_keeps_the_original_receipt(self):
         f = self.prepare(2, mode='near', padding='n' * 105_000)

@@ -20,6 +20,13 @@ HOME_GUIDANCE = (
 )
 
 
+HOME_REVIEW_HINT = (
+    '\nAn entry marked home_review can receive a proposal for review by its owner. '
+    'When it owns the missing procedure, provide the rule and condition and leave '
+    'name, skill_md, old_text, and new_text empty.' + HOME_GUIDANCE
+)
+
+
 TARGET_REASONS = {
     'owner': 'The selected skill is read-only here. Ask its owner to review it in its own scope.',
     'ambiguous': 'The catalog cannot establish one owner for the selected skill.',
