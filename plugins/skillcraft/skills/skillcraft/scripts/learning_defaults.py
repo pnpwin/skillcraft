@@ -11,10 +11,8 @@ from pathlib import Path
 import re
 import stat
 
-from scripts.harness import HARNESSES, model_ref
-from scripts.utils import safe_id
-
-
+# The native hook can resolve a directory before selecting the worker Python.
+PROJECT_MARKERS = ('.git', '.hg', '.svn', 'AGENTS.md')
 DEFAULT_MAX_CANDIDATES_PER_BATCH = 10
 # Used only to reproduce v1 policy fingerprints for existing journals.
 V1_MAX_CANDIDATES_PER_BATCH = 3
@@ -29,8 +27,6 @@ def candidate_limit(automation):
 
 
 def native_root(project):
-    from scripts.learning import PROJECT_MARKERS
-
     path = Path(project).resolve(strict=True)
     home = Path.home().resolve()
     if not path.is_dir():
@@ -83,6 +79,8 @@ def _owner_snapshot(base, relative):
 
 
 def preferences():
+    from scripts.utils import safe_id
+
     home = Path.home().resolve()
     snapshot = _owner_snapshot(home, PREFERENCES)
     if snapshot is None:
@@ -117,6 +115,8 @@ def preferences():
 
 
 def _native_model(harness, model):
+    from scripts.harness import HARNESSES, model_ref
+
     if harness not in HARNESSES:
         raise ValueError('Unsupported default Learning harness')
     if not isinstance(model, str) or not MODEL_NAME.fullmatch(model):
@@ -227,6 +227,7 @@ def _enrollment_lock(state):
 
 
 def enroll_native_scope(project, harness, model=None, *, codex_home=None, hermes_home=None):
+    from scripts.harness import HARNESSES
     from scripts.learning import INTERNAL, enrollment_lock, learning_state, write_enrollment
     from scripts.learning_scheduler_registry import bind_project, project_identity
 

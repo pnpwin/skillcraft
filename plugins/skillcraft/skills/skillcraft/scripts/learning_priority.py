@@ -1,5 +1,6 @@
 """Short-lived provider demand derived from authorized local prompt receipts."""
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import time
@@ -109,10 +110,10 @@ def _fallback_open(record, estimates, now, dry_run):
 
 def live(db, *, record=None, dry_run=True, config=None):
     """Read live receipts, including unresolved starts from the previous release."""
-    starts = store.open_starts(db)
-    if starts and config is not None and not config.get('task_profile'):
-        from scripts import learning_codex_terminal
+    from scripts import learning_codex_terminal
 
+    starts = store.open_starts(db) + learning_codex_terminal.scoped_starts(db)
+    if starts and config is not None and not config.get('task_profile'):
         ended = learning_codex_terminal.ended(db, config)
         starts = [row for row in starts if row[0] not in ended]
     boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
@@ -120,7 +121,7 @@ def live(db, *, record=None, dry_run=True, config=None):
     fallback = {}
     previous = record.get('legacy_prompts', {}) if record else {}
     for seq, source_boot, start, provider, observed in starts:
-        key = str(seq)
+        key = sha256(str(seq).encode()).hexdigest() if isinstance(seq, tuple) else str(seq)
         if previous.get(key) == 0:
             fallback[key] = 0
             continue

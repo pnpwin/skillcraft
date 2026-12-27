@@ -525,7 +525,12 @@ def status(db):
                 sample[key] = labels.setdefault(value, f'{key}_{len(labels) + 1}')
         samples.append(sample)
     result = clock.report(samples)
+    from scripts.learning_codex_terminal import scoped_starts
+
     boot = clock.boot_id()
-    result['pending_foreground'] = (db.execute('SELECT COUNT(*) FROM request_starts WHERE boot=?',
-                                                (boot,)).fetchone()[0] if boot else None)
+    pending = None
+    if boot:
+        pending = db.execute('SELECT COUNT(*) FROM request_starts WHERE boot=?', (boot,)).fetchone()[0]
+        pending += sum(row[1] == boot for row in scoped_starts(db))
+    result['pending_foreground'] = pending
     return result

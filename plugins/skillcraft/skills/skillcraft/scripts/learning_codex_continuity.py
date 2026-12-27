@@ -43,9 +43,10 @@ def approval(config, stamp):
     return digest(json.dumps([config['fingerprint'], stamp]))
 
 
-def source_key(config, stamp, native):
+def source_key(config, stamp, native, *, strict=False, context_only=False):
     # Pre-continuity cursors need a clean replay of their enrolled prefix.
-    return digest(f'continuity-v1:{native}:{config["fingerprint"]}:{stamp}')
+    workspace = config.get('desktop_workspace', str(config['root']))
+    return digest(f'continuity-v1:{native}:{config["fingerprint"]}:{stamp}:{strict}:{context_only}:{workspace}')
 
 
 class Goal:
@@ -88,7 +89,7 @@ class Goal:
             # an exact match to its single independently typed request.
             if (status != 'active' or not active or not active.valid or not active.context
                     or not active.owner_text or len(active.prompt) != 1
-                    or type(active.started_at) is not int or created < active.started_at
+                    or active.started is None or created < active.started // 1000
                     or goal.get('updatedAt') != created or goal.get('tokensUsed') != 0
                     or goal.get('timeUsedSeconds') != 0
                     or message(stream, active.prompt[0], end, 'input_text').strip() != objective.strip()):
@@ -205,9 +206,9 @@ def sources(db, config, tables):
         if not (profile and row['grant'] == grant and row['answer'] and row['path']):
             continue
         try:
-            with desktop._native_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
-                                         profile, allow_cli=True) as (_, size, native, _):
-                if row['source'] == source_key(config, stamp, native):
+            with desktop._desktop_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
+                                          profile, allow_cli=True) as (_, size, native, strict):
+                if not strict and row['source'] == source_key(config, stamp, native):
                     if row['position'] == size:
                         result[key] = row['answer']
                     elif row['position'] is not None and row['position'] < size:

@@ -20,13 +20,13 @@ if __name__ == '__main__':
     require_supported()
 
 from scripts.harness import HARNESSES
+from scripts.learning_defaults import PROJECT_MARKERS
 from scripts.learning_editable import EDITABLE_DEFAULTS_APPROVAL_VERSION, effective_editable
 from scripts.learning_scheduler_registry import ProjectChanged, bind_project, project_identity
 from scripts.utils import EXCLUDED, digest, read_json, safe_id, tree_hash
 
 CONFIG = Path('.skillcraft/learning.json')
 INTERNAL = 'SKILLCRAFT_LEARNING_INTERNAL'
-PROJECT_MARKERS = ('.git', '.hg', '.svn', 'AGENTS.md')
 MESSAGE_INTERVAL = 15
 MODEL_STEP_INTERVAL = 15
 ACTIVITY_INTERVAL = 10
@@ -3166,9 +3166,10 @@ def main(argv=None):
                 from scripts.learning_desktop import recover_stop
 
                 if home is None and set(payload) == {'project', 'desktop_stop'}:
-                    recovered = recover_stop(payload['project'], payload['desktop_stop'])
+                    details = {}
+                    recovered = recover_stop(payload['project'], payload['desktop_stop'], details=details)
                     if receipt:
-                        print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
+                        print(json.dumps({'status': 'recovered' if recovered else 'skipped', **details}))
                 return 0
             if 'goal_stop' in payload:
                 # Check the owner before the same process offers its answer

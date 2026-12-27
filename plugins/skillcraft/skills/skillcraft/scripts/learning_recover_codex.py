@@ -22,19 +22,20 @@ def recover(project, transcript, session, turns, *, save=False):
     matched = {}
     progress = {}
     targets = {}
-    with desktop._native_rollout({'transcript_path': str(transcript)}, session, str(root), profile,
-                                 allow_archive=True) as (stream, size, _, _):
+    route = {}
+    with desktop._desktop_rollout({'transcript_path': str(transcript)}, session, str(root), profile,
+                                  allow_archive=True, route=route) as (stream, size, _, strict):
         offset, latest = stream.tell(), None
         while offset < size:
             previous = offset
             offset, latest, pairs, _, more = desktop._scan(
                 stream, size, offset, latest, stamp, session, str(root), None, progress=progress,
-                targets=targets)
-            for identity, prompt, answer, attached in pairs:
+                targets=targets, strict=strict, reserved=route.get('reserved', ()))
+            for identity, prompt, answer, attached, timing in pairs:
                 if identity in selected:
                     if identity in matched:
                         raise ValueError('Ambiguous turn in the selected transcript')
-                    matched[identity] = (prompt, answer, attached)
+                    matched[identity] = (prompt, answer, attached, timing)
             if not more:
                 break
             if offset <= previous:
@@ -48,9 +49,9 @@ def recover(project, transcript, session, turns, *, save=False):
     with learning.connection(config) as db:
         if not desktop._begin_recovery(db, config, profile, stamp):
             raise ValueError('Desktop recovery approval changed')
-        for identity, (prompt, answer, attached) in matched.items():
+        for identity, (prompt, answer, attached, timing) in matched.items():
             if desktop._insert_pair(db, config, session, identity, prompt, answer, allow_partial=True,
-                                    prior=targets.get(identity)):
+                                    prior=targets.get(identity), timing=timing):
                 result['recovered'] += 1
         desktop._record_order(db, session, {k: v for k, v in targets.items() if k in selected or v in selected})
     return result

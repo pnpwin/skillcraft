@@ -211,7 +211,7 @@ class CodexContinuityTests(CodexGoalFixture):
             learning.observe(self.project, 'codex', SESSION, OWNER, 'user', PROMPT, [])
             learning.observe(self.project, 'codex', SESSION, OWNER, 'assistant',
                              'I started checking the synthetic fixture.', [])
-        with learning_desktop._native_rollout(self.hook, SESSION, str(self.project), self.profile) as (_, size, native, _):
+        with learning_desktop._native_rollout(self.hook, SESSION, str(self.project), self.profile) as (_, size, native):
             stamp = learning_desktop._approval_stamp(self.config)
             legacy_source = continuity.digest(f'{native}:{self.config["fingerprint"]}:{stamp}')
         with learning.connection(self.config) as db:
