@@ -289,6 +289,30 @@ class DesktopScopeTests(TestCase):
             self.hook(self.event(a, turn=turn, name='Stop'))
         self.assertEqual(self.collected(), [[], []])
 
+    def test_bad_receipt_or_wrong_profile_cannot_authorize_raw_submit_after_return(self):
+        a, b = self.projects
+        moved, returned = self.turns[:2]
+        self.add_turn(b, moved)
+        self.finish(moved)
+        event = self.event(a, turn=returned, name='UserPromptSubmit')
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            with self.subTest(case='invalid receipt'):
+                capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': 'invalid'})
+                self.hook({**event, 'prompt': 'Invalid receipt.'})
+            with self.subTest(case='different profile'):
+                capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+                other = self.home / 'different-profile'
+                other.mkdir()
+                path = a / learning.CONFIG
+                policy = json.loads(path.read_text())
+                policy['automation']['harnesses']['codex']['codex_home'] = str(other)
+                path.write_text(json.dumps(policy))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(learning.main(['enable', str(a)]), 0)
+                self.assertIsNone(desktop._policy(str(a), self.profile))
+                self.hook({**event, 'prompt': 'Different profile.'})
+        self.assertEqual(self.collected(), [[], []])
+
     def test_ordinary_composer_under_exclusions_can_still_use_direct_capture(self):
         a = self.projects[0]
         path = a / learning.CONFIG

@@ -595,8 +595,10 @@ def capture_route(path, session, project, prior_root, same):
 
 
 def requires_typed(route, result):
-    return bool(result and (result.get('require_typed') or
-                            (route == 'desktop' and result.get('status') == 'scan_pending')))
+    if not isinstance(result, dict):
+        return route == 'desktop'
+    return (result.get('require_typed') is True or
+            (route == 'desktop' and result.get('status') in {'scan_pending', 'transcript_rejected'}))
 
 
 def rollout_tail(path):
@@ -1557,7 +1559,7 @@ def capture(event):
         recovered = reconcile(python, script, project, event)
         if recovered and recovered.get('latest') == turn:
             return 0
-        returned = bool(recovered and recovered.get('require_typed'))
+        returned = isinstance(recovered, dict) and recovered.get('require_typed') is True
         if ((project == state.get('learning_root') or returned) and turn not in (state.get('prompt_turns') or ())
                 and state.get('last_assistant_turn') != turn):
             if returned:
@@ -1566,7 +1568,7 @@ def capture(event):
         return 0
 
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
-    if requires_typed(route, backfill):
+    if prompt and requires_typed(route, backfill):
         return 0
     path = event.get('transcript_path')
     live = state_path is not None and not (event.get('agent_id') or event.get('agent_type'))

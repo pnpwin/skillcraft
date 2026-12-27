@@ -12,13 +12,17 @@ from time import monotonic
 from scripts import learning, learning_home
 
 
-def _policy(project, profile, *, allow_timing=False):
+def _policy(project, profile, *, allow_timing=False, denial=None):
     config = learning.config_for(project)
     if (not config or not config.get('automation') or config.get('automation_needs_approval')
             or config['scope'] != 'project' or str(config['root']) != project or 'sessions' not in config['sources']):
         return None
     runner = config['automation'].get('harnesses', {}).get('codex')
     if not runner or profile != Path(runner.get('codex_home') or Path.home() / '.codex').resolve():
+        if runner and denial is not None:
+            # An explicitly enrolled different profile must not fall through
+            # to first-use enrollment of this same Desktop project.
+            denial['require_typed'] = True
         return None
     # Without the original inventory we cannot rule out a read of an excluded skill.
     home = learning_home.home_configuration(config)
@@ -576,9 +580,11 @@ def reconcile(project, event):
     if not isinstance(event.get('transcript_path'), str):
         return {'status': 'transcript_unavailable'}
     profile = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
-    config = _policy(project, profile, allow_timing=event['hook_event_name'] in {'UserPromptSubmit', 'Stop'})
+    denial = {'status': 'policy_inactive'}
+    config = _policy(project, profile, allow_timing=event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
+                     denial=denial)
     if not config:
-        return {'status': 'policy_inactive'}
+        return denial
     try:
         stamp = _approval_stamp(config)
     except (OSError, ValueError):
