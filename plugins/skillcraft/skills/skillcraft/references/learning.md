@@ -63,6 +63,11 @@ disable Learning across scopes. The preference `ab_before_apply: true`
 requires A/B for the built-in policy. Approved independent cases can be
 configured in an explicit policy as described below.
 
+When a completion identifies an excluded skill, Learning discards the pending
+prompt and feedback for that turn, even in a capture-only project. Replaying
+the completion leaves previously completed responses intact. This cleanup
+does not enable automation.
+
 ```json
 {
   "exclude": ["private-skill"],

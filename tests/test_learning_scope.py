@@ -643,6 +643,67 @@ class LearningScopeTests(unittest.TestCase):
         with learning.connection(config) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 2)
 
+    def test_capture_only_exclusion_discards_pending_turn_without_starting_automation(self):
+        from scripts.learning_scheduler import _message_seq
+
+        skip = self.make_skill(self.project, 'skip')
+        self.make_skill(self.project, 'include')
+        self.configure(self.project, selection='all', exclude=['skip'])
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        inventory = learning.source_inventory(config)
+        excluded = [r for r in inventory if r['path'] == str(skip / 'SKILL.md')]
+        included = [r for r in inventory if r not in excluded]
+        self.assertEqual((len(excluded), len(included)), (1, 1))
+        for harness in ('codex', 'opencode'):
+            with self.subTest(harness=harness), patch.object(learning, 'wake') as wake:
+                scope = self.project, harness, 'session'
+                self.assertTrue(learning.observe(*scope, 'shown', 'user', 'Request.', []))
+                self.assertTrue(learning.observe(*scope, 'shown', 'assistant', 'Result.', included))
+                self.assertTrue(learning.observe(*scope, 'hidden', 'user', 'Incorrect.', [],
+                                                 target_turn='shown', defer_feedback=True))
+                with learning.connection(config) as db:
+                    seq = _message_seq(db)
+                    self.assertTrue(db.execute('SELECT 1 FROM pending_feedback').fetchone())
+                for turn in ('hidden', 'hidden', 'shown'):
+                    receipt = {}
+                    self.assertFalse(learning.observe(*scope, turn, 'assistant', 'Private.', excluded,
+                                                      receipt=receipt))
+                    self.assertEqual(receipt, {'status': 'rejected', 'reason': 'excluded'})
+                with learning.connection(config) as db:
+                    self.assertEqual(_message_seq(db), seq)
+                    self.assertFalse(db.execute('SELECT 1 FROM pending_feedback').fetchone())
+                    rows = db.execute('SELECT turn,role FROM messages WHERE harness=? ORDER BY seq', (harness,))
+                    self.assertEqual([tuple(r) for r in rows], [('shown', 'user'), ('shown', 'assistant')])
+                    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    self.assertFalse(tables & {'artifact_turn_snapshots', 'task_checks', 'artifact_inspection_windows'})
+                self.assertIsNone(learning.config_for(self.project).get('automation'))
+                self.assertFalse((config['state'] / 'artifact-windows.sqlite').exists())
+                wake.assert_not_called()
+
+    def test_capture_only_exclusion_cleans_existing_artifacts_for_just_one_turn(self):
+        from scripts.learning_observations import SCHEMA
+
+        self.make_skill(self.project, 'skip')
+        self.configure(self.project, selection='all', exclude=['skip'])
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        scope = self.project, 'codex', 'session'
+        self.assertTrue(learning.observe(*scope, 'hidden', 'user', 'Request.', []))
+        with learning.connection(config) as db:
+            db.executescript(SCHEMA)
+            for turn in ('hidden', 'other'):
+                key = ('codex', 'session', turn)
+                db.execute("INSERT INTO artifact_turn_snapshots VALUES (?,?,?,'s','c','d','{}','f')", key)
+                db.execute("INSERT INTO task_checks VALUES (?,?,?,'p','{}','watching',NULL)", key)
+                db.execute("INSERT INTO artifact_inspection_windows VALUES (?,?,?,'f','[]')", key)
+        self.assertFalse(learning.observe(*scope, 'hidden', 'assistant', 'Private.',
+                                          learning.source_inventory(config)))
+        with learning.connection(config) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM messages').fetchone())
+            for table in ('artifact_turn_snapshots', 'task_checks', 'artifact_inspection_windows'):
+                self.assertEqual([r[0] for r in db.execute(f'SELECT turn FROM {table}')], ['other'])
+
     def test_excluded_prompt_cleanup_preserves_idle_time_across_recovery_orders(self):
         from scripts import learning_scheduler as scheduler
         from scripts.learning_defaults import PREFERENCES

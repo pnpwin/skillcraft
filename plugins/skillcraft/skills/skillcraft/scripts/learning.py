@@ -1399,11 +1399,19 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                         "DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'", key
                     ).rowcount
                 db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
-                had_snapshot = db.execute('DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
-                                          key).rowcount
+                # Capture-only journals may predate automation or retain its
+                # tables from an earlier enrollment. Never install them here.
                 from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
 
-                had_inspection = clear_artifact_inspection(db, *key)
+                tables = {r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('artifact_turn_snapshots','task_checks','artifact_inspection_windows')")}
+                if not tables:
+                    return False
+                had_snapshot = 'artifact_turn_snapshots' in tables and db.execute(
+                    'DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?', key
+                ).rowcount
+                had_inspection = clear_artifact_inspection(db, *key, tables=tables)
                 if had_prompt or had_snapshot or had_inspection:
                     close_artifact_turn(config, *key)
         return False

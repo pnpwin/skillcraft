@@ -543,12 +543,16 @@ def close_artifact_turn(config, harness, session, turn):
     return True
 
 
-def clear_artifact_inspection(db, harness, session, turn):
+def clear_artifact_inspection(db, harness, session, turn, *, tables=None):
     key = (harness, session, turn)
-    pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? AND status IN ('pending','watching')",
-                         key).rowcount
-    return pending + db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
-                                key).rowcount
+    pending = 0
+    if tables is None or 'task_checks' in tables:
+        pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? "
+                             "AND status IN ('pending','watching')", key).rowcount
+    if tables is None or 'artifact_inspection_windows' in tables:
+        pending += db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                              key).rowcount
+    return pending
 
 
 def _approved_inspection_topics(config):
