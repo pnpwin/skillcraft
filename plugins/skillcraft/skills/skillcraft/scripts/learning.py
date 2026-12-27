@@ -1529,7 +1529,14 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             if retain_task_text:
                 from scripts.learning_dialogue import record_target
 
-                record_target(db, harness, session, turn, target_turn)
+                dialogue_turn = target_turn
+                if harness == 'codex' and not dialogue_turn:
+                    from scripts.learning_codex_continuity import previous
+
+                    # The prior answer was delivered in a different native turn.
+                    # Only task planning can revalidate it as dialogue context.
+                    dialogue_turn = previous(db, session, turn)
+                record_target(db, harness, session, turn, dialogue_turn)
         if inserted and uid and role == 'assistant' and (labels or auto):
             db.execute('INSERT OR IGNORE INTO hermes_replies(session,turn,uid) VALUES (?,?,?)',
                        (session, turn, uid))
@@ -3164,6 +3171,18 @@ def main(argv=None):
                     if receipt:
                         print(json.dumps({'status': 'recovered' if recovered else 'skipped', **details}))
                 return 0
+            if 'goal_stop' in payload:
+                # Check the owner before the same process offers its answer
+                # to ordinary review. The binding is verified from the rollout.
+                from scripts.learning_desktop import reconcile
+
+                event = payload.pop('goal_stop')
+                if (home is not None or protocol != '2' or payload.get('harness') != 'codex'
+                        or payload.get('role') != 'assistant' or not isinstance(event, dict)
+                        or event.get('hook_event_name') != 'Stop' or event.get('turn_id') != payload.get('turn')
+                        or event.get('session_id') != payload.get('session')):
+                    return 1
+                reconcile(payload['project'], event)
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             result = {} if protocol == '2' else None
             from scripts.learning_scheduler_registry import InspectionStopped

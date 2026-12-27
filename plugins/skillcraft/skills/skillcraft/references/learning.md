@@ -1200,7 +1200,9 @@ eligible `Stop` callbacks can reconcile missed text pairs in the same live
 session. Only Submit reserves the current turn for direct capture. A late
 or empty Stop and a session restart can recover an already completed turn
 even when the callback names that turn. A matching Stop saves its direct
-evidence first and retries an incomplete Submit scan. Large transcripts
+evidence first and retries an incomplete Submit scan. If the Stop sees Goal
+creation in the current turn, it checks that relationship before offering the
+ordinary answer for review. Large transcripts
 resume in slices on later callbacks. Recovery
 checks the local profile, project, native thread, identifiers, completion
 and enrollment time. It skips ambiguous turns and scopes with exclusions.
@@ -1243,6 +1245,43 @@ use explicit recovery. A recovered pair can enter task planning, but does
 not by itself start a worker or count as a new live exchange.
 Recovered links use native turn order for new observations. Recovery does
 not retroactively change already materialized evidence or regrade old lessons.
+
+#### Codex Goals and resumptions
+
+In an enrolled project, Learning can follow a Goal created during an active,
+top-level Codex turn. The native rollout must contain one typed owner request
+and an in-turn Goal creation event for the same objective. The Goal update
+alone cannot grant permission. A Goal set outside the original turn, an agent
+report, and inherited text in a fork cannot establish this link. The owner's
+turn must finish successfully and the saved request must match the objective.
+
+Goal continuations keep the original request's Learning identity. A native
+pause or completion plus a matching terminal result makes the latest result
+eligible for the existing Reflect queue. A Goal can finish in the original
+turn. Its final answer must match the turn ID and the terminal message,
+even when the two records arrive in separate scans.
+
+The idle scheduler can observe the terminal record after Stop without waiting
+for another prompt. It uses only rollouts already associated with the enrolled
+project and profile. An active Goal, an interrupted turn, a clear event or an
+unread change to the rollout holds the result out of review. Reflect still
+checks the result before drawing a lesson. The usual foreground priority,
+model budget, A/B and publication permissions apply. Learning requires full
+task capture for this path. It withholds checkpoints over 65,536 characters.
+
+A checkpoint and a later final answer count as one task. An unchanged result
+uses the same review receipt. A changed answer can receive its own review
+without counting as independent success. Only a new user request can supply
+feedback. When the preceding result remains eligible, a correction can refer
+to that result.
+
+Persistent effort uses the same capture rules. Reloading a linked Goal in the
+same enrolled session preserves its original request and attempt. On upgrade,
+the next trusted callback can replay the approved portion of that rollout
+with the same identity. A standalone interruption or app-update resume with a new
+native turn ID and no link to an owner request supplies no Goal evidence.
+The normal prompt and response path still applies to an explicit new request.
+Historical recovery does not infer a Goal link for older archived turns.
 
 Preview a specific Desktop rollout under the current profile’s `sessions` or
 `archived_sessions` directory. Supply the project that owned the selected turns

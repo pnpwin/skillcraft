@@ -125,8 +125,15 @@ RESPONSE_SCHEMA = {
 def _key(row):
     from scripts.learning import prompt_key
 
-    return sha256(json.dumps([POLICY, row['topic'], row['skill'], row['version'],
-                              row['kind'], row['independent'], prompt_key(row['excerpt'])]).encode()).hexdigest()
+    key = [POLICY, row['topic'], row['skill'], row['version'], row['kind'], row['independent'],
+           prompt_key(row['excerpt'])]
+    if row['kind'] == 'task' and 'details' in row.keys():
+        details = json.loads(row['details'] or '{}')
+        if details.get('continuation') is True:
+            # Keep task independence anchored to the owner request. A new
+            # checked checkpoint can still support its own Reflect decision.
+            key.append(sha256(details['answer'].encode()).hexdigest())
+    return sha256(json.dumps(key).encode()).hexdigest()
 
 
 def _evidence(row):

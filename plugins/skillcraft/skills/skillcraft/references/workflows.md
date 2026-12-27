@@ -233,6 +233,12 @@ flowchart TD
     UD --> JOURNAL
     OBS --> JOURNAL
     JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
+    JOURNAL --> CODEX_GOAL{"Native Goal creation tied to a typed owner request?"}
+    CODEX_GOAL -->|Yes| CODEX_CHECKPOINT{"Pause or completion and matching terminal result?"}
+    CODEX_CHECKPOINT -->|Pending| CODEX_WAIT["Recheck the bound rollout on a later callback or idle tick"]
+    CODEX_WAIT --> CODEX_CHECKPOINT
+    CODEX_CHECKPOINT -->|Yes| CODEX_REVIEW["Make the result eligible on the original request"]
+    CODEX_REVIEW --> WORKER
     JOURNAL --> WORKER{"Background analysis permitted?"}
     WORKER -->|No| WAIT
     WORKER -->|Yes| AUTO{"Scheduled automation configured?"}

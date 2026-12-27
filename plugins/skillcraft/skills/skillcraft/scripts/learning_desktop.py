@@ -7,13 +7,13 @@ import os
 from pathlib import Path
 import re
 import stat
-from time import monotonic
+from time import monotonic, time
 
-from scripts import learning, learning_home
+from scripts import learning, learning_codex_continuity as continuity, learning_home
 
 
-def _policy(project, profile, *, live=False, denial=None):
-    config = learning.config_for(project)
+def _policy(project, profile, *, live=False, denial=None, recheck=False):
+    config = learning.config_for(project, trusted_internal=recheck)
     if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
     runner = (config.get('automation') or {}).get('harnesses', {}).get('codex')
@@ -231,10 +231,14 @@ def _seconds(value):
         return None
 
 
-def _matches_turn(data, session, identity, *, require_root=False):
-    return (data.get('turn_id') == identity and data.get('thread_id', session) == session
-            and data.get('session_id', session) == session and not data.get('parent_turn_id')
-            and data.get('root_turn_id', None if require_root else identity) == identity)
+def _matches_turn(data, session, turn, *, require_root=False):
+    native = data.get('turn_attribution', {})
+    return (isinstance(native, dict) and data.get('turn_id') == turn
+            and data.get('root_turn_id', None if require_root else turn) == turn
+            and data.get('thread_id', session) == session and data.get('session_id', session) == session
+            and not data.get('parent_turn_id') and not data.get('initiating_agent_path')
+            and native.get('turn_id', turn) == turn and native.get('root_turn_id', turn) == turn
+            and not native.get('parent_turn_id') and not native.get('initiating_agent_path'))
 
 
 def _approval_stamp(config):
@@ -283,18 +287,22 @@ def _native_rollout(event, session, project, profile, *, terminal_only=False):
 
 
 @contextmanager
-def _desktop_rollout(event, session, project, profile, *, allow_archive=False, route=None):
+def _desktop_rollout(event, session, project, profile, *, allow_archive=False, route=None, allow_cli=False):
     with _open_rollout(event, session, profile, allow_archive=allow_archive) as (stream, size, source, meta):
         origin = meta.get('originator'), meta.get('source')
         opening = meta.get('cwd')
         thread_source = meta.get('thread_source')
-        if (origin != ('Codex Desktop', 'vscode') or meta.get('session_id', session) != session
+        cli = allow_cli and origin in {('codex_exec', 'exec'), ('codex_cli_rs', 'cli')}
+        if (cli and (thread_source != 'user' or opening != project)
+                or not cli and origin != ('Codex Desktop', 'vscode')
+                or meta.get('forked_from_id') or meta.get('session_id', session) != session
                 or thread_source not in ('user', 'voice') or not isinstance(opening, str)
                 or not Path(opening).is_absolute()):
             raise ValueError('Unrecognized rollout source')
         strict = thread_source == 'voice' or opening != project
         if route is not None:
             route['provider'] = meta.get('model_provider')
+            route['cli'] = cli
             state = _capture_state(profile, session)
             # A pre-upgrade hook could have captured later turns under an
             # earlier project. Never copy those into a second journal.
@@ -325,19 +333,19 @@ def _composer_text(metadata, turn):
     return metadata.get('turn_id') == turn and metadata.get('content_item_kinds') == ['user.text']
 
 
-def _start_details(row, data, stamp, session, identity, *, strict, priority_only=False):
+def _start_details(row, data, stamp, session, identity, *, strict, priority_only=False, continuation=False):
     started = data.get('started_at')
     timestamp = _seconds(row.get('timestamp'))
     native = data.get('turn_attribution')
-    if (not _matches_turn(data, session, identity, require_root=strict) or not isinstance(native, dict)
-            or native.get('turn_id', None if strict else identity) != identity
-            or native.get('root_turn_id', None if strict else identity) != identity
-            or native.get('parent_turn_id') or native.get('initiating_agent_path')):
+    if (not isinstance(native, dict) or not _matches_turn(data, session, identity, require_root=strict)
+            or strict and (native.get('turn_id') != identity or native.get('root_turn_id') != identity)):
         return None, 'turn_identity_unverified'
     triggers = ('composer', 'queue', 'artifact_comment', 'plan_implementation')
     if strict:
         # A voice start may pause background work. It never authorizes learning from audio.
         triggers = ('composer', 'voice') if priority_only else ('composer',)
+    if continuation and not strict:
+        triggers = ('goal',)
     if native.get('turn_trigger') not in triggers:
         return None, 'non_composer_input'
     if type(started) not in (float, int) or timestamp is None or not 0 < started <= timestamp:
@@ -357,7 +365,7 @@ def _start_details(row, data, stamp, session, identity, *, strict, priority_only
 
 class DesktopTurn:
     def __init__(self, identity, valid, context=False, prompt=None, answer=None, attachment=False,
-                 reason=None, started=None, strict=False):
+                 reason=None, started=None, strict=False, owner_text=False, continuation=False, goal_context=False):
         self.identity = identity
         self.valid = valid
         self.context = context
@@ -367,6 +375,9 @@ class DesktopTurn:
         self.reason = reason
         self.started = started
         self.strict = strict
+        self.owner_text = owner_text
+        self.continuation = continuation
+        self.goal_context = goal_context
 
     def reject(self, reason):
         self.valid = False
@@ -390,7 +401,10 @@ class DesktopTurn:
                 self.read_prompt(data, offset)
             elif data.get('role') == 'assistant' and data.get('phase') == 'final_answer':
                 content = data.get('content')
-                if (not self.context or not self.prompt or self.answer or not isinstance(content, list)
+                if (not self.context or not (self.prompt or self.continuation)
+                        or self.continuation and (data.get('internal_chat_message_metadata_passthrough') or {}).get(
+                            'turn_id') != self.identity
+                        or self.answer or not isinstance(content, list)
                         or not content or any(not isinstance(part, dict) or part.get('type') != 'output_text'
                                               or not isinstance(part.get('text'), str) for part in content)):
                     self.valid = False
@@ -408,6 +422,12 @@ class DesktopTurn:
             self.valid = False
             return
         if kinds == ['user.goal'] or _injected_context(kinds, before_context=not self.context):
+            return
+        if self.continuation:
+            if continuity.metadata(data, 'goal.internal_context', 'harness', turn=self.identity):
+                self.goal_context = True
+            else:
+                self.valid = False
             return
         if not self.context and not metadata and len(content) == 1:
             preamble = content[0].get('text')
@@ -430,9 +450,11 @@ class DesktopTurn:
             else:
                 self.reject('prompt_provenance_unverified')
         if text_found:
+            self.owner_text = (not self.prompt and len(content) == 1 and not self.attachment
+                               and continuity.metadata(data, 'user.text', 'user', turn=self.identity))
             self.prompt.append(offset)
 
-    def complete(self, stream, end):
+    def complete(self, stream, end, *, owner_terminal=None):
         """Materialize selected text only after observing native completion."""
         if not (self.valid and self.context and self.prompt and self.answer):
             return None
@@ -444,6 +466,11 @@ class DesktopTurn:
                     raise ValueError('Invalid rollout message position')
                 stream.seek(offset)
                 row = json.loads(stream.readline(MAX_RECORD_BYTES + 1))
+                if owner_terminal is not None and offset == self.answer:
+                    metadata = row['payload'].get('internal_chat_message_metadata_passthrough') or {}
+                    if metadata.get('turn_id') != self.identity:
+                        self.reject('turn_identity_unverified')
+                        return []
                 return [part['text'] for part in row['payload']['content'] if part.get('type') == part_type]
 
             prompt = '\n\n'.join(text for offset in self.prompt for text in parts(offset, 'input_text'))
@@ -451,13 +478,18 @@ class DesktopTurn:
                 self.reject('generated_input')
                 return None
             answer = _visible_answer(''.join(parts(self.answer, 'output_text')))
+            if owner_terminal is not None:
+                reported = owner_terminal.get('last_agent_message')
+                if not isinstance(reported, str) or _visible_answer(reported) != answer:
+                    self.reject('turn_incomplete')
+                    return None
             return (self.identity, prompt, answer, self.attachment) if prompt and answer else None
         finally:
             stream.seek(end)
 
 
 def _scan(stream, size, offset, latest, stamp, session, project, current, *, strict=False, reserved=(), context_only=False,
-          progress=None, targets=None, reasons=None):
+          progress=None, targets=None, reasons=None, goal=None):
     """Scan a bounded slice. The optional checkpoint contains byte positions, never message text."""
     stop = monotonic() + SCAN_SLICE_SECONDS
     stream.seek(offset)
@@ -498,6 +530,8 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
             # Ignore a clipped row and resume draining it on subsequent events.
             clip = True
             predecessor = None
+            if goal:
+                goal.invalidate()
             if active:
                 active.reject('transcript_rejected')
             else:
@@ -515,8 +549,16 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     return checkpoint(size, False)
                 continue
             event = data.get('type') if kind == 'event_msg' else None
+            if goal and event == 'thread_goal_updated':
+                goal.update(data, session, active, stream, stream.tell(), _visible_answer)
+            elif goal and event == 'thread_goal_cleared' and data.get('threadId') == session:
+                goal.invalidate()
+            if goal and kind == 'response_item':
+                goal.consume(data, active)
             if event == 'task_started':
                 if active:
+                    if goal:
+                        goal.invalidate()
                     skip(active.reason or 'turn_incomplete')
                     predecessor = None
                 offset = row_start
@@ -524,8 +566,14 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 if not isinstance(identity, str) or not UUID.fullmatch(identity):
                     active = DesktopTurn(None, False, reason='turn_identity_unverified')
                     continue
-                started, reason = _start_details(row, data, stamp, session, identity, strict=strict or moved)
-                active = DesktopTurn(identity, reason is None, reason=reason, started=started, strict=strict or moved)
+                trigger = (data.get('turn_attribution') or {}).get('turn_trigger')
+                linked = bool(goal and goal.value and goal.value['status'] == 'active' and trigger == 'goal')
+                started, reason = _start_details(row, data, stamp, session, identity, strict=strict or moved,
+                                                 continuation=linked)
+                if linked:
+                    goal.open(identity)
+                active = DesktopTurn(identity, reason is None, reason=reason, started=started, strict=strict or moved,
+                                     continuation=linked)
             elif active and event in ({'task_complete'} | ABORTED):
                 if not _matches_turn(data, session, active.identity, require_root=active.strict):
                     active.reject('turn_identity_unverified')
@@ -534,15 +582,40 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 latest = active.identity
                 if event == 'task_complete' and data.get('error') is not None:
                     active.reject('turn_incomplete')
-                if event == 'task_complete' and active.identity != current:
+                if active.continuation:
+                    end = stream.tell()
+                    reported = data.get('last_agent_message')
+                    if (event == 'task_complete' and active.valid and active.context and active.goal_context
+                            and active.answer and isinstance(reported, str) and goal.value
+                            and _visible_answer(reported) == _visible_answer(
+                                continuity.message(stream, active.answer, end, 'output_text'))):
+                        goal.value.update(result=(active.identity, active.answer), running=None)
+                        goal.result(stream, end, _visible_answer)
+                    elif goal and goal.value and event in ABORTED:
+                        goal.value.update(result=None, running=None)
+                        goal.result(stream, end, _visible_answer)
+                    elif goal:
+                        goal.invalidate()
+                    # Preserve adjacency for a real follow-up. Eligibility
+                    # checks still exclude withdrawn or incomplete results.
+                    predecessor = goal.value['owner'] if goal.value and goal.value['result'] else None
+                    active = None
+                elif event == 'task_complete' and active.identity != current:
                     finished, active = active, None
                     if finished.identity in reserved:
                         finished.reject('already_captured')
                     stamp_at = _seconds(row.get('timestamp'))
                     if finished.strict and (stamp_at is None or finished.started is None or stamp_at * 1000 < finished.started):
                         finished.reject('timestamps_unverified')
-                    pair = finished.complete(stream, stream.tell())
+                    owner = goal and goal.value and goal.value['owner'] == finished.identity
+                    pair = finished.complete(stream, stream.tell(), owner_terminal=data if owner else None)
                     if pair:
+                        if owner:
+                            # Creation and the owner's terminal may straddle a
+                            # cursor. Record the owner even while still active
+                            # so CLI recovery can save its pair in this scan.
+                            goal.value['result'] = (finished.identity, finished.answer)
+                            goal.result(stream, stream.tell(), _visible_answer)
                         timing = ({'started_at_ms': finished.started, 'finished_at_ms': int(stamp_at * 1000)}
                                   if finished.strict else {})
                         pairs.append((*pair, timing))
@@ -551,11 +624,15 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                         predecessor = pair[0]
                         retained_chars += len(pair[1]) + len(pair[2])
                     else:
+                        if owner:
+                            goal.invalidate()
                         predecessor = None
                         skip(finished.reason or ('workspace_unverified' if not finished.context else 'turn_incomplete'))
                 elif event == 'task_complete':
                     return checkpoint(row_start if progress is not None else offset, True)
                 else:
+                    if goal and goal.value and goal.value['owner'] == active.identity:
+                        goal.invalidate()
                     predecessor = None
                 active = None
             elif active:
@@ -564,6 +641,8 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     moved = True
                 active.consume(kind, data, session, project, row_start)
         except (AttributeError, KeyError, TypeError, UnicodeError, ValueError):
+            if goal:
+                goal.invalidate()
             predecessor = None
             if active:
                 active.reject('transcript_rejected')
@@ -590,8 +669,13 @@ def reconcile(project, event):
     if not isinstance(event.get('transcript_path'), str):
         return {'status': 'transcript_unavailable'}
     profile = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
+    return _reconcile(project, event, session, profile)
+
+
+def _reconcile(project, event, session, profile, *, expected_source=None, now=None):
     denial = {'status': 'policy_inactive'}
-    config = _policy(project, profile, live=event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
+    config = _policy(project, profile, live=expected_source is None and
+                     event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
                      denial=denial)
     if not config:
         return denial
@@ -601,14 +685,13 @@ def reconcile(project, event):
         return {'status': 'policy_inactive'}
     try:
         route = {'owner': str(config['root'])}
-        with _desktop_rollout(event, session, project, profile, route=route) as (stream, size, source, strict):
+        with _desktop_rollout(event, session, project, profile, route=route, allow_cli=True) as (stream, size, native, strict):
             from scripts.learning_codex_terminal import scoped_activity
 
             context_only = bool(config.get('context_only') or config.get('desktop_workspace'))
-            # Older cursors could skip over a move without recording it.
-            # Separate workspace metadata from authorized text scans.
-            suffix = f':workspace-v1:{strict}:{context_only}:{project}'
-            source = sha256(f'{source}:{config["fingerprint"]}:{stamp}{suffix}'.encode()).hexdigest()
+            source = continuity.source_key(config, stamp, native, strict=strict, context_only=context_only)
+            if expected_source is not None and expected_source != source:
+                return {'status': 'transcript_rejected'}
             with learning.connection(config) as db:
                 db.execute(CURSOR)
                 cursor = db.execute('SELECT position,latest,progress FROM codex_recovery_cursor WHERE source=?',
@@ -619,38 +702,57 @@ def reconcile(project, event):
                 progress = json.loads(saved_progress)
                 targets = {}
                 reasons = {}
+                goal = continuity.Goal(progress.pop('goal', None)) if not strict and not context_only else None
                 # A resume can name the last turn. A late or empty Stop can arrive
                 # after task_complete. Neither is waiting for a future direct Stop.
                 current = event.get('turn_id') if event['hook_event_name'] == 'UserPromptSubmit' else None
                 offset, latest, pairs, skipped, more = _scan(
                     stream, size, position, latest, stamp, session, project, current,
                     strict=strict, reserved=route.get('reserved', ()), context_only=context_only,
-                    progress=progress, targets=targets, reasons=reasons)
+                    progress=progress, targets=targets, reasons=reasons, goal=goal)
                 require_typed = strict or more or bool(progress.get('moved'))
+                if goal and goal.value:
+                    progress['goal'] = goal.value
                 if not _begin_recovery(db, config, profile, stamp, pairs=bool(pairs)):
                     return {'status': 'policy_inactive', 'require_typed': True}
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
                 stale = bool(saved and saved['position'] > offset)
-                if require_typed or stale or event['hook_event_name'] == 'Stop':
+                if (expected_source is None and not route.get('cli')
+                        and (require_typed or stale or event['hook_event_name'] == 'Stop')):
                     scoped_activity(db, config, event, route['provider'])
                 if stale:
                     return {'status': 'scan_pending', 'require_typed': True}
                 recovered = attachments = 0
                 for identity, prompt, answer, attachment, timing in pairs:
+                    if route.get('cli') and (not goal or identity not in goal.changes):
+                        continue
                     if _insert_pair(db, config, session, identity, prompt, answer, allow_partial=True,
                                     prior=targets.get(identity), timing=timing):
                         recovered += 1
                         attachments += attachment
                 _record_order(db, session, targets)
+                if goal and goal.changes:
+                    continuity.save(db, config, session, source, stamp, goal.changes)
+                if goal and goal.value:
+                    if targets and goal.value['status'] == 'complete':
+                        from scripts.learning_activity import resume_replies
+
+                        resume_replies(db, session, targets, goal.value['owner'])
+                    continuity.watch(db, source, session, event['transcript_path'], time() if now is None else now)
+                elif expected_source is not None or goal and goal.changes:
+                    continuity.unwatch(db, source)
                 db.execute('INSERT OR REPLACE INTO codex_recovery_cursor VALUES (?,?,?,?)',
                            (source, offset, latest, json.dumps(progress)))
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return {'status': 'transcript_rejected'}
     if context_only:
         return {'status': 'policy_inactive', 'require_typed': require_typed}
+    active = progress.get('active') or {}
+    continuing = active.get('continuation') and active.get('identity') == event.get('turn_id')
     return {'status': 'scan_pending' if more else 'reconciled', 'recovered': recovered,
             'skipped': skipped, 'attachments': attachments, 'latest': latest,
+            **({'goal_continuation': True} if continuing else {}),
             **({'require_typed': True} if require_typed else {}),
             **({'skip_reasons': reasons} if reasons else {})}
 
