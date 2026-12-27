@@ -34,21 +34,23 @@ def _digest(value):
 
 
 class CatalogScan:
-    def __init__(self):
+    def __init__(self, db, lesson_id):
         self.rank = {}
         self.omitted = {}
         self.started = False
+        self.prior = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_catalog_progress'").fetchone():
+            saved = db.execute('SELECT prompt_hash FROM learning_catalog_progress WHERE lesson_id=?',
+                               (lesson_id,)).fetchone()
+            if saved:
+                self.prior = saved[0]
 
-    def resume_prompt(self, db, lesson_id, attempt, prompt, material):
+    def resume_prompt(self, attempt, prompt, material):
         """Recover the verified first proposal, never a comparison for a different version."""
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_catalog_progress'").fetchone():
-            return prompt
-        prior = db.execute('SELECT prompt_hash FROM learning_catalog_progress WHERE lesson_id=?',
-                           (lesson_id,)).fetchone()
-        if not prior:
+        if not self.prior:
             return prompt
         self.pending = True
-        if _digest(prompt) == prior[0]:
+        if _digest(prompt) == self.prior:
             return prompt
         # The catalog can change while a batch waits for budget. Reconstruct
         # the old request with ONLY its catalog restored. completed_optimizer
@@ -59,7 +61,7 @@ class CatalogScan:
         request = json.loads(saved[0]) if saved else None
         old = request.get('prompt') if isinstance(request, dict) else None
         prefix, marker, suffix = prompt.partition(json.dumps(material, ensure_ascii=False))
-        if (not marker or not isinstance(old, str) or _digest(old) != prior[0]
+        if (not marker or not isinstance(old, str) or _digest(old) != self.prior
                 or not old.startswith(prefix) or not old.endswith(suffix)):
             raise ValueError('Catalog request changed')
         original = json.loads(old[len(prefix):len(old) - len(suffix)])
@@ -131,7 +133,9 @@ class CatalogScan:
     def compare(self, db, config, rows, material, proposal, examples, catalog, targets, valid_proposal, *, prompt,
                 attempt, harness, settings, model, timeout, lesson_id, batch_id, now, resume_only,
                 protected, protect_text, codex_only):
-        from scripts.learning_reflection import FIELDS, MAX_CATALOG, RESPONSE_SCHEMA, _catalog, _contains_holdout_text
+        from scripts.learning_reflection import (
+            FIELDS, MAX_CATALOG, RESPONSE_SCHEMA, _catalog, _contains_holdout_text, _holdout_cases, _holdout_text_matches,
+        )
 
         def stop(reason):
             return proposal, examples, reason
@@ -228,7 +232,8 @@ class CatalogScan:
                 # exact inputs again when the runner is about to send them.
                 try:
                     learning_tasks.validate(db, config, rows)
-                    if self._current(config, compared):
+                    withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
+                    if not _contains_holdout_text(payload, withheld) and self._current(config, compared):
                         return
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
@@ -249,7 +254,7 @@ class CatalogScan:
             quotes = answer.pop('examples', None) if isinstance(answer, dict) else None
             if not valid_proposal(answer, {frozenset(FIELDS)}, entries):
                 return stop('decision')
-            edit = has_targeted_edit(answer, destinations)
+            edit = answer['decision'] == 'draft' and has_targeted_edit(answer, destinations)
             final = answer['decision'] in ('skip', 'conflict') or edit
             require_model_consent()
             if not self._current(config, versions if final else compared):
@@ -260,7 +265,8 @@ class CatalogScan:
                     catalog.update(entries)
                     targets.update(available)
                 return answer, quotes, None
-            if (answer['matches'] or answer['name'] != proposal['name'] or answer['old_text'] or answer['new_text']
+            if (answer['matches'] or answer['old_text'] or answer['new_text']
+                    or any(answer[k] != proposal[k] for k in ('name', 'rule', 'applies_when'))
                     or set(answer['source_ids']) != set(proposal['source_ids'])):
                 return stop('decision')
             try:

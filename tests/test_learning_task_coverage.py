@@ -239,6 +239,47 @@ class TaskCoverageTests(TestCase):
         self.assertEqual('awaiting_checks', self.finish(f, [('report-owners', 'new')])['status'])
         self.assertCountEqual(self.names, [n for page in self.pages for n in page])
 
+    def test_removing_the_last_skills_during_a_budget_pause_keeps_the_original_receipt(self):
+        f = self.prepare(2, mode='near', padding='n' * 105_000)
+        with patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', 1):
+            with self.assertRaisesRegex(learning_dispatch.Deferred, 'deferred_budget'):
+                self.dispatched()
+        for name, file in self.paths.items():
+            file.parent.rename(f.project / name)
+        self.assertEqual(learning.config_for(f.project)['skills'], {})
+        self.dispatched()
+        self.assertEqual(len(self.pages), 2)
+        self.assertEqual(f.lesson()['status'], 'awaiting_checks')
+        self.assertEqual(len(learning.staged_candidates(f.config['state'])), 1)
+        self.assertEqual(f.db.execute('SELECT COUNT(*) FROM learning_catalog_progress').fetchone()[0], 0)
+
+    def test_an_existing_or_newly_protected_example_stops_catalog_comparison(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                f = self.prepare(mode='near')
+                file = self.paths[self.target]
+                file.write_text(file.read_text() + 'Mark only checked sample records. [redacted] Finish with a summary.')
+
+                def protect():
+                    prompt = 'Mark only checked sample records. <password>example</password> Finish with a summary.'
+                    f.db.execute('INSERT INTO protected_session_cases VALUES(?,?,?,?)',
+                                 ('reports', 'v1', 'case', json.dumps({'id': 'checked-summary', 'prompt': prompt})))
+
+                if not late:
+                    protect()
+                self.dispatched(before_page=protect if late else None)
+                self.assertEqual(self.pages, [[]])
+                self.assertEqual(f.lesson()['status'], 'needs_review')
+                self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_a_different_procedure_or_condition_cannot_confirm_the_original_draft(self):
+        for field in ('rule', 'applies_when'):
+            with self.subTest(field=field):
+                f = self.prepare(mode='near')
+                self.answer = lambda reply, n: reply.update({field: 'Translate vocabulary.'}) if n == 2 else None
+                self.assertEqual(self.finish(f, [])['status'], 'needs_review')
+                self.assertEqual(len(self.pages), 2)
+
     def test_approval_is_rechecked_at_the_actual_page_dispatch(self):
         for changed in ('instruction', 'task'):
             with self.subTest(changed=changed):

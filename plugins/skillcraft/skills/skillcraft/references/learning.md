@@ -1231,6 +1231,8 @@ skill follows the ordinary revision checks, even when creation is disabled.
 With creation enabled and improvement disabled, comparison can still
 read an enrolled local skill. It cannot turn that comparison into an edit.
 Creation needs a confirmed absence of matches on every remaining page.
+Each confirmation must preserve the proposed name, rule, condition and
+cited sources. A paraphrase stays open for review.
 Conflicting answers, unavailable local instructions or changed versions
 during comparison leave the draft for review. A quote retry cannot start
 another search.
@@ -1238,8 +1240,9 @@ another search.
 Each additional page uses a separate model reservation. When the budget
 is full, the batch waits. SQLite stores version fingerprints for the checked
 entries. On resumption Reflect verifies the original request and evidence,
-then compares new, changed and remaining entries. The batch reports page
-usage under `catalog-coverage`.
+then compares new, changed and remaining entries. Before a page is sent,
+the runner rechecks the approved inputs, including protected examples.
+The batch reports page usage under `catalog-coverage`.
 
 #### Checking task examples
 

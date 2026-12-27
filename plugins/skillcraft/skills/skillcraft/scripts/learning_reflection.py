@@ -1890,7 +1890,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout before reading skill context'}
-    catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience or tasks or home_inference else {}
+    catalog_checks = {}
+    if experience or tasks or home_inference:
+        catalog_checks['protect_text'] = _holdout_text_matches(holdout, task_text=tasks)[0]
     route_targets = {}
     source_receipts = {}
     task_gaps = {}
@@ -1937,7 +1939,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         if not (bound or multiple or draft_only) and (not retry or learning_replay.retry_creation(retry)):
             from scripts.learning_task_coverage import CatalogScan
 
-            scan = catalog_checks['scan'] = CatalogScan()
+            scan = catalog_checks['scan'] = CatalogScan(db, identity)
         if multiple:
             catalog_checks['preferred'] = sorted(multiple)
         if retry:
@@ -2020,7 +2022,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
         return {'lesson_id': identity, **missing_model(config, scheduled=not (seed or retry))}
     harness, optimizer_settings, optimizer_model = optimizer_profile(harnesses, override)
-    catalog_is_empty = not catalog and not bound and not truncated
+    # A resumed search began with a nonempty catalog. Keep the original
+    # request schema even if the last skill disappeared during the pause.
+    catalog_is_empty = not (catalog or bound or truncated or (scan and scan.prior))
     material = {'turns': evidence, 'catalog': list(catalog.values()), 'prior_lessons': prior}
     if tasks:
         sessions = {}
@@ -2360,7 +2364,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 raise ValueError('Missing Reflect receipt')
             if run.get('status') == 'completed':
                 if scan is not None:
-                    prompt = scan.resume_prompt(db, identity, attempt, prompt, material)
+                    prompt = scan.resume_prompt(attempt, prompt, material)
                 run, response = completed_optimizer(attempt, prompt, harness, optimizer_model,
                                                     output_schema=output_schema, text_only=text_only, lesson_id=identity)
             elif run['status'] == 'preflight_error' and not saved_preflight(attempt, run, config['state']):

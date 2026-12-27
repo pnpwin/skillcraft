@@ -163,8 +163,9 @@ def focused_proposal(config, material, schema, attempt, harness, settings, model
             'If one skill owns a missing step, return draft with that single match. Only an entry marked '
             'editable can receive an edit. Leave name and skill_md empty and quote one unique old_text '
             'from the body and a minimal new_text replacement. If the evidence supports the proposed '
-            'new procedure and this page has no overlap, confirm draft with the exact proposed name, '
-            'empty matches and the original source_ids. Leave skill_md, old_text and new_text empty. '
+            'new procedure and this page has no overlap, return draft with empty matches. Copy name, '
+            'rule, applies_when and source_ids from coverage exactly, without paraphrasing. '
+            'Leave skill_md, old_text and new_text empty. '
             'For every draft cite supporting examples. Leave unused fields empty.\n'
         )
     else:
