@@ -682,8 +682,7 @@ class LearningScopeTests(unittest.TestCase):
                 wake.assert_not_called()
 
     def test_capture_only_exclusion_cleans_existing_artifacts_for_just_one_turn(self):
-        from scripts.learning_artifact_windows import open_window, window_transaction
-        from scripts.learning_observations import SCHEMA, _artifact_turn_key
+        from scripts.learning_observations import SCHEMA
 
         self.make_skill(self.project, 'skip')
         self.configure(self.project, selection='all', exclude=['skip'])
@@ -706,15 +705,33 @@ class LearningScopeTests(unittest.TestCase):
                 self.assertEqual([r[0] for r in db.execute(f'SELECT turn FROM {table}')], ['other'])
         self.assertEqual(list(config['state'].glob('artifact-*')), [])
 
-        # A window left by an earlier enrollment still needs to be retired.
-        key = _artifact_turn_key(config, 'codex', 'session', 'other')
-        with window_transaction(config) as ledger:
-            self.assertTrue(open_window(ledger, key, ['item.txt'], epoch='initial'))
-        self.assertFalse(learning.observe(*scope, 'other', 'assistant', 'Private.',
-                                          learning.source_inventory(config)))
-        with window_transaction(config) as ledger:
-            status = ledger.execute('SELECT status FROM artifact_windows WHERE turn_key=?', (key,)).fetchone()
-            self.assertEqual(status, ('closed',))
+    def test_capture_only_replay_retires_window_after_ledger_contention(self):
+        from scripts.learning_artifact_windows import open_window, window_transaction
+        from scripts.learning_observations import _artifact_turn_key
+
+        self.make_skill(self.project, 'skip')
+        self.configure(self.project, selection='all', exclude=['skip'])
+        self.enable(self.project)
+        config = learning.config_for(self.project)
+        excluded = learning.source_inventory(config)
+        for harness in ('codex', 'opencode'):
+            with self.subTest(harness=harness):
+                turn = harness, 'session', 'busy'
+                key = _artifact_turn_key(config, *turn)
+                self.assertTrue(learning.observe(self.project, *turn, 'user', 'Request.', []))
+                with window_transaction(config) as ledger:
+                    self.assertTrue(open_window(ledger, key, ['item.txt'], epoch='initial'))
+                with window_transaction(config) as locked:
+                    self.assertIsNotNone(locked)
+                    self.assertFalse(learning.observe(self.project, *turn, 'assistant', 'Private.', excluded))
+                with learning.connection(config) as db:
+                    self.assertFalse(db.execute('SELECT 1 FROM messages').fetchone())
+                # OpenCode can replay the completion without its original read events.
+                replay = [] if harness == 'opencode' else excluded
+                self.assertFalse(learning.observe(self.project, *turn, 'assistant', 'Private.', replay))
+                with window_transaction(config) as ledger:
+                    row = ledger.execute('SELECT status FROM artifact_windows WHERE turn_key=?', (key,)).fetchone()
+                    self.assertEqual(row, ('closed',))
 
     def test_excluded_prompt_cleanup_preserves_idle_time_across_recovery_orders(self):
         from scripts import learning_scheduler as scheduler

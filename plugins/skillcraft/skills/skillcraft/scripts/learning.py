@@ -1410,7 +1410,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                     'DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?', key
                 ).rowcount
                 had_inspection = clear_artifact_inspection(db, *key, tables=tables)
-                if had_prompt or had_snapshot or had_inspection:
+                # With capture only, a busy ledger can be the sole remaining
+                # record on replay. Closing it never creates a new ledger.
+                if not auto or had_prompt or had_snapshot or had_inspection:
                     close_artifact_turn(config, *key)
         return False
     if role == 'abandoned':
