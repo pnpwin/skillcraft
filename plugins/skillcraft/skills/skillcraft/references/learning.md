@@ -1204,7 +1204,40 @@ evidence first and retries an incomplete Submit scan. Large transcripts
 resume in slices on later callbacks. Recovery
 checks the local profile, project, native thread, identifiers, completion
 and enrollment time. It skips ambiguous turns and scopes with exclusions.
-It cannot recover attachments, tool results, skill use or feedback verdicts.
+For a voice-origin Desktop thread or a turn in a moved workspace, the original
+rollout stays with the thread. Recovery requires a root composer turn, matching
+`user.text` metadata and a native working directory for that turn. Each
+workspace needs its own approval before the turn starts. When the start is
+given only to the second, a start in the same second as a new approval may be
+skipped as `timestamps_unverified` in these threads. For example, after
+moving a thread from A to B and back to A, the recovered B turns belong to B.
+Nested directories follow the usual enrollment rules. A repository inside
+another repository can have its own managed approval without a local policy file.
+If a subdirectory inherits its parent's policy, a live Stop can verify that
+turn in the subdirectory. That inheritance alone cannot recover older turns
+in the subdirectory after a missed Stop.
+If an older hook recorded the turn under a different project, a surviving
+capture receipt prevents a second copy. No other journal is searched or
+changed. Resume callbacks or new turns can recover missing pairs in their
+own project.
+
+With capture only or a different background runner, live Desktop hooks can
+check workspace changes in the current session. Ordinary live capture still
+works in an unchanged project. A move, including a return to the opening
+project, requires verified recovery. These checks do not enable text import.
+
+On Submit, a verified foreground request can pause background work for its
+provider before its text is eligible. Only timing and routing metadata are
+needed for that pause. A matching Stop or a verified terminal event releases
+it. The same timing rule covers a native voice start.
+
+In these threads, recovery skips audio and other non-composer input, generated
+requests, and turns whose workspace, attribution or original timestamps cannot
+be verified. The bounded
+capture log reports skip reasons with counts and omits the request content and
+native identifiers. Existing journal rows stay intact.
+
+Recovery cannot restore attachments, tool results, skill use or feedback verdicts.
 Opening a thread alone may deliver no callback. With no trusted callback,
 use explicit recovery. A recovered pair can enter task planning, but does
 not by itself start a worker or count as a new live exchange.
@@ -1212,7 +1245,8 @@ Recovered links use native turn order for new observations. Recovery does
 not retroactively change already materialized evidence or regrade old lessons.
 
 Preview a specific Desktop rollout under the current profile’s `sessions` or
-`archived_sessions` directory. Supply the original project and identifiers.
+`archived_sessions` directory. Supply the project that owned the selected turns
+and their native identifiers, including for a thread that opened elsewhere.
 Repeat `--turn` for up to 128 distinct turns from the same session.
 
 ```sh

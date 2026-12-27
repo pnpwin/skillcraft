@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 from scripts import learning_desktop as desktop, learning_timing as clock, learning_timing_store as timing
 
@@ -41,7 +42,13 @@ def _token(stream, source, grant, turn, position):
     return sha256(json.dumps(fields).encode() + prefix).hexdigest()
 
 
-def reference(config, session, turn, meta):
+def _source(event, session, root, profile, scoped):
+    if scoped:
+        return desktop._desktop_rollout(event, session, root, profile)
+    return desktop._native_rollout(event, session, root, profile, terminal_only=True)
+
+
+def reference(config, session, turn, meta, *, scoped=False):
     """Pin a live, top-level request. Never discover transcripts by directory scan."""
     try:
         if (not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn)
@@ -54,10 +61,9 @@ def reference(config, session, turn, meta):
         stamp = path.name[8:27]
         if not _DATE.fullmatch(stamp) or path != _rollout(profile, stamp, session):
             return
-        root = str(config['root'])
+        root = config.get('desktop_workspace', str(config['root'])) if scoped else str(config['root'])
         grant = _approval(config)
-        with desktop._native_rollout({'transcript_path': path}, session, root, profile,
-                                     terminal_only=True) as (stream, size, source):
+        with _source({'transcript_path': path}, session, root, profile, scoped) as (stream, size, source, *_):
             # Submit follows the native start and context, before the user text.
             start = stream.tell()
             if size > start + _TAIL:
@@ -68,7 +74,8 @@ def reference(config, session, turn, meta):
                 line = stream.readline(size - stream.tell())
                 if not line.endswith(b'\n'):
                     return
-                if b'"task_started"' not in line and b'"turn_context"' not in line:
+                if b'"task_started"' not in line and b'"turn_context"' not in line and not (
+                        scoped and started and b'"event_msg"' in line and turn.encode() in line):
                     continue
                 row = json.loads(line)
                 data = row['payload']
@@ -77,7 +84,15 @@ def reference(config, session, turn, meta):
                     started = (_matches(data, session, turn) and not attribution.get('parent_turn_id')
                                and attribution.get('turn_id', turn) == turn
                                and attribution.get('root_turn_id', turn) == turn)
+                    if started and scoped:
+                        _, reason = desktop._start_details(row, data, desktop._approval_stamp(config),
+                                                           session, turn, strict=True, priority_only=True)
+                        if reason:
+                            return
                     context = False
+                elif (started and row['type'] == 'event_msg' and data.get('type') in desktop.ABORTED | {'task_complete'}
+                      and _matches(data, session, turn)):
+                    return
                 elif started and row['type'] == 'turn_context':
                     context = _matches(data, session, turn) and data.get('cwd') == root
                     if not context:
@@ -123,6 +138,51 @@ def remember(db, seq, ref):
         db.execute('INSERT OR REPLACE INTO codex_open_rollouts VALUES(?,?,?,?,?)', (seq, *ref))
 
 
+# A moved or voice-origin composer has no approved text at Submit. Keep its
+# live reservation independent of messages and never count it as an attempt.
+_SCOPED = """CREATE TABLE codex_scoped_starts (
+    session TEXT NOT NULL, turn TEXT NOT NULL, stamp TEXT NOT NULL, position INTEGER NOT NULL,
+    approval TEXT NOT NULL, token TEXT NOT NULL, boot TEXT, captured_ms INTEGER NOT NULL,
+    resource TEXT, observed_at INTEGER NOT NULL, PRIMARY KEY (session, turn))"""
+
+
+def _scoped(db, *, create=False):
+    row = db.execute("SELECT sql FROM sqlite_master WHERE name='codex_scoped_starts'").fetchone()
+    if row is None and create:
+        db.execute(_SCOPED)
+        return True
+    return bool(row and row[0] == _SCOPED)
+
+
+def scoped_activity(db, config, event, provider):
+    """Track only a live Submit or its matching Stop under the verified project grant."""
+    from scripts.learning_priority import MAX_OPEN_SECONDS
+
+    session, turn = event['session_id'], event.get('turn_id')
+    if not isinstance(turn, str) or not desktop.UUID.fullmatch(turn):
+        return
+    if event['hook_event_name'] == 'Stop':
+        if _scoped(db):
+            db.execute('DELETE FROM codex_scoped_starts WHERE session=? AND turn=?', (session, turn))
+        return
+    if event['hook_event_name'] != 'UserPromptSubmit' or not timing.active(db):
+        return
+    ref = reference(config, session, turn, {'timing': {'live': True}, 'rollout': event['transcript_path']}, scoped=True)
+    if not ref or not approved(config, ref) or not _scoped(db, create=True):
+        return
+    now = int(time.time())
+    db.execute('DELETE FROM codex_scoped_starts WHERE observed_at<=?', (now - MAX_OPEN_SECONDS,))
+    db.execute('INSERT OR IGNORE INTO codex_scoped_starts VALUES(?,?,?,?,?,?,?,?,?,?)',
+               (session, turn, *ref, clock.boot_id(), clock.now_ms(), timing._tag('provider', provider), now))
+
+
+def scoped_starts(db):
+    if not _scoped(db):
+        return []
+    return [((session, turn), *values) for session, turn, *values in db.execute(
+        'SELECT session,turn,boot,captured_ms,resource,observed_at FROM codex_scoped_starts')]
+
+
 def _scan(stream, size, session, turn):
     """Stop at a partial line. Only top-level terminal events count, including failures."""
     key = turn.encode()
@@ -143,14 +203,13 @@ def _scan(stream, size, session, turn):
     return False
 
 
-def _probe(config, grant, session, turn, stamp, position, token, advance):
+def _probe(config, grant, session, turn, stamp, position, token, advance, *, scoped=False):
     if (not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn) or not _DATE.fullmatch(stamp)
             or type(position) is not int or position <= 0):
         return
     profile = _profile(config)
     event = {'transcript_path': _rollout(profile, stamp, session)}
-    with desktop._native_rollout(event, session, str(config['root']), profile,
-                                 terminal_only=True) as (stream, size, source):
+    with _source(event, session, str(config['root']), profile, scoped) as (stream, size, source, *_):
         if (position >= size or position < stream.tell()
                 or token != _token(stream, source, grant, turn, position)):
             return
@@ -173,13 +232,14 @@ def _probe(config, grant, session, turn, stamp, position, token, advance):
 
 def ended(db, config, *, retire=False):
     """A peer can discount an exact terminal. Only the owning timer can persist a change."""
-    if (not _compatible(db)
-            or not db.execute('SELECT 1 FROM codex_open_rollouts LIMIT 1').fetchone()
-            or not timing._supported(db)):
-        return set()
-    rows = db.execute("""SELECT r.seq,m.session,m.turn,r.stamp,r.position,r.token,s.boot,r.approval
-                         FROM codex_open_rollouts r JOIN request_starts s ON s.seq=r.seq
-                         JOIN messages m ON m.seq=s.seq WHERE m.harness='codex' AND m.role='user'""").fetchall()
+    rows = []
+    if _scoped(db):
+        rows.extend(((s, t), s, t, *data) for s, t, *data in db.execute(
+            'SELECT session,turn,stamp,position,token,boot,approval FROM codex_scoped_starts'))
+    if _compatible(db) and db.execute('SELECT 1 FROM codex_open_rollouts LIMIT 1').fetchone() and timing._supported(db):
+        rows.extend(db.execute("""SELECT r.seq,m.session,m.turn,r.stamp,r.position,r.token,s.boot,r.approval
+                                  FROM codex_open_rollouts r JOIN request_starts s ON s.seq=r.seq
+                                  JOIN messages m ON m.seq=s.seq WHERE m.harness='codex' AND m.role='user'"""))
     if not rows:
         return set()
     try:
@@ -195,7 +255,7 @@ def ended(db, config, *, retire=False):
         try:
             if _approval(config) != grant:
                 return set()
-            result = _probe(config, grant, session, turn, stamp, position, token, retire)
+            result = _probe(config, grant, session, turn, stamp, position, token, retire, scoped=isinstance(seq, tuple))
         except _INVALID:
             continue
         if result is True:
@@ -215,9 +275,16 @@ def ended(db, config, *, retire=False):
         return set()
     if retire:
         for seq, token in closed.items():
+            if isinstance(seq, tuple):
+                db.execute('DELETE FROM codex_scoped_starts WHERE session=? AND turn=? AND token=?', (*seq, token))
+                continue
             db.execute("""DELETE FROM request_starts WHERE seq=? AND EXISTS (
                           SELECT 1 FROM codex_open_rollouts WHERE seq=? AND token=?)""", (seq, seq, token))
         for seq, (position, updated, previous) in progress.items():
+            if isinstance(seq, tuple):
+                db.execute('UPDATE codex_scoped_starts SET position=?,token=? WHERE session=? AND turn=? AND token=?',
+                           (position, updated, *seq, previous))
+                continue
             db.execute('UPDATE codex_open_rollouts SET position=?,token=? WHERE seq=? AND token=?',
                        (position, updated, seq, previous))
     return set(closed)

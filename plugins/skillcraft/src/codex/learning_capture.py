@@ -23,6 +23,7 @@ from scripts import python_runtime
 
 SUBPROCESS_TIMEOUT_SECONDS = 4
 RECONCILE_TIMEOUT_SECONDS = 1.25
+NATIVE_SESSION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 DIAGNOSTIC_BYTES = 128 * 1024
 TRANSCRIPT_BYTES = 8 * 1024 * 1024
 ABORTED = {'turn_aborted', 'turn_failed', 'turn_interrupted'}
@@ -34,6 +35,12 @@ COMMAND_TOOLS = {'command', 'exec', 'exec_command', 'bash', 'shell'}
 RECOVERY_STATUSES = {
     'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
     'scan_pending', 'reconciled', 'recovered', 'skipped',
+}
+RECOVERY_SKIP_REASONS = {
+    'already_captured', 'before_approval', 'generated_input', 'non_composer_input',
+    'prompt_provenance_unverified', 'timestamps_unverified', 'turn_identity_unverified',
+    'turn_incomplete', 'workspace_mismatch', 'workspace_unverified',
+    'event_rejected', 'policy_inactive', 'state_unavailable', 'transcript_rejected',
 }
 
 
@@ -440,14 +447,16 @@ def observe(python, script, payload, *, receipt=None):
         if receipt is not None and isinstance(result.get('request_anchor'), dict):
             receipt['request_anchor'] = result['request_anchor']
         if result.get('status') in {'recovered', 'skipped'}:
-            diagnostic(project, stage, result['status'])
+            reason = result.get('reason')
+            diagnostic(project, stage, reason if isinstance(reason, str) and reason in RECOVERY_SKIP_REASONS
+                       else result['status'])
     return result is not None
 
 
 def reconcile(python, script, project, event):
     transcript = event.get('transcript_path')
     session = event.get('session_id')
-    if not isinstance(session, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
+    if not isinstance(session, str) or not NATIVE_SESSION.fullmatch(session):
         return None
     if not isinstance(transcript, str):
         diagnostic(project, 'reconcile', 'transcript_unavailable')
@@ -467,6 +476,11 @@ def reconcile(python, script, project, event):
         counts = {key: result[key] for key in ('recovered', 'skipped', 'attachments')
                   if type(result.get(key)) is int and result[key] >= 0}
         diagnostic(project, 'reconcile', status, **counts)
+    reasons = result.get('skip_reasons')
+    if isinstance(reasons, dict):
+        for reason in sorted(RECOVERY_SKIP_REASONS & reasons.keys()):
+            if type(reasons[reason]) is int and reasons[reason] > 0:
+                diagnostic(project, 'reconcile', reason, skipped=reasons[reason])
     return result
 
 
@@ -520,11 +534,82 @@ def command_skill_path(item, cwd, candidates):
 
 def rollout_header(stream):
     try:
-        first = json.loads(stream.readline(65536))
+        first = json.loads(stream.readline(256 * 1024))
         header = first.get('payload') if first.get('type') == 'session_meta' else None
         return header if isinstance(header, dict) else None
     except (AttributeError, ValueError):
         return None
+
+
+def same_project(project, prior_root):
+    """A child directory may have its own enrollment, including an explicit opt-out."""
+    if not isinstance(prior_root, str) or project == prior_root:
+        return True
+    from scripts.learning_defaults import native_root
+
+    directory = Path(project)
+    prior = Path(prior_root)
+    if not directory.is_relative_to(prior) or '..' in directory.parts:
+        return False
+    try:
+        if directory.resolve(strict=True) != directory:
+            return False
+        # Match enrollment precedence. An authored policy wins. Without one,
+        # a nested repository can have its own managed approval.
+        home = Path.home().resolve()
+        for root in (directory, *directory.parents):
+            if root == home:
+                break
+            try:
+                (root / '.skillcraft/learning.json').lstat()
+            except FileNotFoundError:
+                if root == prior:
+                    break
+                continue
+            return root == prior
+        return native_root(directory) == prior
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def capture_route(path, session, project, prior_root, same):
+    """Distinguish a verified Desktop callback from CLI or unrecognized sources."""
+    if not isinstance(path, str) or not NATIVE_SESSION.fullmatch(session):
+        return None
+    try:
+        rollout = Path(path)
+        directory = codex_profile().resolve() / 'sessions'
+        if not rollout.is_absolute() or not rollout.is_relative_to(directory):
+            return None
+        if (not rollout.name.startswith('rollout-') or not rollout.name.endswith(f'-{session}.jsonl')
+                or rollout.resolve(strict=True) != rollout):
+            return 'scoped'
+        with os.fdopen(os.open(rollout, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return 'scoped'
+            header = rollout_header(stream)
+        if not header or header.get('id') != session:
+            return 'scoped'
+        client = turn_client(header)
+        if client == 'codex_desktop':
+            if (not same or header.get('thread_source') != 'user' or header.get('parent_thread_id')
+                    or not header.get('cwd') or header.get('cwd') not in (project, prior_root)):
+                return 'scoped'
+            return 'desktop'
+        if client == 'codex_cli':
+            return 'cli'
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError, ValueError):
+        return 'scoped'
+
+
+def requires_typed(route, result):
+    if not isinstance(result, dict):
+        return route == 'desktop'
+    return (result.get('require_typed') is True or
+            (route == 'desktop' and result.get('status') in {'event_rejected', 'scan_pending', 'transcript_rejected'}))
 
 
 def rollout_tail(path):
@@ -1394,9 +1479,17 @@ def capture(event):
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path, project) if state_path else {}
     child = bool(event.get('agent_id') or event.get('agent_type'))
+    automatic = installed_user_plugin(plugin_root) and not child
+    prior_root = state.get('learning_root')
+    same = not automatic or same_project(project, prior_root)
+    route = capture_route(event.get('transcript_path'), session, project, prior_root, same) if automatic else None
+    unresolved_move = (route is None and not same
+                       and (NATIVE_SESSION.fullmatch(session) or state.get('pending_turn') != turn
+                            or event_name in {'SessionStart', 'UserPromptSubmit'}))
+    scoped_desktop = route == 'scoped' or unresolved_move
     anchor = None
     closing = event_name == 'Stop' and state.get('pending_turn') == turn
-    if not child and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
+    if not child and not scoped_desktop and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
         # A rejected Stop or resumed session cannot supply a fresh clock.
         anchor = state.pop('request_anchor')
         try:
@@ -1408,12 +1501,15 @@ def capture(event):
     if not script.is_file():
         diagnostic(project, 'hook', 'script_unavailable')
         return 0
-    automatic = installed_user_plugin(plugin_root) and not child
-    if automatic and isinstance(state.get('learning_root'), str):
-        project = state['learning_root']
+    # Desktop needs the actual callback directory even when the approved
+    # journal is at an ancestor. Native inventory resolves the owner below.
+    if automatic and not scoped_desktop and route != 'desktop' and isinstance(prior_root, str):
+        project = prior_root
     stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop',
              'PostToolUse': 'tool', 'PostModelRequest': 'hook'}.get(event_name)
     if not stage or (event_name == 'SessionStart' and not automatic):
+        return 0
+    if scoped_desktop and event_name in {'PostToolUse', 'PostModelRequest'}:
         return 0
     if event_name in {'PostToolUse', 'PostModelRequest'} and (
             child or not state_path or state.get('pending_turn') != turn):
@@ -1463,6 +1559,11 @@ def capture(event):
         start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
     if automatic and not state_path:
         return 0
+    if scoped_desktop:
+        recovered = reconcile(python, script, project, event)
+        if event_name == 'Stop' and (not recovered or recovered.get('latest') != turn):
+            observe(python, script, {'project': project, 'desktop_stop': event})
+        return 0
     if event_name == 'SessionStart':
         reconcile(python, script, project, event)
         return 0
@@ -1471,12 +1572,17 @@ def capture(event):
         recovered = reconcile(python, script, project, event)
         if recovered and recovered.get('latest') == turn:
             return 0
-        if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
+        returned = isinstance(recovered, dict) and recovered.get('require_typed') is True
+        if ((project == state.get('learning_root') or returned) and turn not in (state.get('prompt_turns') or ())
                 and state.get('last_assistant_turn') != turn):
+            if returned:
+                event = {**event, 'require_typed': True}
             observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
 
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
+    if prompt and requires_typed(route, backfill):
+        return 0
     path = event.get('transcript_path')
     live = state_path is not None and not (event.get('agent_id') or event.get('agent_type'))
     if (event_name == 'Stop' and state.get('pending_turn') == turn
