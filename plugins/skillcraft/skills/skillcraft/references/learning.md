@@ -1172,10 +1172,28 @@ A direct revision needs a unique exact passage from an eligible skill.
 Related tools can remain context. A genuine conflict or unresolved choice
 stays under review. An inferred Home rule goes to its owner for assessment.
 
+For an unbound task group, the first comparison may see a name without
+the skill body. If the proposal cites verified examples and names one
+eligible local skill, Reflect can look up that skill once and ask for a
+fresh decision. This uses the approved text-only model and can cost one
+additional request. The model sees the original tasks and the complete
+sanitized instructions. It must decide whether to skip, flag a conflict
+or quote one unique passage for replacement. It never receives the
+unverified edit as an instruction.
+
+Reflect checks the file identity, ownership and current permission before
+including the body. It binds the fresh proposal to the checked version.
+If the comparison fails, the first suggestion cannot change the skill.
+The lesson can distinguish missing context, an unverified version,
+ambiguous ownership, policy and filesystem restrictions in
+`task_target_issue`. Existing review, application and A/B rules still apply.
+This lookup cannot turn a linked or bundled skill into a local target.
+
 For ordinary tasks the catalog can read a relevant SKILL.md up to 160,000
 bytes. A long file needs a closed metadata header within its first 8,192
-bytes. Complete sanitized bodies share a 192,000-byte JSON budget. Exceeding
-either budget leaves the full instructions unavailable. Independent text
+bytes. Complete sanitized bodies share a 192,000-byte JSON budget per
+comparison. A focused comparison can recover a body omitted from a full
+catalog budget. It cannot raise the file or request limits. Independent text
 review of a long skill can receive the complete source and an exact
 replacement with character offsets, within a 256,000-byte request. The
 review still covers the full change. These limits do not grant edit rights.

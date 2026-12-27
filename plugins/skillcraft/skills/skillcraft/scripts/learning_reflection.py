@@ -1010,6 +1010,7 @@ def _candidate_has_reference_changes(candidate, snapshot):
 
 
 def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False,
+             task_gaps=None, focus=None,
              tasks=False, codex_only=False, reserved_names=None, source_receipts=None, preferred=(), linked_proposals=()):
     from scripts.learning import config_for, read_regular, sanitize, skill_source
     from scripts.learning_history import _excerpt
@@ -1018,6 +1019,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
         SHORT_SKILL_BYTES, TASK_CATALOG_BODY_BYTES, TASK_SKILL_BYTES, long_skill_header,
     )
     from scripts.learning_selection import _scope_candidates
+    from scripts.learning_task_target import TargetGap
     from scripts.learning_worker import EDITABLE, editable_path
     from scripts.utils import parse_frontmatter, tree_hash
 
@@ -1028,11 +1030,12 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     # A visible personal skill can govern a project task but is read-only here.
     if scope == 'project' and Path.home().resolve() != root:
         homes.append((Path.home().resolve(), 'home', config.get('task_profile')))
+    wanted = {focus} if focus is not None else bound if only_bound else None
     gaps = []
     for base, scope_name, profile in homes:
         for path, linked in _scope_candidates(base, scope_name, include_links=False, hermes_home=profile,
                                               unresolved=gaps):
-            if not linked and NAME.fullmatch(path.name) and (not only_bound or path.name in bound):
+            if not linked and NAME.fullmatch(path.name) and (wanted is None or path.name in wanted):
                 choices.setdefault(path.name, set()).add(path)
     # A source pin selects a path within its scope. It cannot settle a
     # cross-scope conflict. A missing listing can hide any name.
@@ -1042,7 +1045,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     reserved_names.update(unresolved - {None})
     selected = {}
     for name, settings in config.get('skills', {}).items():
-        if only_bound and name not in bound:
+        if wanted is not None and name not in wanted:
             continue
         try:
             source = skill_source(config, settings)
@@ -1083,12 +1086,15 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             break
         uncertain = None in unresolved or name in unresolved
         if uncertain or name in config.get('excluded_skills', ()):
+            if task_gaps is not None:
+                task_gaps[name] = TargetGap('ambiguous' if uncertain else 'policy')
             catalog[name] = {'name': name, 'skills': [], 'ambiguous': uncertain or len(choices[name]) != 1,
                              'editable': False}
             continue
         descriptions = []
         protected_sources = set()
         task_version = None
+        gap = None
         for source in sorted(choices[name]):
             owner_protected = None
             selected_source, selected_settings = selected.get(name, (None, {}))
@@ -1133,7 +1139,8 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     protected_sources.add(source)
                     descriptions.append({'description': '', 'excerpt': ''})
                     continue
-                file_size = path.lstat().st_size if tasks else 0
+                initial = path.lstat() if tasks else None
+                file_size = initial.st_size if initial else 0
                 long = file_size > SHORT_SKILL_BYTES
                 saved = None
                 if long:
@@ -1149,17 +1156,23 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     continue
                 raw = data.decode('utf-8')
                 if protect_text and protect_text(raw):
+                    gap = TargetGap('policy')
                     descriptions.append({'description': '', 'excerpt': ''})
                     continue
                 metadata, body = parse_frontmatter(raw)
-            except (OSError, ValueError):
+            except OSError:
+                gap = TargetGap('filesystem')
+                continue
+            except ValueError:
                 continue
             raw_description = str(metadata.get('description', ''))
             if protect_text and protect_text(raw_description):
+                gap = TargetGap('policy')
                 descriptions.append({'description': '', 'excerpt': ''})
                 continue
             description = _excerpt(raw_description, limit=350) if protect_text else sanitize(raw_description)[:350]
             if tasks and protect_text and protect_text(description):
+                gap = TargetGap('policy')
                 descriptions.append({'description': '', 'excerpt': '', 'complete': False})
                 continue
             related = words & set(re.findall(r'[^\W\d_]{3,}', (name + ' ' + description).casefold()))
@@ -1172,7 +1185,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                 description = ''
             include_body = name in bound or (
                 (name in selected or (tasks and owner_protected is not None))
-                and (name in preferred or named or len(related) >= 2) and excerpts < MAX_TURNS)
+                and (name == focus or name in preferred or named or len(related) >= 2) and excerpts < MAX_TURNS)
             if (tasks or repeated_lesson) and include_body:
                 include_body = (len(choices[name]) == 1
                                 and (selected_source == source or (tasks and owner_protected is not None)))
@@ -1184,6 +1197,11 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             if tasks and include_body:
                 include_body = remaining > 0 and file_size <= TASK_SKILL_BYTES
                 excerpts += include_body
+            if tasks and not include_body:
+                # Only an intentionally skipped, bounded, unbound file may be
+                # looked up later. Failed reads and version checks are final.
+                gap = (TargetGap('context', source, initial) if name not in bound and file_size <= TASK_SKILL_BYTES
+                       else TargetGap('context'))
             if long:
                 # The header drives selection locally. Only share it once the
                 # complete file has passed the content holdout checks.
@@ -1202,6 +1220,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                         continue
                     raw = saved[0].decode('utf-8')
                     if protect_text and protect_text(raw):
+                        gap = TargetGap('policy')
                         descriptions.append(unavailable)
                         continue
                     _, body = parse_frontmatter(raw)
@@ -1213,8 +1232,12 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     body = body.replace('\r\n', '\n').replace('\r', '\n')
                     clean_body = _excerpt(body, limit=None)
                     size = len(json.dumps(clean_body, ensure_ascii=False).encode('utf-8'))
-                    if clean_body and (owner_only or size <= remaining) and not (
-                            protect_text and protect_text(clean_body)):
+                    if protect_text and protect_text(clean_body):
+                        gap = TargetGap('policy')
+                    elif not owner_only and size > remaining:
+                        gap = (TargetGap('context', source, initial) if name not in bound and size <= TASK_CATALOG_BODY_BYTES
+                               else TargetGap('context'))
+                    elif clean_body:
                         try:
                             version = tree_hash(source)
                             current = read_regular(path, max_bytes=TASK_SKILL_BYTES)
@@ -1267,6 +1290,17 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     targets[name] = (source, task_version)
                     if not editable:
                         catalog[name]['linked_proposal'] = True
+            if task_gaps is not None and name not in targets:
+                if len(choices[name]) != 1:
+                    gap = TargetGap('ambiguous')
+                elif source is None or 'linked_target' in opts or not source.is_relative_to(root):
+                    gap = TargetGap('owner')
+                elif (not instruction_editable or source in protected_sources or config.get('automation_needs_approval')
+                      or not config['automation']['improve']):
+                    gap = TargetGap('policy')
+                elif not editable or not os.access(source / 'SKILL.md', os.W_OK):
+                    gap = TargetGap('filesystem')
+                task_gaps[name] = gap or TargetGap('version')
         elif editable:
             try:
                 targets[name] = (source, tree_hash(source))
@@ -1784,6 +1818,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     catalog_checks = {'protect_text': _holdout_text_matches(holdout)[0]} if experience or tasks or home_inference else {}
     route_targets = {}
     source_receipts = {}
+    task_gaps = {}
     rebase_source = None
     if tasks:
         if retry and retry.get('recovery') == 'rebase' and len(bound) == 1:
@@ -1822,6 +1857,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     pass
         catalog_checks['linked_proposals'] = linked_proposals
         catalog_checks['source_receipts'] = source_receipts
+        catalog_checks['task_gaps'] = task_gaps
         if multiple:
             catalog_checks['preferred'] = sorted(multiple)
         if retry:
@@ -2370,29 +2406,68 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         _persist(db, identity, topic, rows, result)
         return result
 
-    # Scheduled task Reflect may spend one additional model call on target attribution.
-    # The first response remains reviewable if the retry cannot support a safe edit.
-    if tasks and not draft_only and proposal['decision'] == 'draft' and len(set(proposal['matches'])) > 1:
-        from scripts.learning_task_target import focused_proposal, has_targeted_edit, instruction_destinations
+    # One additional decision for ambiguous ownership OR one skipped local
+    # body. Never let the original edit inherit a later version receipt.
+    omitted = None
+    if (tasks and not draft_only and not (retry or bound or multiple or resume_only)
+            and proposal['decision'] == 'draft' and len(proposal['matches']) == 1
+            and not any(proposal.get(k) for k in ('name', 'skill_md', 'script_changes', 'reference_changes',
+                                                 'script_templates'))):
+        target_name = proposal['matches'][0]
+        gap = task_gaps.get(target_name)
+        if gap and gap.source is not None:
+            try:
+                learning_task_review.check_examples(rows, proposal, examples)
+                learning_tasks.validate(db, config, rows)
+                omitted = gap
+            except ValueError:
+                pass  # The normal evidence checks below retain the reason.
+    if tasks and not draft_only and proposal['decision'] == 'draft' and (omitted or len(set(proposal['matches'])) > 1):
+        from scripts.learning_task_target import (
+            TargetGap, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
+        )
 
+        focused_attempt = attempt.with_name('reflector-target')
         reported_matches = set(proposal['matches'])
-        alternatives = {name: catalog[name] for name in sorted((reported_matches | set(bound)) & catalog.keys())}
-        destinations = instruction_destinations(config, alternatives, targets, route_targets, bound)
+        if omitted:
+            if saved_attempt and not focused_attempt.exists():
+                # The original in-memory file identity was lost on interruption.
+                alternatives, available, task_gaps[target_name] = {}, {}, TargetGap('version')
+            else:
+                alternatives, available, task_gaps[target_name] = local_context(
+                    config, target_name, omitted, evidence, protected=protected, protect_text=catalog_checks['protect_text'])
+        else:
+            alternatives = {name: catalog[name] for name in sorted((reported_matches | set(bound)) & catalog.keys())}
+            available = targets
+        destinations = instruction_destinations(config, alternatives, available, route_targets, bound)
         if retry:
             destinations = {name: body for name, body in destinations.items() if name in retry['targets']}
         if not destinations or reported_matches.intersection(excluded):
-            proposal['reason'] = 'Several skills cover the tasks and an eligible owner could not be established'
+            if not omitted:
+                proposal['reason'] = 'Several skills cover the tasks and an eligible owner could not be established'
         else:
-            proposal['reason'] = 'Focused reflection did not produce one eligible skill and a supported change'
             focused_material = {**material, 'catalog': list(alternatives.values()),
                                 'eligible_targets': sorted(destinations), 'bound_skill': skill_name}
+            if omitted:
+                focused_material['instruction_version'] = available[target_name][1]
+            else:
+                proposal['reason'] = 'Focused reflection did not produce one eligible skill and a supported change'
+
+            def reserve_focus():
+                from scripts.learning_after_turn import reserve_attempt
+
+                if reserve_attempt(db, early_witness + ':focus', batch_id, now=now) == 'reserved':
+                    return True
+                task_gaps[target_name] = TargetGap('budget')
+                return False
+
             if not _contains_holdout_text(focused_material, catalog_checks['protect_text']):
                 focused_schema = learning_task_review.with_examples(RESPONSE_SCHEMA)
-                focused_attempt = attempt.with_name('reflector-target')
                 try:
                     focused = focused_proposal(config, focused_material, focused_schema, focused_attempt,
                                                harness, optimizer_settings, optimizer_model,
-                                               timeout=min(timeout, 180), skill_name=skill_name, lesson_id=identity)
+                                               timeout=min(timeout, 180), skill_name=target_name if omitted else skill_name,
+                                               lesson_id=identity, reserve=reserve_focus if omitted and early_witness else None)
                 except (OSError, KeyError, TypeError, ValueError):
                     focused = None
                 focused_examples = focused.pop('examples', None) if isinstance(focused, dict) else None
@@ -2400,7 +2475,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     if focused['decision'] in {'skip', 'conflict'}:
                         proposal = {**proposal, 'decision': focused['decision'],
                                     'reason': focused['reason'] or proposal['reason']}
+                    elif omitted and not omitted.unchanged():
+                        task_gaps[target_name] = TargetGap('version')
                     elif has_targeted_edit(focused, destinations):
+                        if omitted:
+                            catalog.update(alternatives)
+                            targets.update(available)
                         proposal, examples = focused, focused_examples
 
     if draft_only:
@@ -2557,7 +2637,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     if citation_error:
         status = 'needs_review'
         lesson['reason'] = citation_error
-        if tasks and citation_error == 'Example quotes do not match the cited request and outcome':
+        if tasks and not omitted and citation_error == 'Example quotes do not match the cited request and outcome':
             lesson.update(recovery='quote', task_policy=config['fingerprint'])
     elif proposal['decision'] == 'skip' and (tasks or not incomplete_coverage):
         status = 'nothing_to_save'
@@ -2577,10 +2657,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             status = 'needs_review'
             lesson['reason'] = sanitize(str(error))[:350]
     elif tasks and matches and name not in targets:
+        from scripts.learning_task_target import TARGET_REASONS
+
         status = 'needs_review'
-        lesson['recovery'] = 'owner'
-        lesson['reason'] = ('The selected skill is read-only here. Route only to an independently enrolled Home '
-                            'source with current approval, or ask the owner to review it in its own scope.')
+        issue = task_gaps[name].kind if name in task_gaps else 'owner'
+        lesson.update(task_target_issue=issue, reason=TARGET_REASONS[issue])
+        if issue in {'owner', 'ambiguous', 'policy', 'filesystem'}:
+            lesson['recovery'] = 'owner'
     elif incomplete_coverage:
         status = 'needs_review'
         lesson['recovery'] = 'context'

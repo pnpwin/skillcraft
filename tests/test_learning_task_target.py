@@ -5,8 +5,189 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_learning_task_review
-from scripts import learning, learning_task_target
+from scripts import learning, learning_after_turn, learning_reflection, learning_task_target
 from scripts.utils import tree_hash, write_json
+
+
+class MissingContextTests(unittest.TestCase):
+    def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
+                    early_limit=None, read_only=False,
+                    description='Process ledger transfers.', extra=''):
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.skill = f.skill.with_name('ledger-guide')
+        f.old = 'List each current holder.'
+        f.document = lambda body: f'---\nname: ledger-guide\ndescription: {description}\n---\n{body}\n{extra}'
+        f.policy.update(selection='explicit', skills={f.skill.name: {'source': str(f.skill.relative_to(f.project))}})
+        f.policy['automation'].update(create=False, auto_apply=apply)
+        if not reconsider:
+            f.policy['automation']['continuous_learning'] = {'reconsider_on_new_evidence': False}
+        f.enable(existing=True, case_name=f.skill.name)
+        for label in ('west', 'east', 'north'):
+            f.capture(label)
+        path = f.skill / 'SKILL.md'
+        if read_only:
+            path.chmod(0o444)
+        before = path.read_text()
+        calls = []
+
+        def propose(prompt, output, model, **kwargs):
+            payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
+            turns = payload['turns']
+            self.assertTrue(kwargs['text_only'])
+            self.assertNotIn('supplied ledger: held.', prompt)
+            self.assertEqual(len(turns), 3)
+            self.assertFalse(any(t.get('skill') for t in turns))
+            entry, = [e for e in payload['catalog'] if e['name'] == f.skill.name]
+            full = any(skill.get('complete') for skill in entry['skills'])
+            calls.append((output.name, full))
+            if len(calls) == 1:
+                if change:
+                    change(path)
+            else:
+                self.assertEqual(payload['eligible_targets'], [f.skill.name])
+                self.assertEqual(len(payload['catalog']), 1)
+                self.assertIn(f.old, prompt)
+                self.assertNotIn('UNVERIFIED', prompt)
+                self.assertLessEqual(kwargs['timeout'], 180)
+                if second == 'failed':
+                    return {'status': 'failed'}
+            answer = dict(decision=first if len(calls) == 1 else 'draft', matches=[f.skill.name],
+                          source_ids=[t['id'] for t in turns], name='', skill_md='',
+                          reason='The last transfer resolves owner conflicts.', rule=f.step,
+                          applies_when='When reporting owners from a ledger.',
+                          old_text=f.old if full else '', new_text=f.old + ' ' + f.step if full else 'UNVERIFIED',
+                          examples=[dict(id=t['id'], input=t['request'].split(': ')[-1].rstrip('.'),
+                                         result='The report matched the ledger.', failure='') for t in turns])
+            if len(calls) > 1:
+                if callable(second):
+                    second(answer, path)
+                else:
+                    answer['decision'] = second
+            output.mkdir(parents=True)
+            write_json(output / 'response.txt', answer)
+            return {'status': 'completed'}
+
+        def batch():
+            with patch('scripts.runtime.run_model', side_effect=propose):
+                f.batch()
+
+        if early_limit is None:
+            batch()
+        else:
+            reflect = learning_reflection.reflect
+
+            def early(*args, **kwargs):
+                return reflect(*args, **{**kwargs, 'early_witness': 'completed-activity:sample'})
+
+            with (patch.object(learning_reflection, 'reflect', side_effect=early),
+                  patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', early_limit)):
+                batch()
+        return f, calls, before, path.read_text()
+
+    def test_suggested_local_skill_gets_one_fresh_decision_and_checked_edit(self):
+        f, calls, before, after = self.run_unbound()
+        self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+        self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+        self.assertEqual(f.calls, ['review', 'catalog'])
+        record, = learning.staged_candidates(f.config['state'])
+        self.assertEqual(record['status'], 'applied_checked')
+        self.assertEqual(record['source_hash'], f.lesson()['before_version'])
+        self.assertEqual(tree_hash(f.skill), f.lesson()['candidate_version'])
+        self.assertEqual(len(f.lesson()['task_results']), 3)
+
+    def test_already_covered_irrelevant_and_conflicting_tasks_stay_unchanged(self):
+        for decision, status in (('skip', 'nothing_to_save'), ('conflict', 'needs_review')):
+            with self.subTest(decision=decision):
+                f, calls, before, after = self.run_unbound(second=decision)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(f.lesson()['status'], status)
+                self.assertIsNone(f.lesson()['candidate_id'])
+                self.assertEqual(before, after)
+                self.assertFalse(f.calls)
+
+    def test_no_fallback_to_first_draft_on_unusable_second_response(self):
+        for second in ('failed', lambda reply, path: reply.update(old_text='Missing quote'),
+                       lambda reply, path: reply.update(matches=[]),
+                       lambda reply, path: reply.update(skill_md='Create instead')):
+            with self.subTest(second=second):
+                f, calls, before, after = self.run_unbound(second=second)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(f.lesson()['status'], 'needs_review')
+                self.assertNotIn('read-only', f.lesson()['reason'])
+                self.assertIsNone(f.lesson()['candidate_id'])
+                self.assertEqual(before, after)
+                self.assertFalse(f.calls)
+
+    def test_no_second_attempt_when_the_source_or_ownership_changed(self):
+        def collision(path):
+            other = Path.home() / '.agents/skills/ledger-guide'
+            other.mkdir(parents=True)
+            (other / 'SKILL.md').write_text(path.read_text())
+
+        for change, code in ((collision, 'ambiguous'), (lambda p: p.write_text(p.read_text() + 'Owner edit.'), 'version')):
+            with self.subTest(code=code):
+                f, calls, before, after = self.run_unbound(change=change)
+                self.assertEqual(calls, [('reflector', False)])
+                self.assertEqual(f.lesson()['task_target_issue'], code)
+                self.assertEqual(f.lesson()['status'], 'needs_review')
+                self.assertEqual(after, before + ('Owner edit.' if code == 'version' else ''))
+                self.assertFalse(f.calls)
+
+    def test_reconsideration_permission_read_only_limits_and_protected_text(self):
+        for options, issue in (({'reconsider': False}, 'policy'), ({'read_only': True}, 'filesystem'),
+                               ({'extra': 'Write a report of account owners from the supplied ledger: held.'}, 'policy'),
+                               ({'extra': 'a' * 160_001}, 'context')):
+            with self.subTest(issue=issue):
+                f, calls, before, after = self.run_unbound(**options)
+                self.assertEqual(calls, [('reflector', False)])
+                self.assertEqual(before, after)
+                self.assertEqual(f.lesson()['task_target_issue'], issue)
+                self.assertFalse(f.calls)
+
+    def test_recheck_approval_and_never_adopt_changes_during_the_second_decision(self):
+        def withdraw(path):
+            policy = path.parents[3] / learning.CONFIG
+            data = json.loads(policy.read_text())
+            data['automation']['auto_apply'] = False
+            write_json(policy, data)
+
+        f, calls, before, after = self.run_unbound(change=withdraw)
+        self.assertEqual(calls, [('reflector', False)])
+        self.assertEqual(f.lesson()['task_target_issue'], 'policy')
+        self.assertEqual(before, after)
+        f, calls, before, after = self.run_unbound(second=lambda _, p: p.write_text(p.read_text() + 'Owner edit.'))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(f.lesson()['task_target_issue'], 'version')
+        self.assertEqual(after, before + 'Owner edit.')
+        self.assertFalse(f.calls)
+
+    def test_early_comparison_reserves_its_own_attempt_in_the_rolling_window(self):
+        for limit in (1, 2):
+            with self.subTest(limit=limit):
+                f, calls, before, after = self.run_unbound(early_limit=limit, second='skip')
+                self.assertEqual(len(calls), limit)
+                self.assertEqual(f.db.execute('SELECT count(*) FROM after_turn_attempts').fetchone()[0], limit)
+                self.assertEqual(after, before)
+                if limit == 1:
+                    self.assertEqual(f.lesson()['task_target_issue'], 'budget')
+
+    def test_long_context_is_bounded_and_manual_application_remains_manual(self):
+        f, calls, before, after = self.run_unbound(extra='More guidance. ' * 4000, apply=False)
+        self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+        self.assertEqual(before, after)
+        self.assertNotIn('catalog', f.calls)
+        self.assertTrue(f.lesson()['candidate_id'])
+
+    def test_no_extra_call_for_skip_conflict_or_complete_context(self):
+        for decision in ('skip', 'conflict'):
+            f, calls, before, after = self.run_unbound(first=decision)
+            self.assertEqual(calls, [('reflector', False)])
+            self.assertEqual(before, after)
+        f, calls, before, after = self.run_unbound(description='Report ledger transfers.')
+        self.assertEqual(calls, [('reflector', True)])
+        self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
 
 
 class TaskTargetTests(unittest.TestCase):
