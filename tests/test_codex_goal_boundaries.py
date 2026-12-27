@@ -1,10 +1,15 @@
 """Boundary regressions for native Codex Goal continuity. All data is synthetic."""
 from hashlib import sha256
+from contextlib import redirect_stdout
+from io import StringIO
 import json
+import os
+import sys
 from unittest.mock import patch
 
 from tests import test_learning_codex_continuity as fixture
-from scripts import learning, learning_activity, learning_after_turn
+from tests.test_learning_capture import capture
+from scripts import learning, learning_activity, learning_after_turn, learning_tasks, learning_task_review
 
 
 SESSION, OWNER, GOAL, FINAL = fixture.SESSION, fixture.OWNER, fixture.GOAL, fixture.FINAL
@@ -215,6 +220,80 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
                     answer = json.loads(entry['details'])['answer']
                     dispatched.append((row['witness'][-64:], answer))
             self.assertEqual(dispatched, [(sha256(A.encode()).hexdigest(), A)])
+
+    def test_direct_owner_and_followup_retain_the_verified_final_answer_until_clear(self):
+        # Preserve adapter state and the actual journal protocol. Replace
+        # only process transport, interpreter selection and skill inventory.
+        requests = []
+
+        def run(python, script, project, args, stage, timeout, *, payload=None, receipt=False):
+            if stage == 'inventory':
+                return dict(root=str(self.project), versions=[], automation=True)
+            self.assertEqual(args, ['observe'])
+            requests.append(stage)
+            version = '2' if payload.get('role') else '1'
+            out = StringIO()
+            with patch.dict(os.environ, SKILLCRAFT_CAPTURE_RECEIPT=version), \
+                    patch('sys.stdin', StringIO(json.dumps(payload))), redirect_stdout(out):
+                self.assertEqual(learning.main(args), 0)
+            return json.loads(out.getvalue())
+
+        self.enterContext(patch.object(capture, 'installed_user_plugin', return_value=True))
+        self.enterContext(patch.object(capture, 'python_executable', return_value=sys.executable))
+        self.enterContext(patch.object(capture, 'run_capture', side_effect=run))
+        self.enterContext(patch.object(learning, 'wake'))
+
+        def direct(turn, text, answer, *, create=False):
+            self.write(self.begin(turn, 'composer'))
+            submit = dict(self.hook, hook_event_name='UserPromptSubmit', turn_id=turn, prompt=text)
+            self.assertEqual(capture.capture(submit), 0)
+            self.write([fixture.user_item(turn, 'user.text', 'user', text)])
+            if create:
+                self.write([self.status('active')])
+            self.write(self.end(turn, answer)[:1])
+            self.assertEqual(capture.capture(dict(self.hook, turn_id=turn, last_assistant_message=answer)), 0)
+            self.write(self.end(turn, answer)[1:])
+
+        self.write(self.start)
+        direct(OWNER, fixture.PROMPT, 'Starting the checks.', create=True)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(requests, ['reconcile', 'prompt', 'stop'])
+        self.write(self.goal() + self.end(GOAL, 'An unfinished count.')[:1])
+        requests.clear()
+        self.assertEqual(capture.capture(dict(self.hook, last_assistant_message='An unfinished count.')), 0)
+        self.assertEqual(requests, ['reconcile'])
+        self.write(self.end(GOAL, 'An unfinished count.')[1:])
+        self.write(self.goal(FINAL) + [self.status('complete')] + self.end(FINAL))
+        self.poll()
+        self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
+        correction = 'Fix the display to put the identifier before the count.'
+        direct(NEXT, correction, 'Sample N has twelve unique records.')
+        # A worker can get here before the next idle tick has consumed
+        # task_complete. Do not freeze a correction without its context.
+        with learning.connection(self.config) as db:
+            self.assertEqual(learning_tasks.plan(db, self.config, focus=('codex', SESSION, NEXT),
+                                                 scope_hash='fixture'), [])
+            wake = db.execute('SELECT * FROM after_turn_queue WHERE source_turn=?', (NEXT,)).fetchone()
+            self.assertEqual(learning_activity.plan(self.config, db, wake, 'fixture', None), [])
+        self.poll()
+        with learning.connection(self.config) as db:
+            row = db.execute('SELECT status, row_ids FROM after_turn_queue WHERE id=?', (wake['id'],)).fetchone()
+            self.assertEqual(tuple(row), ('pending', '[]'))
+            self.assertEqual(learning_after_turn.status(db)['attempts_24h'], 0)
+            item, = learning_tasks.plan(db, self.config, focus=('codex', SESSION, NEXT), scope_hash='fixture')
+            learning_tasks.validate(db, self.config, item['rows'])
+            evidence = learning_task_review.task_evidence(item['rows'])
+            current, = [e for e in evidence if e['request'] == correction]
+            self.assertEqual(current.get('previous_dialogue', {}).get('answer'), ANSWER)
+            self.assertFalse(db.execute("SELECT 1 FROM observations WHERE kind='correction'").fetchone())
+            self.assertIn('possible_correction', db.execute(
+                'SELECT topic FROM after_turn_queue WHERE source_turn=?', (NEXT,)).fetchone()[0])
+        self.write([fixture.event('thread_goal_cleared', threadId=SESSION)])
+        for poll in (False, True):
+            if poll:
+                self.poll()
+            with learning.connection(self.config) as db, self.assertRaises(ValueError):
+                learning_tasks.validate(db, self.config, item['rows'])
 
     def test_interrupted_and_resumed_without_changing_result_stays_one_task(self):
         self.pause(A)

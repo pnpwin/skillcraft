@@ -71,6 +71,28 @@ def signals(db, config, harness, session, turn, *, prompt, previous, bindings, f
     return list(dict.fromkeys(reasons))
 
 
+def _activity_key(source):
+    return PREFIX + sha256(json.dumps(source).encode()).hexdigest()
+
+
+def _restore_unused(db, witness, stamp):
+    return bool(db.execute("""UPDATE after_turn_queue SET status='pending',updated_at=?
+        WHERE witness=? AND status='done' AND row_ids='[]' AND batch_id IS NULL AND attempt_batch_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM after_turn_attempts WHERE witness=?)
+        AND NOT EXISTS (SELECT 1 FROM after_turn_admissions WHERE witness=?)""",
+                           (stamp, witness, witness, witness)).rowcount)
+
+
+def resume_replies(db, session, targets, owner):
+    """The early planner may have arrived before a Goal reply's terminal event."""
+    if owner not in targets.values() or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='after_turn_queue'").fetchone():
+        return
+    for turn, previous in targets.items():
+        if previous == owner:
+            _restore_unused(db, _activity_key(('codex', session, turn)), _stamp(None))
+
+
 def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation=None, **context):
     """Deduplicate a turn or its exact continuation result without retaining chat text in the queue."""
     reasons = signals(db, config, harness, session, turn, fresh=fresh, continuation=continuation is not None, **context)
@@ -86,7 +108,7 @@ def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation
     correction = next((row for row in fresh if row['kind'] == 'correction' and row['topic']), None)
     if not correction and config['automation']['ab_before_apply']:
         return False
-    root = PREFIX + sha256(json.dumps(source).encode()).hexdigest()
+    root = _activity_key(source)
     witness = root if continuation is None else root + ':' + continuation
     topic = correction['topic'] if correction else ','.join(reasons)
     stamp = _stamp(now)
@@ -98,11 +120,7 @@ def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation
                           WHERE source_harness=? AND source_session=? AND source_turn=?
                           AND instr(witness,?)=1 AND witness<>? AND status='pending' AND row_ids='[]'
                           AND batch_id IS NULL AND attempt_batch_id IS NULL""", (stamp, *source, root, witness))
-            return bool(db.execute("""UPDATE after_turn_queue SET status='pending',updated_at=?
-                WHERE witness=? AND status='done' AND row_ids='[]' AND batch_id IS NULL AND attempt_batch_id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM after_turn_attempts WHERE witness=?)
-                AND NOT EXISTS (SELECT 1 FROM after_turn_admissions WHERE witness=?)""",
-                                   (stamp, witness, witness, witness)).rowcount)
+            return _restore_unused(db, witness, stamp)
         # Replace an unclaimed wake with the latest checkpoint. A bound batch
         # keeps its receipt and budget charge while the new checkpoint queues.
         updated = db.execute("""UPDATE after_turn_queue SET witness=?,topic=?,updated_at=?
@@ -134,7 +152,7 @@ def plan(config, db, queued, scope_hash, reload_config, *, reader=None):
     semantic = comparisons(config, db, reload_config, scope_hash, focus=key, early_witness=queued['witness'],
                            reader=reader)
     witness = queued['witness']
-    checkpoint = witness[len(PREFIX) + 65:] or None
+    checkpoint = witness.removeprefix(PREFIX).partition(':')[2] or None
     items = learning_tasks.plan(reader, config, focus=key, scope_hash=scope_hash, semantic=semantic,
                                 checkpoint=checkpoint)
     if items:

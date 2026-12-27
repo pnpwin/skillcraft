@@ -444,6 +444,12 @@ def observe(python, script, payload, *, receipt=None):
     return result is not None
 
 
+def recovery_event(event):
+    # Prompt and answer come from the rollout, never from this envelope.
+    return {key: event[key] for key in ('cwd', 'session_id', 'turn_id', 'hook_event_name', 'transcript_path',
+                                        'stop_hook_active', 'agent_id', 'agent_type') if key in event}
+
+
 def reconcile(python, script, project, event):
     transcript = event.get('transcript_path')
     session = event.get('session_id')
@@ -455,11 +461,8 @@ def reconcile(python, script, project, event):
     if not Path(transcript).is_relative_to(codex_profile().resolve() / 'sessions'):
         diagnostic(project, 'reconcile', 'transcript_rejected')
         return None
-    # Send the verified event fields only. Prompt and answer come from the rollout.
-    envelope = {key: event[key] for key in ('cwd', 'session_id', 'turn_id', 'hook_event_name', 'transcript_path',
-                                            'stop_hook_active', 'agent_id', 'agent_type') if key in event}
     result = run_capture(python, script, project, ['observe'], 'reconcile', RECONCILE_TIMEOUT_SECONDS,
-                         payload={'project': project, 'desktop_reconcile': envelope}, receipt=True)
+                         payload={'project': project, 'desktop_reconcile': recovery_event(event)}, receipt=True)
     if not isinstance(result, dict):
         return {'status': 'scan_pending'}
     status = result.get('status')
@@ -1173,7 +1176,7 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
                 if payload.get('id') == session and provider is not None:
                     identities['provider'].add(provider if isinstance(provider, str) else None)
                 continue
-            if row_type == 'event_msg':
+            if not abandoned and row_type == 'event_msg':
                 native = payload.get('type')
                 if native == 'task_started':
                     active = (payload.get('turn_id') == turn and payload.get('root_turn_id', turn) == turn
@@ -1479,7 +1482,7 @@ def capture(event):
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         # The journal process verifies the current policy and native source before recovery.
         recovered = reconcile(python, script, project, event)
-        if recovered and recovered.get('latest') == turn:
+        if recovered and (recovered.get('latest') == turn or recovered.get('goal_continuation') is True):
             return 0
         if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
                 and state.get('last_assistant_turn') != turn):
@@ -1575,9 +1578,6 @@ def capture(event):
         model_steps = request_count(state, turn)
         journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor)
         goal_update_seen = journal.pop('goal_update_seen', False)
-        if automatic and goal_update_seen:
-            # Hold the original result out of ordinary review while the Goal is active.
-            reconcile(python, script, project, event)
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),
@@ -1598,6 +1598,7 @@ def capture(event):
             'session': session,
             'turn': turn,
             'role': 'assistant',
+            **({'goal_stop': recovery_event(event)} if automatic and goal_update_seen else {}),
             'text': text,
             'loaded': loaded,
             'tool_events': tool_events,

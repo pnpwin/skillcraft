@@ -169,13 +169,27 @@ def save(db, config, session, source, stamp, changes):
                                       previous=None, bindings={}, feedback=None, continuation=digest(answer))
 
 
+def previous(db, session, turn):
+    """Return a native reply edge for dialogue context, never a feedback target."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_continuations'").fetchone():
+        return None
+    row = db.execute("""
+        SELECT c.owner FROM codex_continuations c JOIN codex_recovery_cursor k USING (source)
+        WHERE c.session=? AND c.answer IS NOT NULL AND c.owner=json_extract(k.progress,'$.predecessor')
+          AND json_extract(k.progress,'$.active.identity')=? AND json_extract(k.progress,'$.active.valid')
+          AND json_extract(k.progress,'$.active.context') AND json_extract(k.progress,'$.goal.status')='complete'
+    """, (session, turn)).fetchone()
+    return row[0] if row else None
+
+
 def sources(db, config, tables):
     """Use the original owner identity and expose only a current safe checkpoint."""
     if 'codex_continuations' not in tables:
-        return {}
+        return {}, set()
     from scripts import learning_desktop as desktop
 
     result = {}
+    unread = set()
     profile = _profile(config)
     try:
         stamp = desktop._approval_stamp(config) if profile else None
@@ -193,11 +207,14 @@ def sources(db, config, tables):
         try:
             with desktop._native_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
                                          profile, allow_cli=True) as (_, size, native, _):
-                if row['source'] == source_key(config, stamp, native) and row['position'] == size:
-                    result[key] = row['answer']
+                if row['source'] == source_key(config, stamp, native):
+                    if row['position'] == size:
+                        result[key] = row['answer']
+                    elif row['position'] is not None and row['position'] < size:
+                        unread.add(key)
         except (OSError, KeyError, TypeError, ValueError):
             continue
-    return result
+    return result, unread
 
 
 def watch(db, source, session, transcript, now):

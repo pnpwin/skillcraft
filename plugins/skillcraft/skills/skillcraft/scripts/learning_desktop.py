@@ -548,6 +548,10 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                 if goal.changes:
                     continuity.save(db, config, session, source, stamp, goal.changes)
                 if goal.value:
+                    if targets and goal.value['status'] == 'complete':
+                        from scripts.learning_activity import resume_replies
+
+                        resume_replies(db, session, targets, goal.value['owner'])
                     continuity.watch(db, source, session, event['transcript_path'], time() if now is None else now)
                 elif expected_source is not None or goal.changes:
                     continuity.unwatch(db, source)
@@ -555,8 +559,11 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                            (source, offset, latest, json.dumps(progress)))
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return {'status': 'transcript_rejected'}
+    active = progress.get('active') or {}
+    continuing = active.get('continuation') and active.get('identity') == event.get('turn_id')
     return {'status': 'scan_pending' if more else 'reconciled', 'recovered': recovered,
-            'skipped': skipped, 'attachments': attachments, 'latest': latest}
+            'skipped': skipped, 'attachments': attachments, 'latest': latest,
+            **({'goal_continuation': True} if continuing else {})}
 
 
 def _desktop_prompt(event, session, turn, project, profile, stamp):

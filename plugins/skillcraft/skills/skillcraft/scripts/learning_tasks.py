@@ -170,7 +170,13 @@ def _entries(db, config, *, original=None):
     """)
     from scripts.learning_codex_continuity import digest, sources
 
-    continuations = sources(db, config, tables)
+    continuations, unread = sources(db, config, tables)
+    # A worker can arrive after a direct correction but before the timer
+    # has seen its terminal record or an intervening Goal withdrawal.
+    waiting = set()
+    if unread and 'dialogue_targets' in tables:
+        waiting = {(s, t) for s, t, prior in db.execute(
+            "SELECT session,turn,target FROM dialogue_targets WHERE harness='codex'") if (s, prior) in unread}
     entries = []
     protected = holdout_resource_guard(config)
     holdout = _holdout_cases(config, db)
@@ -182,7 +188,7 @@ def _entries(db, config, *, original=None):
         prompt, answer = row['prompt'], row['answer']
         link = (row['session'], row['turn'])
         continued = row['harness'] == 'codex' and link in continuations
-        if continued and not continuations[link]:
+        if (continued and not continuations[link]) or (row['harness'] == 'codex' and link in waiting):
             continue
         proof = successes.get(_turn_key(row)) if not continued else None
         diagnostic = diagnostics.get(_turn_key(row)) if not (proof or continued) else None
