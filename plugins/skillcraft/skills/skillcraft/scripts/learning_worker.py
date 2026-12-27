@@ -1060,6 +1060,12 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         validation_approval = approved.get(name) if session_inputs is None else {'evals_hash': evals_hash}
         validation_hash = validation_fingerprint(config, settings, validation_approval)
         frozen_rows = train + holdout
+        selection_pair = None
+        if scheduled and session_inputs is not None:
+            from scripts.learning_selection_examples import session_pair
+
+            # Use the verified source hashes before configured_runs strips them from its copies.
+            selection_pair = session_pair(config, *session_inputs)
         if validation_fingerprint(config, settings, validation_approval) != validation_hash:
             raise ValueError('Validation inputs changed while taking the snapshot')
         report['validation_hash'] = validation_hash
@@ -1395,7 +1401,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
             from scripts.learning_triggers import qualify
             verify_frozen(evals, evals_hash, frozen_rows, frozen_hashes)
             triggers = qualify(candidate, holdout, attempt, options, repeats=repeats, timeout=timeout,
-                               runner=runner_environment)
+                               runner=runner_environment, selection_pair=selection_pair)
             report.update(triggers)
             if triggers['trigger_validation'] != 'passed':
                 report['status'] = 'rejected'

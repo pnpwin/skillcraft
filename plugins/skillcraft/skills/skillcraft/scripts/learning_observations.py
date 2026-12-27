@@ -230,6 +230,12 @@ def protected_session_cases(db, skill, version):
 def write_observation(db, harness, session, turn, event, kind, topic, independent,
                       *, bindings=None, excerpt='', case_id=None, details=None):
     skill, version = next(iter(bindings.items())) if bindings and len(bindings) == 1 else (None, None)
+    if kind in {'success', 'correction'} and details and details.get('check'):
+        from scripts.learning_selection_examples import hypothesis
+
+        # A local hint, never a comparison request or an extra outcome.
+        if hint := hypothesis(details.get('prompt'), [details['check']]):
+            details = {**details, 'selection_hypothesis': hint}
     return db.execute(
         'INSERT OR IGNORE INTO observations(witness,harness,session,turn,kind,topic,skill,version,'
         'independent,excerpt,case_id,details) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',

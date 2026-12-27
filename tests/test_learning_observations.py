@@ -163,6 +163,23 @@ class SessionObservationsTests(unittest.TestCase):
         self.assertEqual(holdout[0]['checks'][0]['value'], 'Owner,Due')
         self.assertIsNone(declared_check('[skillcraft-check:{"file":"../actions.csv","contains":"Owner"}]'))
 
+    def test_disabled_comparison_keeps_only_a_local_selection_hypothesis(self):
+        config = self.enroll(self.project, automation={'create': True, 'ab_before_apply': False})
+        with patch('scripts.run_eval.run_eval') as evaluate, patch('scripts.runtime.run_model') as model:
+            self.turn(self.project, 's', 'ask', 'Export a list of the items into export.tsv: Alpha, Beta.')
+            self.turn(self.project, 's', 'confirm',
+                      'I verified it works.\n[skillcraft-check:{"file":"export.tsv","contains":"Column"}]',
+                      review='ask')
+        with learning.connection(config) as db:
+            row, = db.execute("SELECT details FROM observations WHERE kind='success'").fetchall()
+            details = json.loads(row['details'])
+            self.assertEqual('Column', details['check']['value'])
+            self.assertEqual({'language': 'en', 'operation': 'export', 'format': 'tsv'},
+                             details['selection_hypothesis'])
+            self.assertNotIn('trigger_negatives', details)
+        model.assert_not_called()
+        evaluate.assert_not_called()
+
     def test_manual_verify_returns_report_and_only_explicit_apply_publishes(self):
         draft = self.home / 'drafts' / 'meeting-actions'
         draft.mkdir(parents=True)
