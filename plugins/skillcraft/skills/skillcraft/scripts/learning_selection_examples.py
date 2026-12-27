@@ -15,12 +15,12 @@ _INTENTS = (
                  r'с повторами|сохрани (?:все )?(?:повтор\w*|дубл\w*))\b'),
     ('sort', r'\b(?:sort|order by|(?:от)?сортируй|упорядочь)\b'),
     ('summary', r'\b(?:summari[sz]e|summary|recap|резюме|сводк\w*|кратк\w* итог\w*|обобщи)\b'),
-    ('actions', r'\b(?:action items?|action list|meeting notes|поручени\w*|протокол\w* встреч\w*)\b'),
+    ('actions', r'\b(?:action items?|action list|поручени\w*)\b'),
 )
 _REQUEST = re.compile(
-    r'^(?:(?:please|пожалуйста),? )?(?:write|save|export|convert|create|prepare|make|return|generate|'
+    r'\b(?:(?:please|пожалуйста),? )?(?:write|save|export|convert|create|prepare|make|return|generate|'
     r'deduplicate|dedup|drop|remove|keep|preserve|include|sort|order|summari[sz]e|recap|'
-    r'напиши|запиши|сохрани|составь|создай|выгрузи|преобразуй|экспортируй|подготовь|сделай|оставь|'
+    r'напиши|запиши|сохрани|составь|собери|создай|выгрузи|преобразуй|экспортируй|подготовь|сделай|оставь|'
     r'удали|убери|(?:от)?сортируй|упорядочь|обобщи)\b')
 # The two requests use the same material. Only one asks for the procedure.
 _EN = {
@@ -28,6 +28,7 @@ _EN = {
     'preserve': ('Return the entries as {fmt}, retaining every duplicate.', 'Count the distinct entries.'),
     'sort': ('Sort the entries by date and return {fmt}.', 'Transcribe the entries in their original order.'),
     'summary': ('Summarize these updates in {fmt}.', 'Quote the second update verbatim.'),
+    'notes': ('Turn these meeting notes into a {fmt} table.', 'Quote the last sentence of the meeting notes.'),
     'actions': ('Make a {fmt} action list from the meeting notes.',
                 'Which item in the meeting notes is already complete?'),
     'export': ('Convert these entries into a {fmt} file.', 'How many entries are in the list?'),
@@ -37,6 +38,7 @@ _RU = {
     'preserve': ('Сохрани записи в формате {fmt} со всеми повторами.', 'Посчитай только уникальные записи.'),
     'sort': ('Отсортируй записи по дате и верни в формате {fmt}.', 'Перепиши записи в исходном порядке.'),
     'summary': ('Составь краткую сводку в формате {fmt}.', 'Процитируй вторую запись дословно.'),
+    'notes': ('Преобразуй протокол встречи в таблицу {fmt}.', 'Процитируй последнее предложение протокола.'),
     'actions': ('Собери поручения из заметок встречи в формате {fmt}.',
                 'Какой пункт в заметках встречи уже завершён?'),
     'export': ('Преобразуй список в файл формата {fmt}.', 'Сколько записей в списке?'),
@@ -79,7 +81,9 @@ def hypothesis(prompt, checks):
     request, *rest = re.split(r'[:\n]', text)
     # Input examples can follow a colon, but so can an overriding instruction.
     # Inspect the entire request for conflicts before interpreting the lead.
-    if any(_REQUEST.match(line.strip()) for line in rest):
+    tail = ' '.join(rest)
+    if (_REQUEST.search(tail) or any(re.search(pattern, tail) for _, pattern in _INTENTS)
+            or re.search(r'\b(?:must|should|need to|долж\w*|надо|нужно|следует)\b', tail)):
         return None
     formats = set(re.findall(r'\b(?:csv|tsv|txt|md|markdown|json)\b', text))
     if formats - {extension, _FORMATS[extension].casefold()}:
@@ -92,6 +96,11 @@ def hypothesis(prompt, checks):
             r"первы\w*|ascending|descending|возрастан\w*|убыван\w*)\b", text)):
         return None
     intents = [key for key, pattern in _INTENTS if re.search(pattern, request)]
+    # Meeting notes are source material. A table made from them is not
+    # necessarily an action list or a summary.
+    if not intents and extension in {'csv', 'tsv'} and re.search(
+            r'\b(?:from (?:the )?meeting notes|из протокола встречи)\b', request):
+        intents.append('notes')
     if not intents and re.search(r'\b(?:list|items|entries|records|rows|спис\w*|записей|строк\w*)\b', request):
         intents.append('export')
     if len(intents) != 1:
@@ -120,7 +129,7 @@ def _example(plan, group):
     if operation == 'export' and plan['format'] == 'txt':
         direct = ('Запиши список в файл {fmt}, по одной записи на строку.' if ru else
                   'Save the entries in a {fmt} file, one item per line.')
-    if operation in ('actions', 'summary'):
+    if operation in ('actions', 'notes', 'summary'):
         sample = (f'Заявка {a} закрыта. Редактор проверит заявку {b} к пятнице.' if ru else
                   f'Request {a} is closed. The editor will check request {b} by Friday.')
     else:

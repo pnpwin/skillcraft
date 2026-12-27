@@ -114,6 +114,9 @@ class SelectionExamplesTests(unittest.TestCase):
                         'Preserve duplicates:\nRemove duplicates when there are more than two.',
                         'Export the list of items:\nWrite a JSON file.',
                         'Удали дубли из списка:\nСохрани все повторы.',
+                        'Deduplicate the records: duplicates must be preserved.',
+                        'Remove duplicates:\nActually, keep all duplicates.',
+                        'Удали дубли:\nПри этом нужно сохранить все повторы.',
                         'Сохрани список строк:\nНе создавай файл.'):
             with self.subTest(request=request):
                 self.assertIsNone(session_pair(self.config, self.train, [dict(source, prompt=request)]))
@@ -121,6 +124,17 @@ class SelectionExamplesTests(unittest.TestCase):
             dict(source, prompt='[skillcraft-topic:dates] Sort the entries by date:\n2025-01-21, 2024-12-01.')])
         self.assertIn('Sort the entries by date', pair['prompt'])
         self.assertNotIn('2025-01-21', str(pair))
+
+    def test_do_not_infer_action_extraction_from_the_source_material(self):
+        check = self.held[0]['checks'][0]
+        self.assertIsNone(hypothesis('Save the meeting notes as Markdown.', [dict(check, file='notes.md')]))
+        for request, operation in [('Make a table from the meeting notes.', 'notes'),
+                                   ('Summarize meeting notes.', 'summary'),
+                                   ('Собери поручения из протокола встречи.', 'actions')]:
+            self.assertEqual(operation, hypothesis(request, [check])['operation'])
+        pair = session_pair(self.config, self.train, [dict(self.held[0], prompt='Write CSV from meeting notes.')])
+        self.assertIn('CSV table', pair['prompt'])
+        self.assertNotIn('action list', pair['prompt'])
 
     def test_do_not_turn_a_restricted_procedure_into_an_unconditional_operation(self):
         check = self.held[0]['checks'][0]
