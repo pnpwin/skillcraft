@@ -383,6 +383,22 @@ class DesktopScopeTests(TestCase):
         with learning.connection(self.configs[0]) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 1)
 
+    def test_return_to_an_ordinary_subdirectory_still_requires_typed_provenance(self):
+        a, b = self.projects
+        nested = a / 'nested'
+        nested.mkdir()
+        moved, returned = self.turns[:2]
+        for opening in (a, nested):
+            with self.subTest(opening=opening):
+                self.add_header(cwd=opening)
+                capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+                self.add_turn(b, moved)
+                self.finish(moved)
+                with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+                    self.add_turn(nested, returned, submit=True, metadata=False)
+                    self.hook(self.event(nested, turn=returned, name='Stop'))
+        self.assertEqual(self.collected(), [[], []])
+
     def test_managed_nested_repository_is_a_separate_live_workspace(self):
         outer = self.home / 'managed'
         inner = outer / 'child'

@@ -14,8 +14,7 @@ from scripts import learning, learning_home
 
 def _policy(project, profile, *, allow_metadata=False, denial=None):
     config = learning.config_for(project)
-    if (not config or config['scope'] != 'project' or str(config['root']) != project
-            or 'sessions' not in config['sources']):
+    if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
     runner = (config.get('automation') or {}).get('harnesses', {}).get('codex')
     if runner and profile != Path(runner.get('codex_home') or Path.home() / '.codex').resolve():
@@ -24,9 +23,9 @@ def _policy(project, profile, *, allow_metadata=False, denial=None):
             # to first-use enrollment of this same Desktop project.
             denial['require_typed'] = True
         return None
-    # A live session may use another background runner or none at all.
-    # Check its workspace transitions without granting text recovery.
-    if not runner or config.get('automation_needs_approval'):
+    # A live session can start in a subdirectory or use another background
+    # runner. Check workspace transitions without granting text recovery.
+    if str(config['root']) != project or not runner or config.get('automation_needs_approval'):
         return {**config, 'context_only': True} if allow_metadata else None
     # Without the original inventory we cannot rule out a read of an excluded skill.
     home = learning_home.home_configuration(config)
@@ -291,7 +290,7 @@ def _desktop_rollout(event, session, project, profile, *, allow_archive=False, r
             state = _capture_state(profile, session)
             # A pre-upgrade hook could have captured later turns under an
             # earlier project. Never copy those into a second journal.
-            if state.get('learning_root') not in (None, project):
+            if state.get('learning_root') not in (None, route.get('owner', project)):
                 strict = True
                 route['reserved'] = set(state.get('prompt_turns', []))
                 route['reserved'].update((state.get('last_assistant_turn'), state.get('pending_turn')))
@@ -593,14 +592,14 @@ def reconcile(project, event):
     except (OSError, ValueError):
         return {'status': 'policy_inactive'}
     try:
-        route = {}
+        route = {'owner': str(config['root'])}
         with _desktop_rollout(event, session, project, profile, route=route) as (stream, size, source, strict):
             from scripts.learning_codex_terminal import scoped_activity
 
             context_only = bool(config.get('context_only'))
             # Older cursors could skip over a move without recording it.
             # Separate workspace metadata from authorized text scans.
-            suffix = f':workspace-v1:{strict}:{context_only}'
+            suffix = f':workspace-v1:{strict}:{context_only}:{project}'
             source = sha256(f'{source}:{config["fingerprint"]}:{stamp}{suffix}'.encode()).hexdigest()
             with learning.connection(config) as db:
                 db.execute(CURSOR)

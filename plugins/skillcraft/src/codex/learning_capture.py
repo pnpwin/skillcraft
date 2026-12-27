@@ -609,7 +609,7 @@ def requires_typed(route, result):
     if not isinstance(result, dict):
         return route == 'desktop'
     return (result.get('require_typed') is True or
-            (route == 'desktop' and result.get('status') in {'scan_pending', 'transcript_rejected'}))
+            (route == 'desktop' and result.get('status') in {'event_rejected', 'scan_pending', 'transcript_rejected'}))
 
 
 def rollout_tail(path):
@@ -1501,7 +1501,9 @@ def capture(event):
     if not script.is_file():
         diagnostic(project, 'hook', 'script_unavailable')
         return 0
-    if automatic and not scoped_desktop and isinstance(prior_root, str):
+    # Desktop needs the actual callback directory even when the approved
+    # journal is at an ancestor. Native inventory resolves the owner below.
+    if automatic and not scoped_desktop and route != 'desktop' and isinstance(prior_root, str):
         project = prior_root
     stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop',
              'PostToolUse': 'tool', 'PostModelRequest': 'hook'}.get(event_name)
