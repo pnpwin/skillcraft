@@ -61,7 +61,7 @@ def reference(config, session, turn, meta, *, scoped=False):
         stamp = path.name[8:27]
         if not _DATE.fullmatch(stamp) or path != _rollout(profile, stamp, session):
             return
-        root = str(config['root'])
+        root = config.get('desktop_workspace', str(config['root'])) if scoped else str(config['root'])
         grant = _approval(config)
         with _source({'transcript_path': path}, session, root, profile, scoped) as (stream, size, source, *_):
             # Submit follows the native start and context, before the user text.

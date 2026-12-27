@@ -12,7 +12,7 @@ from time import monotonic
 from scripts import learning, learning_home
 
 
-def _policy(project, profile, *, allow_metadata=False, denial=None):
+def _policy(project, profile, *, live=False, denial=None):
     config = learning.config_for(project)
     if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
@@ -23,15 +23,21 @@ def _policy(project, profile, *, allow_metadata=False, denial=None):
             # to first-use enrollment of this same Desktop project.
             denial['require_typed'] = True
         return None
-    # A live session can start in a subdirectory or use another background
-    # runner. Check workspace transitions without granting text recovery.
-    if str(config['root']) != project or not runner or config.get('automation_needs_approval'):
-        return {**config, 'context_only': True} if allow_metadata else None
+    if str(config['root']) != project:
+        # A live activity or Stop can prove this turn's directory. It cannot
+        # establish which policy governed older turns in the subdirectory.
+        directory = Path(project)
+        if (not live or not directory.is_relative_to(config['root']) or not directory.is_dir()
+                or directory.resolve() != directory):
+            return None
+        config = {**config, 'desktop_workspace': project}
+    if not runner or config.get('automation_needs_approval'):
+        return {**config, 'context_only': True} if live else None
     # Without the original inventory we cannot rule out a read of an excluded skill.
     home = learning_home.home_configuration(config)
     if any(c and (c.get('excluded_skills') or c.get('excluded_sources') or c.get('selection') != 'all')
            for c in (config, home)):
-        return {**config, 'context_only': True} if allow_metadata else None
+        return {**config, 'context_only': True} if live else None
     return config
 
 
@@ -59,8 +65,8 @@ def recover_stop(project, event, *, details=None):
         details['reason'] = 'turn_identity_unverified'
         return False
     profile = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
-    config = _policy(project, profile)
-    if not config:
+    config = _policy(project, profile, live=True)
+    if not config or config.get('context_only'):
         details['reason'] = 'policy_inactive'
         return False
     try:
@@ -106,8 +112,10 @@ def _begin_recovery(db, config, profile, stamp, *, pairs=True):
             import_module(f'scripts.{module}')
 
     db.execute('BEGIN IMMEDIATE')
-    current = _policy(str(config['root']), profile, allow_metadata=bool(config.get('context_only')))
-    if current and current['fingerprint'] == config['fingerprint'] and _approval_stamp(current) == stamp:
+    workspace = config.get('desktop_workspace')
+    current = _policy(workspace or str(config['root']), profile, live=bool(workspace or config.get('context_only')))
+    if (current and current['root'] == config['root'] and not (pairs and current.get('context_only'))
+            and current['fingerprint'] == config['fingerprint'] and _approval_stamp(current) == stamp):
         return current
     return None
 
@@ -583,7 +591,7 @@ def reconcile(project, event):
         return {'status': 'transcript_unavailable'}
     profile = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
     denial = {'status': 'policy_inactive'}
-    config = _policy(project, profile, allow_metadata=event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
+    config = _policy(project, profile, live=event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
                      denial=denial)
     if not config:
         return denial
@@ -596,7 +604,7 @@ def reconcile(project, event):
         with _desktop_rollout(event, session, project, profile, route=route) as (stream, size, source, strict):
             from scripts.learning_codex_terminal import scoped_activity
 
-            context_only = bool(config.get('context_only'))
+            context_only = bool(config.get('context_only') or config.get('desktop_workspace'))
             # Older cursors could skip over a move without recording it.
             # Separate workspace metadata from authorized text scans.
             suffix = f':workspace-v1:{strict}:{context_only}:{project}'

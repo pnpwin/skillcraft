@@ -399,6 +399,26 @@ class DesktopScopeTests(TestCase):
                     self.hook(self.event(nested, turn=returned, name='Stop'))
         self.assertEqual(self.collected(), [[], []])
 
+    def test_live_subdirectory_keeps_foreground_and_verified_pairs_with_its_owner(self):
+        a, b = self.projects
+        nested = a / 'nested'
+        nested.mkdir()
+        first, moved, returned = self.turns
+        capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+        for turn in (first, returned):
+            if turn == returned:
+                self.add_turn(b, moved)
+                self.finish(moved)
+            self.add_turn(nested, turn, submit=True)
+            with self.subTest(stage='foreground', turn=turn), learning.connection(self.configs[0]) as db:
+                self.assertEqual(priority.live(db), {timing._tag('provider', 'fixture')})
+            self.hook(self.event(nested, turn=turn, name='Stop'))
+            self.finish(turn)
+            with learning.connection(self.configs[0]) as db:
+                self.assertFalse(priority.live(db))
+        self.assertEqual(self.collected(), [[first, returned], []])
+        self.assertEqual(desktop.reconcile(str(nested), self.event(nested)), {'status': 'policy_inactive'})
+
     def test_managed_nested_repository_is_a_separate_live_workspace(self):
         outer = self.home / 'managed'
         inner = outer / 'child'

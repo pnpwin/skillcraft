@@ -1213,6 +1213,9 @@ skipped as `timestamps_unverified` in these threads. For example, after
 moving a thread from A to B and back to A, the recovered B turns belong to B.
 Nested directories follow the usual enrollment rules. A repository inside
 another repository can have its own managed approval without a local policy file.
+If a subdirectory inherits its parent's policy, a live Stop can verify that
+turn in the subdirectory. That inheritance alone cannot recover older turns
+in the subdirectory after a missed Stop.
 If an older hook recorded the turn under a different project, a surviving
 capture receipt prevents a second copy. No other journal is searched or
 changed. Resume callbacks or new turns can recover missing pairs in their
