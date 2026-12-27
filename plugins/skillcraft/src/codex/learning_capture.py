@@ -1159,6 +1159,7 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
     usage, counters = [], []
     terminal = ABORTED if abandoned else {'task_complete'}
     counter_events = ('task_started', 'token_count', *TURN_OUTCOMES)
+    active = False
     for line in lines:
         try:
             row = json.loads(line)
@@ -1172,6 +1173,15 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
                 if payload.get('id') == session and provider is not None:
                     identities['provider'].add(provider if isinstance(provider, str) else None)
                 continue
+            if row_type == 'event_msg':
+                native = payload.get('type')
+                if native == 'task_started':
+                    active = (payload.get('turn_id') == turn and payload.get('root_turn_id', turn) == turn
+                              and payload.get('thread_id', session) == session)
+                elif native in TURN_OUTCOMES:
+                    active = False
+                elif native == 'thread_goal_updated' and active and payload.get('threadId') == session:
+                    journal['goal_update_seen'] = True
             if model_steps and row_type == 'event_msg' and payload.get('type') in counter_events:
                 counters.append(payload)
             if (payload.get('turn_id') != turn or payload.get('thread_id', session) != session
@@ -1564,6 +1574,10 @@ def capture(event):
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
         journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor)
+        goal_update_seen = journal.pop('goal_update_seen', False)
+        if automatic and goal_update_seen:
+            # Hold the original result out of ordinary review while the Goal is active.
+            reconcile(python, script, project, event)
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),

@@ -23,7 +23,7 @@ def recover(project, transcript, session, turns, *, save=False):
     progress = {}
     targets = {}
     with desktop._native_rollout({'transcript_path': str(transcript)}, session, str(root), profile,
-                                 allow_archive=True) as (stream, size, _):
+                                 allow_archive=True) as (stream, size, _, _):
         offset, latest = stream.tell(), None
         while offset < size:
             previous = offset

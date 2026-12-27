@@ -15,7 +15,7 @@ CORRECTION = re.compile(
 ACK = re.compile(r'(?:ok(?:ay)?|thank(?:s| you)|да|нет|ок|хорошо|спасибо|понятно)[. !]*', re.I)
 
 
-def signals(db, config, harness, session, turn, *, prompt, previous, bindings, feedback, fresh):
+def signals(db, config, harness, session, turn, *, prompt, previous, bindings, feedback, fresh, continuation=False):
     from scripts.learning_turn_facts import turn_facts
 
     policy = options(config['automation'], 'after_turn')
@@ -24,7 +24,7 @@ def signals(db, config, harness, session, turn, *, prompt, previous, bindings, f
     facts = turn_facts(db, harness, session, turn, config=config)
     native = facts.get('review_signals') or {}
     skills = facts.get('skills') or {}
-    reasons = []
+    reasons = ['completed_continuation'] if continuation else []
     calls = facts.get('tool_calls', 0)
     if (calls >= policy['tool_iterations'] or native.get('skill_review_due')
             or native.get('tool_iterations_since_skill_review', 0) >= policy['tool_iterations']):
@@ -71,14 +71,19 @@ def signals(db, config, harness, session, turn, *, prompt, previous, bindings, f
     return list(dict.fromkeys(reasons))
 
 
-def enqueue(db, config, harness, session, turn, *, fresh, now=None, **context):
+def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation=False, **context):
     """Deduplicate deliveries by native turn. Never project raw chat or tool output into a queue."""
-    reasons = signals(db, config, harness, session, turn, fresh=fresh, **context)
+    reasons = signals(db, config, harness, session, turn, fresh=fresh, continuation=continuation, **context)
     if not reasons:
         return False
     ensure_schema(db)
-    if db.execute('SELECT 1 FROM after_turn_queue WHERE source_harness=? AND source_session=? AND source_turn=?',
-                  (harness, session, turn)).fetchone():
+    prior = db.execute('SELECT id,witness,status,row_ids FROM after_turn_queue WHERE source_harness=? '
+                       'AND source_session=? AND source_turn=?', (harness, session, turn)).fetchone()
+    if prior:
+        if (continuation and prior['status'] == 'done' and prior['row_ids'] == '[]'
+                and prior['witness'].startswith(PREFIX) and not config['automation']['ab_before_apply']):
+            return bool(db.execute("UPDATE after_turn_queue SET status='pending',updated_at=? WHERE id=?",
+                                   (_stamp(now), prior['id'])).rowcount)
         return False
     # Prefer the exact paired user correction over inference about the exchange.
     correction = next((row for row in fresh if row['kind'] == 'correction' and row['topic']), None)

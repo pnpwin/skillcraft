@@ -57,7 +57,7 @@ def reference(config, session, turn, meta):
         root = str(config['root'])
         grant = _approval(config)
         with desktop._native_rollout({'transcript_path': path}, session, root, profile,
-                                     terminal_only=True) as (stream, size, source):
+                                     terminal_only=True) as (stream, size, source, _):
             # Submit follows the native start and context, before the user text.
             start = stream.tell()
             if size > start + _TAIL:
@@ -150,7 +150,7 @@ def _probe(config, grant, session, turn, stamp, position, token, advance):
     profile = _profile(config)
     event = {'transcript_path': _rollout(profile, stamp, session)}
     with desktop._native_rollout(event, session, str(config['root']), profile,
-                                 terminal_only=True) as (stream, size, source):
+                                 terminal_only=True) as (stream, size, source, _):
         if (position >= size or position < stream.tell()
                 or token != _token(stream, source, grant, turn, position)):
             return

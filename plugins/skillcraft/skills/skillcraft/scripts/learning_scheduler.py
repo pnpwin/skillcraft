@@ -1746,6 +1746,10 @@ def _run_scope(record, config, path, *, occupied=(), now, active=None):
                 return recovery
         review = recovery['reason']
     try:
+        if not config.get('task_profile'):
+            from scripts import learning_codex_continuity
+
+            learning_codex_continuity.poll(config, path, now)
         with _existing_journal(path, config) as db, db:
             db.row_factory = sqlite3.Row
             if not config.get('task_profile') and priority.enabled(config):

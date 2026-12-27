@@ -167,6 +167,9 @@ def _entries(db, config, *, original=None):
         {joins}
         WHERE {order} ORDER BY u.seq
     """)
+    from scripts.learning_codex_continuity import digest, sources
+
+    continuations = sources(db, config, tables)
     entries = []
     protected = holdout_resource_guard(config)
     holdout = _holdout_cases(config, db)
@@ -176,8 +179,12 @@ def _entries(db, config, *, original=None):
     skills = config.get('skills', {})
     for row in rows:
         prompt, answer = row['prompt'], row['answer']
-        proof = successes.get(_turn_key(row))
-        diagnostic = diagnostics.get(_turn_key(row)) if not proof else None
+        link = (row['session'], row['turn'])
+        continued = row['harness'] == 'codex' and link in continuations
+        if continued and not continuations[link]:
+            continue
+        proof = successes.get(_turn_key(row)) if not continued else None
+        diagnostic = diagnostics.get(_turn_key(row)) if not (proof or continued) else None
         evidence = proof or diagnostic
         # Redacting a required parameter would change the meaning of the check.
         if evidence and any(_excerpt(fact, limit=None) != fact or '[redacted]' in fact
@@ -198,7 +205,8 @@ def _entries(db, config, *, original=None):
         if partial_answer and not evidence:
             continue
         prompt = row['full_prompt'] or prompt
-        answer = row['full_answer'] or answer
+        original_answer = row['full_answer'] or answer
+        answer = continuations[link] if continued else original_answer
         if not prompt.strip() or not answer.strip():
             continue
         case_key = row['case_key']
@@ -224,7 +232,7 @@ def _entries(db, config, *, original=None):
             continue
         # A checked condition may replace the request or suppress the answer.
         # Exclude reserved examples before either source field is narrowed.
-        if holdout and (matches_holdout(prompt) or matches_holdout(answer)):
+        if holdout and any(matches_holdout(text) for text in (prompt, original_answer, answer)):
             continue
         details = {'prompt': prompt, 'answer': answer}
         # A checked file proves the extracted condition, not any extra
@@ -238,16 +246,19 @@ def _entries(db, config, *, original=None):
             # No inferred method from a truncated or untrusted answer.
             details['answer'] = ''
             details['result_only'] = True
-        if row['full_prompt'] or row['full_answer']:
+        if row['full_prompt'] or row['full_answer'] or continued:
             if holdout_text is None:
                 holdout_text = tuple(_holdout_text_files(config))
-            if any(_contains_fixture(text, body) for body in holdout_text for text in (prompt, answer)):
+            if any(_contains_fixture(text, body) for body in holdout_text for text in (prompt, original_answer, answer)):
                 continue
         if any(_protected_copy(protected, text) for text in
-               {row['prompt'], row['answer'], prompt, answer, details['prompt'], details['answer']}):
+               {row['prompt'], row['answer'], prompt, original_answer, answer, details['prompt'], details['answer']}):
             continue
         independent = f'prompt:{key}'
         event = EVENT
+        if continued:
+            details['continuation'] = True
+            event = EVENT + '-continuation-' + digest(answer)
         if proof:
             prior = inferred.get(_turn_key(row))
             if prior is not None:
@@ -300,6 +311,9 @@ def _entries(db, config, *, original=None):
 
 def _details(db, entry):
     details = json.loads(entry['details'])
+    if details.get('continuation'):
+        # Tool evidence from the owner turn cannot certify a later result.
+        return details | {'tools': {}}
     counts = Counter()
     for row in db.execute("SELECT details FROM observations WHERE harness=? AND session=? AND turn=? AND kind='tool'",
                           _turn_key(entry)):
