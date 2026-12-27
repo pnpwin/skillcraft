@@ -201,6 +201,32 @@ class ExperienceEvidenceTests(unittest.TestCase):
         self.add('correction', passed=True, skill=None, version=None, artifacts=self.artifact_pass)
         self.assertIn(('reports', None, None), episodes(self.db, self.config))
 
+    def test_single_pair_requires_improve_permission_and_the_exact_checked_output(self):
+        from scripts.learning_experience import _eligible, supports
+
+        check = {'type': 'json_multiset_matches_input', 'text': 'Every source row',
+                 'file': 'report.json', 'path': ['rows'], 'input': {'file': 'input.md'}}
+        case = {**self.case, 'checks': [check]}
+        before = self.add('failure', case=case, checks=[{'text': check['text'], 'passed': False}],
+                          input_rows=['1' * 64], artifacts={'report.json': 'a' * 64, 'other.json': 'b' * 64})
+        after = self.add('correction', case=case, checks=[{'text': check['text'], 'passed': True}],
+                         input_rows=['1' * 64], artifacts={'report.json': 'c' * 64, 'other.json': 'd' * 64})
+        self.config['skills'] = {'demo': {}}
+        self.config['automation']['create'] = True
+        self.assertEqual([], list(_eligible(self.db, self.config)))
+        self.config['automation']['improve'] = True
+        (_, _, cohort), = _eligible(self.db, self.config)
+        repair, = cohort
+        self.assertIn('`["rows"]`', repair['verified_repair_check']['applies_when'])
+        self.assertFalse(supports(cohort, {before, after}))
+        self.config['skills'] = {}
+        self.assertEqual([], list(_eligible(self.db, self.config)))
+        self.config['skills'] = {'demo': {}}
+        self.db.execute('UPDATE observations SET details=json_set(details, ?, ?) WHERE id=?',
+                        ('$.proof.artifacts."report.json"', 'a' * 64, after))
+        self.assertEqual(1, len(episodes(self.db, self.config)[('reports', 'demo', 'v1')]))
+        self.assertEqual([], list(_eligible(self.db, self.config)))
+
     def test_requires_failure_then_every_check_passes_and_outputs_change(self):
         self.add('correction', passed=False, artifacts=self.artifact_fail)
         self.add('success', passed=True, artifacts=self.artifact_pass)

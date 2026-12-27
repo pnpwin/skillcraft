@@ -79,6 +79,11 @@ def _turn_key(row):
     return tuple(row[field] for field in _TURN_FIELDS)
 
 
+def _input_scope(entry):
+    return (entry['independent'], entry['skill'], entry['version'],
+            tuple(sorted((entry.get('multiple') or {}).items())))
+
+
 def _blocked_turns(db, tables, successes):
     # A verified result can supply the native outcome for its own completed
     # turn. Other evidence (including later corrections) still takes priority.
@@ -313,7 +318,12 @@ def _entries(db, config, *, original=None):
                 aliases[renamed] = literal
     distinct = {}
     for row in eligible:
-        distinct.setdefault(representative(row['independent']), row)
+        # A delivery has its own immutable witness. Keep different answers
+        # for comparison without granting another independent input.
+        key = representative(row['independent'])
+        if key.startswith('prompt:'):
+            key = _input_scope(row), json.loads(row['details'])['answer']
+        distinct.setdefault(key, row)
     return list(distinct.values())
 
 
@@ -322,6 +332,8 @@ def _details(db, entry):
     if details.get('continuation'):
         # Tool evidence from the owner turn cannot certify a later result.
         return details | {'tools': {}}
+    if entry['independent'].startswith('prompt:'):
+        details['outcome_keyed'] = True
     counts = Counter()
     for row in db.execute("SELECT details FROM observations WHERE harness=? AND session=? AND turn=? AND kind='tool'",
                           _turn_key(entry)):
@@ -356,6 +368,8 @@ def _match_strength(first, other):
         return 0
     if anchor.get('family') or candidate.get('family'):
         return 4 if anchor.get('family') == candidate.get('family') and anchor['topic'] == candidate['topic'] else 0
+    if anchor['independent'] == candidate['independent']:
+        return 6
     if topic and topic == other_topic:
         return 3
     overlap = lead & other_lead
@@ -371,13 +385,22 @@ def _match_strength(first, other):
     return 0
 
 
-def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic_pairs=None):
+def checked_transform(details):
+    """Only the live file checker recomputes the requested operation on the input."""
+    proof = details.get('native_result') or {}
+    return (proof.get('source') == 'task_file' and details.get('result_only') is True
+            and bool(proof.get('events') and proof.get('requirement'))
+            and proof.get('checks') == [proof['requirement']])
+
+
+def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic_pairs=None, pair_only=False):
     candidates = []
     for entry in entries:
         details = json.loads(entry['details'])
         prompt = details['prompt']
         lead = re.split(r'[:\n]', prompt, maxsplit=1)[0]
         entry['family'] = details.get('native_result', {}).get('family')
+        entry['transformation'] = checked_transform(details)
         entry['draft_only'] = bool(details.get('test_diagnostic'))
         candidates.append((entry, topic_for(prompt), _words(lead), _words(prompt), _words(details['answer'])))
 
@@ -398,11 +421,12 @@ def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic
                 scores.append((-5, other[0]['id'] in reviewed, other_index))
             elif strength := _match_strength(anchor, other):
                 scores.append((-strength, other[0]['id'] in reviewed, other_index))
-        if not scores and anchor[0].get('family'):
+        if not scores and anchor[0].get('family') and (pair_only or not anchor[0]['transformation']):
             # Reserve this checked outcome for comparison when a second input arrives.
             awaiting_pair += 1
             continue
-        if not scores and recent_first is not None and anchor[0]['skill'] and not anchor[0]['draft_only']:
+        if (not scores and recent_first is not None and anchor[0]['skill']
+                and not anchor[0]['family'] and not anchor[0]['draft_only']):
             # Give the reviewer two differently worded examples on the same skill
             # version so it can decide if a shared procedure exists.
             for other_index, other in enumerate(candidates):
@@ -423,6 +447,9 @@ def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic
 def _same_source(db, row, entry):
     current = _details(db, entry)
     saved = json.loads(row['details'])
+    # Existing task lessons must still use the original source keys on resume.
+    if 'outcome_keyed' not in saved:
+        current.pop('outcome_keyed', None)
     if 'turn_facts' not in saved and len(current.get('turn_facts', {}).get('skills', {}).get('loaded', {})) < 2:
         current.pop('turn_facts', None)
     return all(entry[key] == row[key] for key in _ROW_FIELDS) and current == saved
@@ -537,11 +564,17 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     from scripts.learning_activity import ACK
 
     eligible = []
+    seen_inputs, reserved = set(), set()
     for entry in entries:
         if reserve_topic is not None and entry['topic'] != reserve_topic:
             continue
         current = saved.get(entry['witness'])
         entry['id'] = current['id'] if current is not None else None
+        if current is not None and entry['independent'].startswith('prompt:'):
+            if entry['id'] in reviewed:
+                seen_inputs.add(_input_scope(entry))
+            if entry['id'] in used or entry['id'] in deferred:
+                reserved.add(_input_scope(entry))
         details = json.loads(entry['details'])
         result = details.get('native_result')
         # An acknowledgement by itself has no procedure to compare. Keep
@@ -555,7 +588,7 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
             if result['id'] in used:
                 continue
             # Reserve even a lone result before the legacy feedback and creation
-            # queues run. Wait for a second input without spending a model call.
+            # queues run. The group decides if another input is necessary.
             if current is None and not queue_view:
                 entry['id'] = materialize(entry)['id']
         if pair_only and not result:
@@ -573,10 +606,19 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     # The checked-pair pass always prioritizes independently established procedures.
     if recent_first is None:
         eligible.sort(key=lambda row: not row['independent'].startswith('native:'))
-    available = [entry for entry in eligible if entry['id'] not in deferred]
+    available = []
+    for entry in eligible:
+        if entry['id'] in deferred:
+            continue
+        if entry['independent'].startswith('prompt:') and entry['id'] not in reviewed:
+            key = _input_scope(entry)
+            if key in reserved or (key in seen_inputs and not reconsider):
+                continue
+            entry['reopened'] = key in seen_inputs
+        available.append(entry)
     pairs = semantic(available, reviewed) if semantic and not queue_view else None
     groups, awaiting_pair = _groups(available, reviewed, limit, recent_first=recent_first,
-                                   focus=focus, semantic_pairs=pairs)
+                                   focus=focus, semantic_pairs=pairs, pair_only=pair_only)
     if queue_view:
         return {'ready_groups': len(groups), 'waiting_for_pair': awaiting_pair,
                 'ready_tasks': sum(entry['id'] not in reviewed for group in groups for entry in group),
@@ -588,7 +630,8 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
         # A resumed batch must not bypass the consent used to select this group.
         semantic_match = pairs and any(
             frozenset((group[0]['witness'], other['witness'])) in pairs for other in group[1:])
-        depends_on_continuous = bool(semantic_match or reconsidered.intersection(ids))
+        depends_on_continuous = bool(semantic_match or reconsidered.intersection(ids)
+                                     or any(entry.get('reopened') for entry in group))
         items.append({'operation': 'reflect', 'name': f'task-{slot}', 'topic': rows[0]['topic'],
                       'requires_continuous': depends_on_continuous,
                       'source_table': 'observations', 'rows': rows})

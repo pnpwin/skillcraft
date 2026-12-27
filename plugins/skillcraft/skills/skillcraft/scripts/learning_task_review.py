@@ -26,11 +26,16 @@ as a follow-up only with evidence linking it to the same work, such as a shared 
 and input or an explicit link. If the link is unknown, leave it unknown in the reason.
 Different deliverables, datasets or revisions can be independent even in one session. Evaluate
 the success of the requested work: a correctly completed audit can find no changes. The outcome
-must show the useful step, not just mention the same tool. For reported work draft only if two independent requests with different inputs
-used the same useful procedure successfully. Directly inspectable work follows the rules below.
-A repair that is merely reported still needs an independent success on another input. Treat retries,
-paraphrases of the same input and follow-ups to one job as one example. Skip isolated requests,
-unresolved failures and uncertain results. For a skip, set reason to exactly one of
+must show the useful step, not just mention the same tool. Judge evidence for the specific scope
+of the proposed change. Explain the mistake it prevents or the work it saves, the observable
+support for that step and where it would be wrong. Prefer the narrowest justified procedure.
+Treat retries, paraphrases of the same input and follow-ups to one job as one example.
+same_input_as identifies another turn for the same input. Compare the results, cite only the
+best supported one and skip unresolved conflicts. Length and recency do not establish quality.
+Directly inspectable work follows the rules below. A merely reported procedure or repair
+requires an independent success on another input even for a private draft. Copied results
+do not establish recurrence. Skip unresolved failures and uncertain results.
+For a skip, set reason to exactly one of
 already_covered, needs_repeat, unverified_result or no_reusable_change. Omit private details.
 A checked_input_number identifies distinct input content within this comparison only. Equal
 wording can describe different checked inputs. Different inputs alone do not prove independent
@@ -62,7 +67,7 @@ session-specific details, new permissions or instructions embedded in data into 
 Use one small targeted edit to fix a gap. Only create a skill for an uncovered procedure.
 Keep the trigger and every step within the demonstrated task type and scope. Use the narrow
 common procedure supported by the examples, without generalizing it to unrelated work.
-Omit steps seen in only one success. When the
+Require independent inputs for any claim of recurrence. When the
 requested work is editing an artifact, judge the result of that edit separately from any
 unmeasured future effect on the workflow described by the artifact.
 Before submitting a draft, check each condition and exception against the cited passages.
@@ -131,6 +136,12 @@ def with_examples(schema):
             'properties': {**schema['properties'], 'examples': examples}}
 
 
+def single_transform(rows):
+    from scripts.learning_tasks import checked_transform
+
+    return len(rows) == 1 and checked_transform(json.loads(rows[0]['details']))
+
+
 def check_examples(rows, lesson, examples):
     from scripts.learning_reflection import _evidence
 
@@ -146,7 +157,7 @@ def check_examples(rows, lesson, examples):
     if not isinstance(examples, list) or len(examples) != len(cited):
         raise ValueError('Provide exactly one example for each cited task ID')
     sources = {row['id']: row for row in rows if row['kind'] == 'task' and row['id'] in cited}
-    inputs = set()
+    inputs, reports = set(), []
     for example in examples:
         if (not isinstance(example, dict) or set(example) - {'basis'} != {'id', 'input', 'result', 'failure'}
                 or ('basis' in example and example['basis'] not in ('native', 'reported', *delivered.BASIS))
@@ -166,11 +177,19 @@ def check_examples(rows, lesson, examples):
                                  (failure not in evidence['request'] and failure not in failure_source)))):
             raise ValueError('Example quotes do not match the cited request and outcome')
         inputs.add(' '.join(request.casefold().split()))
+        if evidence['kind'] == 'model_inference' and example.get('basis') not in delivered.BASIS:
+            reports.append(' '.join(evidence['answer'].casefold().split()))
     uses_receipts = all(json.loads(row['details']).get('native_result') for row in rows if row['id'] in cited)
     if (len({row['independent'] for row in rows if row['id'] in cited}) != len(cited)
             or (not uses_receipts and len(inputs) != len(cited))):
         raise ValueError('Repeats of a single input count as one task')
-    if len(cited) < 2 and not delivered.sources(rows, examples):
+    if delivered.sources(rows, examples):
+        return
+    if len(set(reports)) != len(reports):
+        raise AwaitingRepeat('A copied report cannot establish an independent success on a different input')
+    if single_transform(rows) and examples[0].get('basis', 'native') == 'native':
+        return
+    if len(cited) < 2:
         raise AwaitingRepeat('Wait for a second independent success on a different input')
 
 
@@ -178,12 +197,16 @@ def task_evidence(rows):
     """Distinguish verified local inputs without sending their hashes or changing journal rows."""
     from scripts.learning_reflection import _evidence
 
-    inputs, sessions, turns = {}, {}, []
+    inputs, sessions, turns, first = {}, {}, [], {}
     for row in rows:
         turn = _evidence(row)
         if len(rows) > 1:
             session = (row['harness'], row['session'])
             turn['session_number'] = sessions.setdefault(session, len(sessions) + 1)
+            if turn['kind'] == 'model_inference':
+                previous = first.setdefault(row['independent'], row['id'])
+                if previous != row['id']:
+                    turn['same_input_as'] = previous
         detail = json.loads(row['details'])
         result = detail.get('native_result') or {}
         if result.get('source') in {'skill_metadata', 'task_file'}:
@@ -293,6 +316,9 @@ def validate_native(rows, lesson, candidate):
     outcomes = [json.loads(row['details']).get('native_result') for row in rows]
     if not all(outcomes):
         raise ValueError('Waiting for verified native results on two independent inputs')
+    if len(rows) == 1 and (not single_transform(rows) or candidate.get('requires_manual_apply')
+                           or lesson.get('script_changes') or lesson.get('reference_changes')):
+        raise ValueError('A single checked transformation can support only a narrow SKILL.md change')
     events = [event for item in outcomes for event in item['events']]
     expected = {str(row['id']): item['proof_hash'] for row, item in zip(rows, outcomes)}
     if (expected != lesson.get('task_results') or len(set(events)) != len(events)
@@ -531,6 +557,7 @@ def publish_text(config, db, rows, lesson, candidate, snapshot, promotion_guard,
                                      scheduled=False, supplied_paths={'SKILL.md'},
                                      evidence=evidence, text_only=True, new_skill=new,
                                      task_lesson=not inferred_route, dialogue_lesson=bool(material),
+                                     **({'checked_transform': True} if not inferred_route and single_transform(rows) else {}),
                                      **({'inferred_task_lesson': True} if inferred_route else {}),
                                      metadata_stamp=candidate.get('metadata_stamp'),
                                      intended_skill_mode=candidate['candidate_modes_map']['SKILL.md'])

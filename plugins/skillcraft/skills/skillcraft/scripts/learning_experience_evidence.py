@@ -1,4 +1,4 @@
-"""Deterministic grouping of independently repeated, natively verified experiences."""
+"""Deterministic grouping of natively verified repair and recovery evidence."""
 from collections import Counter
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -214,6 +214,54 @@ def _failed_input_identity(item):
     return _digest(sorted({digest for index, digest in zip(related, row_hashes, strict=True) if index in failed}))
 
 
+def _verified_repair_check(failure, repair):
+    """Find one approved input-to-output check that changed from fail to pass."""
+    from scripts.grade import FIXTURE_MULTISET_CHECK
+    from scripts.learning import sanitize
+
+    checks = failure['case']['checks']
+    before, after = failure['checks'], repair['checks']
+    texts = [check['text'] for check in checks]
+    if (checks != repair['case']['checks'] or texts != [result['text'] for result in before]
+            or texts != [result['text'] for result in after]):
+        return None
+    failed = [check for check, result in zip(checks, before, strict=True) if not result['passed']]
+    if len(failed) != 1 or failed[0]['type'] != FIXTURE_MULTISET_CHECK:
+        return None
+    check = failed[0]
+    failed_proof, repaired_proof = failure['proof'], repair['proof']
+    input_rows = failed_proof.get('input_rows_sha256')
+    if (len(input_rows or ()) != sum(entry['type'] == FIXTURE_MULTISET_CHECK for entry in checks)
+            or input_rows != repaired_proof.get('input_rows_sha256')
+            or failed_proof['session_fixture_hashes'] != repaired_proof['session_fixture_hashes']):
+        return None
+    output_file, output_path = check.get('file'), check.get('path', [])
+    if (not isinstance(output_file, str) or not isinstance(output_path, list)
+            or any(type(part) not in (str, int) for part in output_path)):
+        return None
+    failed_bytes = failed_proof['artifacts'].get(output_file)
+    repaired_bytes = repaired_proof['artifacts'].get(output_file)
+    if not failed_bytes or not repaired_bytes or failed_bytes == repaired_bytes:
+        return None
+
+    def literal(value):
+        return '`' + json.dumps(value, separators=(',', ':')).replace('`', r'\u0060') + '`'
+
+    def array(role, path):
+        return f'the {role} JSON array at {literal(path)}' if path else f'the {role} JSON array'
+
+    source = array('input', check['input'].get('path', []))
+    output = array('report', output_path)
+    projection = (f', comparing only report keys {literal(check["row_fields"])} with the corresponding input positions'
+                  if 'row_fields' in check else '')
+    condition = f'the task requires {output} to contain the same rows as {source}{projection}'
+    rule = ('Before returning the report, compare those rows as multisets, including duplicate counts. '
+            'Correct any missing or extra rows.')
+    if len(condition) > 350 or sanitize(condition) != condition:
+        return None
+    return {'type': FIXTURE_MULTISET_CHECK, 'sha256': _digest(check), 'applies_when': condition, 'rule': rule}
+
+
 def _tool_recovery(item):
     """Join different commands, in source order, to one checked output."""
     from scripts.learning_tool_recovery import PROGRAMS
@@ -396,10 +444,13 @@ def _episodes_from_items(candidates):
             'reported_action': _safe(item['details'].get('answer'), 500),
             'reported_action_source': 'assistant_final_answer_self_report',
         }
-        grouped.setdefault(key, []).append({
+        episode = {
             'failure_id': fr['id'], 'repair_id': row['id'], 'group': group,
             'family': failure['family'], 'summary': summary,
-        })
+        }
+        if check := _verified_repair_check(failure, item):
+            episode['verified_repair_check'] = check
+        grouped.setdefault(key, []).append(episode)
     return grouped
 
 

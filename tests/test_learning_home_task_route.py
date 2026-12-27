@@ -62,12 +62,12 @@ class HomeTaskRouteTest(unittest.TestCase):
         self.config = learning.config_for(self.project)
         self.receipt = self.source, tree_hash(self.source)
 
-    def stage(self, identity='first', *, rule=RULE, verified=True):
+    def stage(self, identity='first', *, rule=RULE, verified=True, inputs=None):
         target = learning_home.task_target(self.config, self.name, self.receipt)
         with learning.connection(self.config) as db:
             db.execute(learning_reflection.SCHEMA)
             task_ids, results = [], {}
-            for idx in range(2 if verified else 1):
+            for idx in range(inputs if inputs is not None else (2 if verified else 1)):
                 proof = str(idx) * 64
                 details = {'prompt': 'Private project request', 'answer': 'Private project answer'}
                 if verified:
@@ -223,6 +223,12 @@ class HomeTaskRouteTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Keep this suggestion in the project'):
             self.stage(verified=False)
         self.assertEqual(self.receive(), [])
+
+    def test_one_local_native_result_cannot_authorize_a_home_transfer(self):
+        with self.assertRaisesRegex(ValueError, 'Keep this suggestion in the project'):
+            self.stage(verified=True, inputs=1)
+        self.assertEqual(self.receive(), [])
+        self.assertEqual(self.owner_rows(), [])
 
     def test_explicit_retry_wakes_and_delivers_only_the_new_witness(self):
         self.stage('unrelated')

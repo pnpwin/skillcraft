@@ -30,6 +30,7 @@ class TaskReviewTests(unittest.TestCase):
         self.last_two = False
         self.script_path = None
         self.reference_path = None
+        self.single_file = False
         self.verdict = 'approve'
         self.enterContext(patch('scripts.runtime.run_model', side_effect=self.propose))
         self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.judge))
@@ -89,7 +90,9 @@ class TaskReviewTests(unittest.TestCase):
         examples = []
         turns = evidence['turns']
         if all(turn.get('result_only') for turn in turns):
-            self.assertEqual([t['checked_input_number'] for t in turns], [1, 2])
+            self.assertEqual([t['checked_input_number'] for t in turns], [1] if self.single_file else [1, 2])
+            if self.single_file:
+                self.assertIn('recomputed transformation', prompt)
             self.assertTrue(all('request_origin' not in t for t in turns))
         else:
             self.assertTrue(all('checked_input_number' not in t for t in turns))
@@ -127,7 +130,10 @@ class TaskReviewTests(unittest.TestCase):
         payload = json.loads(prompt.split('\n', 1)[1])
         notes = payload['task_evidence']
         if any('is result-only.' in note for note in notes):
-            self.assertEqual(sum('checked result:' in note for note in notes), 2)
+            self.assertEqual(sum('checked result:' in note for note in notes), 1 if self.single_file else 2)
+            if self.single_file:
+                self.assertIn('recomputed transformation', prompt)
+                self.assertNotIn('Require two independent successful applications', prompt)
         else:
             self.assertTrue(any(note.startswith('Task ') and 'answer: ' in note for note in notes))
         if 'west' in str(notes):
@@ -302,8 +308,9 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
         self.assertEqual(len(self.lesson()['sources']), 2)
 
-    def check_unscripted_pair(self, path=None):
+    def check_files(self, path=None, *, single=False, reject=False):
         existing = path is not None
+        self.single_file = single
         if path and path.startswith('scripts/'):
             self.script_path = path
         elif path and path.startswith('references/'):
@@ -317,7 +324,7 @@ class TaskReviewTests(unittest.TestCase):
             (self.skill / path).parent.mkdir()
             (self.skill / path).write_text('Inspect transfers.\n' if self.reference_path else 'VALUE = "initial"\n')
         before = tree_hash(self.skill) if existing else None
-        for label in ('red', 'blue'):
+        for label in (('red',) if single else ('red', 'blue')):
             source = f'evals/{label}.json'
             target = f'outputs/{label}.json'
             rows = [{'account': label, 'version': 2, 'owner': 'latest'},
@@ -333,7 +340,16 @@ class TaskReviewTests(unittest.TestCase):
                                         'output': '', 'cwd': str(self.project), 'exit_code': 0, 'start': 1, 'end': 2}}
             learning.observe(self.project, 'codex', label, label, 'assistant', 'A' * 900,
                              learning.source_inventory(self.config) if existing else [], tool_events=[event])
+        if reject:
+            self.verdict = 'reject'
         report = self.batch()
+        if single and (self.reference_path or self.script_path or reject):
+            self.assertEqual(self.calls, ['reflect', 'review'] if reject else ['reflect'], report['items'])
+            self.assertEqual(before, tree_hash(self.skill))
+            if not reject:
+                self.assertEqual(self.lesson()['status'], 'needs_review')
+                self.assertEqual(learning.staged_candidates(self.config['state']), [])
+            return
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'], report)
         lesson = self.lesson()
         self.assertEqual(lesson['verification_status'], 'applied_checked', lesson.get('verification_reason'))
@@ -347,16 +363,31 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(self.calls, ['reflect', 'review', 'catalog'])
 
     def test_file_pair_without_cases_creates_skill(self):
-        self.check_unscripted_pair()
+        self.check_files()
 
     def test_file_pair_without_cases_revises_text(self):
-        self.check_unscripted_pair('SKILL.md')
+        self.check_files('SKILL.md')
 
     def test_file_pair_without_cases_revises_reference(self):
-        self.check_unscripted_pair('references/owners.md')
+        self.check_files('references/owners.md')
 
     def test_file_pair_without_cases_revises_script(self):
-        self.check_unscripted_pair('scripts/owners.py')
+        self.check_files('scripts/owners.py')
+
+    def test_one_recomputed_transformation_can_support_a_narrow_text_revision(self):
+        self.check_files('SKILL.md', single=True)
+
+    def test_one_recomputed_transformation_requires_independent_review_for_creation(self):
+        self.check_files(single=True)
+
+    def test_one_recomputed_transformation_cannot_bypass_review(self):
+        self.check_files('SKILL.md', single=True, reject=True)
+
+    def test_one_recomputed_transformation_cannot_change_code(self):
+        self.check_files('scripts/owners.py', single=True)
+
+    def test_one_recomputed_transformation_cannot_change_references(self):
+        self.check_files('references/owners.md', single=True)
 
     def test_two_native_successes_in_one_session_publish_once(self):
         self.enable()

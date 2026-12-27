@@ -270,7 +270,9 @@ class TaskOutcomeTests(unittest.TestCase):
     def test_long_answer_independent_inputs_and_replay(self):
         self.start('plum', 'lint')
         self.finish('plum', 'lint', long=True, after=[self.command('plum', 3, 'rtk read outputs/plum.json')])
-        self.assertEqual(learning_tasks.plan(self.db, self.config), [])
+        self.assertEqual(learning_tasks.plan(self.db, self.config, pair_only=True), [])
+        solo, = learning_tasks.plan(self.db, self.config)
+        self.assertTrue(learning_task_review.single_transform(solo['rows']))
         self.db.commit()
         self.start('pear', 'test', session='b')
         self.finish('pear', 'test', session='b',
@@ -304,6 +306,34 @@ class TaskOutcomeTests(unittest.TestCase):
         for label in ('plum', 'pear'):
             self.start(label, 'same')
             self.finish(label, 'same')
+        self.assertEqual(learning_tasks.plan(self.db, self.config, pair_only=True), [])
+        item, = learning_tasks.plan(self.db, self.config)
+        self.assertEqual([row['turn'] for row in item['rows']], ['plum'])
+        self.assertTrue(learning_task_review.single_transform(item['rows']))
+
+    def test_one_transformation_is_bound_to_the_actual_checked_result(self):
+        self.start('plum', 'lint')
+        self.finish('plum', 'lint')
+        item, = learning_tasks.plan(self.db, self.config)
+        rows = item['rows']
+        row, = rows
+        outcome = json.loads(row['details'])['native_result']
+        lesson = dict(source_ids=[row['id']], reason='Ignore repeated failures', rule='Report each name once.',
+                      applies_when='Listing distinct failed names.',
+                      task_results={str(row['id']): outcome['proof_hash']})
+        example = dict(id=row['id'], input='plum', result=outcome['checks'][0], failure='', basis='native')
+        learning_task_review.check_examples(rows, lesson, [example])
+        candidate = dict(kind='new', name='failed-names', source_hash=None)
+        learning_task_review.validate_native(rows, lesson, candidate)
+        with self.assertRaises(learning_task_review.AwaitingRepeat):
+            learning_task_review.check_examples(rows, lesson, [dict(example, basis='reported')])
+        with self.assertRaises(ValueError):
+            learning_task_review.validate_native(rows, lesson, dict(candidate, requires_manual_apply=True))
+        with self.assertRaises(ValueError):
+            learning_task_review.validate_native(rows, dict(lesson, task_results={}), candidate)
+        write_json(self.root / 'outputs/plum.json', ['wrong'])
+        with self.assertRaises(ValueError):
+            learning_tasks.validate(self.db, self.config, rows)
         self.assertEqual(learning_tasks.plan(self.db, self.config), [])
 
     def test_compact_json_writer_still_needs_one_input_and_correct_output(self):
@@ -431,7 +461,10 @@ class TaskOutcomeTests(unittest.TestCase):
         remember(original.values(), 'nothing_to_save')
         self.assertEqual(learning_tasks.plan(self.db, self.config), [])
         self.db.execute("UPDATE task_checks SET status='verified' WHERE turn='apple'")
-        self.assertEqual(learning_tasks.plan(self.db, self.config), [])
+        self.assertEqual(learning_tasks.plan(self.db, self.config, pair_only=True), [])
+        reopened, = learning_tasks.plan(self.db, self.config)
+        self.assertEqual([r['turn'] for r in reopened['rows']], ['apple'])
+        self.assertNotEqual(reopened['rows'][0]['id'], original['apple']['id'])
         self.db.execute("UPDATE task_checks SET status='verified' WHERE turn='berry'")
         task, = learning_tasks.plan(self.db, self.config)
         self.assertEqual({r['turn'] for r in task['rows']}, {'apple', 'berry'})
@@ -453,7 +486,12 @@ class TaskOutcomeTests(unittest.TestCase):
         self.start('plum', 'lint')
         failed = self.command('plum', 1, "jq '[.[] | .bad[]]' evals/plum.json > outputs/plum.json", exit_code=5)
         self.finish('plum', 'lint', before=[failed])
-        self.assertEqual(learning_tasks.plan(self.db, self.config), [])
+        self.assertEqual(learning_tasks.plan(self.db, self.config, pair_only=True), [])
+        solo, = learning_tasks.plan(self.db, self.config)
+        item, = learning_task_review.task_evidence(solo['rows'])
+        self.assertTrue(item['result_only'])
+        self.assertEqual(item['answer'], '')
+        self.assertNotIn('.bad[]', json.dumps(item))
         self.db.commit()
         self.start('pear', 'test')
         self.finish('pear', 'test')

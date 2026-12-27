@@ -254,6 +254,10 @@ flowchart TD
     JOURNAL --> NATIVE_PROOF{"Approved native artifact check with an attributed write?"}
     NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
     REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]
+    REPAIRS -->|No| SINGLE_REPAIR{"One verified input-to-output repair on an existing skill with improvement approved?"}
+    SINGLE_REPAIR -->|Yes| CHECK_ONLY["Compare the exact check and record at most a private hypothesis"]
+    SINGLE_REPAIR -->|No| WAIT_REPAIR["Wait for independent evidence"]
+    CHECK_ONLY --> REFLECT_REPORT
     EXPERIENCE --> REFLECT
     REFLECT -->|Verified-repair hypothesis| EXPERIENCE_DRAFT{"experience_auto_apply enabled for this topic and skill?"}
     EXPERIENCE_DRAFT -->|No| PREVIEW
@@ -417,7 +421,8 @@ flowchart TD
     REFLECT_BLOCKED --> REFLECT_REPORT["Record the queue outcome and lesson decision separately"]
     REFLECT_WAIT --> REFLECT_REPORT
     RECEIPT_MATCH -->|Approval withdrawn| BG_STOP
-    REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
+    REFLECT -->|Ordinary lesson| SAME_INPUT["Compare distinct outcomes for one input and cite it at most once"]
+    SAME_INPUT --> LESSON{"Inspectable work, checked transformation, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| SEARCH_COMPLETE{"Can the catalog rule out a hidden conflict for this name?"}
     SEARCH_COMPLETE -->|No| PREVIEW
@@ -486,7 +491,7 @@ flowchart TD
     HOME_PENDING -->|Next eligible project wake| HOME_GRANTS
     HOME_TASK -.->|Every automatic submission| BG_CHECK
     HOME_TASK --> PREFLIGHT
-    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
+    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an examined result or recomputed transformation for SKILL.md only?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep the draft private. An insufficient verdict cannot trigger quote repair"]
     TASK_CHECK -->|Yes| DRAFT
     COVERAGE -->|Other supported change| DRAFT["Prepare a private draft"]
@@ -570,8 +575,9 @@ an independent holdout exists. The automatic enrollment preset sets
 `ab_before_apply: false`. Ordinary background Reflect reviews completed
 journal tasks without pre-approved topic train/holdout cases. It checks
 existing coverage, skips one-off observations, duplicates, and unresolved
-lessons with reasons, and clarifies or creates lessons supported by two
-verified successes on different inputs. Explicit corrections retain their
+lessons with reasons, and clarifies or creates lessons supported by independent
+results. A single directly examined result or recomputed transformation
+can support a narrow local SKILL.md change. Explicit corrections retain their
 own publication rules. With the applicable automation and `auto_apply`
 enabled, eligible lessons use the shared apply path without separate topic
 approval. A named `unittest` failure and pass can support a private draft.

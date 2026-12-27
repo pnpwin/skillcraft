@@ -7,10 +7,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/skillcraft/skills/skillcraft'))
 
-from scripts import learning, learning_observations, learning_reflection, learning_tasks
+from scripts import learning, learning_observations, learning_reflection, learning_task_review, learning_tasks
 from scripts.learning_dialogue import record_target
 from scripts.learning_home import SCHEMA as HOME_SCHEMA
 
@@ -64,7 +63,7 @@ class LearningTasksTests(unittest.TestCase):
             row[name] for name in ('kind', 'skill', 'version', 'excerpt')))
         self.assertEqual('prompt:' + learning.prompt_key('Convert quarterly inventory to a table'), row['independent'])
         self.assertEqual({'prompt': 'Convert quarterly inventory to a table', 'answer': '[redacted] Done.',
-                          'tools': {'ok': 2, 'unknown': 1}}, json.loads(row['details']))
+                          'tools': {'ok': 2, 'unknown': 1}, 'outcome_keyed': True}, json.loads(row['details']))
         learning_tasks.validate(self.db, self.config, [row])
         self.assertTrue(self.db.in_transaction)
         self.db.rollback()
@@ -104,6 +103,105 @@ class LearningTasksTests(unittest.TestCase):
         self.assertEqual(['unrelated'], [row['turn'] for row in unrelated['rows']])
         self.lesson(related['rows'], 'nothing_to_save')
         self.assertEqual(['unrelated'], [row['turn'] for item in self.plan() for row in item['rows']])
+
+    def test_distinct_answers_share_one_input_and_exact_copies_do_not_take_slots(self):
+        question = 'Give the fraction of 9 accepted items out of 12.'
+        for i in range(25):
+            self.complete(str(i), question, answer='Done.')
+        self.complete('delivered', question, answer='9 / 12 = 75%.', harness='hermes')
+        self.complete('independent', 'Give the fraction of 2 accepted items out of 4.', answer='2 / 4 = 50%.')
+        item, = self.plan()
+        rows = item['rows']
+        self.assertEqual([row['turn'] for row in rows], ['0', 'delivered', 'independent'])
+        self.assertEqual(len({row['independent'] for row in rows}), 2)
+        self.assertNotEqual(learning_reflection._key(rows[0]), learning_reflection._key(rows[1]))
+        tasks = learning_task_review.task_evidence(rows)
+        self.assertEqual([t.get('same_input_as') for t in tasks], [None, rows[0]['id'], None])
+        self.assertNotIn(rows[0]['independent'], json.dumps(tasks))
+        examples = [{'id': task['id'], 'input': text, 'result': task['answer'], 'failure': '', 'basis': basis}
+                    for task, text, basis in zip(tasks, ['9 accepted', 'out of 12', 'out of 4'],
+                                               ['reported', 'delivered', 'delivered'], strict=True)]
+        lesson = dict(reason='Auditable fraction', rule='Show both counts', applies_when='Reporting acceptance')
+        with self.assertRaisesRegex(ValueError, 'single input'):
+            learning_task_review.check_examples(rows, dict(lesson, source_ids=[t['id'] for t in tasks[:2]]), examples[:2])
+        for chosen in (examples[1:2], examples[1:]):
+            learning_task_review.check_examples(rows, dict(lesson, source_ids=[e['id'] for e in chosen]), chosen)
+        learning_tasks.validate(self.db, self.config, rows)
+        self.lesson(rows, 'nothing_to_save')
+        self.assertEqual(self.plan(), [])
+
+    def test_reconsider_only_fresh_answer_and_retain_the_original_receipt(self):
+        self.config['continuous_v1'] = True
+        prompt = 'Round 9 of 12 to a whole percent.'
+        self.complete('status', prompt, answer='Done.')
+        initial, = self.plan()
+        self.lesson(initial['rows'], 'nothing_to_save')
+        self.complete('replay', prompt, answer='Done.')
+        self.assertEqual(self.plan(), [])
+        self.complete('result', prompt, answer='9 / 12 = 75%.')
+        self.config['automation']['continuous_learning'] = {'reconsider_on_new_evidence': False}
+        self.assertEqual(self.plan(), [])
+        self.config['automation']['continuous_learning'] = {'reconsider_on_new_evidence': True}
+        counts = learning_tasks.plan(self.db, self.config, queue_view=True)
+        self.assertEqual((counts['ready_groups'], counts['ready_tasks']), (1, 1))
+        focus = ('codex', 'session', 'result')
+        item, = learning_tasks.plan(self.db, self.config, focus=focus)
+        self.assertTrue(item['requires_continuous'])
+        self.assertEqual([r['turn'] for r in item['rows']], ['result', 'status'])
+        self.assertEqual(dict(initial['rows'][0]), dict(item['rows'][1]))
+        learning_tasks.validate(self.db, self.config, initial['rows'])
+        self.lesson(item['rows'], 'nothing_to_save')
+        self.assertEqual(self.plan(), [])
+
+    def test_repeated_status_cannot_establish_recurring_success(self):
+        for name in ('red', 'green', 'blue'):
+            self.complete(name, 'Count the accepted invoices in ' + name, answer='Invoice count: 40.')
+        group, = self.plan()
+        rows = group['rows']
+        lesson = dict(source_ids=[r['id'] for r in rows], reason='Count the invoices',
+                      rule='Count only accepted invoices', applies_when='Reporting acceptance')
+        examples = [dict(id=r['id'], input=r['turn'], result='40', failure='', basis='reported') for r in rows]
+        with self.assertRaisesRegex(learning_task_review.AwaitingRepeat, 'copied'):
+            learning_task_review.check_examples(rows, lesson, examples)
+
+    def test_matching_outcomes_do_not_cross_version_or_exclusion_boundaries(self):
+        for version in ('early', 'current'):
+            self.complete(version, 'Convert the receipt to JSON.', bindings={'inventory': version})
+        self.complete('denied', 'Convert the receipt to JSON.', bindings={'another': 'hidden'})
+        self.config['excluded_skills'] = ['another']
+        one, two = self.plan()
+        self.assertEqual([[r['turn'] for r in item['rows']] for item in (one, two)], [['early'], ['current']])
+
+    def test_scheduled_fallback_never_pairs_a_checked_transformation_with_a_report(self):
+        bound = {'inventory': 'v'}
+        self.complete('file', 'List distinct elements.', bindings=bound)
+        self.complete('note', 'Format the inventory.', bindings=bound)
+        entries = learning_tasks._entries(self.db, self.config)
+        for i, entry in enumerate(entries):
+            entry['id'] = i
+        proof = dict(source='task_file', family='distinct', requirement='Distinct elements',
+                     checks=['Distinct elements'], events=['write'])
+        entries[0]['details'] = json.dumps(dict(prompt='List distinct elements.', answer='',
+                                                native_result=proof, result_only=True))
+        groups, waiting = learning_tasks._groups(entries, set(), None, recent_first=False)
+        self.assertEqual(waiting, 0)
+        self.assertEqual([[e['turn'] for e in group] for group in groups], [['file'], ['note']])
+
+    def test_existing_receipts_keep_their_key_when_a_different_answer_arrives(self):
+        question = 'Count outstanding invoices.'
+        self.complete('old', question, answer='Completed.')
+        saved = self.plan()[0]['rows'][0]
+        self.db.execute("UPDATE observations SET details=json_remove(details, '$.outcome_keyed') WHERE id=?",
+                        (saved['id'],))
+        old = self.db.execute("SELECT * FROM observations WHERE id=?", (saved['id'],)).fetchone()
+        key = learning_reflection._key(old)
+        self.complete('new', question, answer='4 of 14 invoices are outstanding.')
+        item, = self.plan()
+        self.assertEqual(len(item['rows']), 2)
+        self.assertEqual(dict(item['rows'][0]), dict(old))
+        self.assertEqual(learning_reflection._key(item['rows'][0]), key)
+        self.assertNotEqual(learning_reflection._key(item['rows'][1]), key)
+        learning_tasks.validate(self.db, self.config, item['rows'])
 
     def test_shared_local_paths_and_links_do_not_group_unrelated_work(self):
         self.complete('one', 'Summarize /reports/archive/inventory/region.csv',
@@ -310,7 +408,7 @@ class LearningTasksTests(unittest.TestCase):
         self.complete('safe', 'Show a separate report', answer='Done\n~~~json\n[{"account":143}]\n~~~')
         rows = [item['rows'] for item in self.plan()]
         self.assertTrue(rows)
-        self.config.update(root=ROOT, approval={'inventory': {'fixtures': [
+        self.config.update(root=Path(__file__).resolve().parents[1], approval={'inventory': {'fixtures': [
             {'split': 'holdout', 'path': 'private.json', 'sha256': sha256(fixture.encode()).hexdigest()}]}})
         self.assertEqual(['safe'], [row['turn'] for item in self.plan() for row in item['rows']])
         for group in rows:

@@ -293,7 +293,10 @@ class LearningExperienceTests(unittest.TestCase):
         for case in ('case-a', 'case-c'):
             self.capture_inspection(case, case, automatic=True, report_rows=reports[case])
         with learning.connection(self.config) as db:
-            self.assertEqual(self.queued(db), [])
+            queued, = self.queued(db)
+            rows = db.execute('SELECT case_id FROM observations WHERE id IN (SELECT value FROM json_each(?)) '
+                              'ORDER BY id', (queued['row_ids'],))
+            self.assertEqual([row['case_id'] for row in rows], ['case-a', 'case-a'])
             relabeled = db.execute("SELECT * FROM observations WHERE case_id='case-c' "
                                    "AND json_type(details,'$.proof')='object'").fetchall()
             self.assertEqual(len(relabeled), 2)
@@ -384,7 +387,10 @@ class LearningExperienceTests(unittest.TestCase):
                 with patch('scripts.learning_observations.derived_cases', wraps=derived_cases) as derive:
                     _scheduled_session_inputs(settings, db, skill_name, proof_version, notes)
                 self.assertEqual({row['case_id'] for row in derive.call_args.args[0]}, {'case-a'})
-            self.assertEqual(self.queued(db), [])
+            queued, = self.queued(db)
+            rows = db.execute('SELECT case_id FROM observations WHERE id IN (SELECT value FROM json_each(?)) '
+                              'ORDER BY id', (queued['row_ids'],))
+            self.assertEqual([row['case_id'] for row in rows], ['case-a', 'case-a'])
         self.capture_inspection('case-b', 'second', report_rows=schedules['case-b'])
         with learning.connection(self.config) as db:
             queued, = self.queued(db)
@@ -1131,7 +1137,7 @@ class LearningExperienceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unapproved path: SKILL.md'):
             _draft(config, 'report-rows', target, proposal, cid, lesson, [], hypothesis_scope=scope)
 
-    def test_fixture_comparisons_queue_one_hypothesis_across_input_and_output_names(self):
+    def set_input_comparisons(self):
         train = self.project / 'evals/train.json'
         data = json.loads(train.read_text())
         for row in data['evals']:
@@ -1141,10 +1147,124 @@ class LearningExperienceTests(unittest.TestCase):
             check['input'] = {'file': row['files'][0]['destination']}
             check['file'] = f"{row['id']}-report.json"
             self.cases[row['id']]['checks'][0]['file'] = check['file']
+        write_json(train, data)
+
+    def test_one_checked_repair_stays_private_and_does_not_block_repeated_evidence(self):
+        from scripts.learning_reflection import plan
+
+        self.set_input_comparisons()
+        self.approve_experience()
+        inventory = learning.source_inventory(self.config)
+        self.capture('case-a', 'first', inventory)
+        self.capture('case-a', 'duplicate', inventory)
+
+        def response(attempt, ids, check):
+            attempt.mkdir(parents=True)
+            write_json(attempt / 'response.txt', {
+                'rule': check['rule'], 'applies_when': check['applies_when'], 'source_ids': ids,
+                'decision': 'draft', 'reason': 'A pre-delivery check could catch these missing rows.',
+                'matches': ['report-rows'], 'name': '', 'skill_md': '', 'old_text': '', 'new_text': '',
+            })
+            return {'status': 'completed'}
+
+        def single_model(prompt, attempt, _model, **options):
+            self.assertTrue(options['text_only'])
+            self.assertNotIn('reported_action', prompt)
+            material = json.JSONDecoder().raw_decode(prompt.split('\n', 1)[1])[0]
+            self.assertEqual({'failure_id': single_ids[0], 'repair_id': single_ids[1]}, material['verified_repair'])
+            return response(attempt, single_ids, material['verified_repair_check'])
+
+        with learning.connection(self.config) as db:
+            queued, = self.queued(db)
+            single_ids = json.loads(queued['row_ids'])
+            self.assertEqual(2, len(single_ids))
+            self.defer_scheduled_batch(db)
+            with (patch('scripts.runtime.run_model', side_effect=single_model) as model,
+                  patch('scripts.learning_batch.create_candidate') as verify):
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+                model.assert_called_once()
+                verify.assert_not_called()
+            self.assertEqual('needs_review', report['items'][0]['result']['status'])
+            row = db.execute('SELECT lesson, candidate_id FROM learning_lessons').fetchone()
+            self.assertIsNone(row['candidate_id'])
+            single_lesson = json.loads(row['lesson'])
+            self.assertEqual(single_ids, single_lesson['source_ids'])
+            self.assertEqual('json_multiset_matches_input', single_lesson['verified_repair_check']['type'])
+            self.assertRegex(single_lesson['verified_repair_check']['sha256'], r'^[0-9a-f]{64}$')
+            self.assertIn('duplicate counts', single_lesson['rule'])
+            self.assertIn('Independent behavior evidence', single_lesson['reason'])
+            self.assertEqual([], [item for item in plan(db, self.config, []) if item['operation'] == 'reflect-verify'])
+
+        self.capture('case-b', 'second', inventory)
+        with learning.connection(self.config) as db:
+            done, queued = self.queued(db)
+            self.assertEqual('done', done['status'])
+            both_pairs = json.loads(queued['row_ids'])
+            self.assertEqual(4, len(both_pairs))
+            with patch('scripts.runtime.run_model', side_effect=lambda prompt, attempt, model, **options:
+                       response(attempt, both_pairs[:-1], single_lesson)):
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            self.assertEqual('needs_review', report['items'][0]['result']['status'])
+            rejected = json.loads(db.execute('SELECT lesson FROM learning_lessons ORDER BY rowid DESC LIMIT 1')
+                                  .fetchone()[0])
+            self.assertIn('two independent inputs', rejected['reason'])
+
+        self.capture('case-c', 'third', inventory)
+        with learning.connection(self.config) as db:
+            _, _, queued = self.queued(db)
+            repeated_ids = json.loads(queued['row_ids'])
+            self.assertEqual(6, len(repeated_ids))
+
+            def repeated_model(prompt, attempt, _model, **_options):
+                self.assertIn('Cite complete episodes from at least two independent input groups.', prompt)
+                self.assertNotIn('verified_repair_check', prompt)
+                return response(attempt, repeated_ids[-4:], single_lesson)
+
+            with (patch('scripts.runtime.run_model', side_effect=repeated_model) as model,
+                  patch('scripts.learning_batch.create_candidate', return_value={'status': 'blocked',
+                        'reason': 'candidate_has_no_reproducible_deterministic_gain'}) as verify):
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+                model.assert_called_once()
+                verify.assert_called_once()
+            self.assertEqual('blocked', report['items'][0]['result']['status'])
+            self.assertEqual(1, db.execute('SELECT COUNT(*) FROM learning_lessons WHERE candidate_id IS NOT NULL')
+                             .fetchone()[0])
+            self.assertEqual(self.original, (self.skill / 'SKILL.md').read_text())
+
+    def test_single_verified_repair_cannot_supply_a_different_rule(self):
+        self.set_input_comparisons()
+        self.approve_experience(ab=False)
+        self.capture('case-a', 'first', learning.source_inventory(self.config))
+        with learning.connection(self.config) as db:
+            queued, = self.queued(db)
+            ids = json.loads(queued['row_ids'])
+
+            def model(prompt, attempt, _model, **_options):
+                check = json.JSONDecoder().raw_decode(prompt.split('\n', 1)[1])[0]['verified_repair_check']
+                attempt.mkdir(parents=True)
+                write_json(attempt / 'response.txt', {
+                    'rule': 'Always run the alternate report generator.', 'applies_when': check['applies_when'],
+                    'source_ids': ids, 'decision': 'draft', 'reason': '', 'matches': ['report-rows'],
+                    'name': '', 'skill_md': '', 'old_text': '', 'new_text': '',
+                })
+                return {'status': 'completed'}
+
+            self.defer_scheduled_batch(db)
+            with patch('scripts.runtime.run_model', side_effect=model):
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            result = report['items'][0]['result']
+            self.assertEqual('needs_review', result['status'])
+            row = db.execute('SELECT lesson, candidate_id FROM learning_lessons').fetchone()
+            self.assertIsNone(row['candidate_id'])
+            lesson = json.loads(row['lesson'])
+            self.assertIn('preserve the exact verified check', lesson['reason'])
+            self.assertEqual('', lesson['rule'])
+
+    def test_fixture_comparisons_queue_one_hypothesis_across_input_and_output_names(self):
+        self.set_input_comparisons()
         # Changing the file name, JSON formatting and row order preserves the same checked input.
         (self.project / 'evals/case-c.json').write_text('[ 3, 1, 2 ]\n')
         self.cases['case-c']['checks'][0]['value'] = [3, 1, 2]
-        write_json(train, data)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(learning.main(['enable', str(self.project)]), 0)
         self.config = learning.config_for(self.project)

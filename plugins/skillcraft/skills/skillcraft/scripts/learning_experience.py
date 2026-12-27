@@ -5,7 +5,6 @@ from pathlib import Path
 
 from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX
 
-MIN_EPISODES = 2
 MAX_EPISODES = 4
 RESPONSE_SCHEMA = {
     'type': 'object',
@@ -41,8 +40,15 @@ def _eligible(db, config, *, source_ids=()):
             groups = families.setdefault(episode['family'], {})
             groups.setdefault(episode['group'], episode)
         for family, groups in families.items():
-            if len(groups) >= MIN_EPISODES:
-                yield _family_key(config, topic, skill, version, family), topic, list(groups.values())
+            cohort = list(groups.values())
+            if len(cohort) > 1:
+                # Preserve the input of existing (including interrupted) requests.
+                cohort = [{key: value for key, value in item.items() if key != 'verified_repair_check'}
+                          for item in cohort]
+            elif (not skill or not version or skill not in config.get('skills', {})
+                  or config['automation'].get('improve') is not True or 'verified_repair_check' not in cohort[0]):
+                continue
+            yield _family_key(config, topic, skill, version, family), topic, cohort
 
 
 def episode_sources(episode):
@@ -57,6 +63,8 @@ def _ids(episodes):
 
 def _witness(family, cohort):
     groups = sorted(item['group'] for item in cohort)
+    if len(cohort) == 1:
+        groups = ['verified-repair-check-v1', cohort[0]['verified_repair_check']['sha256'], *groups]
     return family + sha256(json.dumps(groups).encode()).hexdigest()
 
 
@@ -128,8 +136,8 @@ def pending(db):
 
 
 def supports(episodes, cited):
-    """Both the failing check and passing repair must be cited in two groups."""
-    return len({item['group'] for item in episodes if episode_sources(item) <= cited}) >= MIN_EPISODES
+    """Require two complete independent citations for a claim across repairs."""
+    return len({item['group'] for item in episodes if episode_sources(item) <= cited}) > 1
 
 
 def protected_file_hashes(config):
@@ -286,7 +294,7 @@ def approved_cohort(config, db, rows, witness):
     source_ids = {row['id'] for row in rows}
     selected = next((items for family, _, items in _eligible(db, config, source_ids=source_ids)
                      if _witness(family, items) == witness), ())
-    if len(selected) < MIN_EPISODES or set(_ids(selected)) != source_ids:
+    if not selected or set(_ids(selected)) != source_ids:
         return ()
     return selected
 
@@ -301,7 +309,7 @@ def discover(config, db, rows, witness, batch_id, attempt_batch_id, slot, *, now
 
     source_ids = {row['id'] for row in rows}
     selected = approved_cohort(config, db, rows, witness)
-    if not selected:
+    if len(selected) < 2:
         return None, {'status': 'needs_review', 'reason': 'Approved independent repair evidence changed'}
 
     skill = rows[0]['skill']
