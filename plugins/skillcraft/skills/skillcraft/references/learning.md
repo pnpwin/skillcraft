@@ -1152,13 +1152,19 @@ OpenCode directories under Home does not establish coverage in Codex.
 It remains reserved against name collisions. Used skills, enrolled sources
 and visible aliases keep their normal coverage checks.
 
-Project Reflect checks both Project and Home on each catalog scan. If it
-cannot verify one skill directory, it withholds the matching instructions
-and reserves that name against creation. Other verified names remain usable.
-If it cannot list a root or a Hermes category, any name could conflict.
-Reflect then withholds all skill bodies and stages no new skill or revision
-from that scan. A missing optional root is normal. Once access returns,
-Reflect checks both scopes again, including for pinned project sources.
+When Project Reflect scans the catalog, it checks Project and Home. An
+unverified skill ID stays reserved against creation. Reflect withholds its
+instructions and keeps other verified names usable. If a root or Hermes
+category cannot be listed, any name could conflict. That scan supplies no
+skill bodies or editable targets and cannot authorize creation. An absent
+optional root is normal. Each scan checks again, even for pinned sources.
+
+The check covers the roots visible to the task at scan time. For Hermes,
+Project Reflect uses the task's active profile or the default Hermes root.
+It can miss a [separately configured Home profile](https://github.com/pnpwin/skillcraft/issues/225)
+or a [conflict introduced after the scan](https://github.com/pnpwin/skillcraft/issues/224).
+Explicit owner corrections to an exact linked source follow the separate
+[linked publication](linked-publication.md) checks.
 
 When multiple skills cover a proposed task revision, Reflect can run one
 additional comparison. It asks which single skill owns the missing procedure.
