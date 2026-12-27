@@ -472,7 +472,12 @@ inherits periodic Improve when `periodic_review` is omitted.
   on the early path also consumes an early reservation. Reflect rechecks
   the original observations. `reconsider_on_new_evidence` also permits one
   focused retry of a recoverable task suggestion and new comparisons with
-  fresh evidence. For an ordinary task draft naming one eligible local
+  fresh evidence. A task draft that cites sources but omits all examples
+  can use the existing quote retry for one editable local skill or a named
+  creation with an empty, fully scanned catalog. The original task group,
+  permissions, target and retry budget still apply. No examples are inferred
+  locally. An independent verdict of insufficient evidence cannot start
+  this retry. For an ordinary task draft naming one eligible local
   skill whose body was omitted, this setting also permits one fresh
   text-only decision using that skill's full instructions. The early path
   reserves a separate model attempt for this decision. A transient failure

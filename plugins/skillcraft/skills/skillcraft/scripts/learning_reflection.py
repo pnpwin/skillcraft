@@ -2395,22 +2395,28 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 and all(isinstance(name, str) and name in choices for name in value['matches'])
                 and isinstance(value['source_ids'], list)
                 and all(type(item) is int for item in value['source_ids'])
+                and (not tasks or value['decision'] != 'draft'
+                     or len(value['source_ids']) == len(set(value['source_ids'])))
                 and set(value['source_ids']) <= source_ids)
 
     if not valid_proposal(proposal, allowed_proposals, catalog):
         category = ('missing_response' if response is None else
                     'empty_response' if not response.strip() else 'invalid_response')
-        result = {'lesson_id': identity, **reflect_failure(
-            category, 'No usable Reflect response matched the evidence and schema. Inspect the batch and model history.',
-            dispatch='sent')}
+        reason = 'No usable Reflect response matched the evidence and schema. Inspect the batch and model history.'
+        if tasks and isinstance(proposal, dict) and proposal.get('decision') == 'draft':
+            missing = sorted(set(FIELDS) - proposal.keys())
+            reason = ('Supply the missing draft fields: ' + ', '.join(missing) if missing else
+                      'Check the draft schema. Use each supplied task ID at most once in source_ids.')
+        result = {'lesson_id': identity, **reflect_failure(category, reason, dispatch='sent')}
         _persist(db, identity, topic, rows, result)
         return result
 
     # One additional decision for ambiguous ownership OR one skipped local
     # body. Never let the original edit inherit a later version receipt.
+    reported_matches = set(proposal['matches'])
     omitted = None
     if (tasks and not draft_only and not (retry or bound or multiple or resume_only)
-            and proposal['decision'] == 'draft' and len(set(proposal['matches'])) == 1
+            and proposal['decision'] == 'draft' and len(reported_matches) == 1
             and not any(proposal.get(k) for k in ('name', 'skill_md', 'script_changes', 'reference_changes',
                                                  'script_templates'))):
         target_name = proposal['matches'][0]
@@ -2422,13 +2428,14 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 omitted = gap
             except ValueError:
                 pass  # The normal evidence checks below retain the reason.
-    if tasks and not draft_only and proposal['decision'] == 'draft' and (omitted or len(set(proposal['matches'])) > 1):
+    if (tasks and not draft_only and proposal['decision'] == 'draft'
+            and not (retry and retry.get('recovery') == 'quote')
+            and (omitted or (examples and len(reported_matches) > 1))):
         from scripts.learning_task_target import (
             TargetGap, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
         )
 
         focused_attempt = attempt.with_name('reflector-target')
-        reported_matches = set(proposal['matches'])
         if omitted:
             if saved_attempt and not focused_attempt.exists():
                 # The original in-memory file identity was lost on interruption.
@@ -2603,6 +2610,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         lesson['home_origins'] = home_origins
     if tasks:
         lesson['considered_task_ids'] = [row['id'] for row in rows]
+        if proposal['decision'] == 'skip':
+            # Accept older plain labels such as "Already covered." only in full.
+            # A free-form explanation can echo private evidence.
+            reason = proposal['reason'].strip().removesuffix('.').lower().replace(' ', '_')
+            lesson['reason'] = learning_task_review.SKIP_REASONS.get(
+                reason,
+                'Reflect skipped this task without a recognized reason. Check for an unmet need and verifiable results.')
     if tasks and proposal['decision'] == 'draft':
         try:
             if multiple and (len(matches) != 1 or name not in multiple or name not in source_receipts
@@ -2629,6 +2643,20 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         except learning_task_review.AwaitingRepeat as error:
             proposal['decision'] = 'skip'
             lesson['reason'] = str(error)
+        except learning_task_review.MissingExamples as error:
+            from scripts.learning_task_target import instruction_destinations
+
+            citation_error = str(error)
+            # Use the existing approved, single quote retry. Do not construct
+            # examples from the proposal or spend another attempt here.
+            revision = (reported_matches == {name} and name in targets and catalog[name]['editable']
+                        and config['automation']['improve']
+                        and name in instruction_destinations(config, {name: catalog[name]}, targets, {}, bound))
+            creation = (catalog_is_empty and name and name not in reserved_names
+                        and name not in config.get('excluded_skills', ()) and config['automation']['create'])
+            if ((revision or creation) and not (retry or omitted or multiple or resume_only)
+                    and not (script_changes or reference_changes or script_templates)):
+                lesson.update(recovery='quote', task_policy=config['fingerprint'])
         except ValueError as error:
             citation_error = str(error)
     incomplete_coverage = (tasks or home_inference or seed is not None) and matches and not any(
@@ -2641,8 +2669,6 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             lesson.update(recovery='quote', task_policy=config['fingerprint'])
     elif proposal['decision'] == 'skip' and (tasks or not incomplete_coverage):
         status = 'nothing_to_save'
-        if tasks and not lesson['reason'].strip():
-            lesson['reason'] = 'No reusable procedure identified in the supplied completed tasks'
     elif proposal['decision'] == 'conflict' or len(matches) > 1:
         status = 'needs_review'
         lesson['contradiction'] = proposal['decision'] == 'conflict'
