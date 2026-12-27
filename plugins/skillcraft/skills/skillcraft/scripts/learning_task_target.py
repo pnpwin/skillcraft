@@ -192,7 +192,8 @@ def focused_proposal(config, material, schema, attempt, harness, settings, model
         if reserve is not None and not reserve():
             return None
         run = run_model(prompt, attempt, model, mode='optimizer', harness=harness, timeout=timeout,
-                        output_schema=schema, text_only=True, lesson_id=lesson_id)
+                        output_schema=schema, text_only=True, lesson_id=lesson_id,
+                        retry_transient='instruction_version' not in material)
     if isinstance(run, dict) and run.get('status') == 'completed':
         return parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8'))
     return None

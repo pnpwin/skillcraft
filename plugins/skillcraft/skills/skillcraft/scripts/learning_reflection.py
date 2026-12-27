@@ -2410,7 +2410,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     # body. Never let the original edit inherit a later version receipt.
     omitted = None
     if (tasks and not draft_only and not (retry or bound or multiple or resume_only)
-            and proposal['decision'] == 'draft' and len(proposal['matches']) == 1
+            and proposal['decision'] == 'draft' and len(set(proposal['matches'])) == 1
             and not any(proposal.get(k) for k in ('name', 'skill_md', 'script_changes', 'reference_changes',
                                                  'script_templates'))):
         target_name = proposal['matches'][0]
@@ -2472,11 +2472,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     focused = None
                 focused_examples = focused.pop('examples', None) if isinstance(focused, dict) else None
                 if valid_proposal(focused, {frozenset(FIELDS)}, alternatives):
-                    if focused['decision'] in {'skip', 'conflict'}:
+                    if omitted and not omitted.unchanged():
+                        task_gaps[target_name] = TargetGap('version')
+                    elif focused['decision'] in {'skip', 'conflict'}:
                         proposal = {**proposal, 'decision': focused['decision'],
                                     'reason': focused['reason'] or proposal['reason']}
-                    elif omitted and not omitted.unchanged():
-                        task_gaps[target_name] = TargetGap('version')
                     elif has_targeted_edit(focused, destinations):
                         if omitted:
                             catalog.update(alternatives)

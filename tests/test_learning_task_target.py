@@ -5,13 +5,13 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_learning_task_review
-from scripts import learning, learning_after_turn, learning_reflection, learning_task_target
+from scripts import learning, learning_after_turn, learning_reflection, learning_retries, learning_task_target
 from scripts.utils import tree_hash, write_json
 
 
 class MissingContextTests(unittest.TestCase):
     def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
-                    early_limit=None, read_only=False,
+                    early_limit=None, read_only=False, duplicate=False,
                     description='Process ledger transfers.', extra=''):
         f = test_learning_task_review.TaskReviewTests()
         self.addCleanup(f.doCleanups)
@@ -65,6 +65,8 @@ class MissingContextTests(unittest.TestCase):
                     second(answer, path)
                 else:
                     answer['decision'] = second
+            elif duplicate:
+                answer['matches'].append(f.skill.name)
             output.mkdir(parents=True)
             write_json(output / 'response.txt', answer)
             return {'status': 'completed'}
@@ -179,6 +181,44 @@ class MissingContextTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertNotIn('catalog', f.calls)
         self.assertTrue(f.lesson()['candidate_id'])
+
+    def test_repeated_name_still_refers_to_one_unique_target(self):
+        f, calls, before, after = self.run_unbound(duplicate=True)
+        self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+        self.assertEqual(f.lesson()['targets'], ['ledger-guide'])
+        self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+
+    def test_skip_and_conflict_also_require_the_compared_file_version(self):
+        for decision in ('skip', 'conflict'):
+            def edit(reply, path):
+                reply['decision'] = decision
+                path.write_text(path.read_text() + 'Owner edit.')
+
+            with self.subTest(decision=decision):
+                f, calls, before, after = self.run_unbound(second=edit)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(f.lesson()['status'], 'needs_review')
+                self.assertFalse(f.lesson().get('contradiction'))
+                self.assertEqual(f.lesson()['task_target_issue'], 'version')
+                self.assertEqual(after, before + 'Owner edit.')
+                self.assertFalse(f.calls)
+
+    def test_timeout_does_not_multiply_the_additional_request(self):
+        config = {'continuous_v1': True, 'automation': {'reflect': True}}
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        material = {'turns': [], 'catalog': []}
+        with (learning_retries.retry_policy(config, None, 1),
+              patch('scripts.learning_worker.approved_runner'),
+              patch('scripts.learning_retries.time.sleep'),
+              patch('scripts.runtime._run_once', return_value={'status': 'timeout'}) as run):
+            learning_task_target.focused_proposal(
+                config, {**material, 'instruction_version': 'a' * 64}, {}, folder / 'single',
+                'codex', {}, 'offline', timeout=1, skill_name='ledger-guide')
+            self.assertEqual(run.call_count, 1)
+            run.reset_mock()
+            learning_task_target.focused_proposal(
+                config, material, {}, folder / 'multiple', 'codex', {}, 'offline', timeout=1, skill_name=None)
+            self.assertEqual(run.call_count, len(learning_retries.DELAYS) + 1)
 
     def test_no_extra_call_for_skip_conflict_or_complete_context(self):
         for decision in ('skip', 'conflict'):
