@@ -1246,6 +1246,15 @@ The batch reports page usage under `catalog-coverage`.
 
 #### Checking task examples
 
+Learning keeps a separate record of each delivered turn. For ordinary
+conversation, identical answers to one input under one skill version take
+one comparison slot. Different answers can be compared together. The
+`same_input_as` field points to a task ID in that comparison. Cite the
+best supported outcome once. Neither answer length nor arrival order
+establishes success. After a skip, reconsidering a different answer to
+that input requires continuous Learning and `reconsider_on_new_evidence`.
+The original review and its input stay intact.
+
 For a task draft, cite each source ID once and supply exactly one example
 per source. Include a short verbatim input and result. A skip or conflict
 can have an empty examples array. A skip records `nothing_to_save` without
@@ -1271,7 +1280,9 @@ transfer before the vocabulary check. When a term falls outside the owner
 skill's vocabulary, use shared terms only if they preserve the exact scope.
 Keep the rule in the project when generalizing would change its meaning.
 This route does not inspect arbitrary files. A reported result still needs
-two independent examples for a private draft and cannot publish on its own.
+independent corroboration for a private draft and cannot publish on its own.
+Copying the same status report across different requests cannot establish
+repeated success. A claim of recurrence needs independent inputs.
 A retry or continuation counts once. In multi-turn comparisons, Reflect and
 the reviewer see local session numbers without the original session IDs.
 A shared session can contain independent jobs. Different chats can continue
@@ -1427,8 +1438,14 @@ write. For a single-input `jq` transformation, compact output (`-c` or
 Supported operations are distinct scalar values from rows matching one exact
 field value, and the complete row with the greatest numeric value in each
 group, with an unambiguous winner. The checker recomputes the expected result
-from the captured input. Its evidence establishes the output property. Advice
-about a particular tool or command needs separate evidence.
+from the captured input. One such verified transformation can support a
+narrow local SKILL.md change after independent review of the exact change.
+It establishes the output property only. The reviewer must reject broader
+triggers, inferred commands and unsupported exceptions. Replacing the result
+file invalidates the proof. A single file check cannot authorize a script,
+reference, linked patch or transfer from a project to Home. An early wake
+dedicated to a pair still requires independent inputs. The ordinary pass
+can consider the single transformation.
 
 Learning recognizes complete English and Russian requests that identify the
 source, operation, and destination. Extra conditions it cannot interpret
@@ -2326,8 +2343,26 @@ Reflect queue.
 
 ### Discovering hypotheses from verified repairs
 
+For an existing skill with Reflect and improvement enabled, one changed
+artifact can establish that a failed check now passes on the same approved
+input. When the check compares with a fixed expectation (`equals`,
+`json_equals` or `json_multiset_equals`), Learning records a private
+`needs_review` note in the journal. It keeps the evidence IDs, check type,
+contract hash and a `next_check` for an independent input. The note omits
+the expected value. This step uses no model and creates no rule or candidate.
+A file's existence or the presence of a substring alone does not qualify.
+
+When a verified repair fixes a single failed `json_multiset_matches_input`
+check, the input and comparison must be unchanged and the checked output
+must change. With Reflect and improvement enabled on the existing skill,
+Learning can compare the precise check with its instructions. A matching
+proposal records a private hypothesis in the journal with
+`verified_repair_check`, the check type and contract hash. This review
+can spend one Reflect attempt. It creates no candidate and starts no A/B.
+It establishes neither a cause nor a recurring failure.
+
 With Reflect and creation or improvement enabled, Learning can infer a lesson
-without an explicit user correction. It groups two independently checked
+without an explicit user correction. For a recurring procedure it groups independently checked
 repair episodes for the same topic and check contract. Repeating the same
 input in a new session still counts once. A tagged case also needs a confirmed
 native writer for hypothesis discovery. A changed timestamp alone contributes
@@ -2439,7 +2474,7 @@ diagnostic is stored as a category with hashed event references. SkillCraft
 discards raw commands and output for this proof. Unordered, overlapping, and
 ambiguous actions do not qualify. The outcome of the report remains a pass.
 
-The configured Reflect optimizer uses one call to look for one testable
+For repeated repairs the configured Reflect optimizer uses one call to look for one testable
 procedure in the verified failures, repairs and observed actions, and checks
 the procedure against the existing skill. The draft must cite complete evidence
 from at least two independent inputs. For a tool recovery, one source

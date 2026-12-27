@@ -472,7 +472,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   on the early path also consumes an early reservation. Reflect rechecks
   the original observations. `reconsider_on_new_evidence` also permits one
   focused retry of a recoverable task suggestion and new comparisons with
-  fresh evidence. A task draft that cites sources but omits all examples
+  fresh evidence. A distinct answer after a skipped request can reopen
+  the comparison under this permission. Replays of the same answer do not
+  count as new evidence. A task draft that cites sources but omits all examples
   can use the existing quote retry for one editable local skill or a named
   creation with an empty, fully scanned catalog. The original task group,
   permissions, target and retry budget still apply. No examples are inferred
@@ -644,9 +646,16 @@ shared approval alone keeps the profile's import setting. See
 mutually exclusive.
 
 Inferred task lessons use current enrollment and `ab_before_apply: false`.
-SkillCraft rechecks native results on two distinct inputs, skill versions and
-tool events at publication. Approved training checks and supported checks of
-the final JSON can both establish task outcomes. See [scheduled Learning](learning.md#scheduled-learning)
+SkillCraft rechecks native results, skill versions and tool events at publication.
+A supported JSON transformation recomputed on the original input can support
+one narrowly scoped local SKILL.md change after independent diff review.
+Claims of repeated success, ordinary script and reference changes, and
+native-result transfers to Home still require independent inputs.
+An isolated repair of a verified input-to-output check can also produce a
+[private hypothesis](learning.md#discovering-hypotheses-from-verified-repairs).
+For a fixed expected value, Learning records the missing independent check
+locally without a model call or candidate.
+See [scheduled Learning](learning.md#scheduled-learning)
 for the supported operations and draft-only evidence. Explicit teaching keeps
 its own publication rules.
 

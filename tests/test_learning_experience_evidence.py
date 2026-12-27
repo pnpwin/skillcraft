@@ -201,6 +201,56 @@ class ExperienceEvidenceTests(unittest.TestCase):
         self.add('correction', passed=True, skill=None, version=None, artifacts=self.artifact_pass)
         self.assertIn(('reports', None, None), episodes(self.db, self.config))
 
+    def test_fixed_checks_preserve_evidence_without_inferring_a_rule_from_a_value(self):
+        from scripts.learning_experience import _eligible
+
+        self.config.update(skills={'demo': {}})
+        self.config['automation']['improve'] = True
+        for kind in ('equals', 'json_equals', 'json_multiset_equals', 'contains', 'exists'):
+            with self.subTest(kind=kind):
+                self.db.execute('DELETE FROM observations')
+                check = {**self.case['checks'][0], 'type': kind, 'file': 'report.txt'}
+                if kind != 'exists':
+                    check['value'] = ['expected'] if kind == 'json_multiset_equals' else 'expected'
+                else:
+                    check.pop('value', None)
+                case = {**self.case, 'checks': [check]}
+                self.add('failure', passed=False, case=case, artifacts=self.artifact_fail)
+                self.add('correction', passed=True, case=case, artifacts=self.artifact_pass)
+                if kind in ('contains', 'exists'):
+                    self.assertEqual([], list(_eligible(self.db, self.config)))
+                    continue
+                (_, _, cohort), = _eligible(self.db, self.config)
+                receipt = cohort[0]['verified_repair_check']
+                self.assertEqual({'type', 'sha256'}, set(receipt))
+                self.assertEqual(kind, receipt['type'])
+
+    def test_single_pair_requires_improve_permission_and_the_exact_checked_output(self):
+        from scripts.learning_experience import _eligible, supports
+
+        check = {'type': 'json_multiset_matches_input', 'text': 'Every source row',
+                 'file': 'report.json', 'path': ['rows'], 'input': {'file': 'input.md'}}
+        case = {**self.case, 'checks': [check]}
+        before = self.add('failure', case=case, checks=[{'text': check['text'], 'passed': False}],
+                          input_rows=['1' * 64], artifacts={'report.json': 'a' * 64, 'other.json': 'b' * 64})
+        after = self.add('correction', case=case, checks=[{'text': check['text'], 'passed': True}],
+                         input_rows=['1' * 64], artifacts={'report.json': 'c' * 64, 'other.json': 'd' * 64})
+        self.config['skills'] = {'demo': {}}
+        self.config['automation']['create'] = True
+        self.assertEqual([], list(_eligible(self.db, self.config)))
+        self.config['automation']['improve'] = True
+        (_, _, cohort), = _eligible(self.db, self.config)
+        repair, = cohort
+        self.assertIn('`["rows"]`', repair['verified_repair_check']['applies_when'])
+        self.assertFalse(supports(cohort, {before, after}))
+        self.config['skills'] = {}
+        self.assertEqual([], list(_eligible(self.db, self.config)))
+        self.config['skills'] = {'demo': {}}
+        self.db.execute('UPDATE observations SET details=json_set(details, ?, ?) WHERE id=?',
+                        ('$.proof.artifacts."report.json"', 'a' * 64, after))
+        self.assertEqual(1, len(episodes(self.db, self.config)[('reports', 'demo', 'v1')]))
+        self.assertEqual([], list(_eligible(self.db, self.config)))
+
     def test_requires_failure_then_every_check_passes_and_outputs_change(self):
         self.add('correction', passed=False, artifacts=self.artifact_fail)
         self.add('success', passed=True, artifacts=self.artifact_pass)
