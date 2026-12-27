@@ -1315,8 +1315,9 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
                 json.dumps([row['id'] for row in rows]), json.dumps(lesson, ensure_ascii=False), candidate_id))
 
 
-def _new_skill_text(name, proposal):
-    """Render new metadata locally. Leave complete legacy documents alone."""
+def _new_skill_document(name, proposal):
+    """Render new metadata locally, preserving complete, unambiguous legacy documents."""
+    import yaml
     from scripts.utils import FRONTMATTER, parse_frontmatter
 
     text = proposal['skill_md']
@@ -1325,44 +1326,46 @@ def _new_skill_text(name, proposal):
         if (not isinstance(description, str) or not description.strip() or not body.strip()
                 or re.match(r'---[ \t]*(?:\r?\n|$)', body.lstrip())):
             raise ValueError('Provide a text description and a separate Markdown body without frontmatter')
+        yaml_name = json.dumps(name, ensure_ascii=False)
     else:
-        # Older responses supplied the full document. A plain scalar followed
-        # by a comment can parse successfully while losing part of its value.
         header = FRONTMATTER.match(text)
-        if not header:
-            return text
-        lines = header[1].splitlines()
-        for line in lines:
-            key, _, value = line.partition(':')
-            if key.strip() not in ('description', '"description"', "'description'"):
-                continue
-            value = value.lstrip()
-            if value.startswith(('|', '>')):
-                # The closing delimiter consumes a newline. Adding a provenance
-                # field must not change the decoded value of a trailing block.
-                data, _ = parse_frontmatter(text, required=True)
-                extended = text[:header.end(1)] + '\nmetadata: {}' + text[header.end(1):]
-                marked, _ = parse_frontmatter(extended, required=True)
-                if data.get('description') != marked.get('description'):
+        try:
+            data, _ = parse_frontmatter(text, required=True)
+        except ValueError:
+            # Recover only a two-line header with an exact name and a single
+            # plain description containing an unquoted colon followed by space.
+            lines = header[1].splitlines() if header else []
+            if len(lines) != 2 or lines[0] != f'name: {name}' or not lines[1].startswith('description: '):
+                raise
+            description = lines[1].removeprefix('description: ')
+            if (': ' not in description or not description[0].isalnum() or description.strip() != description
+                    or '\t' in description or re.search(r'\s#', description)):
+                raise
+            body, yaml_name = text[header.end():], name
+        else:
+            # Inspect the YAML value, including any continuation lines. A plain
+            # scalar can lose a trailing comment even when the file validates.
+            raw = header[1] + '\n'
+            try:
+                mapping = yaml.compose(raw, Loader=yaml.SafeLoader)
+            except yaml.YAMLError as error:
+                raise ValueError('Invalid generated YAML frontmatter') from error
+            if not isinstance(mapping, yaml.MappingNode):
+                raise ValueError('Frontmatter must be a YAML mapping')
+            for key, value in mapping.value:
+                if key.value != 'description' or not isinstance(value, yaml.ScalarNode):
+                    continue
+                if value.style is None and raw[value.end_mark.index:].lstrip(' \t').startswith('#'):
+                    raise ValueError('Ambiguous YAML description. Quote the full value including any literal #.')
+                if value.style in ('|', '>') and value.value != data.get('description'):
                     raise ValueError('Ambiguous final newline in YAML description. Provide it as a quoted string.')
-            elif not value.startswith(('"', "'")) and re.search(r'(?:^|\s)#', value):
-                raise ValueError('Ambiguous YAML description. Quote the full value including any literal #.')
-        # Recover only a two-line header with an exact name and a single
-        # ordinary description containing an unquoted colon followed by space.
-        if len(lines) != 2 or lines[0] != f'name: {name}' or not lines[1].startswith('description: '):
-            return text
-        description = lines[1].removeprefix('description: ')
-        if (': ' not in description or not description[0].isalnum()
-                or description.strip() != description or '\t' in description):
-            return text
-        body = text[header.end():]
+            return text, data
 
-    text = (f'---\nname: {json.dumps(name, ensure_ascii=False)}\n'
-            f'description: {json.dumps(description, ensure_ascii=False)}\n---\n{body}')
+    text = f'---\nname: {yaml_name}\ndescription: {json.dumps(description, ensure_ascii=False)}\n---\n{body}'
     metadata, saved_body = parse_frontmatter(text, required=True)
     if metadata != {'name': name, 'description': description} or body != saved_body:
         raise ValueError('Generated YAML did not preserve the name, description and Markdown body')
-    return text
+    return text, metadata
 
 
 def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_changes=(), reference_changes=(),
@@ -1512,13 +1515,13 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
         if before != after or max(len(old), len(new)) > 2400 or SECRET.search(new):
             raise ValueError('A reflected patch must be small, redacted, and leave frontmatter intact')
     else:
-        text = _new_skill_text(name, proposal)
+        text, metadata = _new_skill_document(name, proposal)
         if text != proposal['skill_md'] and any(
                 protected(target_file, proposal[key].encode('utf-8'))
                 for key in ('skill_md', 'description') if key in proposal):
             raise ValueError('Reflected skill contains protected holdout material')
-        metadata, _ = parse_frontmatter(text, required=True)
         if (set(metadata) - {'name', 'description', 'license', 'compatibility'} or metadata.get('name') != name
+                or not isinstance(metadata.get('description'), str) or SECRET.search(metadata['description'])
                 or '[redacted]' in text or SECRET.search(text) or len(text.encode()) > 24_000):
             raise ValueError('A reflected skill needs matching, plain frontmatter')
     if not source and script_changes and grounded is None:

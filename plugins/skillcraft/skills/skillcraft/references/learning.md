@@ -1147,6 +1147,9 @@ the original response for diagnosis. A duplicate key, a possible inline
 comment in a plain description or a block whose final newline would change
 when stamped stays in review. Supply an explicit quoted description to
 resolve the ambiguity. Replaying a completed item reuses its recorded result.
+Recovery still requires the exact original request. If an upgrade changes
+the request schema before a response is recorded as a lesson, the worker
+reports an interrupted attempt and does not send the request again.
 
 Every staged candidate first passes a common deterministic preflight before
 any evaluation call: standard skill format, an in-scope writable target with no

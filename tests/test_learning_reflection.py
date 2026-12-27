@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -903,6 +904,7 @@ class LearningReflectionTests(unittest.TestCase):
         body = "\n---\nPreserve the owner.\n"
         for index, fields in enumerate((
                 {"skill_md": header + "Format totals #123: units." + body},
+                {"skill_md": header + "Format incoming\n  stock #123" + body},
                 {"skill_md": header + "|\n  Format totals.\n  Keep each unit." + body},
                 {"skill_md": header + ">\n  Format totals.\n  Keep each unit." + body},
                 {"skill_md": header + "Format: totals.\ndescription: Duplicate." + body},
@@ -910,6 +912,7 @@ class LearningReflectionTests(unittest.TestCase):
                 {"skill_md": header + '"Open: quote' + body},
                 {"skill_md": header + "Format: totals.\n  notes: extra" + body},
                 {"skill_md": header + "Valid." + body, "description": "Different."},
+                {"skill_md": "---\nnull" + body},
                 {"skill_md": "Body.", "description": "x" * 1025},
                 {"skill_md": "Body.", "description": ["not a string"]},
                 {"skill_md": "Body.", "description": "  "},
@@ -926,6 +929,14 @@ class LearningReflectionTests(unittest.TestCase):
                 self.assertNotIn("#123", result["reason"])
                 self.assertIsNone(result.get("candidate_id"))
                 self.assertEqual(len(calls), 1)
+
+    def test_generated_description_is_checked_before_yaml_escaping(self):
+        row = self.add_turn()
+        proposal = {**self.proposal(row), "description": "Internal\nlabel", "skill_md": "Preserve the owner.\n"}
+        with patch("scripts.learning.SECRET", re.compile(r"Internal\s+label")):
+            with self.assertRaisesRegex(ValueError, "frontmatter"):
+                learning_reflection._draft(self.config, "meeting-actions", None, proposal, "private-description", {}, [row])
+        self.assertFalse((self.state / "candidates/private-description").exists())
 
     def test_reflect_rejects_complete_holdout_before_staging_new_skill(self):
         from scripts.learning_automation import automation_approval
