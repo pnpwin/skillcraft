@@ -45,8 +45,8 @@ _RU = {
 
 def hypothesis(prompt, checks):
     """Retain a local hypothesis even when comparison is off. No generated prompts here."""
-    from scripts.learning import SECRET
-    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, SAFE_FILE
+    from scripts.learning import CASE_TAG, SECRET
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, SAFE_FILE, TOPIC_TAG
 
     if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) >= LEGACY_EXCERPT_LIMIT
             or '[redacted]' in prompt or SECRET.search(prompt)
@@ -75,13 +75,21 @@ def hypothesis(prompt, checks):
     output = outputs.pop()
     extension = PurePosixPath(output).suffix[1:]
     # A name such as "sorted.csv" is not a request to sort.
-    request = re.split(r'[:\n]', prompt.replace(output, ' '), maxsplit=1)[0].casefold()
-    formats = set(re.findall(r'\b(?:csv|tsv|txt|md|markdown|json)\b', request))
+    text = CASE_TAG.sub('', TOPIC_TAG.sub('', prompt)).strip().casefold().replace(output.casefold(), ' ')
+    request, *rest = re.split(r'[:\n]', text)
+    # Input examples can follow a colon, but so can an overriding instruction.
+    # Inspect the entire request for conflicts before interpreting the lead.
+    if any(_REQUEST.match(line.strip()) for line in rest):
+        return None
+    formats = set(re.findall(r'\b(?:csv|tsv|txt|md|markdown|json)\b', text))
     if formats - {extension, _FORMATS[extension].casefold()}:
         return None
-    if (not _REQUEST.match(request) or '?' in request or re.search(
-            r"\b(?:not|don['’]t|never|instead of|не|вместо|latest|newest|oldest|последн\w*|"
-            r"первы\w*|ascending|descending|возрастан\w*|убыван\w*)\b", request)):
+    # A generic operation cannot represent a conditional or per-group procedure.
+    if (not _REQUEST.match(request) or '?' in text or re.search(
+            r"\b(?:not|don['’]t|never|instead|only|except|unless|if|exclud\w*|without|"
+            r"each|per (?!line\b)\w+|не|вместо|только|кроме|исключ\w*|если|без|кажд\w*|"
+            r"latest|newest|oldest|последн\w*|"
+            r"первы\w*|ascending|descending|возрастан\w*|убыван\w*)\b", text)):
         return None
     intents = [key for key, pattern in _INTENTS if re.search(pattern, request)]
     if not intents and re.search(r'\b(?:list|items|entries|records|rows|спис\w*|записей|строк\w*)\b', request):
@@ -90,6 +98,8 @@ def hypothesis(prompt, checks):
         return None
     action = intents[0]
     if action == 'sort' and not re.search(r'\b(?:dates?|дат\w*)\b', request):
+        return None
+    if action == 'unique' and any(check['type'] == 'json_multiset_matches_input' for check in checks):
         return None
     return {'operation': action, 'format': extension,
             'language': 'ru' if re.search('[а-яё]', request) else 'en'}
@@ -107,6 +117,9 @@ def _example(plan, group):
     if ru and fmt == 'plain text':
         fmt = 'TXT'
     direct, nearby = (_RU if ru else _EN)[operation]
+    if operation == 'export' and plan['format'] == 'txt':
+        direct = ('Запиши список в файл {fmt}, по одной записи на строку.' if ru else
+                  'Save the entries in a {fmt} file, one item per line.')
     if operation in ('actions', 'summary'):
         sample = (f'Заявка {a} закрыта. Редактор проверит заявку {b} к пятнице.' if ru else
                   f'Request {a} is closed. The editor will check request {b} by Friday.')

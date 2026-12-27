@@ -1650,7 +1650,7 @@ glossary check.
 
 #### Selection examples from session checks
 
-For scheduled creation and revision using confirmed session checks, SkillCraft
+For scheduled creation and text revision using confirmed session checks, SkillCraft
 can build two fictional requests from the first independent holdout. The
 original positive remains required. In place of the glossary question,
 the runner tries a direct request and a nearby request outside the procedure.
@@ -1668,10 +1668,14 @@ variations. A single observed task cannot supply both training and holdout.
 
 The local generator supports simple English and Russian requests for file
 exports, date sorting, duplicate handling, summaries and meeting actions.
-It can abstain on conflicting instructions, incomplete text, ambiguous checks
-or unsupported formats. In that case the existing selection checks still apply.
-Explicit negative prompts take precedence. No separate planning model is used.
-The probes check skill selection. They cannot establish a quality gain.
+Several checks can describe one output. A file format alone does not establish
+which procedure to use. The generator can abstain on conflicting instructions,
+conditions it cannot represent, incomplete text or ambiguous outputs. It can
+also miss a specific constraint, so the original positive remains essential.
+If there is no pair, the existing selection checks still apply. Explicit
+negative prompts take precedence. Script revisions retain their separate
+text-only comparison. No separate planning model is used. The probes check
+skill selection. They cannot establish a quality gain.
 
 Approve separate train and holdout datasets for the draft's skill name through
 `automation.cases` or the existing per-skill settings, then run `enable` again.

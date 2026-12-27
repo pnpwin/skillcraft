@@ -574,7 +574,7 @@ flowchart TD
     I -->|Mismatch| F
 ```
 
-The following step applies to scheduled creation and revision with session
+The following step applies to scheduled creation and text revision with session
 checks. Owner-supplied datasets keep their approved selection prompts.
 
 ```mermaid

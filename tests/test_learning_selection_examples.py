@@ -108,6 +108,30 @@ class SelectionExamplesTests(unittest.TestCase):
         self.assertIn('вместе с повторами', pair['trigger_negatives'][0])
         self.assertEqual(pair['prompt'].split('. ', 1)[1], pair['trigger_negatives'][0].split('. ')[-1])
 
+    def test_check_for_overrides_after_a_colon_or_newline_but_allow_data(self):
+        source = self.held[0]
+        for request in ('Sort entries by date: keep the original order instead.',
+                        'Preserve duplicates:\nRemove duplicates when there are more than two.',
+                        'Export the list of items:\nWrite a JSON file.',
+                        'Удали дубли из списка:\nСохрани все повторы.',
+                        'Сохрани список строк:\nНе создавай файл.'):
+            with self.subTest(request=request):
+                self.assertIsNone(session_pair(self.config, self.train, [dict(source, prompt=request)]))
+        pair = session_pair(self.config, self.train, [
+            dict(source, prompt='[skillcraft-topic:dates] Sort the entries by date:\n2025-01-21, 2024-12-01.')])
+        self.assertIn('Sort the entries by date', pair['prompt'])
+        self.assertNotIn('2025-01-21', str(pair))
+
+    def test_do_not_turn_a_restricted_procedure_into_an_unconditional_operation(self):
+        check = self.held[0]['checks'][0]
+        for request in ('Export records only if the total exceeds 50.',
+                        'Summarize updates except for archived reports.',
+                        'Remove duplicates per category.', 'Сохрани список строк без выходных.',
+                        'Удали дубли по каждой группе.', 'Сохрани список:\nтолько по рабочим дням.'):
+            self.assertIsNone(hypothesis(request, [check]), request)
+        self.assertIsNone(hypothesis('Deduplicate the records in output.json.',
+                                     [{'file': 'output.json', 'type': 'json_multiset_matches_input'}]))
+
     def test_decline_unsupported_conflicting_or_incomplete_tasks(self):
         entry = self.held[0]
         check = entry['checks'][0]
