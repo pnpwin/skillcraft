@@ -303,8 +303,8 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
             self.assertEqual(dispatched, [(sha256(A.encode()).hexdigest(), A)])
 
     def test_direct_owner_and_followup_retain_the_verified_final_answer_until_clear(self):
-        # Preserve adapter state and the actual journal protocol. Replace
-        # only process transport, interpreter selection and skill inventory.
+        # Preserve adapter state and the journal protocol. This test drives
+        # both sides of the scheduler tick explicitly.
         requests = []
 
         def run(python, script, project, args, stage, timeout, *, payload=None, receipt=False):
@@ -323,6 +323,7 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         self.enterContext(patch.object(capture, 'python_executable', return_value=sys.executable))
         self.enterContext(patch.object(capture, 'run_capture', side_effect=run))
         self.enterContext(patch.object(learning, 'wake'))
+        self.enterContext(patch('scripts.learning_scheduler.arm'))
 
         def direct(turn, text, answer, *, create=False):
             self.write(self.begin(turn, 'composer'))
