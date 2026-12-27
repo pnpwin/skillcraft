@@ -60,10 +60,11 @@ def _verdicts(db):
             feedback.add(row['review_seq'])
             if not row['answer_seq']:
                 continue
-            key = attempt, _mapping(row['details']).get('selection_profile')
+            facts = _mapping(row['details'])
+            key = attempt, facts.get('selection_profile')
             if row['status'] in ('failure', 'correction'):
                 corrections[key] = row['review_seq']
-            elif row['status'] == 'success':
+            elif row['status'] == 'success' and not facts.get('selection_uncertain'):
                 confirmed.setdefault(key, row['answer_seq'])
         elif row['origin'] in ('artifact', 'task_check') and row['status'] == 'success':
             checked.setdefault(attempt, row['answered'])
@@ -149,6 +150,10 @@ def status(db, config, reads):
         profile = facts.get('selection_profile')
         scope = client, row['scope_id'], row['profile_id'], profile or row['session_id']
         key = attempt, profile
+        # A known foreign profile is unrelated. Losing the profile of a
+        # correction leaves the old confirmation disputed, never restored.
+        if profile and (attempt, None) in corrections:
+            continue
         if key in corrections:
             waiting[task, scope, corrections[key]] = facts, receipt
             continue

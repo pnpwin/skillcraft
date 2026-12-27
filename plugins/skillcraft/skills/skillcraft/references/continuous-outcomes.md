@@ -107,8 +107,10 @@ Only a separate, approved evaluation can test a change in natural selection.
 The report uses live tasks in one client, scope and profile. Older records
 without a profile marker can match only within one session. Exact repeats
 keep their task identities. Counts are observations, not independent samples.
-Detected explicit selection, ambiguous reads, conflicting versions, incomplete
-or redacted requests and corrections without confirmation cannot qualify.
+Detected explicit selection, unidentified clients, child or incomplete Codex
+turns, ambiguous reads, conflicting versions, incomplete or redacted requests
+and corrections without confirmation cannot qualify. A correction with missing
+profile evidence can invalidate a previous lead but cannot establish a new one.
 Removing a source or revising its verdict changes the next report. No request
 text, paths or profile identifiers appear in the report.
 

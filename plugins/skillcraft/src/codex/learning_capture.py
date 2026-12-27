@@ -1502,8 +1502,7 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
         journal['usage'] = measured
     if selection:
         selection.conflict |= terminal_conflict
-        if facts := selection.facts():
-            journal['selection'] = facts
+        journal['selection'] = selection.facts()
     return journal
 
 
@@ -1813,7 +1812,7 @@ def capture(event):
         model_steps = request_count(state, turn)
         journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor, versions=unchanged)
         goal_update_seen = journal.pop('goal_update_seen', False)
-        selection = journal.pop('selection', {})
+        selection = journal.pop('selection', {'selection_uncertain': True})
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),

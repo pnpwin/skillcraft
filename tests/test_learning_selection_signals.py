@@ -184,6 +184,23 @@ class SelectionSignals(unittest.TestCase):
             self.capture('foreign', session='two', prompt='Fix the report.', target='first', loaded=self.f.loaded)
         self.assertEqual(self.report()['signals'], expected)
 
+    def test_incomplete_correction_cannot_restore_an_old_confirmation(self):
+        for session in ('lost', 'empty'):
+            self.capture('work', session=session, loaded=[self.one])
+            self.confirm('work', session=session)
+            self.capture('again', session=session)
+            self.capture('late', session=session, prompt='Fix the report.', target='work',
+                         available=['one'] if session == 'lost' else [])
+        with learning.connection(self.f.config) as db:
+            db.execute("DELETE FROM observations WHERE turn='late' AND kind='turn_facts'")
+            self.assertFalse(status(db, self.f.config)['selection']['signals'])
+
+    def test_uncertain_confirmation_cannot_supply_a_selection_verdict(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        self.confirm(selection_uncertain=True)
+        self.assertFalse(self.report()['signals'])
+
     def test_only_the_directly_confirmed_transition_in_a_chain_counts(self):
         self.capture('work')
         self.fix()

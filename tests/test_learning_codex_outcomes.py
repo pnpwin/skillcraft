@@ -177,7 +177,7 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
                 self.assertEqual(outcome['turn'], case)
                 self.assertEqual(outcome['capture_facts']['available'], ['target'])
                 self.assertNotIn('description_visibility', outcome['capture_facts'])
-                if case in ('no_start', 'overlap', 'duplicate_start', 'no_boundary', *foreign,
+                if case in ('no_start', 'overlap', 'duplicate_start', 'no_boundary', 'child', *foreign,
                             'foreign_metadata_turn', 'foreign_user_event'):
                     self.assertIs(outcome['capture_facts'].get('selection_uncertain'), True)
 
