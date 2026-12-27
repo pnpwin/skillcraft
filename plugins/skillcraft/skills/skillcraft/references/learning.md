@@ -1219,7 +1219,8 @@ In an enrolled project, Learning can follow a Goal created during an active,
 top-level Codex turn. The native rollout must contain one typed owner request
 and an in-turn Goal creation event for the same objective. The Goal update
 alone cannot grant permission. A Goal set outside the original turn, an agent
-report, and inherited text in a fork cannot establish this link.
+report, and inherited text in a fork cannot establish this link. The owner's
+turn must finish successfully and the saved request must match the objective.
 
 Goal continuations keep the original request's Learning identity. A native
 pause or completion plus a matching terminal result makes the latest result
@@ -1229,7 +1230,14 @@ rollouts already associated with the enrolled project and profile. An active
 Goal, an interrupted turn, a clear event or an unread change to the rollout
 holds the result out of review. Reflect still checks the result before drawing
 a lesson. The usual foreground priority, model budget, A/B and publication
-permissions apply.
+permissions apply. Learning requires full task capture for this path. It
+withholds a checkpoint over 65,536 characters instead of reviewing a preview.
+
+A checkpoint and a later final answer count as one task. An unchanged result
+uses the same review receipt. A changed answer can receive its own review
+without counting as independent success. Only a new user request can supply
+feedback. When the preceding result remains eligible, a correction can refer
+to that result.
 
 Persistent effort uses the same capture rules. Reloading a linked Goal in the
 same enrolled session preserves its original request and attempt. On upgrade,

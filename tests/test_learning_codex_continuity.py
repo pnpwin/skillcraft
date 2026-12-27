@@ -33,7 +33,7 @@ def user_item(turn, kind, provenance, text):
                              }}
 
 
-class CodexContinuityTests(unittest.TestCase):
+class CodexGoalFixture(unittest.TestCase):
     def setUp(self):
         self.home = self.enterContext(isolated_home())
         self.project = self.home / 'project'
@@ -104,6 +104,8 @@ class CodexContinuityTests(unittest.TestCase):
     def poll(self):
         continuity.poll(self.config, self.config['state'] / 'journal.sqlite', time())
 
+
+class CodexContinuityTests(CodexGoalFixture):
     def test_only_one_owner_task_is_eligible_at_pause_or_completion(self):
         self.write(self.root() + self.goal() + self.end(GOAL, 'An unchecked intermediate report.'))
         self.assertEqual(self.reconcile()['recovered'], 1)
@@ -202,7 +204,6 @@ class CodexContinuityTests(unittest.TestCase):
         with learning.connection(self.config) as db:
             self.assertEqual(tuple(db.execute('SELECT id,source_turn FROM after_turn_queue').fetchone()), tuple(queued))
 
-
     def test_replays_a_pre_continuity_cursor_without_new_attempts(self):
         rows = self.root() + self.goal() + [self.status('complete')] + self.end(GOAL)
         self.write(rows)
@@ -236,7 +237,7 @@ class CodexContinuationPublicationTests(unittest.TestCase):
                     delivery.doCleanups()
 
     def check_publication(self, delivery, existing):
-        probe = CodexContinuityTests()
+        probe = CodexGoalFixture()
         probe.project = delivery.project
         probe.profile = Path.home() / '.codex'
         probe.transcript = probe.profile / 'sessions/2026/12/27' / f'rollout-2026-12-27T00-00-00-{SESSION}.jsonl'

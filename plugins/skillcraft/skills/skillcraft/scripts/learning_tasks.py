@@ -16,6 +16,7 @@ from scripts.learning_reflection import (MAX_TURNS, SCHEMA, _holdout_cases, _hol
                                          _holdout_text_matches, _relation_holdout_turn, _without_holdout)
 
 EVENT = 'completed-task-v1'
+CONTINUATION_EVENT = EVENT + '-continuation-'
 _COMMON = STOP | set(
     'about after also before been being have here into more must same some then these they '
     'those through using what when where which will would your task result done ready '
@@ -258,7 +259,7 @@ def _entries(db, config, *, original=None):
         event = EVENT
         if continued:
             details['continuation'] = True
-            event = EVENT + '-continuation-' + digest(answer)
+            event = CONTINUATION_EVENT + digest(answer)
         if proof:
             prior = inferred.get(_turn_key(row))
             if prior is not None:
@@ -475,7 +476,7 @@ def _attempted(db, scope_hash, defer_since):
 
 
 def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
-         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None):
+         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None, checkpoint=None):
     """Plan ordinary comparisons, or count them without materializing task evidence."""
     empty = {'ready_groups': 0, 'ready_tasks': 0, 'waiting_for_pair': 0,
              'deferred_tasks': 0} if queue_view else []
@@ -484,6 +485,10 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     except (OSError, KeyError, TypeError, ValueError):
         return {**dict.fromkeys(empty), 'status': 'unavailable'} if queue_view else []
     if not entries:
+        return empty
+    if checkpoint and not any(_turn_key(row) == focus and
+                              json.loads(row['witness'])[3].startswith(CONTINUATION_EVENT + checkpoint)
+                              for row in entries):
         return empty
     if not queue_view:
         db.execute(SCHEMA)

@@ -71,33 +71,53 @@ def signals(db, config, harness, session, turn, *, prompt, previous, bindings, f
     return list(dict.fromkeys(reasons))
 
 
-def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation=False, **context):
-    """Deduplicate deliveries by native turn. Never project raw chat or tool output into a queue."""
-    reasons = signals(db, config, harness, session, turn, fresh=fresh, continuation=continuation, **context)
+def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation=None, **context):
+    """Deduplicate a turn or its exact continuation result without retaining chat text in the queue."""
+    reasons = signals(db, config, harness, session, turn, fresh=fresh, continuation=continuation is not None, **context)
     if not reasons:
         return False
     ensure_schema(db)
-    prior = db.execute('SELECT id,witness,status,row_ids FROM after_turn_queue WHERE source_harness=? '
-                       'AND source_session=? AND source_turn=?', (harness, session, turn)).fetchone()
-    if prior:
-        if (continuation and prior['status'] == 'done' and prior['row_ids'] == '[]'
-                and prior['witness'].startswith(PREFIX) and not config['automation']['ab_before_apply']):
-            return bool(db.execute("UPDATE after_turn_queue SET status='pending',updated_at=? WHERE id=?",
-                                   (_stamp(now), prior['id'])).rowcount)
+    source = harness, session, turn
+    if continuation is None and db.execute(
+            'SELECT 1 FROM after_turn_queue WHERE source_harness=? AND source_session=? AND source_turn=?',
+            source).fetchone():
         return False
     # Prefer the exact paired user correction over inference about the exchange.
     correction = next((row for row in fresh if row['kind'] == 'correction' and row['topic']), None)
     if not correction and config['automation']['ab_before_apply']:
         return False
-    identity = sha256(json.dumps([harness, session, turn]).encode()).hexdigest()
+    root = PREFIX + sha256(json.dumps(source).encode()).hexdigest()
+    witness = root if continuation is None else root + ':' + continuation
+    topic = correction['topic'] if correction else ','.join(reasons)
     stamp = _stamp(now)
+    if continuation is not None:
+        if db.execute('SELECT 1 FROM after_turn_queue WHERE witness=?', (witness,)).fetchone():
+            # A resumed result can reappear after the planner skipped it
+            # while the Goal was active. Never revive a charged batch.
+            db.execute("""UPDATE after_turn_queue SET status='done',updated_at=?
+                          WHERE source_harness=? AND source_session=? AND source_turn=?
+                          AND instr(witness,?)=1 AND witness<>? AND status='pending' AND row_ids='[]'
+                          AND batch_id IS NULL AND attempt_batch_id IS NULL""", (stamp, *source, root, witness))
+            return bool(db.execute("""UPDATE after_turn_queue SET status='pending',updated_at=?
+                WHERE witness=? AND status='done' AND row_ids='[]' AND batch_id IS NULL AND attempt_batch_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM after_turn_attempts WHERE witness=?)
+                AND NOT EXISTS (SELECT 1 FROM after_turn_admissions WHERE witness=?)""",
+                                   (stamp, witness, witness, witness)).rowcount)
+        # Replace an unclaimed wake with the latest checkpoint. A bound batch
+        # keeps its receipt and budget charge while the new checkpoint queues.
+        updated = db.execute("""UPDATE after_turn_queue SET witness=?,topic=?,updated_at=?
+            WHERE id=(SELECT id FROM after_turn_queue WHERE source_harness=? AND source_session=? AND source_turn=?
+                      AND instr(witness,?)=1 AND status='pending' AND row_ids='[]'
+                      AND batch_id IS NULL AND attempt_batch_id IS NULL ORDER BY id LIMIT 1)""",
+                             (witness, topic, stamp, *source, root))
+        if updated.rowcount:
+            return True
     from scripts import learning_timing_store as timing
     cursor = db.execute(
         'INSERT OR IGNORE INTO after_turn_queue '
         '(witness,topic,row_ids,source_harness,source_session,source_turn,created_at,updated_at) '
         'VALUES(?,?,?,?,?,?,?,?)',
-        (PREFIX + identity, correction['topic'] if correction else ','.join(reasons),
-         json.dumps([correction['id']] if correction else []), harness, session, turn, stamp, stamp))
+        (witness, topic, json.dumps([correction['id']] if correction else []), *source, stamp, stamp))
     if cursor.rowcount:
         timing.queued(db, 'after', cursor.lastrowid)
     return bool(cursor.rowcount)
@@ -113,19 +133,26 @@ def plan(config, db, queued, scope_hash, reload_config, *, reader=None):
     from scripts.learning_semantics import comparisons
     semantic = comparisons(config, db, reload_config, scope_hash, focus=key, early_witness=queued['witness'],
                            reader=reader)
-    items = learning_tasks.plan(reader, config, focus=key, scope_hash=scope_hash, semantic=semantic)
+    witness = queued['witness']
+    checkpoint = witness[len(PREFIX) + 65:] or None
+    items = learning_tasks.plan(reader, config, focus=key, scope_hash=scope_hash, semantic=semantic,
+                                checkpoint=checkpoint)
     if items:
         item = items[0]
-        reader.execute('UPDATE after_turn_queue SET row_ids=?,topic=? WHERE id=?',
-                       (json.dumps(sorted(row['id'] for row in item['rows'])), item['topic'], queued['id']))
+        ids = json.dumps(sorted(row['id'] for row in item['rows']))
+        if not reader.execute('UPDATE after_turn_queue SET row_ids=?,topic=? WHERE id=? AND witness=?',
+                              (ids, item['topic'], queued['id'], witness)).rowcount:
+            return []
     else:
         # The scheduled batch may have consumed this task or withheld protected evidence.
-        reader.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=?", (_stamp(None), queued['id']))
+        reader.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=? AND witness=?",
+                       (_stamp(None), queued['id'], witness))
     return items
 
 def settle(db, items):
     """Retire deferred turn identifiers when a batch already considered those exact tasks."""
     from scripts.learning_retries import WAITING_STATUSES
+    from scripts.learning_tasks import CONTINUATION_EVENT
 
     for item in items:
         if item['operation'] != 'reflect' or item['status'] != 'done' or not item['name'].startswith('task-'):
@@ -138,5 +165,7 @@ def settle(db, items):
                       WHERE status='pending' AND instr(witness,?)=1 AND row_ids='[]'
                       AND EXISTS (SELECT 1 FROM observations o JOIN json_each(?) j ON o.id=j.value
                                   WHERE o.kind='task' AND o.harness=q.source_harness
-                                  AND o.session=q.source_session AND o.turn=q.source_turn)""",
-                   (_stamp(None), PREFIX, item['row_ids']))
+                                  AND o.session=q.source_session AND o.turn=q.source_turn
+                                  AND (length(q.witness)=? OR instr(json_extract(o.witness, '$[3]'),
+                                                                  ? || substr(q.witness,-64))=1))""",
+                   (_stamp(None), PREFIX, item['row_ids'], len(PREFIX) + 64, CONTINUATION_EVENT))

@@ -440,7 +440,10 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, pro
                         goal.result(stream, end, _visible_answer)
                     elif goal:
                         goal.invalidate()
-                    predecessor, active = None, None
+                    # Preserve adjacency for a real follow-up. Eligibility
+                    # checks still exclude withdrawn or incomplete results.
+                    predecessor = goal.value['owner'] if goal.value and goal.value['result'] else None
+                    active = None
                 elif event == 'task_complete' and active.identity != current:
                     finished, active = active, None
                     pair = finished.complete(stream, stream.tell())
@@ -451,6 +454,8 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, pro
                         predecessor = pair[0]
                         retained_chars += len(pair[1]) + len(pair[2])
                     else:
+                        if goal and goal.value and goal.value['owner'] == finished.identity:
+                            goal.invalidate()
                         predecessor = None
                         skipped += 1
                 elif event == 'task_complete':

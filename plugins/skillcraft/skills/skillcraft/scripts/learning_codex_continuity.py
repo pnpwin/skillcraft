@@ -55,13 +55,13 @@ class Goal:
 
     def invalidate(self):
         if self.value:
-            self.changes[self.value['owner']] = (None, None)
+            self.changes[self.value['owner']] = None
             self.value = None
 
     def open(self, identity):
         # Progress from an earlier turn cannot pass as this turn's result.
         self.value.update(running=identity, result=None)
-        self.changes[self.value['owner']] = (None, None)
+        self.changes[self.value['owner']] = None
 
     def result(self, stream, end, visible):
         goal = self.value
@@ -71,7 +71,7 @@ class Goal:
         answer = None
         if goal['status'] in REVIEWABLE and not goal['running'] and offset:
             answer = visible(message(stream, offset, end, 'output_text'))
-        self.changes[goal['owner']] = (answer_turn, answer) if answer else (None, None)
+        self.changes[goal['owner']] = (answer_turn, answer, goal['identity'][1]) if answer else None
 
     def update(self, record, session, active, stream, end, visible):
         goal = record.get('goal') or {}
@@ -101,6 +101,12 @@ class Goal:
             self.result(stream, end, visible)
 
     def consume(self, data, active):
+        if (self.value and active and active.continuation and data.get('type') == 'function_call_output'
+                and data.get('namespace') == 'agent' and data.get('name') == 'goal_objective'):
+            objective = data.get('output')
+            if not isinstance(objective, str) or digest(objective.strip()) != self.value['identity'][1]:
+                self.invalidate()
+            return
         if not self.value or data.get('type') != 'message' or data.get('role') != 'user':
             return
         if metadata(data, 'user.goal', 'harness'):
@@ -126,23 +132,41 @@ def message(stream, offset, end, part_type):
         stream.seek(end)
 
 
+def _owner_matches(db, session, owner, objective):
+    # A live Stop can precede reconciliation. Its turn id alone does not
+    # establish that the saved request is the verified Goal objective.
+    row = db.execute("""
+        SELECT COALESCE(p.excerpt, u.excerpt) FROM observed_turns t
+        JOIN messages u USING (harness,session,turn)
+        JOIN messages a USING (harness,session,turn)
+        LEFT JOIN task_prompts p ON p.seq=u.seq AND p.pending_since IS NULL
+        WHERE t.harness='codex' AND t.session=? AND t.turn=?
+          AND u.role='user' AND u.excerpt=t.prompt
+          AND a.role='assistant' AND a.excerpt=t.answer
+    """, (session, owner)).fetchone()
+    return bool(row and digest(row[0]) == objective)
+
+
 def save(db, config, session, source, stamp, changes):
-    from scripts import learning_activity
+    from scripts import learning, learning_activity
     from scripts.learning_history import _excerpt
-    from scripts.learning_observations import retained_text
 
     db.execute(TABLE)
     db.execute(WATCH)
     grant = approval(config, stamp)
-    for owner, (turn, text) in changes.items():
-        answer = retained_text(_excerpt(text, limit=None)) if text and len(text) <= 65536 else None
+    for owner, change in changes.items():
+        turn = answer = None
+        if change and learning.retain_task_content(config['automation']):
+            native_turn, text, objective = change
+            if len(text) <= 65536 and _owner_matches(db, session, owner, objective):
+                turn, answer = native_turn, _excerpt(text, limit=None)
         before = db.execute('SELECT native_turn,answer FROM codex_continuations WHERE session=? AND owner=?',
                             (session, owner)).fetchone()
         db.execute('INSERT OR REPLACE INTO codex_continuations VALUES (?,?,?,?,?,?)',
                    (session, owner, grant, source, turn, answer))
         if answer and (not before or tuple(before) != (turn, answer)):
             learning_activity.enqueue(db, config, 'codex', session, owner, fresh=[], prompt=None,
-                                      previous=None, bindings={}, feedback=None, continuation=True)
+                                      previous=None, bindings={}, feedback=None, continuation=digest(answer))
 
 
 def sources(db, config, tables):
