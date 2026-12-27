@@ -161,6 +161,31 @@ class DeliverableTests(unittest.TestCase):
         self.assertFalse(learning.staged_candidates(self.config['state']))
         self.assertFalse(self.skill.exists())
 
+    def test_ambiguous_quote_retry_cannot_start_another_comparison(self):
+        related = self.project.parent / '.agents/skills/search-ledger'
+        related.mkdir(parents=True)
+        (related / 'SKILL.md').write_text(
+            '---\nname: search-ledger\ndescription: Search account ledgers.\n---\nFind matching rows.\n')
+        self.incomplete()
+
+        def ambiguous(prompt, output, model, **kwargs):
+            if output.name == 'reflector-target':
+                self.calls.append('focus')
+                return {'status': 'failed'}
+            self.assertIn('search-ledger', prompt)
+            run = self.propose(prompt, output, model, **kwargs)
+            path = output / 'response.txt'
+            data = json.loads(path.read_text())
+            data['matches'].append('search-ledger')
+            write_json(path, data)
+            return run
+
+        with patch('scripts.runtime.run_model', side_effect=ambiguous):
+            learning_worker.work(self.config)
+        self.assertEqual(self.calls, ['reflect', 'reflect'])
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
     def test_empty_examples_do_not_override_opt_out(self):
         self.policy['automation']['continuous_learning'] = {'reconsider_on_new_evidence': False}
         self.incomplete()
@@ -204,6 +229,13 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(lesson['status'], 'nothing_to_save')
         self.assertNotIn(self.answer, lesson['reason'])
         self.assertIn('verifiable', lesson['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_covered_procedure_skip_is_not_reported_as_missing_proof(self):
+        lesson = self.incomplete(decision='skip', source_ids=[], examples=[], reason='already_covered')
+        self.assertEqual(lesson['status'], 'nothing_to_save')
+        self.assertIn('already covered', lesson['reason'])
+        self.assertNotIn('independent success', lesson['reason'])
         self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
 
     def stage_original_rebase(self):

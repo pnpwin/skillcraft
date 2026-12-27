@@ -2429,6 +2429,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             except ValueError:
                 pass  # The normal evidence checks below retain the reason.
     if (tasks and not draft_only and proposal['decision'] == 'draft'
+            and not (retry and retry.get('recovery') == 'quote')
             and (omitted or (examples and len(reported_matches) > 1))):
         from scripts.learning_task_target import (
             TargetGap, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
@@ -2611,8 +2612,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         lesson['considered_task_ids'] = [row['id'] for row in rows]
         if proposal['decision'] == 'skip':
             # A skip may echo private evidence in the model's free-form explanation.
-            lesson['reason'] = ('No change proposed. Reconsider a specific gap after an independent success '
-                                'or a directly verifiable result.')
+            lesson['reason'] = learning_task_review.SKIP_REASONS.get(
+                proposal['reason'].strip(),
+                'Reflect skipped this task without a recognized reason. Check for an unmet need and verifiable results.')
     if tasks and proposal['decision'] == 'draft':
         try:
             if multiple and (len(matches) != 1 or name not in multiple or name not in source_receipts

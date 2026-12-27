@@ -1200,8 +1200,10 @@ review still covers the full change. These limits do not grant edit rights.
 
 For a task draft, cite each source ID once and supply exactly one example
 per source. Include a short verbatim input and result. A skip or conflict
-can have an empty examples array. A skip records `nothing_to_save` and
-does not spend a repair attempt. A draft with no examples records
+can have an empty examples array. A skip records `nothing_to_save` without
+spending a repair attempt. It can report existing coverage, missing independent
+evidence, an unverified result or a lack of reusable steps. Unknown reasons
+receive a generic message to avoid copying private text. A draft with no examples records
 `needs_review` before staging. An eligible text suggestion may receive
 one fresh comparison under the existing quote retry rules below.
 SkillCraft never fills the missing quotes from the proposed rule.
@@ -1478,7 +1480,9 @@ The original lesson must have `needs_review`, a rule, a condition and
 current task evidence. An eligible quote retry can request missing
 examples for a single local text edit or, when the catalog was empty,
 the same named creation. The retry must extract the quotes from the
-original tasks and pass all the usual checks. Automatic recovery requires
+original tasks and pass all the usual checks. Multiple matches on that
+retry leave the decision unresolved without another model comparison.
+Automatic recovery requires
 `reconsider_on_new_evidence`, the early attempt budget and existing
 approval. Existing candidates, contradictory rules, private test
 diagnostics and changes in approval or source eligibility stop this command.
