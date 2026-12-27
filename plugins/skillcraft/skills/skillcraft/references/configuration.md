@@ -498,6 +498,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   in the owner preferences pauses new outcome records. Turning off background
   work leaves permitted local capture active. No comparison permission is
   implied by a recorded result.
+  The same controls govern [selection diagnostics](continuous-outcomes.md#selection-diagnostics).
+  They run locally when you request status, even with A/B disabled. No model or
+  additional configuration is needed.
 - The same capture and reuse controls govern [request timing](continuous-outcomes.md#request-timing).
   Read `request_timing` in the status report to compare interactive and
   background observations. The worker rechecks consent while saving background

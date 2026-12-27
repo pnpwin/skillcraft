@@ -1,0 +1,144 @@
+"""Selection diagnostics do not grant publication or outcome credit."""
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from scripts import learning
+from scripts.learning_journal import status
+from tests import test_learning_outcome_journal as journal
+
+
+class SelectionSignals(unittest.TestCase):
+    def setUp(self):
+        self.f = journal.JournalTest()
+        self.addCleanup(self.f.doCleanups)
+        self.f.setUp()
+        self.one = self.f.loaded[0]
+
+    def capture(self, key, *, prompt='Summarize purchases by customer.', target=None, loaded=(),
+                client='codex_cli', session='session', available=('one', 'two'), **facts):
+        harness = 'opencode' if client == 'opencode' else 'codex'
+        args = self.f.project, harness, session, key
+        user = learning.observe(*args, 'user', prompt, [], target_turn=target, defer_feedback=True)
+        assistant = learning.observe(
+            *args, 'assistant', 'A synthetic answer.', loaded, tool_events=[],
+            capture_facts={'journal': {'client': client, 'reads': list(loaded)},
+                           'available': list(available), **facts})
+        self.assertEqual(user, assistant)
+
+    def fix(self, *, loaded=(), target='work', **kwargs):
+        self.capture('fix', prompt='Fix the output.', target=target, loaded=loaded, **kwargs)
+
+    def confirm(self, target='fix', **kwargs):
+        self.capture('ok', prompt='I verified it works.', target=target, **kwargs)
+
+    def report(self):
+        return self.f.report()['selection']
+
+    def test_confirmed_correction_is_a_lead_not_a_failed_description(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        self.assertEqual(self.report()['signals'], [])
+        self.confirm()
+        self.confirm()
+        report = self.f.report()
+        self.assertEqual(report['first_pass'], 0)
+        self.assertEqual(report['selection']['possible_misses'], 1)
+        self.assertEqual(report['selection']['signals'], [
+            {'client': 'codex_cli', 'skill': 'one', 'version': self.one['snapshot_hash'],
+             'visibility': 'unknown', 'basis': 'correction_added_read', 'count': 1}])
+        self.assertNotIn('purchases', json.dumps(report['selection']))
+        with learning.connection(self.f.config) as db:
+            self.assertFalse(status(db, {**self.f.config, 'excluded_skills': ['one']})['selection']['signals'])
+            db.execute("DELETE FROM messages WHERE turn='ok'")
+            self.assertFalse(status(db, self.f.config)['selection']['signals'])
+
+    def test_dropped_read_is_not_proof_of_nonuse(self):
+        self.capture('work', loaded=[self.one])
+        self.fix()
+        self.confirm()
+        selection = self.report()
+        self.assertEqual((selection['possible_misses'], selection['possible_false_triggers']), (0, 1))
+        self.assertEqual(selection['signals'][0]['basis'], 'correction_dropped_read')
+        self.capture('late', prompt='Fix the output again.', target='fix')
+        self.assertFalse(self.report()['signals'])
+
+    def test_same_version_used_after_correction_is_not_a_selection_change(self):
+        self.capture('work', loaded=[self.one])
+        self.fix(loaded=[self.one])
+        self.confirm()
+        self.assertFalse(self.report()['signals'])
+
+    def test_a_frozen_read_without_a_current_binding_is_not_a_miss(self):
+        self.capture('work', journal={'client': 'codex_cli', 'reads': [self.one]})
+        self.fix(loaded=[self.one])
+        self.confirm()
+        self.assertFalse(self.report()['signals'])
+
+    def test_confirmation_from_a_different_profile_is_not_a_verdict_here(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.f.home / 'elsewhere')}):
+            self.confirm()
+        self.assertFalse(self.report()['signals'])
+
+    def test_exclude_conflicting_evidence_and_unstable_inventory(self):
+        for i, args in enumerate([
+            {'journal': {'client': 'codex_cli', 'exclude_candidates': [self.one]}},
+            {'available': ['one', 'one']},
+        ]):
+            self.capture('work', session=str(i), **args)
+            self.fix(loaded=[self.one], session=str(i))
+            self.confirm(session=str(i))
+        self.assertFalse(self.report()['signals'])
+
+    def test_repeated_request_preserves_punctuation_and_requires_prior_confirmation(self):
+        self.capture('work', loaded=[self.one], prompt='Calculate 1 + 2.')
+        self.capture('early', prompt='Calculate 1 + 2.')
+        self.confirm('work')
+        self.capture('different', prompt='Calculate 1 - 2.')
+        self.capture('invisible', prompt='Calculate 1 + 2.', available=['two'])
+        self.capture('desktop', prompt='Calculate 1 + 2.', client='codex_desktop')
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.f.home / 'other')}):
+            self.capture('elsewhere', prompt='Calculate 1 + 2.')
+        self.assertFalse(self.report()['signals'])
+        self.capture('again', prompt='Calculate 1 + 2.')
+        self.capture('again', prompt='Calculate 1 + 2.')
+        self.assertEqual(self.report()['signals'][0]['basis'], 'repeat_without_read')
+        self.assertEqual(self.report()['possible_misses'], 1)
+        self.capture('late', prompt='Fix the sum.', target='work')
+        self.assertFalse(self.report()['signals'])
+
+    def test_unknown_ambiguous_explicit_or_unconfirmed_turns_do_not_earn_signals(self):
+        for i, args in enumerate([
+            {'loaded': self.f.loaded}, {'loaded': [{'path': self.one['path']}]},
+            {'prompt': 'Use $one to summarize.'}, {'explicit_selection': True},
+            {'available': ['two']}, {'prompt': 'A' * 800}, {'prompt': 'secret=my-value'},
+        ]):
+            session = str(i)
+            self.capture('work', session=session, **args)
+            self.fix(loaded=[self.one] if 'loaded' not in args else [], session=session)
+            self.confirm(session=session)
+        self.assertFalse(self.report()['signals'])
+
+    def test_visibility_uses_only_the_enrolled_source_and_observed_version(self):
+        for i, (state, override) in enumerate([
+            ('shown', {}), ('hidden', {}), ('shown', {'path': '/not-enrolled/one/SKILL.md'}),
+            ('shown', {'snapshot_hash': 'f' * 64}), ('untrusted', {}),
+        ]):
+            session = str(i)
+            self.capture('work', session=session, description_visibility=[
+                dict(self.one, state=state, arbitrary='private text', **override)])
+            self.fix(loaded=[self.one], session=session)
+            self.confirm(session=session)
+        selection = self.report()
+        self.assertEqual(selection['visibility_gaps'], 1)
+        self.assertEqual({row['visibility']: row['count'] for row in selection['signals']},
+                         {'shown': 1, 'hidden': 1, 'unknown': 2})
+        self.assertEqual(selection['possible_misses'], 3)
+        with learning.connection(self.f.config) as db:
+            facts = ''.join(r[0] for r in db.execute("SELECT details FROM observations WHERE kind='turn_facts'"))
+        for raw in ('private text', 'not-enrolled', self.one['path'], 'untrusted'):
+            self.assertNotIn(raw, facts)

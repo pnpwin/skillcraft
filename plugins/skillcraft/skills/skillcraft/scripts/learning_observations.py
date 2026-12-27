@@ -316,6 +316,12 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
         for field in ('available', 'native_loaded'):
             if field in summary:
                 summary[field] = [name for name in summary[field] if name in config.get('skills', {})]
+        if summary.get('available'):
+            from scripts import learning_selection_signals
+            from scripts.learning_journal_schema import enabled
+
+            if enabled(config):
+                learning_selection_signals.capture(summary, capture_facts, config, harness)
         if summary:
             write_observation(db, harness, session, turn, 'native-turn-facts-v1', 'turn_facts',
                               topic_for(prompt), f'prompt:{prompt_key(prompt)}', details=summary)

@@ -277,6 +277,9 @@ See [continuous Learning](plugins/skillcraft/skills/skillcraft/references/config
 for cross-session grouping, retries, linked proposals and version-level outcomes.
 Use [turn coverage](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#turn-capture)
 to see which loads, actions and results were observed before the next review.
+[Selection diagnostics](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#selection-diagnostics)
+flag possible missed or unwanted reads and show what the client revealed
+about description visibility.
 [Request timing](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#request-timing)
 separates live turns from background attempts and shows which delays and
 token counts each client reported.
@@ -547,6 +550,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── history_report.py         # Versioned CLI receipts
 │           ├── codex_history.py
 │           ├── learning_codex_terminal.py  # Live prompt reconciliation
+│           ├── learning_selection_signals.py  # Local selection diagnostics
 │           ├── opencode_history.py
 │           ├── hermes_session_history.py
 │           └── _vendor/                 # Bundled pure Python dependency

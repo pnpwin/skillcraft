@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect SkillCraft evidence from trusted Codex hook events."""
 
+from collections import Counter
 import fcntl
 from datetime import datetime, timezone
 import hashlib
@@ -1225,7 +1226,117 @@ def native_boundary_ms(row, seconds):
     return coarse, coarse, False
 
 
-def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None):
+def catalog_visibility(text, versions):
+    opening = '<skills_instructions>\n## Skills\n'
+    closing = '\n</skills_instructions>'
+    if not text.startswith(opening) or not text.endswith(closing):
+        return []
+    intro, roots_heading, listing = text[len(opening):-len(closing)].partition('\n### Skill roots\n')
+    roots_text, skills_heading, skills_text = listing.partition('\n### Available skills\n')
+    if not roots_heading or not skills_heading or not intro.strip().startswith('A skill is a set of local instructions'):
+        return []
+    roots = {}
+    for line in roots_text.strip().splitlines():
+        entry = re.fullmatch(r'- `(r[0-9]+)` = `(/[^`]*)`', line)
+        if not entry:
+            return []
+        alias, root = entry.groups()
+        if alias in roots or any(part in ('', '.', '..') for part in root[1:].split('/')):
+            return []
+        roots[alias] = root
+    entries = []
+    for line in skills_text.strip().splitlines():
+        label, marker, filename = line.rpartition(' (file: ')
+        entry = re.fullmatch(r'- ([^:\s]+):(?: (.*))?', label)
+        if not marker or not entry or not filename.endswith('/SKILL.md)'):
+            return []
+        name, description = entry.groups()
+        alias, _, relative = filename[:-1].partition('/')
+        if alias not in roots or any(part in ('', '.', '..') for part in relative.split('/')):
+            return []
+        # Compare lexical paths. Rollout strings never authorize looking up a file.
+        entries.append((name, f'{roots[alias]}/{relative}', 'shown' if description and description.strip() else 'hidden'))
+    names = Counter(name for name, _, _ in entries)
+    paths = Counter(path for _, path, _ in entries)
+    states = {path: state for name, path, state in entries
+              if names[name] == paths[path] == 1 and name == Path(path).parent.name}
+    candidates = [version for version in versions if isinstance(version, dict) and isinstance(version.get('path'), str)]
+    version_paths = Counter(version['path'] for version in candidates)
+    return [{'path': path, 'snapshot_hash': digest, 'state': states[path]}
+            for version in candidates if (path := version['path']) in states and version_paths[path] == 1
+            and isinstance(digest := version.get('snapshot_hash'), str) and re.fullmatch(r'[0-9a-f]{64}', digest)]
+
+
+class TurnSelection:
+    """Collect only the native selection evidence inside a single root turn."""
+
+    def __init__(self, session, turn, versions):
+        self.session = session
+        self.turn = turn
+        self.versions = versions
+        self.started = self.active = self.conflict = self.input_seen = False
+        self.catalog = None
+        self.explicit = False
+
+    def record(self, row_type, payload, root):
+        kind = payload.get('type')
+        if row_type == 'event_msg' and kind == 'task_started':
+            self.conflict |= self.active or (root and self.started)
+            self.active = root
+            self.started |= root
+        elif self.active and row_type == 'event_msg' and kind in TURN_OUTCOMES:
+            self.conflict |= not root or kind != 'task_complete'
+            self.active = False
+        elif self.active and row_type == 'session_meta':
+            self.conflict = True
+        elif self.active and row_type == 'turn_context':
+            self.conflict |= not root
+            self.input_seen = True
+        elif self.active and row_type == 'event_msg' and kind == 'user_message':
+            self.input_seen = True
+        elif self.active and row_type == 'response_item' and kind == 'message':
+            self.message(payload)
+
+    def message(self, payload):
+        role = payload.get('role')
+        before_input = not self.input_seen
+        self.input_seen |= role == 'user'
+        metadata = payload.get('internal_chat_message_metadata_passthrough')
+        if not isinstance(metadata, dict) or not isinstance(kinds := metadata.get('content_item_kinds'), list):
+            return
+        current = (metadata.get('turn_id') == self.turn and payload.get('turn_id', self.turn) == self.turn
+                   and payload.get('root_turn_id', self.turn) == self.turn
+                   and payload.get('thread_id', self.session) == self.session)
+        injected = ('agents_md.instructions', 'environments.environment_context', 'skills.selected_skill_instructions')
+        if (role == 'user' and current and 'skills.selected_skill_instructions' in kinds
+                and all(kind in injected for kind in kinds)):
+            self.explicit = True
+        if role != 'developer' or not before_input or 'host_skills.instructions' not in kinds:
+            return
+        if self.catalog is not None:
+            self.catalog = []
+            return
+        self.catalog = []
+        content = payload.get('content')
+        entries = metadata.get('content_item_metadata')
+        if (not current or kinds.count('host_skills.instructions') != 1 or not isinstance(content, list)
+                or not isinstance(entries, list) or len(content) != len(entries) or len(content) != len(kinds)):
+            return
+        index = kinds.index('host_skills.instructions')
+        entry, item = entries[index], content[index]
+        if (isinstance(entry, dict) and isinstance(origin := entry.get('provenance'), dict)
+                and origin.get('type') == 'skills' and isinstance(item, dict) and item.get('type') == 'input_text'
+                and isinstance(text := item.get('text'), str)):
+            self.catalog = catalog_visibility(text, self.versions)
+
+    def facts(self):
+        if self.conflict:
+            return {}
+        return {**({'description_visibility': self.catalog} if self.input_seen and self.catalog else {}),
+                **({'explicit_selection': True} if self.explicit else {})}
+
+
+def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None, versions=None):
     header, lines = rollout_tail(path)
     matches = header is not None and header.get('id') == session
     journal = {'client': turn_client(header if matches else None)}
@@ -1248,13 +1359,21 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
     terminal = ABORTED if abandoned else {'task_complete'}
     counter_events = ('task_started', 'token_count', *TURN_OUTCOMES)
     active = False
+    selection = (TurnSelection(session, turn, versions) if live and not abandoned and versions is not None
+                 and journal['client'] in {'codex_cli', 'codex_desktop'} and not header.get('parent_thread_id') else None)
     for line in lines:
         try:
             row = json.loads(line)
+            row_type = row.get('type')
             payload = row.get('payload')
             if not isinstance(payload, dict):
+                if selection and selection.active and row_type in ('event_msg', 'response_item', 'turn_context'):
+                    selection.conflict = True
                 continue
-            row_type = row.get('type')
+            root = (payload.get('turn_id') == turn and payload.get('thread_id', session) == session
+                    and payload.get('root_turn_id', turn) == turn)
+            if selection:
+                selection.record(row_type, payload, root)
             if row_type == 'session_meta':
                 # Resumed rollouts can have another record for the same session.
                 provider = payload.get('model_provider')
@@ -1264,16 +1383,14 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
             if not abandoned and row_type == 'event_msg':
                 native = payload.get('type')
                 if native == 'task_started':
-                    active = (payload.get('turn_id') == turn and payload.get('root_turn_id', turn) == turn
-                              and payload.get('thread_id', session) == session)
+                    active = root
                 elif native in TURN_OUTCOMES:
                     active = False
                 elif native == 'thread_goal_updated' and active and payload.get('threadId') == session:
                     journal['goal_update_seen'] = True
             if model_steps and row_type == 'event_msg' and payload.get('type') in counter_events:
                 counters.append(payload)
-            if (payload.get('turn_id') != turn or payload.get('thread_id', session) != session
-                    or payload.get('root_turn_id', turn) != turn):
+            if not root:
                 continue
             if row_type == 'turn_context':
                 bound_turn = True
@@ -1331,6 +1448,8 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
             if isinstance(task_id, str) and 0 < len(task_id) <= 256 and task_id != turn:
                 task_ids.add(task_id)
         except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            if selection and selection.active:
+                selection.conflict = True
             continue
     if len(starts) == 1:
         journal['started_at_ms'] = starts.pop()
@@ -1375,6 +1494,8 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
         journal['usage'] = usage.pop()
     elif not terminal_conflict and not usage and (measured := turn_usage(counters, session, turn, model_steps)):
         journal['usage'] = measured
+    if selection and not terminal_conflict and (facts := selection.facts()):
+        journal['selection'] = facts
     return journal
 
 
@@ -1682,8 +1803,9 @@ def capture(event):
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
-        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor)
+        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor, versions=unchanged)
         goal_update_seen = journal.pop('goal_update_seen', False)
+        selection = journal.pop('selection', {})
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),
@@ -1710,7 +1832,7 @@ def capture(event):
             'tool_events': tool_events,
             'capture_facts': {'available': [Path(version['path']).parent.name for version in unchanged[:128]
                                             if isinstance(version, dict) and isinstance(version.get('path'), str)],
-                              'journal': journal},
+                              'journal': journal, **selection},
             'diagnostic': missing_read if not loaded else None,
             **({'model_steps': model_steps} if model_steps is not None else {}),
         })

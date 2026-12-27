@@ -437,6 +437,8 @@ def _instruction_count(db, authorized):
 
 def status(db, config):
     """Recompute task-level coverage. Do not assign a joint outcome to each loaded version."""
+    from scripts import learning_selection_signals
+
     if not enabled(config):
         return {'status': 'disabled', 'reason': 'capture_disabled' if 'sessions' not in config.get('sources', ())
                 else 'tracking_disabled'}
@@ -495,6 +497,7 @@ def status(db, config):
                             AND NOT EXISTS(SELECT 1 FROM outcome_attempts a WHERE a.answer_seq=m.seq)""").fetchone()[0]
     return {
         'legacy_completed_turns': legacy, 'versions': details,
+        'selection': learning_selection_signals.status(db, config, versions, missing, results),
         'instructions': {'inferred': _instruction_count(db, authorized), 'confirmed': None},
         'status': 'ok', 'completed_turns': counts.get('completed', 0), 'abandoned_turns': counts.get('abandoned', 0),
         'attempts': sum(counts.values()), 'tasks': len(results), 'loaded_turns': totals[2],
