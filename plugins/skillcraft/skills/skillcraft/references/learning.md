@@ -1216,6 +1216,11 @@ capture receipt prevents a second copy. No other journal is searched or
 changed. Resume callbacks or new turns can recover missing pairs in their
 own project.
 
+With capture only or a different background runner, live Desktop hooks can
+check workspace changes in the current session. Ordinary live capture still
+works in an unchanged project. A move, including a return to the opening
+project, requires verified recovery. These checks do not enable text import.
+
 On Submit, a verified foreground request can pause background work for its
 provider before its text is eligible. Only timing and routing metadata are
 needed for that pause. A matching Stop or a verified terminal event releases

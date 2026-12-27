@@ -313,6 +313,43 @@ class DesktopScopeTests(TestCase):
                 self.hook({**event, 'prompt': 'Different profile.'})
         self.assertEqual(self.collected(), [[], []])
 
+    def test_capture_only_session_keeps_direct_capture_only_before_move(self):
+        self.check_live_session_without_codex_runner(automation=False)
+
+    def test_other_runner_keeps_direct_capture_only_before_move(self):
+        self.check_live_session_without_codex_runner(automation=True)
+
+    def check_live_session_without_codex_runner(self, *, automation):
+        a, b = self.projects
+        initial, moved, returned = self.turns
+        path = a / learning.CONFIG
+        policy = json.loads(path.read_text())
+        if automation:
+            policy['automation']['harnesses'] = {'opencode': {'model': 'fixture/offline'}}
+        else:
+            del policy['automation']
+        path.write_text(json.dumps(policy))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(a)]), 0)
+        config = learning.config_for(a)
+        self.assertIsNone(desktop._policy(str(a), self.profile))
+        live = {'root': str(a), 'versions': [], 'automation': automation}
+        with mock.patch.object(capture, 'inventory', return_value=live), mock.patch.object(learning, 'wake'), \
+                mock.patch('scripts.learning_scheduler.arm'):
+            self.add_turn(a, initial, submit=True)
+            self.hook(self.event(a, turn=initial, name='Stop'))
+            self.finish(initial)
+            with learning.connection(config) as db:
+                self.assertEqual([row[0] for row in db.execute('SELECT turn FROM messages')], [initial, initial])
+            self.add_turn(b, moved)
+            self.finish(moved)
+            self.add_turn(a, returned, submit=True, metadata=False)
+            self.hook(self.event(a, turn=returned, name='Stop'))
+            self.finish(returned)
+            self.assertEqual(desktop.reconcile(str(a), self.event(a)), {'status': 'policy_inactive'})
+        with learning.connection(config) as db:
+            self.assertEqual([row[0] for row in db.execute('SELECT turn FROM messages')], [initial, initial])
+
     def test_ordinary_composer_under_exclusions_can_still_use_direct_capture(self):
         a = self.projects[0]
         path = a / learning.CONFIG
