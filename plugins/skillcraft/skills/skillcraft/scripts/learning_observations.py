@@ -316,7 +316,7 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
         for field in ('available', 'native_loaded'):
             if field in summary:
                 summary[field] = [name for name in summary[field] if name in config.get('skills', {})]
-        if summary.get('available'):
+        if 'available' in summary:
             from scripts import learning_selection_signals
             from scripts.learning_journal_schema import enabled
 

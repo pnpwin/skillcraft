@@ -12,8 +12,8 @@ from scripts.learning_outcomes import _mapping
 
 def capture(summary, facts, config, harness):
     """Keep local catalog evidence out of the model-facing turn facts."""
-    if not summary.get('available') or not isinstance(facts, dict):
-        return
+    # Even an empty inventory can accompany feedback. Preserve the client
+    # boundary and uncertainty without adding a selection opportunity.
     if harness == 'codex':
         summary['selection_profile'] = _digest(harness, str(os.environ.get('CODEX_HOME') or Path.home() / '.codex'))
     elif harness == 'opencode':
@@ -64,7 +64,8 @@ def _verdicts(db):
             key = attempt, facts.get('selection_profile')
             if row['status'] in ('failure', 'correction'):
                 corrections[key] = row['review_seq']
-            elif row['status'] == 'success' and not facts.get('selection_uncertain'):
+            elif (row['status'] == 'success' and isinstance(facts.get('available'), list)
+                  and not facts.get('selection_uncertain')):
                 confirmed.setdefault(key, row['answer_seq'])
         elif row['origin'] in ('artifact', 'task_check') and row['status'] == 'success':
             checked.setdefault(attempt, row['answered'])
@@ -114,14 +115,14 @@ def status(db, config, reads):
         task, attempt, client = row['task'], row['id'], row['client']
         facts = _mapping(row['details'])
         available = facts.get('available')
-        if not isinstance(available, list) or not available or facts.get('history_import') or facts.get('hermes_profile'):
+        if (client == 'codex' or not isinstance(available, list) or not available
+                or facts.get('selection_uncertain') or facts.get('history_import') or facts.get('hermes_profile')):
             continue
         observations += 1
         for name in available:
             if isinstance(name, str) and name in config['skills'] and name not in config.get('excluded_skills', ()):
                 coverage[_description(facts, name)[0]] += 1
-        if (client == 'codex' or row['skipped'] or row['reason'] or facts.get('selection_uncertain')
-                or facts.get('reused_after_patch')):
+        if row['skipped'] or row['reason'] or facts.get('reused_after_patch'):
             continue
         prompt = row['excerpt']
         if prompt and len(prompt) >= LEGACY_EXCERPT_LIMIT:

@@ -78,7 +78,8 @@ not add opportunities. This read-only report needs session capture and local
 reuse tracking. It makes no model calls and cannot start a comparison, revise
 a skill or affect first-pass credit.
 
-`observed_turns` counts direct, completed turns with inventory evidence.
+`observed_turns` counts direct, completed turns with inventory evidence,
+excluding unknown clients and turns marked as explicit or uncertain.
 `descriptions` counts enrolled entries on those turns. Codex CLI and Desktop
 can report `shown` or `hidden` when the current root turn contains the native
 developer catalog, the name and path match uniquely, and the snapshot stays

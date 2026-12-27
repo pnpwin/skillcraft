@@ -201,6 +201,24 @@ class SelectionSignals(unittest.TestCase):
         self.confirm(selection_uncertain=True)
         self.assertFalse(self.report()['signals'])
 
+    def test_child_turns_cannot_reconfirm_legacy_evidence_or_inflate_coverage(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        with learning.connection(self.f.config) as db:
+            db.execute("UPDATE observations SET details=json_remove(details,'$.selection_profile') "
+                       "WHERE kind='turn_facts'")
+        self.confirm(selection_uncertain=True, available=[])
+        self.capture('child', selection_uncertain=True)
+        report = self.report()
+        self.assertFalse(report['signals'])
+        self.assertEqual(report['observed_turns'], 2)
+        self.assertEqual(report['descriptions']['unknown'], 4)
+
+    def test_no_coverage_from_a_non_root_turn(self):
+        self.capture('child', selection_uncertain=True)
+        self.assertEqual(self.report()['observed_turns'], 0)
+        self.assertEqual(self.report()['descriptions']['unknown'], 0)
+
     def test_only_the_directly_confirmed_transition_in_a_chain_counts(self):
         self.capture('work')
         self.fix()
