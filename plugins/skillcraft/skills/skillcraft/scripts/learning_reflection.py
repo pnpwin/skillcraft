@@ -1010,7 +1010,7 @@ def _candidate_has_reference_changes(candidate, snapshot):
 
 
 def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None, protected=None, only_bound=False,
-             tasks=False, codex_reserved=None, source_receipts=None, preferred=(), linked_proposals=()):
+             tasks=False, codex_only=False, reserved_names=None, source_receipts=None, preferred=(), linked_proposals=()):
     from scripts.learning import config_for, read_regular, sanitize, skill_source
     from scripts.learning_history import _excerpt
     from scripts.learning_home import home_configuration
@@ -1028,10 +1028,18 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     # A visible personal skill can govern a project task but is read-only here.
     if scope == 'project' and Path.home().resolve() != root:
         homes.append((Path.home().resolve(), 'home', config.get('task_profile')))
+    gaps = []
     for base, scope_name, profile in homes:
-        for path, linked in _scope_candidates(base, scope_name, include_links=False, hermes_home=profile):
+        for path, linked in _scope_candidates(base, scope_name, include_links=False, hermes_home=profile,
+                                              unresolved=gaps):
             if not linked and NAME.fullmatch(path.name) and (not only_bound or path.name in bound):
                 choices.setdefault(path.name, set()).add(path)
+    # A source pin selects a path within its scope. It cannot settle a
+    # cross-scope conflict. A missing listing can hide any name.
+    unresolved = {gap.name for gap in gaps}
+    if reserved_names is None:
+        reserved_names = set()
+    reserved_names.update(unresolved - {None})
     selected = {}
     for name, settings in config.get('skills', {}).items():
         if only_bound and name not in bound:
@@ -1042,7 +1050,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
             selected[name] = (source, settings)
         except (OSError, ValueError):
             continue
-    if codex_reserved is not None and scope == 'project':
+    if codex_only and scope == 'project':
         # A name only in another runtime's private Home directory cannot
         # describe an available Codex skill. Keep it reserved for collisions.
         home = Path.home().resolve()
@@ -1055,7 +1063,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     or any(os.path.lexists(base / folder / name) for base in (home, root)
                            for folder in ('.agents/skills', '.codex/skills'))):
                 continue
-            codex_reserved.add(name)
+            reserved_names.add(name)
             del choices[name]
     catalog, targets = {}, {}
     words = set(re.findall(r'[^\W\d_]{3,}', ' '.join(item['request'] for item in evidence).casefold()))
@@ -1073,8 +1081,9 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                                                   name not in mentioned_skills, name)):
         if len(catalog) == MAX_CATALOG:
             break
-        if name in config.get('excluded_skills', ()):
-            catalog[name] = {'name': name, 'skills': [], 'ambiguous': len(choices[name]) != 1,
+        uncertain = None in unresolved or name in unresolved
+        if uncertain or name in config.get('excluded_skills', ()):
+            catalog[name] = {'name': name, 'skills': [], 'ambiguous': uncertain or len(choices[name]) != 1,
                              'editable': False}
             continue
         descriptions = []
@@ -1263,7 +1272,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                 targets[name] = (source, tree_hash(source))
             except (OSError, ValueError):
                 catalog[name]['editable'] = False
-    return catalog, targets, len(choices) > MAX_CATALOG
+    return catalog, targets, None in unresolved or len(choices) > MAX_CATALOG
 
 
 def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
@@ -1822,7 +1831,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                   and set(config['automation'].get('harnesses', {})) == {'codex'}
                   and not config.get('task_profile'))
     catalog, targets, truncated = _catalog(config, bound, evidence, repeated_lesson=repeated or hypothesis,
-                                           codex_reserved=reserved_names if codex_only else None,
+                                           codex_only=codex_only, reserved_names=reserved_names,
                                            tasks=tasks or bool(home_inference),
                                            only_bound=combined_experience and not new_experience, protected=protected,
                                            **catalog_checks)

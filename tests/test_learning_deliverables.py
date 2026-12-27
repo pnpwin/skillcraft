@@ -3,6 +3,8 @@ from contextlib import redirect_stdout
 import io
 import json
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from scripts import learning, learning_deliverables, learning_replay
 from scripts.utils import tree_hash, write_json
@@ -64,6 +66,8 @@ class DeliverableTests(unittest.TestCase):
                 self.rotate_source = False
                 path = self.skill / 'SKILL.md'
                 path.write_text(path.read_text().replace(self.old, self.current_instruction))
+        elif 'matches' in properties:
+            proposal['matches'] = []
         output.mkdir(parents=True)
         write_json(output / 'response.txt', proposal)
         return {'status': 'completed'}
@@ -254,15 +258,34 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(self.calls, ['reflect', 'outcome', 'review'])
         self.assertFalse(self.skill.exists())
 
+    def test_unknown_home_names_cannot_authorize_creation(self):
+        self.enable(native=False)
+        personal = Path.home() / '.hermes/skills/report-owners'
+        personal.mkdir(parents=True)
+        (personal / 'SKILL.md').write_text(self.document('Personal guidance.'))
+        self.capture()
+        iterdir = Path.iterdir
+
+        def unavailable(path):
+            if path == personal.parent:
+                raise OSError('temporary catalog error')
+            return iterdir(path)
+
+        with patch.object(Path, 'iterdir', unavailable):
+            self.batch()
+        self.assertFalse(self.skill.exists())
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        self.assertEqual(self.lesson()['status'], 'needs_review')
+        self.assertNotIn('catalog', self.calls)
+
     def test_other_runtimes_personal_names_are_reserved_without_claiming_codex_coverage(self):
-        from pathlib import Path
         from scripts.learning_reflection import _catalog
         self.enable(native=False)
         personal = Path.home() / '.hermes/skills/writing/report-owners'
         personal.mkdir(parents=True)
         (personal / 'SKILL.md').write_text(self.document('Personal guidance.'))
         reserved = set()
-        catalog, _, _ = _catalog(self.config, {}, [], tasks=True, codex_reserved=reserved)
+        catalog, _, _ = _catalog(self.config, {}, [], tasks=True, codex_only=True, reserved_names=reserved)
         self.assertNotIn('report-owners', catalog)
         self.assertIn('report-owners', reserved)
         self.assertIn('report-owners', _catalog(self.config, {}, [], tasks=True)[0])
@@ -273,7 +296,7 @@ class DeliverableTests(unittest.TestCase):
         alias = Path.home() / '.agents/skills/report-owners'
         alias.parent.mkdir(parents=True, exist_ok=True)
         alias.symlink_to(personal)
-        self.assertIn('report-owners', _catalog(self.config, {}, [], tasks=True, codex_reserved=set())[0])
+        self.assertIn('report-owners', _catalog(self.config, {}, [], tasks=True, codex_only=True)[0])
 
     def test_no_publication_without_auto_apply(self):
         self.policy['automation']['auto_apply'] = False

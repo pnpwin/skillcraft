@@ -321,6 +321,72 @@ class LearningReflectionTests(unittest.TestCase):
         self.assertFalse(catalog['meeting-actions']['ambiguous'])
         self.assertFalse(catalog['meeting-actions']['skills'][0]['excerpt'])
 
+    def test_incomplete_home_catalog_cannot_make_a_project_target_unique(self):
+        project = self.root / '.agents/skills/report-owners'
+        personal = self.home / '.hermes/skills/report-owners'
+        project.mkdir(parents=True)
+        name = project.name
+        text = '---\nname: report-owners\ndescription: Report owners.\n---\nKeep the last owner.\n'
+        (project / 'SKILL.md').write_text(text)
+        self.config['skills'][name] = {'source': str(project.relative_to(self.root))}
+        version = tree_hash(project)
+
+        def check(unique, *, incomplete=False):
+            receipts = {}
+            catalog, targets, partial = learning_reflection._catalog(
+                self.config, {name: version}, [], tasks=True, source_receipts=receipts)
+            self.assertEqual(incomplete, partial)
+            self.assertEqual(not unique, catalog[name]['ambiguous'])
+            self.assertEqual(unique, catalog[name]['editable'])
+            self.assertEqual(unique, any(item['excerpt'] for item in catalog[name]['skills']))
+            self.assertEqual({name: (project, version)} if unique else {}, targets)
+            self.assertEqual(targets, receipts)
+
+        check(True)  # Absent optional root.
+        personal.mkdir(parents=True)
+        (personal / 'SKILL.md').write_text(text)
+        check(False)
+        iterdir = Path.iterdir
+
+        def unavailable(path):
+            if path == personal.parent:
+                raise OSError('temporary catalog error')
+            return iterdir(path)
+
+        with patch.object(Path, 'iterdir', unavailable):
+            check(False, incomplete=True)
+        check(False)
+        other = personal.rename(personal.with_name('other-skill'))
+        (other / 'SKILL.md').write_text(text.replace(name, other.name))
+        check(True)
+
+    def test_unverified_leaf_does_not_hide_unrelated_targets(self):
+        from scripts import learning_selection
+
+        for name in ('report-owners', 'report-balances'):
+            source = self.root / '.agents/skills' / name
+            source.mkdir(parents=True)
+            (source / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: Report.\n---\nShow the result.\n')
+            self.config['skills'][name] = {'source': str(source.relative_to(self.root))}
+        other = self.home / '.agents/skills/report-owners'
+        other.mkdir(parents=True)
+        (other / 'SKILL.md').write_text('Personal guidance.\n')
+        mode = learning_selection._mode
+
+        def unavailable(path, **kwargs):
+            if path == other / 'SKILL.md':
+                raise OSError('temporary lookup error')
+            return mode(path, **kwargs)
+
+        reserved = set()
+        with patch.object(learning_selection, '_mode', unavailable):
+            catalog, targets, partial = learning_reflection._catalog(self.config, {}, [], reserved_names=reserved)
+        self.assertEqual({'report-owners'}, reserved)
+        self.assertTrue(catalog['report-owners']['ambiguous'])
+        self.assertFalse(catalog['report-owners']['editable'])
+        self.assertEqual({'report-balances'}, set(targets))
+        self.assertFalse(partial)
+
     def approve_holdout(self, filename, cases):
         dataset = self.root / filename
         dataset.write_text(json.dumps({"evals": cases}), encoding="utf-8")

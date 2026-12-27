@@ -126,6 +126,10 @@ still requires the applicable automation flags, evidence and publication checks.
 A source list without `selection` remains closed. To discover other skills
 alongside pinned sources, set `selection: all` and enable the policy again.
 
+A `source` pin selects a path within one scope. Project Reflect also checks
+Home for a conflicting name. If that check is incomplete, the pin alone
+cannot authorize a revision or a new skill with that name.
+
 Project discovery checks `.agents/skills`, `.codex/skills`, `.hermes/skills`,
 `.opencode/skills`, and `opencode/skills` relative to the project. Home discovery
 checks the equivalents under `HOME`, including `~/.codex/skills` and the default
