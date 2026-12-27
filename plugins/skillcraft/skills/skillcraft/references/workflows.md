@@ -480,8 +480,11 @@ flowchart TD
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
     TASK_CHECK -->|No| TASK_PRIVATE["Keep the draft private. An insufficient verdict cannot trigger quote repair"]
     TASK_CHECK -->|Yes| DRAFT
-    COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]
-    DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
+    COVERAGE -->|Other supported change| DRAFT["Prepare a private draft"]
+    DRAFT -->|New skill| NEW_YAML{"Can local formatting preserve the name, description and body?"}
+    NEW_YAML -->|No| PREVIEW
+    NEW_YAML -->|Yes| PREFLIGHT
+    DRAFT -->|Revision| PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
     MODE -->|Yes| QUALIFY{"Lesson evidence, editable scope, and no blocking exception?"}

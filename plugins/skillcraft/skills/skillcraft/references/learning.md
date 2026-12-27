@@ -1135,6 +1135,22 @@ before `skillcraft enable`. On the shared Python CLI, `--harness hermes`
 selects the profile from `SKILLCRAFT_HERMES_HOME`, `HERMES_HOME` or the default
 Hermes home. Use `$HOME` to enroll the home scope.
 
+For a new skill, Reflect requests a separate name, description and Markdown
+body. SkillCraft quotes the metadata locally and checks that the values and
+body survive parsing. Quotes, line breaks, Unicode and literal `#` signs in
+the description need no extra model call.
+
+An older response can contain a complete `SKILL.md`. Reflect can quote a
+single plain description containing a colon followed by a space when the
+header has just the exact name and description in that order. It retains
+the original response for diagnosis. A duplicate key, a possible inline
+comment in a plain description or a block whose final newline would change
+when stamped stays in review. Supply an explicit quoted description to
+resolve the ambiguity. Replaying a completed item reuses its recorded result.
+Recovery still requires the exact original request. If an upgrade changes
+the request schema before a response is recorded as a lesson, the worker
+reports an interrupted attempt and does not send the request again.
+
 Every staged candidate first passes a common deterministic preflight before
 any evaluation call: standard skill format, an in-scope writable target with no
 name collision, an intact snapshot, and a current source/version hash. If any

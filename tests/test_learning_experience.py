@@ -895,6 +895,8 @@ class LearningExperienceTests(unittest.TestCase):
             ids = json.loads(queued['row_ids'])
 
             def infer(_prompt, attempt, _model, **_options):
+                # This writer derives the description from the approved condition.
+                self.assertNotIn('description', _options['output_schema']['properties'])
                 attempt.mkdir(parents=True)
                 write_json(attempt / 'response.txt', {
                     'rule': 'Verify the saved report with the input table.',
