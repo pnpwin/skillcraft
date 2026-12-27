@@ -1198,6 +1198,14 @@ review of a long skill can receive the complete source and an exact
 replacement with character offsets, within a 256,000-byte request. The
 review still covers the full change. These limits do not grant edit rights.
 
+For a task draft, cite each source ID once and supply exactly one example
+per source. Include a short verbatim input and result. A skip or conflict
+can have an empty examples array. A skip records `nothing_to_save` and
+does not spend a repair attempt. A draft with no examples records
+`needs_review` before staging. An eligible text suggestion may receive
+one fresh comparison under the existing quote retry rules below.
+SkillCraft never fills the missing quotes from the proposed rule.
+
 For directly inspectable work, one example can support a narrow procedure
 in `SKILL.md`. A separate model request sees the task and selected result
 without the proposed skill. It checks the work against the inputs or constraints,
@@ -1205,6 +1213,13 @@ including the prior defect and demonstrated repair for a correction. Quotes
 must match the source. A second review checks the exact diff. A table, chart
 labels, slide text or a calculation can supply evidence in any language.
 A link or a claim that a file was checked cannot establish its contents.
+If the independent examiner returns `insufficient`, an existing draft
+stays `staged`. Check `verification_status` and `verification_reason`
+for the missing support. Only an applied version indicates installation.
+For a proposed Home rule, local details or protected examples stop the
+transfer before the vocabulary check. When a term falls outside the owner
+skill's vocabulary, use shared terms only if they preserve the exact scope.
+Keep the rule in the project when generalizing would change its meaning.
 This route does not inspect arbitrary files. A reported result still needs
 two independent examples for a private draft and cannot publish on its own.
 A retry or continuation counts once. In multi-turn comparisons, Reflect and
@@ -1459,12 +1474,17 @@ supply its original full `lesson_id` from the saved batch report.
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" work "$PWD" --retry-lesson ID
 ```
 
-The original lesson must have `needs_review`, a supported rule, task evidence
-and existing targets. Existing candidates, contradictory rules, private test
+The original lesson must have `needs_review`, a rule, a condition and
+current task evidence. An eligible quote retry can request missing
+examples for a single local text edit or, when the catalog was empty,
+the same named creation. The retry must extract the quotes from the
+original tasks and pass all the usual checks. Automatic recovery requires
+`reconsider_on_new_evidence`, the early attempt budget and existing
+approval. Existing candidates, contradictory rules, private test
 diagnostics and changes in approval or source eligibility stop this command.
 The worker checks the same original task group under the current policy.
-It treats the previous suggestion as an unverified hint. Only an existing
-target in that suggestion can receive a text edit. The original decision
+It treats the previous suggestion as an unverified hint. It cannot redirect
+an edit to a different skill or change the proposed name. The original decision
 stays in the journal. A separate result records `retry_of` when Reflect
 extracts a lesson. A completed retry uses the same identity on subsequent
 calls and leaves the regular deadline unchanged.

@@ -67,6 +67,8 @@ _TASK_TEXT_STARTS = _DIRECTIVE_STARTS | frozenset({
 })
 _TASK_PUBLIC_TERMS = _PUBLIC_TERMS | frozenset({'DNS', 'HTTP', 'HTTPS', 'IP', 'SSH', 'SSL', 'TCP', 'TLS'})
 PORTABILITY_ERROR = 'The Home lesson needs a portable rule and condition without private values'
+VOCABULARY_ERROR = ('The Home lesson needs a portable rule and condition within the owner skill vocabulary. '
+                    'Use shared terms without changing the meaning or keep the rule in the project.')
 
 
 def _schema(db):
@@ -235,9 +237,10 @@ def stage_task_lesson(db, project, target, lesson, rows, proposal):
     rule, condition = proposal['rule'], proposal['applies_when']
     protected, _ = _holdout_text_matches(_holdout_cases(project, db), task_text=True)
     if (not _task_text(rule, project['root'], 700) or not _task_text(condition, project['root'], 350)
-            or protected(rule) or protected(condition)
-            or not _owner_vocabulary(Path(target['path']), rule, condition)):
+            or protected(rule) or protected(condition)):
         raise ValueError(PORTABILITY_ERROR)
+    if not _owner_vocabulary(Path(target['path']), rule, condition):
+        raise ValueError(VOCABULARY_ERROR)
     cited = [row for row in rows if row['id'] in lesson['source_ids']]
     bindings = {(row['skill'], row['version']) for row in cited if row['skill']}
     if not cited or (bindings and bindings != {(target['name'], target['version'])}):

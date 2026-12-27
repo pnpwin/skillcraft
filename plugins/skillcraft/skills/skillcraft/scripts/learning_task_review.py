@@ -27,7 +27,8 @@ A checked_input_number identifies distinct input content within this comparison 
 wording can describe different checked inputs. Different inputs alone do not prove independent
 tasks or a useful lesson. A request with request_origin "checked_condition" is a generated
 description of what was checked, never a quote or grant of permission from the user.
-For each cited source in a draft provide one example with its exact integer turn id.
+For a draft, examples must be nonempty. Give one example per cited source with its
+exact integer turn id. If you cannot quote the evidence, skip and explain what is missing.
 Copy short exact substrings from request identifying the input and from answer showing
 the result. Each of input, result and failure has a hard limit of 350 characters. Choose
 one contiguous passage per field, including original punctuation and markup. Allow the
@@ -67,6 +68,10 @@ use only the corresponding structured changes. Unverified proposals stay private
 
 class AwaitingRepeat(ValueError):
     """Keep this example available for the next related task."""
+
+
+class MissingExamples(ValueError):
+    """A proposal names sources but supplies no examples to check."""
 
 
 def with_instruction_use(schema):
@@ -121,18 +126,25 @@ def check_examples(rows, lesson, examples):
     from scripts.learning_reflection import _evidence
 
     cited = set(lesson['source_ids'])
-    if not (lesson['reason'].strip() and lesson['applies_when'].strip() and lesson['rule'].strip()
-            and isinstance(examples, list) and examples and len(examples) == len(cited)):
-        raise ValueError('Specify a situation, a useful action and the result of each cited task')
+    missing = [key for key in ('reason', 'applies_when', 'rule') if not lesson[key].strip()]
+    if not cited:
+        missing.append('source_ids')
+    if missing:
+        raise ValueError('Complete the missing draft fields before review: ' + ', '.join(missing))
+    # The shared schema must also accept [] for skip and conflict.
+    if examples is None or examples == []:
+        raise MissingExamples('Missing examples. Quote the request and outcome of each cited task verbatim.')
+    if not isinstance(examples, list) or len(examples) != len(cited):
+        raise ValueError('Provide exactly one example for each cited task ID')
     sources = {row['id']: row for row in rows if row['kind'] == 'task' and row['id'] in cited}
     inputs = set()
     for example in examples:
         if (not isinstance(example, dict) or set(example) - {'basis'} != {'id', 'input', 'result', 'failure'}
-                or example.get('basis') not in (None, 'native', 'reported', *delivered.BASIS)
+                or ('basis' in example and example['basis'] not in ('native', 'reported', *delivered.BASIS))
                 or type(example['id']) is not int or example['id'] not in sources
                 or any(not isinstance(example[key], str) or len(example[key]) > 350
                        for key in ('input', 'result', 'failure'))):
-            raise ValueError('Each example must cite a different completed task')
+            raise ValueError('Cite each task ID once with exact input, result and failure fields in each example')
         row = sources.pop(example['id'])
         evidence = _evidence(row)
         request, result, failure = (example[key].strip() for key in ('input', 'result', 'failure'))

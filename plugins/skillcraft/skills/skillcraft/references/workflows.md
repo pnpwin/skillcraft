@@ -422,7 +422,11 @@ flowchart TD
     LESSON -->|Yes| SEARCH_COMPLETE{"Can the catalog rule out a hidden conflict for this name?"}
     SEARCH_COMPLETE -->|No| PREVIEW
     SEARCH_COMPLETE -->|Yes| COVERAGE["Check existing coverage and clarify or create a lesson"]
-    COVERAGE -->|Several matches| CHOOSE{"One owner after a focused comparison?"}
+    COVERAGE -->|Task draft missing all examples| REQUOTE{"Eligible text suggestion, same evidence and approved retry?"}
+    REQUOTE -->|Yes, at most once| RETRY
+    REQUOTE -->|No| PREVIEW
+    COVERAGE -->|Task skipped| NO_TASK_EDIT["Keep the reason for skipping and wait for new evidence"]
+    COVERAGE -->|Several matches with examples| CHOOSE{"One owner after a focused comparison?"}
     CHOOSE -->|Unclear| PREVIEW
     CHOOSE -->|Local| TASK_CHECK
     COVERAGE -->|One local match with omitted body| CONTEXT{"Examples, approval, budget and unchanged source verified?"}
@@ -474,7 +478,7 @@ flowchart TD
     HOME_TASK -.->|Every automatic submission| BG_CHECK
     HOME_TASK --> PREFLIGHT
     COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
-    TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]
+    TASK_CHECK -->|No| TASK_PRIVATE["Keep the draft private. An insufficient verdict cannot trigger quote repair"]
     TASK_CHECK -->|Yes| DRAFT
     COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]
     DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}

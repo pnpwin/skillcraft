@@ -206,10 +206,14 @@ class HomeTaskRouteTest(unittest.TestCase):
         self.assertFalse(learning_home._owner_vocabulary(self.source, rule, description + ' for internalexample'))
 
     def test_rejects_private_literals_and_external_links(self):
-        with self.assertRaisesRegex(ValueError, 'portable rule and condition'):
+        with self.assertRaisesRegex(ValueError, 'portable rule and condition') as private:
             self.stage(rule='Capture stderr for the internal endpoint 192.0.2.1.')
-        with self.assertRaisesRegex(ValueError, 'portable rule and condition'):
+        with self.assertRaisesRegex(ValueError, 'portable rule and condition') as vocabulary:
             self.stage(rule='Capture stderr for the internalexample cluster.')
+        self.assertIn('vocabulary', str(vocabulary.exception))
+        self.assertNotEqual(str(private.exception), str(vocabulary.exception))
+        self.assertNotIn('192.0.2.1', str(private.exception))
+        self.assertNotIn('internalexample', str(vocabulary.exception))
         elsewhere = self.project / 'external' / self.name
         with self.assertRaisesRegex(ValueError, 'not the current enrolled Home skill'):
             learning_home.task_target(self.config, self.name, (elsewhere, self.receipt[1]))

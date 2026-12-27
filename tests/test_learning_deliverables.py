@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import learning, learning_deliverables, learning_replay
+from scripts import learning, learning_deliverables, learning_reflection, learning_replay, learning_worker
 from scripts.utils import tree_hash, write_json
 from tests import test_learning_task_review as fixtures
 
@@ -112,6 +112,99 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(candidate['basic_checks']['binding'], learning_deliverables.BINDING)
         self.assertIn('both counts', (self.skill / 'SKILL.md').read_text())
         self.assertEqual(self.batch(3)['items'], [])
+
+    def incomplete(self, *, existing=True, twice=False, duplicate=False, **fields):
+        self.current_instruction = self.old
+        self.enable(existing=existing, native=False)
+        self.capture()
+
+        def propose(prompt, output, model, **kwargs):
+            run = self.propose(prompt, output, model, **kwargs)
+            path = output / 'response.txt'
+            data = json.loads(path.read_text())
+            if duplicate:
+                data['source_ids'] *= 2
+                write_json(path, data)
+            elif twice or self.calls.count('reflect') == 1:
+                data.update(fields or {'examples': []})
+                write_json(path, data)
+            return run
+
+        self.enterContext(patch('scripts.runtime.run_model', side_effect=propose))
+        self.enterContext(patch.object(learning_worker, 'wake'))
+        self.batch()
+        self.assertEqual(self.calls, ['reflect'])
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        return self.lesson()
+
+    def test_empty_examples_get_one_fresh_decision_and_both_reviews(self):
+        first = self.incomplete()
+        self.assertEqual(first['status'], 'needs_review')
+        self.assertIn('examples', first['reason'])
+        self.assertNotIn('task_evidence', first)
+        self.assertEqual(first['lesson_id'], learning_replay.automatic_lesson(self.config, self.db))
+        learning_worker.work(self.config)
+        latest, original = learning_reflection.lesson_view(self.config, self.db)
+        self.assertEqual(original, first)
+        self.assertEqual(latest['retry_of'], first['lesson_id'])
+        self.assertEqual(latest['source_ids'], first['source_ids'])
+        self.assertEqual(latest['task_evidence'][0]['result'], self.answer)
+        self.assertEqual(latest['candidate_status'], 'applied_checked')
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review', 'catalog'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_empty_examples_twice_leave_no_candidate_or_third_attempt(self):
+        self.incomplete(existing=False, twice=True)
+        learning_worker.work(self.config)
+        self.assertEqual(self.calls, ['reflect', 'reflect'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        self.assertFalse(self.skill.exists())
+
+    def test_empty_examples_do_not_override_opt_out(self):
+        self.policy['automation']['continuous_learning'] = {'reconsider_on_new_evidence': False}
+        self.incomplete()
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_empty_examples_do_not_retry_an_instruction_outside_editable_scope(self):
+        self.policy.update(selection='explicit', skills={self.skill.name: {
+            'source': str(self.skill.relative_to(self.project)), 'editable': ['references/*.md']}})
+        self.policy['automation']['create'] = False
+        self.incomplete()
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_missing_condition_is_not_a_quote_repair(self):
+        first = self.incomplete(applies_when='')
+        self.assertIn('applies_when', first['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_duplicate_source_ids_do_not_collapse_to_a_valid_example(self):
+        lesson = self.incomplete(duplicate=True)
+        self.assertIn('source_ids', lesson['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_insufficient_verdict_keeps_draft_private_without_quote_retry(self):
+        self.enable(native=False)
+        self.supported = False
+        self.capture()
+        self.batch()
+        lesson, = learning_reflection.lesson_view(self.config, self.db)
+        self.assertEqual(lesson['candidate_status'], 'staged')
+        self.assertEqual(lesson['verification_status'], 'needs_review')
+        self.assertIn('insufficient', lesson['verification_reason'])
+        self.assertIn('staged', lesson['verification_reason'])
+        self.assertNotIn(self.answer, lesson['verification_reason'])
+        self.assertNotIn('applied_version', lesson)
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+        self.assertEqual(self.calls, ['reflect', 'outcome'])
+        self.assertFalse(self.skill.exists())
+
+    def test_explicit_skip_does_not_need_examples_or_trigger_recovery(self):
+        lesson = self.incomplete(decision='skip', source_ids=[], examples=[], reason=self.answer)
+        self.assertEqual(lesson['status'], 'nothing_to_save')
+        self.assertNotIn(self.answer, lesson['reason'])
+        self.assertIn('verifiable', lesson['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
 
     def stage_original_rebase(self):
         self.enable(existing=True, native=False)

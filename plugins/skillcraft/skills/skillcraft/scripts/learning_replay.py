@@ -53,10 +53,11 @@ def source(config, db, original, rows, *, initial_only=False):
     if not initial_only and saved.get('retry_of') == canonical and original == identity(canonical):
         # A previous retry may have stopped locally on the vocabulary check.
         # Reassess that exact rule once, never a rejection by either reviewer.
-        from scripts.learning_home import PORTABILITY_ERROR
+        from scripts.learning_home import PORTABILITY_ERROR, VOCABULARY_ERROR
 
         first = source(config, db, canonical, rows, initial_only=True)
-        if (saved.get('reason') != PORTABILITY_ERROR or saved.get('home_witness') or saved.get('transfer_review')
+        if (saved.get('reason') not in (PORTABILITY_ERROR, VOCABULARY_ERROR)
+                or saved.get('home_witness') or saved.get('transfer_review')
                 or saved.get('targets') != [saved.get('name')] or saved.get('name') not in first['targets']
                 or config.get('scope') != 'project' or not _exact_route(config, saved)):
             raise ValueError('Only a portable-text validation failure can return to the transfer checks')

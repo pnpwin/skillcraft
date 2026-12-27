@@ -137,6 +137,10 @@ class RequestQuoteMismatch(ValueError):
     '''A supported assessment has an inexact request span.'''
 
 
+class InsufficientOutcome(ValueError):
+    """The examiner could not establish the result from the supplied work."""
+
+
 def verify(material, assessment):
     if not isinstance(assessment, dict) or set(assessment) != {'checks'}:
         raise ValueError('Missing independent dialogue review')
@@ -147,9 +151,12 @@ def verify(material, assessment):
     bad_request = False
     for item in checks:
         if (not isinstance(item, dict) or set(item) != set(_FIELDS) or type(item['id']) is not int
-                or item['verdict'] != 'supported'
+                or item['id'] not in pending or item['verdict'] not in ('supported', 'insufficient')
                 or not all(isinstance(item[k], str) and len(item[k]) <= 1600 for k in _FIELDS[2:])):
-            raise ValueError('Independent review did not establish the delivered result')
+            raise ValueError('Invalid independent dialogue review. Check the verdict and cited task IDs.')
+        if item['verdict'] == 'insufficient':
+            raise InsufficientOutcome('Independent review found insufficient evidence of the delivered result. '
+                                      'Provide checkable work or a correction showing what changed.')
         source = pending.pop(item['id'], None)
         before = item['previous'].strip()
         request, result = item['request'].strip(), item['result'].strip()
@@ -190,4 +197,9 @@ def examine(config, name, settings, harnesses, material, directory, *, recheck=F
                            timeout=settings.get('timeout', 180), output_schema=_SCHEMA, text_only=True)
     if result.get('status') != 'completed':
         raise ValueError('Independent dialogue review did not complete')
-    return verify(material, parse_json_response((Path(directory) / 'response.txt').read_text(encoding='utf-8')))
+    try:
+        return verify(material, parse_json_response((Path(directory) / 'response.txt').read_text(encoding='utf-8')))
+    except InsufficientOutcome as error:
+        if name is None:  # Project-to-Home review precedes staging.
+            raise
+        raise InsufficientOutcome(f'The draft remains staged and has not been installed. {error}') from error
