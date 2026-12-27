@@ -1317,8 +1317,8 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
 
 def _new_skill_document(name, proposal):
     """Render new metadata locally, preserving complete, unambiguous legacy documents."""
-    import yaml
     from scripts.utils import FRONTMATTER, parse_frontmatter
+    from scripts.yaml_dependency import yaml
 
     text = proposal['skill_md']
     if 'description' in proposal:
@@ -2243,7 +2243,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             'bounded rule fills a gap and does not conflict with current instructions. Copy rule and condition '
             'exactly without expanding scope. Cite its source ID. Leave skill_md, old_text, and new_text empty.'
         )
-    if not bound and config['automation']['create']:
+    if not combined_experience and not bound and config['automation']['create']:
         output_schema = {**output_schema, 'required': [*output_schema['required'], 'description'],
                          'properties': {**output_schema['properties'], 'description': {'type': 'string'}}}
     if catalog_is_empty:
