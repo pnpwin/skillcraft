@@ -2602,10 +2602,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             def reserve_focus():
                 from scripts.learning_after_turn import reserve_attempt
 
-                if reserve_attempt(db, early_witness + ':focus', batch_id, now=now) == 'reserved':
-                    return True
+                witness = early_witness + ':focus'
+                if reserve_attempt(db, witness, batch_id, now=now) == 'reserved':
+                    return db, witness, batch_id
                 task_gaps[target_name] = TargetGap('budget')
-                return False
+                return None
 
             if not _contains_holdout_text(focused_material, catalog_checks['protect_text']):
                 focused_schema = learning_task_review.with_examples(RESPONSE_SCHEMA)

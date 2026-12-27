@@ -225,10 +225,11 @@ class CatalogScan:
             learning_dispatch.retire_prepared(folder)
 
             def reserve():
-                status = reserve_attempt(db, 'catalog:' + page_id, batch_id, now=now)
+                witness = 'catalog:' + page_id
+                status = reserve_attempt(db, witness, batch_id, now=now)
                 if status == 'limit':
                     raise learning_dispatch.Deferred('deferred_budget')
-                return status == 'reserved'
+                return (db, witness, batch_id) if status == 'reserved' else None
 
             try:
                 with comparison_inputs(config, db, rows, payload, current=lambda: self._current(config, compared)):

@@ -169,15 +169,27 @@ class MissingContextTests(unittest.TestCase):
                         changes.append(name)
 
                 f, calls, before, after = self.run_unbound(
-                    extra=instruction, before_send=before_send, apply=False, second='skip')
+                    extra=instruction, before_send=before_send, apply=False, second='skip', early_limit=2)
                 self.assertEqual(len(changes), 1)
                 self.assertEqual(before, after)
                 self.assertFalse(learning.staged_candidates(f.config['state']))
+                self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], len(calls))
                 if stage == 'unrelated':
                     self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
                 else:
                     self.assertEqual(calls, [('reflector', False)])
                     self.assertEqual(f.lesson()['task_target_issue'], 'policy')
+
+    def test_late_denial_cannot_undo_an_admitted_focus(self):
+        def admitted(f, name):
+            if name == 'reflector-target':
+                denied = runtime.ModelLaunchDenied('Stopped after one admission')
+                denied.previous_attempts = 1
+                raise denied
+
+        f, _, before, after = self.run_unbound(before_send=admitted, apply=False, early_limit=2)
+        self.assertEqual(before, after)
+        self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 2)
 
     def test_sources_must_still_match_at_focused_dispatch(self):
         for changed in ('task', 'file'):
