@@ -472,7 +472,13 @@ inherits periodic Improve when `periodic_review` is omitted.
   on the early path also consumes an early reservation. Reflect rechecks
   the original observations. `reconsider_on_new_evidence` also permits one
   focused retry of a recoverable task suggestion and new comparisons with
-  fresh evidence. Early model reservations have a shared rolling limit of 100.
+  fresh evidence. For an ordinary task draft naming one eligible local
+  skill whose body was omitted, this setting also permits one fresh
+  text-only decision using that skill's full instructions. The early path
+  reserves a separate model attempt for this decision. A transient failure
+  ends this additional comparison without another attempt. Disabling
+  `reconsider_on_new_evidence` skips this extra request. Early model
+  reservations have a shared rolling limit of 100.
   Independent checks and procedure comparison add usage to the batch report.
 - With session capture and an approved automation policy,
   `learning.py status PROJECT` reports [turn coverage](continuous-outcomes.md#turn-capture)

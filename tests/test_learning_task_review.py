@@ -35,13 +35,13 @@ class TaskReviewTests(unittest.TestCase):
         self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.judge))
         self.enterContext(patch('scripts.learning_candidates.native_catalog_probe', return_value=self.catalog))
 
-    def enable(self, *, existing=False, native=True):
+    def enable(self, *, existing=False, native=True, case_name='report-owners'):
         self.native = native
         if native:
             (self.project / 'outputs').mkdir()
             (self.project / 'evals').mkdir()
             self.policy['automation']['cases'] = {
-                'report-owners': {'train': 'evals/train.json', 'holdout': 'evals/holdout.json'}}
+                case_name: {'train': 'evals/train.json', 'holdout': 'evals/holdout.json'}}
             cases = []
             for label in ('west', 'east', 'north', 'south', 'central', 'held'):
                 data = [label, label + '-last']

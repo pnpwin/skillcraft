@@ -281,7 +281,7 @@ def retry_number():
     return _retry_number.get()
 
 
-def run(once, prompt, output, model, **kwargs):
+def run(once, prompt, output, model, *, retry_transient=True, **kwargs):
     context = _current.get()
     if kwargs.get('mode') not in {'optimizer', 'judge'}:
         return once(prompt, output, model, **kwargs)
@@ -318,7 +318,7 @@ def run(once, prompt, output, model, **kwargs):
         if retry_witness and preflight_wait(result):
             release_attempt(db, retry_witness, batch)
             return result
-        if not transient(result) or index == len(DELAYS):
+        if not retry_transient or not transient(result) or index == len(DELAYS):
             return result
         if dispatch.current() and (output / 'run.json').is_file():
             write_json(output / 'retry-pending.json', {
