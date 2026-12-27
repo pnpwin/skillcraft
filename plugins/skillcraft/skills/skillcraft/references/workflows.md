@@ -574,6 +574,24 @@ flowchart TD
     I -->|Mismatch| F
 ```
 
+The following step applies to scheduled creation and text revision with session
+checks. Owner-supplied datasets keep their approved selection prompts.
+
+```mermaid
+flowchart TD
+    FILE["Confirmed session file check"] --> HINT["Keep local evidence and any recognized operation"]
+    HINT --> POLICY{"Comparison permitted and independent holdout available?"}
+    POLICY -->|No| KEEP["No generated comparison"]
+    POLICY -->|Yes| MATCH{"Eligible held-out operation without supplied negatives?"}
+    MATCH -->|No| USUAL["Keep existing checks"]
+    MATCH -->|Yes| PAIR["Prepare fictional direct and nearby requests in the source group"]
+    PAIR --> QUALITY{"Independent quality checks pass?"}
+    QUALITY -->|No| STOP["No automatic publication"]
+    QUALITY -->|Yes| LOAD["Require both positives to load and the nearby request to stay inactive"]
+    LOAD -->|Failure or incomplete| STOP
+    LOAD -->|Pass| NEXT["Continue ordinary publication checks"]
+```
+
 One reproducible defect can queue a revision. In `selection: all`, discovered
 skills are observational for ordinary per-skill revisions until approved
 datasets, fixtures, complete harness settings, and current approval are present.

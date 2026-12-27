@@ -163,6 +163,43 @@ class SessionObservationsTests(unittest.TestCase):
         self.assertEqual(holdout[0]['checks'][0]['value'], 'Owner,Due')
         self.assertIsNone(declared_check('[skillcraft-check:{"file":"../actions.csv","contains":"Owner"}]'))
 
+    def test_disabled_comparison_keeps_only_a_local_selection_hypothesis(self):
+        config = self.enroll(self.project, automation={'create': True, 'ab_before_apply': False})
+        with patch('scripts.run_eval.run_eval') as evaluate, patch('scripts.runtime.run_model') as model:
+            self.turn(self.project, 's', 'ask', 'Export a list of the items into export.tsv: Alpha, Beta.')
+            self.turn(self.project, 's', 'confirm',
+                      'I verified it works.\n[skillcraft-check:{"file":"export.tsv","contains":"Column"}]',
+                      review='ask')
+        with learning.connection(config) as db:
+            row, = db.execute("SELECT details FROM observations WHERE kind='success'").fetchall()
+            details = json.loads(row['details'])
+            self.assertEqual('Column', details['check']['value'])
+            self.assertEqual({'language': 'en', 'operation': 'export', 'format': 'tsv'},
+                             details['selection_hypothesis'])
+            self.assertNotIn('trigger_negatives', details)
+        model.assert_not_called()
+        evaluate.assert_not_called()
+
+    def test_native_checks_for_one_output_keep_one_hypothesis_without_changing_the_case(self):
+        from scripts.learning_observations import write_observation
+
+        config = self.enroll(self.project, automation={'create': True, 'ab_before_apply': False})
+        first = {'type': 'contains', 'file': 'notes.csv', 'value': 'First'}
+        with learning.connection(config) as db:
+            for output in ('notes.csv', 'other.csv'):
+                case = {'prompt': 'Create an action list from meeting notes in notes.csv.',
+                        'checks': [first, dict(first, file=output, value='Second')]}
+                details = {'case': case, 'proof': {}, 'checks': [{'passed': True}, {'passed': True}]}
+                write_observation(db, 'codex', 's', output, 'verified', 'success', 'notes', output,
+                                  details=details)
+                row = db.execute('SELECT * FROM observations WHERE independent=?', (output,)).fetchone()
+                saved = json.loads(row['details'])
+                hint = saved.pop('selection_hypothesis', None)
+                self.assertEqual(details, saved)
+                self.assertEqual(case['checks'], derived_cases([row])[0][0]['checks'])
+                expected = {'language': 'en', 'operation': 'actions', 'format': 'csv'}
+                self.assertEqual(expected if output == 'notes.csv' else None, hint)
+
     def test_manual_verify_returns_report_and_only_explicit_apply_publishes(self):
         draft = self.home / 'drafts' / 'meeting-actions'
         draft.mkdir(parents=True)

@@ -273,6 +273,8 @@ add sources, skills, providers, cases or editable paths. An explicit source
 list, exclusions, pins and linked-target consent still apply. Enabling
 comparison alone never authorizes retaining more task content. A separate
 owner-directed `verify-now` still has its own approval checks.
+With comparison off, a confirmed file check can retain a local hypothesis
+without generating or running [selection examples](learning.md#selection-examples-from-session-checks).
 Use `status PATH` to see the source of the policy, requested flags, effective
 scope limits, task retention and reasons for restrictions. Eligibility can
 be narrower for individual targets and Hermes profile journals.

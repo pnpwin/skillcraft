@@ -1008,7 +1008,8 @@ class LearningTest(unittest.TestCase):
                                          'changes': [{'path': 'SKILL.md', 'content': body}]})
         return {'status': 'completed'}
 
-    def fake_quality(self, candidate, evals, workspace, model, *, repeats, previous, **kwargs):
+    def fake_quality(self, candidate, evals, workspace, model, *, repeats, previous,
+                     case_ids=('fail', 'secret-case'), **kwargs):
         from scripts.learning_candidates import _evaluation_hash
 
         write_json(workspace / 'manifest.json', {
@@ -1018,13 +1019,13 @@ class LearningTest(unittest.TestCase):
                 'with_skill': {'snapshot_hash': _evaluation_hash(candidate)},
             },
         })
-        for case in ('fail', 'secret-case'):
+        for case in case_ids:
             for arm in ('previous_skill', 'with_skill'):
                 for repeat in range(1, repeats + 1):
                     write_json(workspace / f'eval-{case}' / arm / f'run-{repeat:03d}' / 'grading.json', {
                         'evaluation_complete': True,
                         'expectations': [{'text': 'Stable date', 'source': 'deterministic',
-                                          'passed': arm == 'with_skill' or case == 'secret-case'}],
+                                          'passed': arm == 'with_skill' or case == case_ids[1]}],
                     })
         return {'errors': 0, 'validation_errors': [], 'deltas': {
             arm: {'excluded_pairs': [], 'paired_pass_rate': {'n': 2 * repeats}}
@@ -1091,6 +1092,59 @@ class LearningTest(unittest.TestCase):
                     scheduled=False, supplied_paths=set(),
                 )
         model.assert_not_called()
+
+    def test_scheduled_revision_keeps_selection_example_out_of_author_input(self):
+        from scripts.learning_observations import write_observation
+
+        settings = self.configuration['skills']['demo']
+        for field in ('train', 'holdout'):
+            settings.pop(field)
+        settings['auto_apply'] = False
+        self.configuration['automation'] = {'improve': True, 'ab_before_apply': True}
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        version = tree_hash(self.source)
+        with learning.connection(self.config) as db:
+            for i, (kind, group, title) in enumerate((
+                    ('correction', 'case:fail', 'Training owner'), ('success', 'case:secret-case', 'PrivateReport'))):
+                write_observation(db, 'codex', 's', str(i), 'review', kind, 'demo', group,
+                                  bindings={'demo': version}, details={
+                                      'prompt': f'Sort by date and save {title}.csv',
+                                      'check': {'text': 'Stable date', 'type': 'contains',
+                                                'file': f'{title.replace(" ", "")}.csv', 'value': 'DATE'}})
+
+        def author(prompt, *args, **kwargs):
+            self.assertNotIn('PrivateReport', prompt)
+            self.assertNotIn('original order', prompt)
+            return dispatch_learning_model(self.fake_proposal, prompt, *args, **kwargs)
+
+        def quality(candidate, evals, *args, **kwargs):
+            cases = json.loads(evals.read_text())['evals']
+            self.assertEqual(2, len(cases))
+            self.assertIn('PrivateReport', cases[1]['prompt'])
+            return self.fake_quality(candidate, evals, *args, case_ids=[row['id'] for row in cases], **kwargs)
+
+        def trigger(_skill, evals, workspace, _model, **kwargs):
+            content = evals.read_text()
+            self.assertIn('by date', content)
+            self.assertIn('original order', content)
+            probes = json.loads(content)['evals']
+            self.assertIn('PrivateReport', probes[0]['prompt'])
+            self.assertNotIn('PrivateReport', json.dumps(probes[1:]))
+            self.assertEqual([True, True, False], [row['should_trigger'] for row in probes])
+            workspace.mkdir()
+            (workspace / 'report.html').write_text('checked')
+            return {'summary': dict(controlled=True, errors=0, tp=1, tn=1, fp=0, fn=1, valid=3)}
+
+        with (patch.object(learning_worker, 'run_model', side_effect=author),
+              patch.object(learning_worker, 'run_quality', side_effect=quality),
+              patch('scripts.learning_candidates.render_quality_review', side_effect=lambda path: path / 'review.html'),
+              patch('scripts.run_eval.run_eval', side_effect=trigger) as evaluate):
+            report = learning_worker.work(self.config)
+        self.assertEqual('rejected', report['items'][0]['result']['status'], report['items'])
+        evaluate.assert_called_once()
+        self.assertEqual(version, tree_hash(self.source))
 
     def test_scheduled_revision_checks_catalog_before_finalizing_and_can_rollback(self):
         original = self.markdown.read_text()

@@ -582,6 +582,7 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
                                  for path in root.iterdir()):
             return {"status": "blocked", "reason": "A same-name skill exists in an approved catalog root"}
     approved = settings.get("automation_inputs")
+    selection_pair = None
     approved_paths = {}
     fixture_root = config['root']
     if staged_id:
@@ -605,10 +606,13 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
             splits[split] = cases
             approved_paths[split] = (path, snapshot["sha256"])
     else:
+        from scripts.learning_selection_examples import session_pair
+
         train, holdout = derived_cases(observations)
         if not train:
             return {"status": "awaiting_checks", "reason": "Need one verified training case"}
         splits = {"train": train, "holdout": holdout}
+        selection_pair = session_pair(config, train, holdout)
     for case in splits["holdout"]:
         case["protect"] = True
         case.setdefault("group", f"holdout:{case['id']}")
@@ -818,6 +822,7 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
 
     triggers = qualify(
         candidate["candidate_path"], splits["holdout"], attempt, harnesses,
+        selection_pair=selection_pair,
         repeats=settings.get("repeats", 3), timeout=settings.get("timeout", 180),
         runner=lambda harness, models: approved_runner(
             config, harness, models, skill_name=name if staged_id else None),

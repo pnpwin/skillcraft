@@ -1645,8 +1645,38 @@ list of prompts, such as a definition question that previously loaded the
 skill. These prompts are used only for natural selection checks. The selection
 checks reuse the quality evaluation's repeat count when explicit probes are
 provided. Any incorrect load, missed load, or incomplete check blocks automatic
-publication. When no negative prompts are supplied, SkillCraft uses its default
-glossary probe and one repeat.
+publication. Approved datasets without negative prompts retain the one-repeat
+glossary check.
+
+#### Selection examples from session checks
+
+For scheduled creation and text revision using confirmed session checks, SkillCraft
+can build two fictional requests from the first independent holdout. The
+original positive remains required. In place of the glossary question,
+the runner tries a direct request and a nearby request outside the procedure.
+All three run once per approved harness and count as **one** evidence group.
+This adds one execution per harness when a pair is available. The comparison
+budget and permission checks still apply. The original quality checks, input
+files and protected cases stay unchanged.
+
+For example, one request asks for a CSV action list from fictional meeting
+notes. The other asks which item in the same notes was already completed.
+The new requests use only a recognized operation, language, file format and
+invented data. The original approved task and its files are still used by
+the evaluator. The skill author receives neither the held-out task nor its
+variations. A single observed task cannot supply both training and holdout.
+
+The local generator supports simple English and Russian requests for file
+exports, date sorting, duplicate handling, summaries, meeting tables and
+explicit requests for action lists.
+Several checks can describe one output. A file format alone does not establish
+which procedure to use. The generator can abstain on conflicting instructions,
+conditions it cannot represent, incomplete text or ambiguous outputs. It can
+also miss a specific constraint, so the original positive remains essential.
+If there is no pair, the existing selection checks still apply. Explicit
+negative prompts take precedence. Script revisions retain their separate
+text-only comparison. No separate planning model is used. The probes check
+skill selection. They cannot establish a quality gain.
 
 Approve separate train and holdout datasets for the draft's skill name through
 `automation.cases` or the existing per-skill settings, then run `enable` again.
@@ -2496,8 +2526,9 @@ successful behavior for regressions. Discovery never changes `ab_before_apply`.
 
 When confirming a file result, optionally record a verifiable literal in a
 separate feedback line. Use an output filename and the expected text. SkillCraft
-compiles such literals to file checks on independent cases. Keep confidential
-information out of examples sent to a configured model.
+compiles such literals to file checks on independent cases. A recognized
+operation can also supply [selection examples](#selection-examples-from-session-checks).
+Keep confidential information out of examples sent to a configured model.
 
 ```text
 I verified it works.
