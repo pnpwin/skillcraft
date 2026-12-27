@@ -2343,6 +2343,15 @@ Reflect queue.
 
 ### Discovering hypotheses from verified repairs
 
+For an existing skill with Reflect and improvement enabled, one changed
+artifact can establish that a failed check now passes on the same approved
+input. When the check compares with a fixed expectation (`equals`,
+`json_equals` or `json_multiset_equals`), Learning records a private
+`needs_review` note in the journal. It keeps the evidence IDs, check type,
+contract hash and a `next_check` for an independent input. The note omits
+the expected value. This step uses no model and creates no rule or candidate.
+A file's existence or the presence of a substring alone does not qualify.
+
 When a verified repair fixes a single failed `json_multiset_matches_input`
 check, the input and comparison must be unchanged and the checked output
 must change. With Reflect and improvement enabled on the existing skill,

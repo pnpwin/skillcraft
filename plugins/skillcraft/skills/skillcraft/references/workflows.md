@@ -254,8 +254,10 @@ flowchart TD
     JOURNAL --> NATIVE_PROOF{"Approved native artifact check with an attributed write?"}
     NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
     REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]
-    REPAIRS -->|No| SINGLE_REPAIR{"One verified input-to-output repair on an existing skill with improvement approved?"}
-    SINGLE_REPAIR -->|Yes| CHECK_ONLY["Compare the exact check and record at most a private hypothesis"]
+    REPAIRS -->|No| SINGLE_REPAIR{"One verified repair on an existing skill with improvement approved?"}
+    SINGLE_REPAIR -->|Input to output| CHECK_ONLY["Compare the exact check and record at most a private hypothesis"]
+    SINGLE_REPAIR -->|Fixed expected value| FIXED_NOTE["Record the missing independent check locally without a model"]
+    FIXED_NOTE --> REFLECT_REPORT
     SINGLE_REPAIR -->|No| WAIT_REPAIR["Wait for independent evidence"]
     CHECK_ONLY --> REFLECT_REPORT
     EXPERIENCE --> REFLECT

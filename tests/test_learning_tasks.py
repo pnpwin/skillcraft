@@ -62,8 +62,10 @@ class LearningTasksTests(unittest.TestCase):
         self.assertEqual(('task', 'inventory', 'version-a', ''), tuple(
             row[name] for name in ('kind', 'skill', 'version', 'excerpt')))
         self.assertEqual('prompt:' + learning.prompt_key('Convert quarterly inventory to a table'), row['independent'])
+        details = json.loads(row['details'])
+        self.assertRegex(details.pop('outcome_key'), r'^[0-9a-f]{64}$')
         self.assertEqual({'prompt': 'Convert quarterly inventory to a table', 'answer': '[redacted] Done.',
-                          'tools': {'ok': 2, 'unknown': 1}, 'outcome_keyed': True}, json.loads(row['details']))
+                          'tools': {'ok': 2, 'unknown': 1}}, details)
         learning_tasks.validate(self.db, self.config, [row])
         self.assertTrue(self.db.in_transaction)
         self.db.rollback()
@@ -172,6 +174,19 @@ class LearningTasksTests(unittest.TestCase):
         one, two = self.plan()
         self.assertEqual([[r['turn'] for r in item['rows']] for item in (one, two)], [['early'], ['current']])
 
+    def test_decisions_distinguish_loaded_versions_without_counting_a_reordered_replay(self):
+        question = 'Convert the receipt to JSON.'
+        self.complete('early', question, bindings={'inventory': 'a' * 64, 'another': 'b' * 64})
+        self.complete('replay', question, bindings={'another': 'b' * 64, 'inventory': 'a' * 64})
+        self.complete('current', question, bindings={'inventory': 'a' * 64, 'another': 'c' * 64})
+        for order in (None, False, True):
+            with self.subTest(order=order):
+                groups = learning_tasks.plan(self.db, self.config, recent_first=order)
+                self.assertCountEqual([[r['turn'] for r in g['rows']] for g in groups], [['early'], ['current']])
+                old, new = (g['rows'][0] for g in groups)
+                self.assertEqual(old['independent'], new['independent'])
+                self.assertNotEqual(learning_reflection._key(old), learning_reflection._key(new))
+
     def test_scheduled_fallback_never_pairs_a_checked_transformation_with_a_report(self):
         bound = {'inventory': 'v'}
         self.complete('file', 'List distinct elements.', bindings=bound)
@@ -191,12 +206,18 @@ class LearningTasksTests(unittest.TestCase):
         question = 'Count outstanding invoices.'
         self.complete('old', question, answer='Completed.')
         saved = self.plan()[0]['rows'][0]
-        self.db.execute("UPDATE observations SET details=json_remove(details, '$.outcome_keyed') WHERE id=?",
+        self.db.execute("UPDATE observations SET details=json_remove(details, '$.outcome_key') WHERE id=?",
                         (saved['id'],))
         old = self.db.execute("SELECT * FROM observations WHERE id=?", (saved['id'],)).fetchone()
         key = learning_reflection._key(old)
+        # A completed run or a pending retry is bound to the exact original
+        # instructions, including whitespace, across an upgrade.
+        original = learning_task_review.instructions([old])
+        self.assertEqual(sha256(original.encode()).hexdigest(),
+                         '5c990c9cf4423c99a42d2d263143e933d1600074f10221dd2d316ff711dc9677')
         self.complete('new', question, answer='4 of 14 invoices are outstanding.')
         item, = self.plan()
+        self.assertIn('same_input_as', learning_task_review.instructions(item['rows']))
         self.assertEqual(len(item['rows']), 2)
         self.assertEqual(dict(item['rows'][0]), dict(old))
         self.assertEqual(learning_reflection._key(item['rows'][0]), key)

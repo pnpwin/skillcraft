@@ -367,6 +367,7 @@ def judge_revision(config, name, settings, options, original, candidate, output,
                              'Require a concrete reusable step confined to the verified input and output condition. '
                              'Reject broader triggers, unsupported methods or exceptions, commands, new permissions, '
                              'one-off details, duplication and claims of recurrence or measured benefit. '
+                             'For a new skill require a recognizable trigger confined to that transformation. '
                              'For a revision verify the gap against the complete current instructions.')
         elif task_lesson:
             instructions += (' Independently check the proposed procedure against the cited requests and results. '

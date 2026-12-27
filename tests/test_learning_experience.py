@@ -113,14 +113,25 @@ class LearningExperienceTests(unittest.TestCase):
         self.capture('case-a', 'verified', helpers)
         self.capture('case-b', 'background', helpers, observed_writer=False)
         with learning.connection(self.config) as db:
-            self.assertEqual([], self.queued(db))
+            self.assert_only_fixed_check(db, 'case-a')
 
     def test_exact_case_requires_complete_native_tool_projection(self):
         helpers = learning.source_inventory(self.config)
         self.capture('case-a', 'verified', helpers)
         self.capture('case-b', 'incomplete', helpers, complete_projection=False)
         with learning.connection(self.config) as db:
-            self.assertEqual([], self.queued(db))
+            self.assert_only_fixed_check(db, 'case-a')
+
+    def assert_only_fixed_check(self, db, case):
+        from scripts.learning_experience import approved_cohort
+
+        queued, = self.queued(db)
+        self.assertIsNone(queued['attempt_batch_id'])
+        rows = db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id',
+                          (queued['row_ids'],)).fetchall()
+        self.assertEqual([(r['case_id'], r['kind']) for r in rows], [(case, 'failure'), (case, 'correction')])
+        single, = approved_cohort(self.config, db, rows, queued['witness'])
+        self.assertEqual(set(single['verified_repair_check']), {'type', 'sha256'})
 
     def queued(self, db):
         return db.execute('SELECT * FROM after_turn_queue WHERE instr(witness,?)=1',
@@ -193,7 +204,7 @@ class LearningExperienceTests(unittest.TestCase):
         self.capture_inspection('case-a', 'first')
         self.capture_inspection('case-a', 'same-input')
         with learning.connection(self.config) as db:
-            self.assertEqual(self.queued(db), [])
+            self.assert_only_fixed_check(db, 'case-a')
         self.capture_inspection('case-b', 'second')
         self.capture_inspection('case-b', 'replayed-input')
         with learning.connection(self.config) as db:
@@ -229,7 +240,7 @@ class LearningExperienceTests(unittest.TestCase):
         self.capture_inspection('case-a', 'first', automatic=True, add_late_tool=True)
         self.capture_inspection('case-a', 'same-input-fork', automatic=True)
         with learning.connection(self.config) as db:
-            self.assertEqual(self.queued(db), [])
+            self.assert_only_fixed_check(db, 'case-a')
         self.capture_inspection('case-b', 'second', automatic=True, add_late_tool=True)
         self.capture_inspection('case-b', 'repeat', automatic=True)
         with learning.connection(self.config) as db:
@@ -260,7 +271,7 @@ class LearningExperienceTests(unittest.TestCase):
         self.enable_native_inspections(distinct_outputs=True)
         self.capture_inspection('case-a', 'shared-session', automatic=True, add_late_tool=True)
         with learning.connection(self.config) as db:
-            self.assertEqual(self.queued(db), [])
+            self.assert_only_fixed_check(db, 'case-a')
         self.capture_inspection('case-b', 'shared-session', automatic=True, add_late_tool=True)
         with learning.connection(self.config) as db:
             queued, = self.queued(db)
@@ -562,7 +573,7 @@ class LearningExperienceTests(unittest.TestCase):
         self.capture('case-a', 'first', inventory)
         self.capture('case-a', 'fork', inventory)
         with learning.connection(self.config) as db:
-            self.assertEqual([], self.queued(db))
+            self.assert_only_fixed_check(db, 'case-a')
         self.capture('case-b', 'first', inventory, repair_answer=(
             'I compared the report IDs and wrote the missing row. '
             'Ran curl -u alice:SyntheticCanary123 https://example.invalid.'
@@ -1149,6 +1160,40 @@ class LearningExperienceTests(unittest.TestCase):
             self.cases[row['id']]['checks'][0]['file'] = check['file']
         write_json(train, data)
 
+    def test_one_fixed_expectation_records_only_the_missing_check_without_a_model(self):
+        from scripts.learning_reflection import plan
+
+        inventory = learning.source_inventory(self.config)
+        self.capture('case-a', 'first', inventory, repair_answer='FIXED_EXAMPLE_CANARY')
+        self.capture('case-a', 'copy', inventory)
+        with learning.connection(self.config) as db:
+            queued, = self.queued(db)
+            ids = json.loads(queued['row_ids'])
+            self.assertEqual(len(ids), 2)
+            self.defer_scheduled_batch(db)
+            with (patch('scripts.runtime.run_model', side_effect=self.fail) as runner,
+                  patch('scripts.learning_batch.create_candidate', side_effect=self.fail) as create):
+                report = run_batch(self.config, db, after_turn_id=queued['id'], update=self.fail)
+            runner.assert_not_called()
+            create.assert_not_called()
+            self.assertEqual('needs_review', report['items'][0]['result']['status'])
+            row, = db.execute('SELECT lesson, candidate_id FROM learning_lessons')
+            self.assertIsNone(row['candidate_id'])
+            self.assertNotIn('FIXED_EXAMPLE_CANARY', row['lesson'])
+            self.assertNotIn('[1, 2, 3]', row['lesson'])
+            lesson = json.loads(row['lesson'])
+            self.assertTrue(lesson['experience_hypothesis'])
+            self.assertEqual(ids, lesson['source_ids'])
+            self.assertFalse(lesson.get('rule'))
+            self.assertIn('independent input', lesson['next_check'])
+            self.assertEqual('json_multiset_equals', lesson['verified_repair_check']['type'])
+            self.assertEqual([], [item for item in plan(db, self.config, []) if item['operation'] == 'reflect-verify'])
+        self.capture('case-b', 'second', inventory)
+        with learning.connection(self.config) as db:
+            done, queued = self.queued(db)
+            self.assertEqual('done', done['status'])
+            self.assertEqual(4, len(json.loads(queued['row_ids'])))
+
     def test_one_checked_repair_stays_private_and_does_not_block_repeated_evidence(self):
         from scripts.learning_reflection import plan
 
@@ -1353,11 +1398,13 @@ class LearningExperienceTests(unittest.TestCase):
         self.config = learning.config_for(self.project)
         inventory = learning.source_inventory(self.config)
         self.capture('case-a', 'ordinary-a', inventory)
+        with learning.connection(self.config) as db:
+            self.assertEqual(self.queued(db), [])
         self.capture('case-b', 'ordinary-b', inventory)
         with learning.connection(self.config) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='failure' AND case_id='case-a'")
                              .fetchone()[0], 1)
-            self.assertEqual(self.queued(db), [])
+            self.assert_only_fixed_check(db, 'case-b')
 
     def test_queued_cohort_is_rechecked_when_its_input_becomes_holdout(self):
         inventory = learning.source_inventory(self.config)

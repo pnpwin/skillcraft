@@ -136,8 +136,8 @@ class PageTooLarge(ValueError):
 
 
 def focused_proposal(config, material, schema, attempt, harness, settings, model, *, timeout, skill_name, lesson_id=None,
-                     reserve=None):
-    from scripts.learning_task_review import TASK_INSTRUCTIONS
+                     reserve=None, task_rows=()):
+    from scripts import learning_task_review
     from scripts.learning_worker import approved_runner, completed_optimizer
     from scripts.runtime import require_model_consent, run_model
 
@@ -188,7 +188,8 @@ def focused_proposal(config, material, schema, attempt, harness, settings, model
             'State in reason why that skill owns the missing step. Preserve other behavior and scope. '
             'Leave unused fields empty.\n'
         )
-    prompt = introduction + instructions + json.dumps(material, ensure_ascii=False) + TASK_INSTRUCTIONS
+    prompt = introduction + instructions + json.dumps(material, ensure_ascii=False)
+    prompt += learning_task_review.instructions(task_rows)
     if any(entry.get('home_review') for entry in material['catalog']):
         prompt += HOME_GUIDANCE
     if 'previous_suggestion' in material:

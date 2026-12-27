@@ -215,18 +215,18 @@ def _failed_input_identity(item):
 
 
 def _verified_repair_check(failure, repair):
-    """Find one approved input-to-output check that changed from fail to pass."""
+    """Distinguish a known transformation from a match against a fixed example."""
     from scripts.grade import FIXTURE_MULTISET_CHECK
     from scripts.learning import sanitize
 
     checks = failure['case']['checks']
     before, after = failure['checks'], repair['checks']
     texts = [check['text'] for check in checks]
-    if (checks != repair['case']['checks'] or texts != [result['text'] for result in before]
+    if (_digest(checks) != _digest(repair['case']['checks']) or texts != [result['text'] for result in before]
             or texts != [result['text'] for result in after]):
         return None
     failed = [check for check, result in zip(checks, before, strict=True) if not result['passed']]
-    if len(failed) != 1 or failed[0]['type'] != FIXTURE_MULTISET_CHECK:
+    if len(failed) != 1:
         return None
     check = failed[0]
     failed_proof, repaired_proof = failure['proof'], repair['proof']
@@ -242,6 +242,11 @@ def _verified_repair_check(failure, repair):
     failed_bytes = failed_proof['artifacts'].get(output_file)
     repaired_bytes = repaired_proof['artifacts'].get(output_file)
     if not failed_bytes or not repaired_bytes or failed_bytes == repaired_bytes:
+        return None
+    if check['type'] in ('equals', 'json_equals', 'json_multiset_equals') and 'value' in check:
+        # A fixed answer says nothing about how to derive it on a new input.
+        return {'type': check['type'], 'sha256': _digest(check)}
+    if check['type'] != FIXTURE_MULTISET_CHECK:
         return None
 
     def literal(value):

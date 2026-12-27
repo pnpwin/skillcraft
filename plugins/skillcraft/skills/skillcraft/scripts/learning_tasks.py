@@ -329,11 +329,14 @@ def _entries(db, config, *, original=None):
 
 def _details(db, entry):
     details = json.loads(entry['details'])
+    if entry['independent'].startswith('prompt:'):
+        # A multi-skill turn has no single skill/version column. Preserve
+        # its version set without attributing use to any particular skill.
+        outcome = [details['answer'], entry.get('multiple')]
+        details['outcome_key'] = sha256(json.dumps(outcome, sort_keys=True).encode()).hexdigest()
     if details.get('continuation'):
         # Tool evidence from the owner turn cannot certify a later result.
         return details | {'tools': {}}
-    if entry['independent'].startswith('prompt:'):
-        details['outcome_keyed'] = True
     counts = Counter()
     for row in db.execute("SELECT details FROM observations WHERE harness=? AND session=? AND turn=? AND kind='tool'",
                           _turn_key(entry)):
@@ -368,7 +371,7 @@ def _match_strength(first, other):
         return 0
     if anchor.get('family') or candidate.get('family'):
         return 4 if anchor.get('family') == candidate.get('family') and anchor['topic'] == candidate['topic'] else 0
-    if anchor['independent'] == candidate['independent']:
+    if anchor.get('independent') and anchor['independent'] == candidate.get('independent'):
         return 6
     if topic and topic == other_topic:
         return 3
@@ -448,8 +451,8 @@ def _same_source(db, row, entry):
     current = _details(db, entry)
     saved = json.loads(row['details'])
     # Existing task lessons must still use the original source keys on resume.
-    if 'outcome_keyed' not in saved:
-        current.pop('outcome_keyed', None)
+    if 'outcome_key' not in saved:
+        current.pop('outcome_key', None)
     if 'turn_facts' not in saved and len(current.get('turn_facts', {}).get('skills', {}).get('loaded', {})) < 2:
         current.pop('turn_facts', None)
     return all(entry[key] == row[key] for key in _ROW_FIELDS) and current == saved

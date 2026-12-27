@@ -653,6 +653,8 @@ Claims of repeated success, ordinary script and reference changes, and
 native-result transfers to Home still require independent inputs.
 An isolated repair of a verified input-to-output check can also produce a
 [private hypothesis](learning.md#discovering-hypotheses-from-verified-repairs).
+For a fixed expected value, Learning records the missing independent check
+locally without a model call or candidate.
 See [scheduled Learning](learning.md#scheduled-learning)
 for the supported operations and draft-only evidence. Explicit teaching keeps
 its own publication rules.

@@ -129,8 +129,9 @@ def _key(row):
            prompt_key(row['excerpt'])]
     if row['kind'] == 'task' and 'details' in row.keys():
         details = json.loads(row['details'] or '{}')
-        if details.get('continuation') is True or details.get('outcome_keyed') is True:
-            # Distinct results can support fresh decisions for one input.
+        if 'outcome_key' in details:
+            key.append(details['outcome_key'])
+        elif details.get('continuation') is True:
             # Keep the original key for earlier journals and pending retries.
             key.append(sha256(details['answer'].encode()).hexdigest())
     return sha256(json.dumps(key).encode()).hexdigest()
@@ -1989,6 +1990,25 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     if combined_experience and not new_experience and not any(
             entry.get('complete') for item in catalog.values() for entry in item['skills']):
         return {'status': 'needs_review', 'reason': 'The complete current skill instructions were unavailable to compare'}
+    if repair_check and 'rule' not in repair_check:
+        # Save only what needs verification. A fixed expected value cannot
+        # supply a procedure, so there is no proposal to send to a model.
+        require_model_consent()
+        try:
+            validate_inputs(config, rows)
+        except (OSError, KeyError, TypeError, ValueError):
+            return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
+        result = {
+            'lesson_id': identity, 'status': 'needs_review', 'candidate_id': None,
+            'experience_hypothesis': True, 'verified_repair_check': repair_check,
+            'verified_repairs': [{k: episodes[0][k] for k in ('group', 'failure_id', 'repair_id')}],
+            'source_ids': sorted(supporting), 'name': next(iter(bound)),
+            'reason': 'One repaired artifact met a fixed expectation. The procedure is unknown.',
+            'next_check': 'Derive the expected result for an independent input from its requirement. '
+                          'Check a different result or confirm that the requirement specifies a constant.',
+        }
+        _persist(db, identity, topic, rows, result)
+        return result
     # Previously distilled rules are relevant context for detecting contradictions.
     prior = []
     prior_rows = () if experience or tasks else db.execute(
@@ -2310,7 +2330,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             'Leave skill_md, old_text and new_text empty.'
         )
     elif tasks:
-        prompt += learning_task_review.TASK_INSTRUCTIONS
+        prompt += learning_task_review.instructions(rows)
         if learning_task_review.single_transform(rows):
             prompt += (
                 '\nThe verified result is a recomputed transformation on the actual input. It can support '
@@ -2592,6 +2612,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 try:
                     focused = focused_proposal(config, focused_material, focused_schema, focused_attempt,
                                                harness, optimizer_settings, optimizer_model,
+                                               task_rows=rows,
                                                timeout=min(timeout, 180), skill_name=target_name if omitted else skill_name,
                                                lesson_id=identity, reserve=reserve_focus if omitted and early_witness else None)
                 except (OSError, KeyError, TypeError, ValueError):

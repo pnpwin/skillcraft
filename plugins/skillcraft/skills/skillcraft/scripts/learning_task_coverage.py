@@ -249,7 +249,8 @@ class CatalogScan:
                     guard_model_input(recheck)
                     answer = focused_proposal(
                         config, payload, learning_task_review.with_examples(RESPONSE_SCHEMA), folder, harness,
-                        settings, model, timeout=min(timeout, 180), skill_name=None, lesson_id=lesson_id, reserve=reserve)
+                        settings, model, timeout=min(timeout, 180), skill_name=None, lesson_id=lesson_id, reserve=reserve,
+                        task_rows=rows)
             except PageTooLarge:
                 if len(names) == 1:
                     return stop('context')
