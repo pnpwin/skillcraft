@@ -157,6 +157,33 @@ class SelectionSignals(unittest.TestCase):
         self.capture('second-ok', prompt='I verified it works.', target='again')
         self.assertFalse(self.report()['signals'])
 
+    def test_explicit_correction_is_not_implicit_when_the_inventory_is_truncated(self):
+        self.capture('work')
+        self.capture('fix', prompt='Fix the report with $one.', target='work', loaded=[self.one], available=['two'])
+        self.confirm()
+        self.assertFalse(self.report()['signals'])
+
+    def test_unidentified_clients_do_not_establish_natural_selection(self):
+        self.capture('work', client='codex')
+        self.fix(loaded=[self.one], client='codex')
+        self.confirm(client='codex')
+        self.assertFalse(self.report()['signals'])
+
+    def test_other_client_or_profile_cannot_change_a_selection_signal(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        self.confirm()
+        self.capture('first', session='two', loaded=[self.one])
+        self.confirm('first', session='two')
+        self.capture('repeat', session='two')
+        expected = self.report()['signals']
+        self.assertEqual(len(expected), 2)
+        self.capture('foreign', client='codex_desktop', prompt='Fix the report.', target='fix',
+                     loaded=self.f.loaded)
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.f.home / 'elsewhere')}):
+            self.capture('foreign', session='two', prompt='Fix the report.', target='first', loaded=self.f.loaded)
+        self.assertEqual(self.report()['signals'], expected)
+
     def test_only_the_directly_confirmed_transition_in_a_chain_counts(self):
         self.capture('work')
         self.fix()

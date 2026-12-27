@@ -45,7 +45,7 @@ def capture(summary, facts, config, harness):
 
 def _verdicts(db):
     """Only direct links can establish which attempt was corrected or confirmed."""
-    confirmed, corrections, rejected, feedback = {}, {}, set(), set()
+    confirmed, corrections, checked, feedback = {}, {}, {}, set()
     for row in db.execute("""
         SELECT e.attempt,e.origin,e.status,e.review_seq,r.answer_seq,a.answer_seq AS answered,o.details
         FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
@@ -58,19 +58,18 @@ def _verdicts(db):
         attempt = row['attempt']
         if row['origin'] == 'feedback':
             feedback.add(row['review_seq'])
+            if not row['answer_seq']:
+                continue
+            key = attempt, _mapping(row['details']).get('selection_profile')
             if row['status'] in ('failure', 'correction'):
-                rejected.add(attempt)
-                corrections[attempt] = row['review_seq']
-            elif row['status'] == 'success' and row['answer_seq']:
-                # Empty identifies legacy feedback. Only a native task check
-                # can stand on its own without a feedback profile.
-                profile = _mapping(row['details']).get('selection_profile') or ''
-                confirmed.setdefault(attempt, (row['answer_seq'], profile))
+                corrections[key] = row['review_seq']
+            elif row['status'] == 'success':
+                confirmed.setdefault(key, row['answer_seq'])
         elif row['origin'] in ('artifact', 'task_check') and row['status'] == 'success':
-            confirmed.setdefault(attempt, (row['answered'], None))
+            checked.setdefault(attempt, row['answered'])
         elif row['status'] != 'success':
-            rejected.add(attempt)
-    return {k: v for k, v in confirmed.items() if k not in rejected}, corrections, feedback
+            checked[attempt] = None
+    return confirmed, corrections, checked, feedback
 
 
 def _description(facts, skill):
@@ -82,12 +81,12 @@ def _description(facts, skill):
     return 'unknown', None
 
 
-def status(db, config, versions, missing, results):
+def status(db, config, reads):
     """Count leads, never label the cause of a correction or assume an implicit invocation."""
     from scripts.learning_automation import capture_tasks
     from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
 
-    confirmed, corrections, feedback = _verdicts(db)
+    confirmed, corrections, checked, feedback = _verdicts(db)
     retain = capture_tasks(config.get('automation'))
     counts, coverage = Counter(), Counter()
     prior, waiting = {}, {}
@@ -103,9 +102,8 @@ def status(db, config, versions, missing, results):
         counts[client, name, version, visibility, basis] += 1
 
     for row in db.execute("""
-        SELECT a.id,a.task,a.client,a.ordinal,a.user_seq,a.skipped,u.excerpt,p.excerpt AS full_prompt,m.bindings,o.details,
-               t.scope_id,t.profile_id,t.session_id,
-               EXISTS (SELECT 1 FROM outcome_reads r WHERE r.attempt=a.id) AS has_read
+        SELECT a.id,a.task,a.client,a.ordinal,a.user_seq,a.skipped,a.reason,u.excerpt,p.excerpt AS full_prompt,
+               m.bindings,o.details,t.scope_id,t.profile_id,t.session_id
         FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
         JOIN messages u ON u.seq=a.user_seq JOIN messages m ON m.seq=a.answer_seq
         LEFT JOIN task_prompts p ON p.seq=u.seq AND p.pending_since IS NULL AND ?
@@ -121,8 +119,7 @@ def status(db, config, versions, missing, results):
         for name in available:
             if isinstance(name, str) and name in config['skills'] and name not in config.get('excluded_skills', ()):
                 coverage[_description(facts, name)[0]] += 1
-        reads = versions.get(task, set())
-        if (row['skipped'] or task not in results or task in missing or len(reads) > 1 or facts.get('selection_uncertain')
+        if (client == 'codex' or row['skipped'] or row['reason'] or facts.get('selection_uncertain')
                 or facts.get('reused_after_patch')):
             continue
         prompt = row['excerpt']
@@ -134,36 +131,34 @@ def status(db, config, versions, missing, results):
         if not prompt or '[redacted]' in prompt or 'skill.md' in prompt.casefold():
             continue
         references = re.findall(r'(?<![\w-])[$@/]([a-z0-9-]+)', prompt.casefold())
-        if any(name in available for name in references):
+        if any(name in config['skills'] for name in references):
             continue
         bindings = _mapping(row['bindings'])
-        if bool(row['has_read']) != bool(bindings):
+        receipt = reads.get(attempt)
+        if (attempt in reads and not receipt) or bool(receipt) != bool(bindings):
             continue
         if facts.get('native_loaded') and set(facts['native_loaded']) != set(bindings):
             continue
-        receipt = next(iter(reads), None)
         if receipt:
             source, name, version = receipt
             settings = config['skills'].get(name, {})
-            if ('linked_target' in settings or not settings.get('source') or not DIGEST.fullmatch(version)
+            if (bindings != {name: version} or 'linked_target' in settings or not settings.get('source')
+                    or not DIGEST.fullmatch(version)
                     or source != _digest(str(Path(config['root']) / settings['source']))):
                 continue
-        if bindings and (not receipt or bindings != {name: version}):
-            continue
         profile = facts.get('selection_profile')
         scope = client, row['scope_id'], row['profile_id'], profile or row['session_id']
-        accepted, reviewer = confirmed.get(attempt, (None, None))
-        if reviewer is not None and reviewer != (profile or ''):
-            accepted = None
-        # A joined task's read set alone cannot say which attempt used the skill.
-        if results[task]['attempts'] > 1:
-            if attempt in corrections:
-                waiting[task] = scope, corrections[attempt], facts, bool(bindings)
-            elif accepted and task in waiting and results[task]['current_result'] == 'success':
-                original, link, first, loaded = waiting.pop(task)
-                if original == scope and link == row['user_seq'] and loaded != bool(bindings):
-                    signal(client, first, receipt, 'correction_dropped_read' if loaded else 'correction_added_read')
+        key = attempt, profile
+        if key in corrections:
+            waiting[task, scope, corrections[key]] = facts, receipt
             continue
+        accepted = checked.get(attempt, confirmed.get(key))
+        pair = waiting.pop((task, scope, row['user_seq']), None)
+        if accepted and pair:
+            first, previous = pair
+            if bool(previous) != bool(receipt):
+                signal(client, first, previous or receipt,
+                       'correction_dropped_read' if previous else 'correction_added_read')
         if row['ordinal'] != 1 or row['user_seq'] in feedback:
             continue
         # Compare complete literals only. Never merge tasks, normalize punctuation
