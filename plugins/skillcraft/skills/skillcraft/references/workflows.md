@@ -161,6 +161,11 @@ flowchart TD
     ALIGN -->|No| UNALIGNED["Keep native observations without inferring overlap"]
     LIVE_TIMES -.-> REQUEST_STATS["Report local request timing and missing signals in status"]
     ATTEMPT --> VERDICT{"Independent check or explicitly linked feedback?"}
+    ATTEMPT -.-> SELECT_STATUS{"Live inventory and a confirmed change of reads or exact repeat?"}
+    SELECT_STATUS -->|Yes| EXPOSURE{"Description hidden on this opportunity?"}
+    EXPOSURE -->|Yes| INVISIBLE["Report a visibility gap"]
+    EXPOSURE -->|Shown or unknown| HYPOTHESIS["Report a possible selection error with its visibility in status"]
+    SELECT_STATUS -->|No| NO_SIGNAL["Leave selection undecided"]
     VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
     VERDICT -->|No| UNKNOWN["Leave the task outcome unknown"]
     RESULT --> ATTR{"Exactly one known source and version?"}

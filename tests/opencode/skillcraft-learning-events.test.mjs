@@ -291,6 +291,16 @@ test('keeps chat and skill registration available after a probe timeout or rejec
   assert.equal(capture.pythonCalls.length, 1);
 });
 
+test('mark user skill attachments separately from assistant reads', async (t) => {
+  const { capture } = await openCaptureFixture(t);
+  capture.messages = [{ ...userTurn('attached'), skills: [{ id: 'fixture', name: 'fixture' }] }];
+  await capture.start('attached');
+  capture.messages.push(assistantTurn('answer', []));
+  await capture.event('session.execution.succeeded');
+  const answer = capture.observed.find(({ role }) => role === 'assistant');
+  assert.equal(answer.capture_facts.explicit_selection, true);
+});
+
 test('sum native token fields once per assistant step, leaving missing or disputed totals unknown', async (t) => {
   const { capture } = await openCaptureFixture(t);
   const a = { ...assistantTurn('one', [], 'tool-calls'), tokens: { input: 10, output: 4, cache: { read: 3, write: 0 } } };
@@ -347,6 +357,7 @@ for (const scenario of ['projection error', 'native conflict', 'different tool',
     await capture.event('session.execution.succeeded');
     const result = capture.observed.find(({ role }) => role === 'assistant');
     const valid = ['matching hooks', 'projection only'].includes(scenario);
+    assert.equal(result.capture_facts.explicit_selection, undefined);
     assert.deepEqual(result.capture_facts.journal.reads ?? [], scenario === 'matching hooks'
       ? [{ ...enrolled, id: call.id }] : []);
     assert.deepEqual(result.loaded, valid ? [enrolled] : []);
