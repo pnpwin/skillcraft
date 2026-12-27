@@ -12,8 +12,8 @@ from time import monotonic, time
 from scripts import learning, learning_codex_continuity as continuity, learning_home
 
 
-def _policy(project, profile, *, live=False, denial=None):
-    config = learning.config_for(project)
+def _policy(project, profile, *, live=False, denial=None, recheck=False):
+    config = learning.config_for(project, trusted_internal=recheck)
     if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
     runner = (config.get('automation') or {}).get('harnesses', {}).get('codex')
@@ -231,10 +231,14 @@ def _seconds(value):
         return None
 
 
-def _matches_turn(data, session, identity, *, require_root=False):
-    return (data.get('turn_id') == identity and data.get('thread_id', session) == session
-            and data.get('session_id', session) == session and not data.get('parent_turn_id')
-            and data.get('root_turn_id', None if require_root else identity) == identity)
+def _matches_turn(data, session, turn, *, require_root=False):
+    native = data.get('turn_attribution', {})
+    return (isinstance(native, dict) and data.get('turn_id') == turn
+            and data.get('root_turn_id', None if require_root else turn) == turn
+            and data.get('thread_id', session) == session and data.get('session_id', session) == session
+            and not data.get('parent_turn_id') and not data.get('initiating_agent_path')
+            and native.get('turn_id', turn) == turn and native.get('root_turn_id', turn) == turn
+            and not native.get('parent_turn_id') and not native.get('initiating_agent_path'))
 
 
 def _approval_stamp(config):
@@ -333,10 +337,8 @@ def _start_details(row, data, stamp, session, identity, *, strict, priority_only
     started = data.get('started_at')
     timestamp = _seconds(row.get('timestamp'))
     native = data.get('turn_attribution')
-    if (not _matches_turn(data, session, identity, require_root=strict) or not isinstance(native, dict)
-            or native.get('turn_id', None if strict else identity) != identity
-            or native.get('root_turn_id', None if strict else identity) != identity
-            or native.get('parent_turn_id') or native.get('initiating_agent_path')):
+    if (not isinstance(native, dict) or not _matches_turn(data, session, identity, require_root=strict)
+            or strict and (native.get('turn_id') != identity or native.get('root_turn_id') != identity)):
         return None, 'turn_identity_unverified'
     triggers = ('composer', 'queue', 'artifact_comment', 'plan_implementation')
     if strict:
@@ -559,14 +561,11 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 started, reason = _start_details(row, data, stamp, session, identity, strict=strict or moved,
                                                  continuation=linked)
                 if linked:
-                    if not continuity.top_level(data, session, identity):
-                        reason = 'turn_identity_unverified'
                     goal.open(identity)
                 active = DesktopTurn(identity, reason is None, reason=reason, started=started, strict=strict or moved,
                                      continuation=linked)
             elif active and event in ({'task_complete'} | ABORTED):
-                if (not _matches_turn(data, session, active.identity, require_root=active.strict)
-                        or active.continuation and not continuity.top_level(data, session, active.identity)):
+                if not _matches_turn(data, session, active.identity, require_root=active.strict):
                     active.reject('turn_identity_unverified')
                     continue
                 # Only a Submit reserves its current turn for the direct Stop.

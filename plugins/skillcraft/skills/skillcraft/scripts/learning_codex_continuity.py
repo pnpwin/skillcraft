@@ -30,15 +30,6 @@ def metadata(data, kind, provenance, *, turn=None):
             and (provenance != 'harness' or origin.get('hook') is False))
 
 
-def top_level(data, session, turn):
-    native = data.get('turn_attribution') or {}
-    return (data.get('turn_id') == turn and data.get('root_turn_id', turn) == turn
-            and data.get('thread_id', session) == session and data.get('session_id', session) == session
-            and not data.get('parent_turn_id') and not data.get('initiating_agent_path')
-            and native.get('turn_id', turn) == turn and native.get('root_turn_id', turn) == turn
-            and not native.get('parent_turn_id') and not native.get('initiating_agent_path'))
-
-
 def approval(config, stamp):
     return digest(json.dumps([config['fingerprint'], stamp]))
 
@@ -193,7 +184,10 @@ def sources(db, config, tables):
     unread = set()
     profile = _profile(config)
     try:
-        stamp = desktop._approval_stamp(config) if profile else None
+        # A Home exclusion can change independently of the project grant.
+        current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
+        stamp = (desktop._approval_stamp(current)
+                 if current and current['fingerprint'] == config['fingerprint'] else None)
     except (OSError, KeyError, ValueError):
         stamp = None
     grant = approval(config, stamp) if stamp is not None else None

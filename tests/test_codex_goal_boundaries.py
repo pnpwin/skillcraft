@@ -1,6 +1,6 @@
 """Boundary regressions for native Codex Goal continuity. All data is synthetic."""
-from hashlib import sha256
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -62,6 +62,20 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
             self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 0)
         self.assertEqual(self.queue(), [])
 
+    def test_owner_started_by_an_agent_is_not_a_user_grant(self):
+        root = self.root()
+        root[1][1]['initiating_agent_path'] = 'child'
+        self.finish(root)
+        self.assertEqual(self.linked(), [])
+        self.assertEqual(self.queue(), [])
+
+    def test_delegated_terminal_is_not_owner_completion(self):
+        root = self.root()
+        root[-1][1]['initiating_agent_path'] = 'child'
+        self.finish(root)
+        self.assertEqual(self.linked(), [])
+        self.assertEqual(self.queue(), [])
+
     def test_existing_journal_must_agree_with_the_typed_owner_request(self):
         self.direct('Describe a different synthetic fixture instead of calculating its count.')
         self.finish(self.root())
@@ -94,6 +108,73 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         self.reconcile()
         self.assertEqual(self.linked(), [])
         self.assertEqual(self.queue(), [])
+
+    def enable_improvement(self):
+        from datetime import datetime, timezone
+
+        path = self.project / learning.CONFIG
+        policy = json.loads(path.read_text())
+        policy['automation']['improve'] = True
+        path.write_text(json.dumps(policy))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.project)]), 0)
+        self.config = learning.config_for(self.project)
+        self.now = datetime.now(timezone.utc)
+        return policy
+
+    def test_owner_file_check_does_not_certify_or_suppress_the_next_answer(self):
+        from scripts import learning_task_receipts
+        from tests.test_learning_task_files import DISTINCT, FILTER_ROWS
+
+        self.enable_improvement()
+        (self.project / 'evals').mkdir()
+        (self.project / 'outputs').mkdir()
+        request = DISTINCT.replace('input.json', 'evals/input.json').replace('result.json', 'outputs/result.json')
+        (self.project / 'evals/input.json').write_text(json.dumps(FILTER_ROWS))
+        with patch.object(learning, 'wake'):
+            learning.observe(self.project, 'codex', SESSION, OWNER, 'user', request, [])
+            (self.project / 'outputs/result.json').write_text(json.dumps(['toast', 'watermelon']))
+            cmd = ("""jq '[.[] | select(.status == "failed") | .name] | unique' """
+                   """evals/input.json > outputs/result.json""")
+            native = dict(command=cmd, output='', cwd=str(self.project), exit_code=0, start=1, end=2)
+            event = dict(tool='command', completed=True, status='unknown', id='fixture-output', native_command=native)
+            learning.observe(self.project, 'codex', SESSION, OWNER, 'assistant', 'First output.', [],
+                             tool_events=[event])
+        with learning.connection(self.config) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT status FROM task_checks')], ['verified'])
+            self.assertIn(('codex', SESSION, OWNER), learning_task_receipts.checked_tasks(db, self.config))
+        self.write(self.start + self.begin(OWNER, 'composer') + [
+            fixture.user_item(OWNER, 'user.text', 'user', request), self.status('active', objective=request)
+        ] + self.end(OWNER, 'First output.') + self.goal() + [
+            self.status('complete', objective=request)] + self.end(GOAL, 'Separate follow-up explanation.'))
+        self.reconcile()
+        entry, = self.entries()
+        details = json.loads(entry['details'])
+        self.assertEqual(details['answer'], 'Separate follow-up explanation.')
+        self.assertTrue(entry['independent'].startswith('prompt:'))
+        self.assertNotIn('native_result', details)
+        (self.project / 'outputs/result.json').write_text('[]')
+        self.assertEqual(self.entries(), [])
+
+    def test_current_home_exclusion_holds_a_saved_goal_before_the_timer_runs(self):
+        from scripts import learning_home
+
+        policy = self.enable_improvement()
+        self.finish(self.root())
+        self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
+        with learning.connection(self.config) as db:
+            item, = learning_tasks.plan(db, self.config, focus=('codex', SESSION, OWNER), scope_hash='fixture')
+        policy.update(scope='home', exclude=['local-only'])
+        (self.home / learning.CONFIG).parent.mkdir(parents=True, exist_ok=True)
+        (self.home / learning.CONFIG).write_text(json.dumps(policy))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        home = learning_home.home_configuration(self.config)
+        self.assertIn('local-only', home['excluded_skills'])
+        self.assertEqual(learning.config_for(self.project)['fingerprint'], self.config['fingerprint'])
+        self.assertEqual(self.entries(), [])
+        with learning.connection(self.config) as db, self.assertRaises(ValueError):
+            learning_tasks.validate(db, self.config, item['rows'])
 
     def pause(self, text=ANSWER):
         self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL, text))

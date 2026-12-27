@@ -197,8 +197,9 @@ def _entries(db, config, *, original=None):
         if evidence and any(_excerpt(fact, limit=None) != fact or '[redacted]' in fact
                             for fact in evidence.get('checks', ())):
             continue
-        if not proof and _turn_key(row) in checked:
-            # Loss or revocation of a verified input is not a new inference.
+        if _turn_key(row) in checked and _turn_key(row) not in successes:
+            # A valid owner check does not attest a later answer. Withdrawing
+            # it still invalidates the source instead of creating an inference.
             continue
         if (row['harness'] not in HARNESSES or not prompt.strip() or not answer.strip()
                 or prompt != row['user_excerpt'] or answer != row['assistant_excerpt']):
