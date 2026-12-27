@@ -95,7 +95,7 @@ to the confirmed read. An unread turn alone cannot identify a version.
 |---|---|
 | `correction_added_read` | A linked correction introduced one verified read and the corrected answer received confirmation. |
 | `correction_dropped_read` | A confirmed correction followed a read without another observed read of the skill. |
-| `repeat_without_read` | After a confirmed result with one skill, the same complete request appeared again without a read. |
+| `repeat_without_read` | After a confirmed result with one skill, the same complete request appeared again without a read. Confirmation of the new result clears this signal. |
 
 `possible_misses` counts the first and third patterns. `possible_false_triggers`
 counts the second. Both include unknown visibility, which remains explicit in

@@ -84,6 +84,21 @@ class SelectionSignals(unittest.TestCase):
             self.confirm()
         self.assertFalse(self.report()['signals'])
 
+    def test_missing_reviewer_inventory_cannot_bypass_the_profile_match(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.f.home / 'elsewhere')}):
+            self.confirm(available=[])
+        self.assertFalse(self.report()['signals'])
+
+    def test_losing_the_reviewer_facts_does_not_expand_a_confirmation(self):
+        self.capture('work')
+        self.fix(loaded=[self.one])
+        self.confirm()
+        with learning.connection(self.f.config) as db:
+            db.execute("DELETE FROM observations WHERE kind='turn_facts' AND turn='ok'")
+            self.assertFalse(status(db, self.f.config)['selection']['signals'])
+
     def test_exclude_conflicting_evidence_and_unstable_inventory(self):
         for i, args in enumerate([
             {'journal': {'client': 'codex_cli', 'exclude_candidates': [self.one]}},
@@ -115,13 +130,45 @@ class SelectionSignals(unittest.TestCase):
         for i, args in enumerate([
             {'loaded': self.f.loaded}, {'loaded': [{'path': self.one['path']}]},
             {'prompt': 'Use $one to summarize.'}, {'explicit_selection': True},
-            {'available': ['two']}, {'prompt': 'A' * 800}, {'prompt': 'secret=my-value'},
+            {'available': ['two']}, {'prompt': 'Summarize with [$one]'}, {'prompt': 'secret=my-value'},
+            {'selection_uncertain': True},
         ]):
             session = str(i)
             self.capture('work', session=session, **args)
             self.fix(loaded=[self.one] if 'loaded' not in args else [], session=session)
             self.confirm(session=session)
         self.assertFalse(self.report()['signals'])
+
+    def test_long_request_requires_the_complete_authorized_record(self):
+        prompt = 'Item 25 ' * 120
+        self.capture('work', prompt=prompt + 'Count them.')
+        self.fix(loaded=[self.one])
+        self.confirm()
+        with learning.connection(self.f.config) as db:
+            self.assertEqual(status(db, self.f.config)['selection']['possible_misses'], 1)
+            db.execute('DELETE FROM task_prompts')
+            self.assertFalse(status(db, self.f.config)['selection']['signals'])
+
+    def test_an_independently_accepted_repeat_retracts_a_possible_miss(self):
+        self.capture('work', loaded=[self.one])
+        self.confirm('work')
+        self.capture('again')
+        self.assertEqual(self.report()['possible_misses'], 1)
+        self.capture('second-ok', prompt='I verified it works.', target='again')
+        self.assertFalse(self.report()['signals'])
+
+    def test_only_the_directly_confirmed_transition_in_a_chain_counts(self):
+        self.capture('work')
+        self.fix()
+        self.capture('final', prompt='Fix the sum.', target='fix', loaded=[self.one])
+        self.confirm('final')
+        self.assertEqual(self.report()['possible_misses'], 1)
+
+    def test_currency_in_a_request_is_not_a_skill_command(self):
+        self.capture('work', prompt='Total purchases over $50 by customer.')
+        self.fix(loaded=[self.one])
+        self.confirm()
+        self.assertEqual(self.report()['possible_misses'], 1)
 
     def test_visibility_uses_only_the_enrolled_source_and_observed_version(self):
         for i, (state, override) in enumerate([

@@ -55,12 +55,12 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
         self.append({'type': 'event_msg', 'payload': {'type': 'token_count', **changes, 'info': {
             'total_token_usage': usage(count), 'last_token_usage': usage(1)}}})
 
-    def message(self, role, text, *, turn=None, kinds=(), provenance=(), extra=()):
+    def message(self, role, text, *, turn=None, kinds=(), provenance=(), extra=(), **identity):
         metadata = {'internal_chat_message_metadata_passthrough': {
             'turn_id': turn, 'content_item_kinds': list(kinds),
             'content_item_metadata': [{'provenance': item} for item in provenance],
         }} if kinds else {}
-        self.append({'type': 'response_item', 'payload': {'type': 'message', 'role': role, **metadata,
+        self.append({'type': 'response_item', 'payload': {'type': 'message', 'role': role, **metadata, **identity,
                      'content': [{'type': 'input_text', 'text': part} for part in (text, *extra)]}})
 
     def catalog(self, *entries):
@@ -95,6 +95,7 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
                     '- hidden: (file: r2/hidden/SKILL.md)',
                     '- changed: (file: r2/changed/SKILL.md)',
                     '- unenrolled: (file: r2/unenrolled/SKILL.md)',
+                    '- plugin:absent: (file: r2/absent/SKILL.md)',
                 ))
                 self.message('user', '<environment_context>synthetic</environment_context>')
                 self.append({'type': 'turn_context', 'payload': {'turn_id': source}})
@@ -118,7 +119,9 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
         for case in ('no_start', 'previous', 'overlap', 'duplicate_start', 'wrong_root', 'child',
                      'after_context', 'after_user', 'assistant', 'user', 'tool', 'unwrapped',
                      'partial', 'no_boundary', 'conflicting_catalogs', 'duplicate_name', 'no_metadata',
-                     'wrong_metadata_turn', 'wrong_provenance',
+                     'wrong_metadata_turn', 'wrong_provenance', 'duplicate_path',
+                     'foreign_metadata_turn', 'foreign_user_turn', 'foreign_user_root',
+                     'foreign_user_thread', 'foreign_user_event',
                      'wrong_path', 'wrong_name', 'wrong_alias', 'parent_traversal', 'duplicate_root'):
             with self.subTest(case=case):
                 self.rollout.write_bytes(before)
@@ -141,6 +144,7 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
                         'unwrapped': reference,
                         'partial': catalog.removesuffix('</skills_instructions>'),
                         'duplicate_name': self.catalog(reference, '- target: Public (file: r2/other/SKILL.md)'),
+                        'duplicate_path': self.catalog(reference, '- plugin:target: (file: r2/target/SKILL.md)'),
                         'wrong_path': self.catalog('- target: (file: r2/unrelated/target/SKILL.md)'),
                         'wrong_name': self.catalog('- unrelated: (file: r2/target/SKILL.md)'),
                         'wrong_alias': self.catalog(reference.replace('r2/', 'r3/')),
@@ -157,7 +161,15 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
                                              source='user' if case == 'wrong_provenance' else 'skills')
                 if case == 'conflicting_catalogs':
                     self.catalog_message(case, self.catalog('- target: Public (file: r2/target/SKILL.md)'))
-                if case != 'no_boundary':
+                foreign = {'foreign_user_turn': {'turn_id': 'other'}, 'foreign_user_root': {'root_turn_id': 'other'},
+                           'foreign_user_thread': {'thread_id': 'other'}}
+                if case in foreign:
+                    self.message('user', 'Foreign input', **foreign[case])
+                elif case == 'foreign_metadata_turn':
+                    self.message('user', 'Foreign input', turn='other', kinds=('user.text',))
+                elif case == 'foreign_user_event':
+                    self.native('user_message', turn_id='other')
+                elif case != 'no_boundary':
                     self.message('user', 'Go')
                 self.hook('Stop', turn_id=case, last_assistant_message='Done',
                           **({'agent_type': 'worker'} if case == 'child' else {}))
@@ -165,6 +177,9 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
                 self.assertEqual(outcome['turn'], case)
                 self.assertEqual(outcome['capture_facts']['available'], ['target'])
                 self.assertNotIn('description_visibility', outcome['capture_facts'])
+                if case in ('no_start', 'overlap', 'duplicate_start', 'no_boundary', *foreign,
+                            'foreign_metadata_turn', 'foreign_user_event'):
+                    self.assertIs(outcome['capture_facts'].get('selection_uncertain'), True)
 
     def test_explicit_selection_requires_native_metadata_for_current_root_turn(self):
         for case in ('current', 'other_turn', 'wrong_role', 'unstructured', 'user_text', 'after_terminal'):
@@ -183,9 +198,31 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
                 outcome = self.outcomes()[-1]
                 self.assertEqual(outcome['capture_facts'].get('explicit_selection'),
                                  True if case == 'current' else None)
+                self.assertNotIn('selection_uncertain', outcome['capture_facts'])
                 self.assertNotIn('Private injection text', json.dumps(outcome))
                 if case != 'after_terminal':
                     self.native('task_complete', turn_id=case)
+
+    def test_explicit_selection_survives_damage_to_visibility_evidence(self):
+        version = self.catalog_version('target')
+        self.inventory.return_value = [version]
+        for case in ('damaged', 'overlap'):
+            with self.subTest(case=case):
+                self.hook('UserPromptSubmit', turn_id=case, prompt='Go')
+                self.native('task_started', turn_id=case)
+                self.catalog_message(case, self.catalog('- target: (file: r2/target/SKILL.md)'))
+                self.message('user', 'Selection', turn=case, kinds=('skills.selected_skill_instructions',))
+                if case == 'overlap':
+                    self.native('task_started', turn_id='concurrent')
+                else:
+                    with self.rollout.open('a', encoding='utf-8') as stream:
+                        stream.write('{damaged\n')
+                self.hook('Stop', turn_id=case, last_assistant_message='Done')
+                facts = self.outcomes()[-1]['capture_facts']
+                self.assertIs(facts.get('explicit_selection'), True)
+                self.assertIs(facts.get('selection_uncertain'), True)
+                self.assertNotIn('description_visibility', facts)
+                self.native('task_complete', turn_id=case)
 
     def test_untagged_usage_requires_unambiguous_totals_and_exact_request_count(self):
         self.native('task_started', turn_id='previous')

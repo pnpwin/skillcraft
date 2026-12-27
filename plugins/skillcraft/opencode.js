@@ -470,6 +470,7 @@ async function captureTurns(ctx, { session, messages }, state,
         available: (bound ?? []).slice(0, 128).map((entry) => basename(dirname(entry.path))),
         ...(turn.user.skills?.length || nativeTimeline.some((message) => message.type === 'skill')
           ? { explicit_selection: true } : {}),
+        ...(!now || stable.length !== bound?.length ? { selection_uncertain: true } : {}),
         journal: journalFacts(turn, evidence, nativeTimeline, state, terminalTiming),
       },
       model_steps: completedModelSteps(nativeTimeline),

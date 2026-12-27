@@ -1247,7 +1247,7 @@ def catalog_visibility(text, versions):
     entries = []
     for line in skills_text.strip().splitlines():
         label, marker, filename = line.rpartition(' (file: ')
-        entry = re.fullmatch(r'- ([^:\s]+):(?: (.*))?', label)
+        entry = re.fullmatch(r'- ([^:\s]+(?::[^:\s]+)*):(?: (.*))?', label)
         if not marker or not entry or not filename.endswith('/SKILL.md)'):
             return []
         name, description = entry.groups()
@@ -1278,6 +1278,11 @@ class TurnSelection:
         self.catalog = None
         self.explicit = False
 
+    def scoped(self, fields):
+        return (fields.get('turn_id', self.turn) == self.turn
+                and fields.get('root_turn_id', self.turn) == self.turn
+                and fields.get('thread_id', self.session) == self.session)
+
     def record(self, row_type, payload, root):
         kind = payload.get('type')
         if row_type == 'event_msg' and kind == 'task_started':
@@ -1291,24 +1296,23 @@ class TurnSelection:
             self.conflict = True
         elif self.active and row_type == 'turn_context':
             self.conflict |= not root
-            self.input_seen = True
+            self.input_seen |= root
         elif self.active and row_type == 'event_msg' and kind == 'user_message':
-            self.input_seen = True
+            self.input_seen |= self.scoped(payload)
         elif self.active and row_type == 'response_item' and kind == 'message':
             self.message(payload)
 
     def message(self, payload):
         role = payload.get('role')
         before_input = not self.input_seen
-        self.input_seen |= role == 'user'
         metadata = payload.get('internal_chat_message_metadata_passthrough')
+        scoped = self.scoped(payload) and (metadata is None or isinstance(metadata, dict) and self.scoped(metadata))
+        self.input_seen |= role == 'user' and scoped
         if not isinstance(metadata, dict) or not isinstance(kinds := metadata.get('content_item_kinds'), list):
             return
-        current = (metadata.get('turn_id') == self.turn and payload.get('turn_id', self.turn) == self.turn
-                   and payload.get('root_turn_id', self.turn) == self.turn
-                   and payload.get('thread_id', self.session) == self.session)
+        current = scoped and metadata.get('turn_id') == self.turn
         injected = ('agents_md.instructions', 'environments.environment_context', 'skills.selected_skill_instructions')
-        if (role == 'user' and current and 'skills.selected_skill_instructions' in kinds
+        if (role == 'user' and current and not self.conflict and 'skills.selected_skill_instructions' in kinds
                 and all(kind in injected for kind in kinds)):
             self.explicit = True
         if role != 'developer' or not before_input or 'host_skills.instructions' not in kinds:
@@ -1330,10 +1334,12 @@ class TurnSelection:
             self.catalog = catalog_visibility(text, self.versions)
 
     def facts(self):
-        if self.conflict:
-            return {}
-        return {**({'description_visibility': self.catalog} if self.input_seen and self.catalog else {}),
-                **({'explicit_selection': True} if self.explicit else {})}
+        facts = {'explicit_selection': True} if self.explicit else {}
+        if self.conflict or not self.started or not self.input_seen:
+            facts['selection_uncertain'] = True
+        elif self.catalog:
+            facts['description_visibility'] = self.catalog
+        return facts
 
 
 def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None, versions=None):
@@ -1494,8 +1500,10 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
         journal['usage'] = usage.pop()
     elif not terminal_conflict and not usage and (measured := turn_usage(counters, session, turn, model_steps)):
         journal['usage'] = measured
-    if selection and not terminal_conflict and (facts := selection.facts()):
-        journal['selection'] = facts
+    if selection:
+        selection.conflict |= terminal_conflict
+        if facts := selection.facts():
+            journal['selection'] = facts
     return journal
 
 
