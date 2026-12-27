@@ -419,7 +419,9 @@ flowchart TD
     RECEIPT_MATCH -->|Approval withdrawn| BG_STOP
     REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
-    LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
+    LESSON -->|Yes| SEARCH_COMPLETE{"Can the catalog rule out a hidden conflict for this name?"}
+    SEARCH_COMPLETE -->|No| PREVIEW
+    SEARCH_COMPLETE -->|Yes| COVERAGE["Check existing coverage and clarify or create a lesson"]
     COVERAGE -->|Several matches| CHOOSE{"One owner after a focused comparison?"}
     CHOOSE -->|Unclear| PREVIEW
     CHOOSE -->|Local| TASK_CHECK
