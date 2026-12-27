@@ -3159,9 +3159,10 @@ def main(argv=None):
                 from scripts.learning_desktop import recover_stop
 
                 if home is None and set(payload) == {'project', 'desktop_stop'}:
-                    recovered = recover_stop(payload['project'], payload['desktop_stop'])
+                    details = {}
+                    recovered = recover_stop(payload['project'], payload['desktop_stop'], details=details)
                     if receipt:
-                        print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
+                        print(json.dumps({'status': 'recovered' if recovered else 'skipped', **details}))
                 return 0
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             result = {} if protocol == '2' else None

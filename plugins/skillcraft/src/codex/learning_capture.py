@@ -35,6 +35,12 @@ RECOVERY_STATUSES = {
     'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
     'scan_pending', 'reconciled', 'recovered', 'skipped',
 }
+RECOVERY_SKIP_REASONS = {
+    'already_captured', 'before_approval', 'generated_input', 'non_composer_input',
+    'prompt_provenance_unverified', 'timestamps_unverified', 'turn_identity_unverified',
+    'turn_incomplete', 'workspace_mismatch', 'workspace_unverified',
+    'event_rejected', 'policy_inactive', 'state_unavailable', 'transcript_rejected',
+}
 
 
 def diagnostic(project, stage, reason, **counts):
@@ -440,7 +446,9 @@ def observe(python, script, payload, *, receipt=None):
         if receipt is not None and isinstance(result.get('request_anchor'), dict):
             receipt['request_anchor'] = result['request_anchor']
         if result.get('status') in {'recovered', 'skipped'}:
-            diagnostic(project, stage, result['status'])
+            reason = result.get('reason')
+            diagnostic(project, stage, reason if isinstance(reason, str) and reason in RECOVERY_SKIP_REASONS
+                       else result['status'])
     return result is not None
 
 
@@ -467,6 +475,11 @@ def reconcile(python, script, project, event):
         counts = {key: result[key] for key in ('recovered', 'skipped', 'attachments')
                   if type(result.get(key)) is int and result[key] >= 0}
         diagnostic(project, 'reconcile', status, **counts)
+    reasons = result.get('skip_reasons')
+    if isinstance(reasons, dict):
+        for reason in sorted(RECOVERY_SKIP_REASONS & reasons.keys()):
+            if type(reasons[reason]) is int and reasons[reason] > 0:
+                diagnostic(project, 'reconcile', reason, skipped=reasons[reason])
     return result
 
 
@@ -524,6 +537,34 @@ def rollout_header(stream):
         header = first.get('payload') if first.get('type') == 'session_meta' else None
         return header if isinstance(header, dict) else None
     except (AttributeError, ValueError):
+        return None
+
+
+def desktop_recovery_only(path, session, project, prior_root):
+    """Identify a recovery-only Desktop callback, or return None for an unverified source."""
+    if not isinstance(path, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
+        return None
+    try:
+        rollout = Path(path)
+        directory = codex_profile().resolve() / 'sessions'
+        if (not rollout.is_absolute() or not rollout.is_relative_to(directory)
+                or not rollout.name.startswith('rollout-') or not rollout.name.endswith(f'-{session}.jsonl')
+                or rollout.resolve(strict=True) != rollout):
+            return None
+        with os.fdopen(os.open(rollout, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return None
+            header = rollout_header(stream)
+        if not header or header.get('id') != session:
+            return None
+        client = turn_client(header)
+        if client == 'codex_desktop':
+            return (header.get('thread_source') != 'user' or header.get('cwd') != project
+                    or prior_root not in (None, project))
+        if client == 'codex_cli':
+            return False
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -1394,9 +1435,16 @@ def capture(event):
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path, project) if state_path else {}
     child = bool(event.get('agent_id') or event.get('agent_type'))
+    automatic = installed_user_plugin(plugin_root) and not child
+    prior_root = state.get('learning_root')
+    recovery_only = desktop_recovery_only(event.get('transcript_path'), session, project, prior_root) if automatic else False
+    unresolved_move = (recovery_only is None and isinstance(prior_root, str)
+                       and not Path(project).is_relative_to(prior_root)
+                       and (event_name in {'SessionStart', 'UserPromptSubmit'} or state.get('pending_turn') != turn))
+    scoped_desktop = recovery_only is True or unresolved_move
     anchor = None
     closing = event_name == 'Stop' and state.get('pending_turn') == turn
-    if not child and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
+    if not child and not scoped_desktop and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
         # A rejected Stop or resumed session cannot supply a fresh clock.
         anchor = state.pop('request_anchor')
         try:
@@ -1408,12 +1456,13 @@ def capture(event):
     if not script.is_file():
         diagnostic(project, 'hook', 'script_unavailable')
         return 0
-    automatic = installed_user_plugin(plugin_root) and not child
-    if automatic and isinstance(state.get('learning_root'), str):
-        project = state['learning_root']
+    if automatic and not scoped_desktop and isinstance(prior_root, str):
+        project = prior_root
     stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop',
              'PostToolUse': 'tool', 'PostModelRequest': 'hook'}.get(event_name)
     if not stage or (event_name == 'SessionStart' and not automatic):
+        return 0
+    if scoped_desktop and event_name in {'PostToolUse', 'PostModelRequest'}:
         return 0
     if event_name in {'PostToolUse', 'PostModelRequest'} and (
             child or not state_path or state.get('pending_turn') != turn):
@@ -1462,6 +1511,11 @@ def capture(event):
     if automatic and event_name == 'SessionStart' and event.get('source') in ('startup', 'resume'):
         start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
     if automatic and not state_path:
+        return 0
+    if scoped_desktop:
+        recovered = reconcile(python, script, project, event)
+        if event_name == 'Stop' and (not recovered or recovered.get('latest') != turn):
+            observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
     if event_name == 'SessionStart':
         reconcile(python, script, project, event)

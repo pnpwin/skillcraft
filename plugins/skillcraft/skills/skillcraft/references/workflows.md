@@ -144,8 +144,11 @@ flowchart TD
     INTAKE -->|Excluded source, including disputed reads| SKIP_EXCLUDED["Discard the pending prompt and block OpenCode replay"]
     INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
-    INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Same approved rollout and completed eligible turn?"}
-    GAP -->|Yes, direct capture first| TEXT_ONLY["Fill missing text once for task planning without crediting tools or feedback"]
+    INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Verified rollout, approved turn workspace and completed request?"}
+    GAP -->|Moved workspace or voice thread| SCOPED{"Root composer text with matching turn metadata and no conflicting capture receipt?"}
+    SCOPED -->|Yes| TEXT_ONLY
+    SCOPED -->|No| WAIT
+    GAP -->|Same workspace, ordinary source| TEXT_ONLY["Fill missing text once for task planning without crediting tools or feedback"]
     GAP -->|No| WAIT
     INTAKE -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
     INTAKE -->|Confirmed cancellation| CANCEL["Record abandonment without a completed task"]
