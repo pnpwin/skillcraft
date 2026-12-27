@@ -12,7 +12,7 @@ from time import monotonic
 from scripts import learning, learning_home
 
 
-def _policy(project, profile):
+def _policy(project, profile, *, allow_timing=False):
     config = learning.config_for(project)
     if (not config or not config.get('automation') or config.get('automation_needs_approval')
             or config['scope'] != 'project' or str(config['root']) != project or 'sessions' not in config['sources']):
@@ -24,7 +24,7 @@ def _policy(project, profile):
     home = learning_home.home_configuration(config)
     if any(c and (c.get('excluded_skills') or c.get('excluded_sources') or c.get('selection') != 'all')
            for c in (config, home)):
-        return None
+        return {**config, 'timing_only': True} if allow_timing else None
     return config
 
 
@@ -99,7 +99,7 @@ def _begin_recovery(db, config, profile, stamp, *, pairs=True):
             import_module(f'scripts.{module}')
 
     db.execute('BEGIN IMMEDIATE')
-    current = _policy(str(config['root']), profile)
+    current = _policy(str(config['root']), profile, allow_timing=bool(config.get('timing_only')))
     if current and current['fingerprint'] == config['fingerprint'] and _approval_stamp(current) == stamp:
         return current
     return None
@@ -303,7 +303,7 @@ def _request_metadata(metadata, turn):
         return True
     kinds = metadata.get('content_item_kinds')
     return (metadata.get('turn_id') == turn and isinstance(kinds, list) and bool(kinds)
-            and all(isinstance(kind, str) and kind.startswith('user.') for kind in kinds))
+            and all(kind in ('user.text', 'user.image', 'user.file') for kind in kinds))
 
 
 def _composer_text(metadata, turn):
@@ -327,8 +327,16 @@ def _start_details(row, data, stamp, session, identity, *, strict, priority_only
         return None, 'non_composer_input'
     if type(started) not in (float, int) or timestamp is None or not 0 < started <= timestamp:
         return None, 'timestamps_unverified'
-    if started < int(stamp) or timestamp < stamp:
+    if timestamp < stamp or started < int(stamp):
         return None, 'before_approval'
+    if started < stamp:
+        # A precise start before consent always wins. The ordinary Desktop
+        # reader accepts native whole seconds refined by the event timestamp.
+        # Do not extend that assumption to a newly supported scope.
+        if isinstance(started, float):
+            return None, 'before_approval'
+        if strict:
+            return None, 'timestamps_unverified'
     return int(started * 1000), None
 
 
@@ -441,10 +449,13 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
     active = DesktopTurn(**progress['active']) if progress and progress.get('active') else None
     clip = progress.get('clip', False) if progress else False
     predecessor = progress.get('predecessor') if progress else None
+    moved = bool(progress and progress.get('moved'))
 
     def checkpoint(position, more):
         if progress is not None:
             progress.update(active=vars(active) if active else None, clip=clip, predecessor=predecessor)
+            if moved:
+                progress['moved'] = True
         return position, latest, pairs, skipped, more
 
     pairs = []
@@ -490,10 +501,10 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 if not isinstance(identity, str) or not UUID.fullmatch(identity):
                     active = DesktopTurn(None, False, reason='turn_identity_unverified')
                     continue
-                started, reason = _start_details(row, data, stamp, session, identity, strict=strict)
-                active = DesktopTurn(identity, reason is None, reason=reason, started=started, strict=strict)
+                started, reason = _start_details(row, data, stamp, session, identity, strict=strict or moved)
+                active = DesktopTurn(identity, reason is None, reason=reason, started=started, strict=strict or moved)
             elif active and event in ({'task_complete'} | ABORTED):
-                if not _matches_turn(data, session, active.identity, require_root=strict):
+                if not _matches_turn(data, session, active.identity, require_root=active.strict):
                     active.reject('turn_identity_unverified')
                     continue
                 # Only a Submit reserves its current turn for the direct Stop.
@@ -505,11 +516,12 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     if finished.identity in reserved:
                         finished.reject('already_captured')
                     stamp_at = _seconds(row.get('timestamp'))
-                    if strict and (stamp_at is None or finished.started is None or stamp_at * 1000 < finished.started):
+                    if finished.strict and (stamp_at is None or finished.started is None or stamp_at * 1000 < finished.started):
                         finished.reject('timestamps_unverified')
                     pair = finished.complete(stream, stream.tell())
                     if pair:
-                        timing = {'started_at_ms': finished.started, 'finished_at_ms': int(stamp_at * 1000)} if strict else {}
+                        timing = ({'started_at_ms': finished.started, 'finished_at_ms': int(stamp_at * 1000)}
+                                  if finished.strict else {})
                         pairs.append((*pair, timing))
                         if targets is not None:
                             targets[pair[0]] = predecessor
@@ -524,6 +536,9 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     predecessor = None
                 active = None
             elif active:
+                if kind == 'turn_context' and isinstance(data.get('cwd'), str) and data['cwd'] != project:
+                    # A return to the opening workspace still needs explicit typed provenance.
+                    moved = True
                 active.consume(kind, data, session, project, row_start)
         except (AttributeError, KeyError, TypeError, UnicodeError, ValueError):
             predecessor = None
@@ -552,7 +567,7 @@ def reconcile(project, event):
     if not isinstance(event.get('transcript_path'), str):
         return {'status': 'transcript_unavailable'}
     profile = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
-    config = _policy(project, profile)
+    config = _policy(project, profile, allow_timing=event['hook_event_name'] in {'UserPromptSubmit', 'Stop'})
     if not config:
         return {'status': 'policy_inactive'}
     try:
@@ -562,6 +577,14 @@ def reconcile(project, event):
     try:
         route = {}
         with _desktop_rollout(event, session, project, profile, route=route) as (stream, size, source, strict):
+            from scripts.learning_codex_terminal import scoped_activity
+
+            if config.get('timing_only'):
+                if strict:
+                    with learning.connection(config) as db:
+                        if _begin_recovery(db, config, profile, stamp, pairs=False):
+                            scoped_activity(db, config, event, route['provider'])
+                return {'status': 'policy_inactive'}
             suffix = ':scoped-text' if strict else ''
             source = sha256(f'{source}:{config["fingerprint"]}:{stamp}{suffix}'.encode()).hexdigest()
             with learning.connection(config) as db:
@@ -582,9 +605,7 @@ def reconcile(project, event):
                     strict=strict, reserved=route.get('reserved', ()), progress=progress, targets=targets, reasons=reasons)
                 if not _begin_recovery(db, config, profile, stamp, pairs=bool(pairs)):
                     return {'status': 'policy_inactive'}
-                if strict:
-                    from scripts.learning_codex_terminal import scoped_activity
-
+                if strict or progress.get('moved'):
                     scoped_activity(db, config, event, route['provider'])
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
@@ -603,6 +624,7 @@ def reconcile(project, event):
         return {'status': 'transcript_rejected'}
     return {'status': 'scan_pending' if more else 'reconciled', 'recovered': recovered,
             'skipped': skipped, 'attachments': attachments, 'latest': latest,
+            **({'require_typed': True} if progress.get('moved') else {}),
             **({'skip_reasons': reasons} if reasons else {})}
 
 
@@ -618,6 +640,7 @@ def _desktop_prompt(event, session, turn, project, profile, stamp, details, *, p
         return None
     try:
         with _desktop_rollout(event, session, project, profile) as (stream, size, _, strict):
+            strict = strict or event.get('require_typed') is True
             if prior_root is None and not strict:
                 details['reason'] = 'workspace_unverified'
                 return None

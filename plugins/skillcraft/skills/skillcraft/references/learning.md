@@ -1207,7 +1207,9 @@ and enrollment time. It skips ambiguous turns and scopes with exclusions.
 For a voice-origin Desktop thread or a turn in a moved workspace, the original
 rollout stays with the thread. Recovery requires a root composer turn, matching
 `user.text` metadata and a native working directory for that turn. Each
-workspace needs its own approval before the turn starts. For example, after
+workspace needs its own approval before the turn starts. When the start is
+given only to the second, a start in the same second as a new approval may be
+skipped as `timestamps_unverified` in these threads. For example, after
 moving a thread from A to B and back to A, the recovered B turns belong to B.
 If an older hook recorded the turn under a different project, a surviving
 capture receipt prevents a second copy. No other journal is searched or
@@ -1219,8 +1221,9 @@ provider before its text is eligible. Only timing and routing metadata are
 needed for that pause. A matching Stop or a verified terminal event releases
 it. The same timing rule covers a native voice start.
 
-Recovery skips audio and other non-composer input, generated requests, and turns whose
-workspace, attribution or original timestamps cannot be verified. The bounded
+In these threads, recovery skips audio and other non-composer input, generated
+requests, and turns whose workspace, attribution or original timestamps cannot
+be verified. The bounded
 capture log reports skip reasons with counts and omits the request content and
 native identifiers. Existing journal rows stay intact.
 

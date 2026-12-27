@@ -34,10 +34,10 @@ class DesktopScopeTests(TestCase):
         self.stamp = (datetime.now(timezone.utc) + timedelta(seconds=5)).replace(microsecond=0)
         self.add_header()
 
-    def add_header(self, source='user'):
+    def add_header(self, source='user', **fields):
         self.path.unlink(missing_ok=True)
-        self.add('session_meta', id=self.session, cwd=str(self.projects[0]), source='vscode',
-                 originator='Codex Desktop', thread_source=source, model_provider='fixture')
+        self.add('session_meta', id=self.session, cwd=str(fields.pop('cwd', self.projects[0])), source='vscode',
+                 originator='Codex Desktop', thread_source=source, model_provider='fixture', **fields)
 
     def enroll(self, project):
         (project / '.skillcraft').mkdir(parents=True)
@@ -54,7 +54,8 @@ class DesktopScopeTests(TestCase):
         with self.path.open('a') as stream:
             stream.write(json.dumps({'timestamp': self.stamp.isoformat(), 'type': kind, 'payload': payload}) + '\n')
 
-    def add_turn(self, project, turn, *, trigger='composer', metadata=True, root=None, submit=False, text='Check the plan.'):
+    def add_turn(self, project, turn, *, trigger='composer', metadata=True, root=None, submit=False,
+                 text='Check the plan.', source='user.text'):
         self.add('event_msg', type='task_started', turn_id=turn, root_turn_id=root or turn,
                  started_at=int(self.stamp.timestamp()), turn_attribution={
                      'turn_id': turn, 'turn_trigger': trigger, 'root_turn_id': root or turn,
@@ -65,7 +66,7 @@ class DesktopScopeTests(TestCase):
         self.add('turn_context', turn_id=turn, cwd=str(project))
         if submit:
             self.hook({**self.event(project, turn=turn, name='UserPromptSubmit'), 'prompt': 'Raw hook text.'})
-        provenance = {'internal_chat_message_metadata_passthrough': {'turn_id': turn, 'content_item_kinds': ['user.text']}}
+        provenance = {'internal_chat_message_metadata_passthrough': {'turn_id': turn, 'content_item_kinds': [source]}}
         self.add('response_item', type='message', role='user', content=[{'type': 'input_text', 'text': text}],
                  **(provenance if metadata else {}))
         self.add('response_item', type='message', role='assistant', phase='final_answer',
@@ -128,6 +129,106 @@ class DesktopScopeTests(TestCase):
             self.assertFalse(priority.live(db))
             self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
         self.assertEqual(self.collected(), [[], []])
+
+    def test_higher_precision_start_preceding_approval_cannot_be_rounded_up(self):
+        turn = self.turns[0]
+        data = dict(started_at=100.25, turn_id=turn, root_turn_id=turn, turn_attribution={
+            'turn_id': turn, 'turn_trigger': 'composer', 'root_turn_id': turn})
+        row = dict(timestamp='1970-01-01T00:01:40.750Z')
+        for started, reason in ((100, 'timestamps_unverified'), (100.25, 'before_approval')):
+            with self.subTest(started=started):
+                result = desktop._start_details(row, dict(data, started_at=started), 100.5, self.session, turn, strict=True)
+                self.assertEqual(result, (None, reason))
+        self.assertEqual(desktop._start_details(row, data, 100.2, self.session, turn, strict=True), (100250, None))
+
+    def test_large_valid_voice_header_uses_verified_text_even_without_previous_state(self):
+        a = self.projects[0]
+        self.add_header('voice', padding='x' * 70000)
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.add_turn(a, self.turns[0], submit=True, trigger='voice')
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_no_text_scope_still_reserves_foreground_without_recording_the_request(self):
+        _, b = self.projects
+        turn = self.turns[0]
+        path = b / learning.CONFIG
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'exclude': ['private']}))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(learning.main(['enable', str(b)]), 0)
+        config = learning.config_for(str(b))
+        self.assertTrue(config['excluded_skills'])
+        self.add_turn(b, turn, submit=True)
+        with learning.connection(config) as db:
+            self.assertTrue(priority.live(db))
+        self.hook(self.event(b, turn=turn, name='Stop'))
+        self.finish(turn)
+        self.assertEqual(desktop.reconcile(str(b), self.event(b))['status'], 'policy_inactive')
+        with learning.connection(config) as db:
+            self.assertFalse(priority.live(db))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+
+    def test_voice_metadata_after_return_is_never_an_explicit_typed_prompt(self):
+        a, b = self.projects
+        moved, returned = self.turns[:2]
+        capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+        self.add_turn(b, moved)
+        self.finish(moved)
+        self.add_turn(a, returned, source='user.audio')
+        self.finish(returned)
+        report = desktop.reconcile(str(a), self.event(a))
+        self.assertEqual(report['recovered'], 0)
+        self.assertEqual(report['skip_reasons']['prompt_provenance_unverified'], 1)
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_return_after_foreign_turn_uses_strict_recovery_across_callbacks(self):
+        a, b = self.projects
+        moved, ambiguous, valid = self.turns
+        capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+        self.add_turn(b, moved)
+        self.finish(moved)
+        desktop.reconcile(str(a), self.event(a))
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.add_turn(a, ambiguous, metadata=False, submit=True)
+            self.hook(self.event(a, turn=ambiguous, name='Stop'))
+            self.finish(ambiguous)
+            self.add_turn(a, valid, submit=True)
+            with learning.connection(self.configs[0]) as db:
+                self.assertTrue(priority.live(db))
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+            self.hook(self.event(a, turn=valid, name='Stop'))
+            self.finish(valid)
+            desktop.reconcile(str(a), self.event(a))
+        self.assertEqual(self.collected(), [[valid], []])
+        self.assertEqual(recover(a, self.path, self.session, [valid, ambiguous])['eligible'], 1)
+
+    def test_live_return_is_immediate_when_first_callbacks_were_missing(self):
+        a, b = self.projects
+        moved, returned = self.turns[:2]
+        self.add_turn(b, moved)
+        self.finish(moved)
+        self.assertFalse(self.state.exists())
+        self.add_turn(a, returned, submit=True)
+        self.hook(self.event(a, turn=returned, name='Stop'))
+        self.assertEqual(self.collected(), [[returned], []])
+
+    def test_nested_directory_uses_its_own_policy_before_inheriting_a_project(self):
+        a = self.projects[0]
+        nested = a / 'nested'
+        nested.mkdir()
+        self.add_header(cwd=nested)
+        capture.write_state(self.state, {'learning_root': str(a), 'prompt_turns': []})
+        event = self.event(nested, turn=self.turns[0], name='UserPromptSubmit')
+        with mock.patch.object(capture, 'inventory', return_value={'root': str(a), 'versions': [], 'automation': True}):
+            self.hook({**event, 'prompt': 'Allowed in a subdirectory.'})
+        with learning.connection(self.configs[0]) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 1)
+        (nested / '.skillcraft').mkdir()
+        (nested / learning.CONFIG).write_text(json.dumps({'schema_version': 1, 'enabled': False}))
+        for turn, path in zip(self.turns[1:], (str(self.path), None)):
+            with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+                self.hook({**event, 'transcript_path': path, 'turn_id': turn, 'prompt': 'Child opted out.'})
+        with learning.connection(self.configs[0]) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 1)
 
     def test_missed_scoped_stop_releases_only_the_finished_request(self):
         _, b = self.projects

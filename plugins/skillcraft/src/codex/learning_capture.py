@@ -533,14 +533,34 @@ def command_skill_path(item, cwd, candidates):
 
 def rollout_header(stream):
     try:
-        first = json.loads(stream.readline(65536))
+        first = json.loads(stream.readline(256 * 1024))
         header = first.get('payload') if first.get('type') == 'session_meta' else None
         return header if isinstance(header, dict) else None
     except (AttributeError, ValueError):
         return None
 
 
-def desktop_recovery_only(path, session, project, prior_root):
+def same_project(project, prior_root):
+    """A child directory may have its own enrollment, including an explicit opt-out."""
+    if not isinstance(prior_root, str) or project == prior_root:
+        return True
+    directory = Path(project)
+    if not directory.is_relative_to(prior_root) or '..' in directory.parts:
+        return False
+    for root in (directory, *directory.parents):
+        if root == Path(prior_root):
+            return True
+        try:
+            (root / '.skillcraft/learning.json').lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return False
+
+
+def desktop_recovery_only(path, session, project, prior_root, same):
     """Identify a recovery-only Desktop callback, or return None for an unverified source."""
     if not isinstance(path, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
         return None
@@ -557,11 +577,11 @@ def desktop_recovery_only(path, session, project, prior_root):
                 return None
             header = rollout_header(stream)
         if not header or header.get('id') != session:
-            return None
+            return True
         client = turn_client(header)
         if client == 'codex_desktop':
-            return (header.get('thread_source') != 'user' or header.get('cwd') != project
-                    or prior_root not in (None, project))
+            return (not same or header.get('thread_source') != 'user' or bool(header.get('parent_thread_id'))
+                    or not header.get('cwd') or header.get('cwd') not in (project, prior_root))
         if client == 'codex_cli':
             return False
     except (OSError, RuntimeError, ValueError):
@@ -1437,9 +1457,10 @@ def capture(event):
     child = bool(event.get('agent_id') or event.get('agent_type'))
     automatic = installed_user_plugin(plugin_root) and not child
     prior_root = state.get('learning_root')
-    recovery_only = desktop_recovery_only(event.get('transcript_path'), session, project, prior_root) if automatic else False
-    unresolved_move = (recovery_only is None and isinstance(prior_root, str)
-                       and not Path(project).is_relative_to(prior_root)
+    same = not automatic or same_project(project, prior_root)
+    recovery_only = (desktop_recovery_only(event.get('transcript_path'), session, project, prior_root, same)
+                     if automatic else False)
+    unresolved_move = (recovery_only is None and not same
                        and (event_name in {'SessionStart', 'UserPromptSubmit'} or state.get('pending_turn') != turn))
     scoped_desktop = recovery_only is True or unresolved_move
     anchor = None
@@ -1525,12 +1546,17 @@ def capture(event):
         recovered = reconcile(python, script, project, event)
         if recovered and recovered.get('latest') == turn:
             return 0
-        if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
+        returned = bool(recovered and recovered.get('require_typed'))
+        if ((project == state.get('learning_root') or returned) and turn not in (state.get('prompt_turns') or ())
                 and state.get('last_assistant_turn') != turn):
+            if returned:
+                event = {**event, 'require_typed': True}
             observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
 
     backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
+    if backfill and backfill.get('require_typed'):
+        return 0
     path = event.get('transcript_path')
     live = state_path is not None and not (event.get('agent_id') or event.get('agent_type'))
     if (event_name == 'Stop' and state.get('pending_turn') == turn
