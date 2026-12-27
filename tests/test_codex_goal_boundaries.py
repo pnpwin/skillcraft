@@ -46,6 +46,60 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         self.reconcile()
         self.poll()
 
+    def test_owner_can_finish_goal_in_the_same_turn(self):
+        self.write(self.root()[:-2] + [self.status('complete')] + self.end(OWNER, ANSWER))
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        self.poll()
+        self.assertEqual([row['answer'] for row in self.linked()], [ANSWER])
+        self.assertEqual([row['witness'] for row in self.queue()], [result_key(ANSWER)])
+
+    def test_owner_pause_waits_for_matching_terminal(self):
+        self.write(self.root()[:-2] + [self.status('paused')] + self.end(OWNER, A)[:1])
+        self.reconcile()
+        self.assertEqual(self.queue(), [])
+        self.write(self.end(OWNER, A)[1:])
+        self.poll()
+        self.assertEqual([row['answer'] for row in self.linked()], [A])
+        self.assertEqual([row['witness'] for row in self.queue()], [result_key(A)])
+
+    def test_disagreeing_owner_terminal_cannot_qualify_as_a_checkpoint(self):
+        self.write(self.root()[:-2] + [self.status('complete')] + self.end(OWNER, A)[:1] + self.end(OWNER, B)[1:])
+        self.reconcile()
+        self.poll()
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.queue(), [])
+
+    def test_owner_terminal_must_match_before_a_later_continuation(self):
+        root = self.root()
+        root[-1][1]['last_agent_message'] = B
+        self.finish(root)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.queue(), [])
+
+    def test_other_turns_answer_cannot_complete_the_owner(self):
+        root = self.root()
+        root[-2][1]['internal_chat_message_metadata_passthrough']['turn_id'] = NEXT
+        self.finish(root)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.queue(), [])
+
+    def test_cli_owner_terminal_after_saved_creation_is_recovered_once(self):
+        rows = self.root()
+        rows[0][1].update(originator='codex_exec', source='exec')
+        self.write(rows[:-1])
+        self.reconcile()
+        self.write(rows[-1:])
+        self.poll()
+        self.assertEqual(self.entries(), [])
+        self.write(self.goal() + [self.status('complete')] + self.end(GOAL))
+        self.poll()
+        self.reconcile()
+        self.assertEqual([row['answer'] for row in self.linked()], [ANSWER])
+        self.assertEqual([row['witness'] for row in self.queue()], [result_key(ANSWER)])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT count(*) FROM outcome_attempts').fetchone()[0], 1)
+
     def test_owner_failure_after_direct_stop_cannot_authorize_final(self):
         self.direct()
         root = self.root()

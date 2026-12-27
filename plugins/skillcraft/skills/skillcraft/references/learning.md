@@ -1257,14 +1257,17 @@ turn must finish successfully and the saved request must match the objective.
 
 Goal continuations keep the original request's Learning identity. A native
 pause or completion plus a matching terminal result makes the latest result
-eligible for the existing Reflect queue. The idle scheduler can observe the
-terminal record after Stop without waiting for another prompt. It uses only
-rollouts already associated with the enrolled project and profile. An active
-Goal, an interrupted turn, a clear event or an unread change to the rollout
-holds the result out of review. Reflect still checks the result before drawing
-a lesson. The usual foreground priority, model budget, A/B and publication
-permissions apply. Learning requires full task capture for this path. It
-withholds a checkpoint over 65,536 characters instead of reviewing a preview.
+eligible for the existing Reflect queue. A Goal can finish in the original
+turn. Its final answer must match the turn ID and the terminal message,
+even when the two records arrive in separate scans.
+
+The idle scheduler can observe the terminal record after Stop without waiting
+for another prompt. It uses only rollouts already associated with the enrolled
+project and profile. An active Goal, an interrupted turn, a clear event or an
+unread change to the rollout holds the result out of review. Reflect still
+checks the result before drawing a lesson. The usual foreground priority,
+model budget, A/B and publication permissions apply. Learning requires full
+task capture for this path. It withholds checkpoints over 65,536 characters.
 
 A checkpoint and a later final answer count as one task. An unchanged result
 uses the same review receipt. A changed answer can receive its own review

@@ -454,7 +454,7 @@ class DesktopTurn:
                                and continuity.metadata(data, 'user.text', 'user', turn=self.identity))
             self.prompt.append(offset)
 
-    def complete(self, stream, end):
+    def complete(self, stream, end, *, owner_terminal=None):
         """Materialize selected text only after observing native completion."""
         if not (self.valid and self.context and self.prompt and self.answer):
             return None
@@ -466,6 +466,11 @@ class DesktopTurn:
                     raise ValueError('Invalid rollout message position')
                 stream.seek(offset)
                 row = json.loads(stream.readline(MAX_RECORD_BYTES + 1))
+                if owner_terminal is not None and offset == self.answer:
+                    metadata = row['payload'].get('internal_chat_message_metadata_passthrough') or {}
+                    if metadata.get('turn_id') != self.identity:
+                        self.reject('turn_identity_unverified')
+                        return []
                 return [part['text'] for part in row['payload']['content'] if part.get('type') == part_type]
 
             prompt = '\n\n'.join(text for offset in self.prompt for text in parts(offset, 'input_text'))
@@ -473,6 +478,11 @@ class DesktopTurn:
                 self.reject('generated_input')
                 return None
             answer = _visible_answer(''.join(parts(self.answer, 'output_text')))
+            if owner_terminal is not None:
+                reported = owner_terminal.get('last_agent_message')
+                if not isinstance(reported, str) or _visible_answer(reported) != answer:
+                    self.reject('turn_incomplete')
+                    return None
             return (self.identity, prompt, answer, self.attachment) if prompt and answer else None
         finally:
             stream.seek(end)
@@ -597,8 +607,15 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     stamp_at = _seconds(row.get('timestamp'))
                     if finished.strict and (stamp_at is None or finished.started is None or stamp_at * 1000 < finished.started):
                         finished.reject('timestamps_unverified')
-                    pair = finished.complete(stream, stream.tell())
+                    owner = goal and goal.value and goal.value['owner'] == finished.identity
+                    pair = finished.complete(stream, stream.tell(), owner_terminal=data if owner else None)
                     if pair:
+                        if owner:
+                            # Creation and the owner's terminal may straddle a
+                            # cursor. Record the owner even while still active
+                            # so CLI recovery can save its pair in this scan.
+                            goal.value['result'] = (finished.identity, finished.answer)
+                            goal.result(stream, stream.tell(), _visible_answer)
                         timing = ({'started_at_ms': finished.started, 'finished_at_ms': int(stamp_at * 1000)}
                                   if finished.strict else {})
                         pairs.append((*pair, timing))
@@ -607,7 +624,7 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                         predecessor = pair[0]
                         retained_chars += len(pair[1]) + len(pair[2])
                     else:
-                        if goal and goal.value and goal.value['owner'] == finished.identity:
+                        if owner:
                             goal.invalidate()
                         predecessor = None
                         skip(finished.reason or ('workspace_unverified' if not finished.context else 'turn_incomplete'))
