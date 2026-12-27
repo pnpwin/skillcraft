@@ -1315,6 +1315,56 @@ def _persist(db, lesson_id, topic, rows, lesson, candidate_id=None):
                 json.dumps([row['id'] for row in rows]), json.dumps(lesson, ensure_ascii=False), candidate_id))
 
 
+def _new_skill_text(name, proposal):
+    """Render new metadata locally. Leave complete legacy documents alone."""
+    from scripts.utils import FRONTMATTER, parse_frontmatter
+
+    text = proposal['skill_md']
+    if 'description' in proposal:
+        description, body = proposal['description'], text
+        if (not isinstance(description, str) or not description.strip() or not body.strip()
+                or re.match(r'---[ \t]*(?:\r?\n|$)', body.lstrip())):
+            raise ValueError('Provide a text description and a separate Markdown body without frontmatter')
+    else:
+        # Older responses supplied the full document. A plain scalar followed
+        # by a comment can parse successfully while losing part of its value.
+        header = FRONTMATTER.match(text)
+        if not header:
+            return text
+        lines = header[1].splitlines()
+        for line in lines:
+            key, _, value = line.partition(':')
+            if key.strip() not in ('description', '"description"', "'description'"):
+                continue
+            value = value.lstrip()
+            if value.startswith(('|', '>')):
+                # The closing delimiter consumes a newline. Adding a provenance
+                # field must not change the decoded value of a trailing block.
+                data, _ = parse_frontmatter(text, required=True)
+                extended = text[:header.end(1)] + '\nmetadata: {}' + text[header.end(1):]
+                marked, _ = parse_frontmatter(extended, required=True)
+                if data.get('description') != marked.get('description'):
+                    raise ValueError('Ambiguous final newline in YAML description. Provide it as a quoted string.')
+            elif not value.startswith(('"', "'")) and re.search(r'(?:^|\s)#', value):
+                raise ValueError('Ambiguous YAML description. Quote the full value including any literal #.')
+        # Recover only a two-line header with an exact name and a single
+        # ordinary description containing an unquoted colon followed by space.
+        if len(lines) != 2 or lines[0] != f'name: {name}' or not lines[1].startswith('description: '):
+            return text
+        description = lines[1].removeprefix('description: ')
+        if (': ' not in description or not description[0].isalnum()
+                or description.strip() != description or '\t' in description):
+            return text
+        body = text[header.end():]
+
+    text = (f'---\nname: {json.dumps(name, ensure_ascii=False)}\n'
+            f'description: {json.dumps(description, ensure_ascii=False)}\n---\n{body}')
+    metadata, saved_body = parse_frontmatter(text, required=True)
+    if metadata != {'name': name, 'description': description} or body != saved_body:
+        raise ValueError('Generated YAML did not preserve the name, description and Markdown body')
+    return text
+
+
 def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_changes=(), reference_changes=(),
            *, hypothesis_scope=None):
     from scripts.learning import SECRET, read_regular
@@ -1462,7 +1512,11 @@ def _draft(config, name, target, proposal, candidate_id, lesson, rows, script_ch
         if before != after or max(len(old), len(new)) > 2400 or SECRET.search(new):
             raise ValueError('A reflected patch must be small, redacted, and leave frontmatter intact')
     else:
-        text = proposal['skill_md']
+        text = _new_skill_text(name, proposal)
+        if text != proposal['skill_md'] and any(
+                protected(target_file, proposal[key].encode('utf-8'))
+                for key in ('skill_md', 'description') if key in proposal):
+            raise ValueError('Reflected skill contains protected holdout material')
         metadata, _ = parse_frontmatter(text, required=True)
         if (set(metadata) - {'name', 'description', 'license', 'compatibility'} or metadata.get('name') != name
                 or '[redacted]' in text or SECRET.search(text) or len(text.encode()) > 24_000):
@@ -1974,8 +2028,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         'new_text replacement in the SKILL.md body, preserving all other behavior. If the excerpt is unavailable, '
         'leave old_text empty and provide the suggested new_text. When the prompt supplies current editable script '
         'files, propose code only through script_changes and leave old_text/new_text empty. Only when no skill covers the task, return '
-        'a descriptive lowercase hyphenated name and full skill_md with name and description frontmatter, '
-        'when to use it, steps, a sanitized example, and the expected result. Exclude secrets, '
+        'a descriptive lowercase hyphenated name, a separate plain text description and only the Markdown body '
+        'in skill_md, without YAML frontmatter. Include when to use it, steps, a sanitized example, '
+        'and the expected result. Exclude secrets, '
         'machine-specific paths, personal identifiers, invented commands and unobserved rules. '
         'Keep explicitly required non-sensitive repository-relative paths and literals verbatim. '
         'Use empty strings for unused fields.\n'
@@ -2143,12 +2198,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             '\nWrite the extracted lesson in "rule" and its conditions in "applies_when". '
             'For a new skill set "old_text" and "new_text" to empty strings. Name the skill for the distinctive '
             'learned behavior, such as "preserve-source-date-formats" for a date-preservation rule. '
-            'In its frontmatter description, state the exact operation, the concrete material the user must '
+            'In the separate description, state the exact operation, the concrete material the user must '
             'supply, and the requested deliverable. Use explicit positive prerequisites in the description, '
             'such as requiring source material to be supplied and a deliverable to be requested. '
             'Start with a short, self-contained clause naming the action and its narrowest prerequisite '
             'so a runtime that clips the catalog description still sees when to use the skill. '
-            'Put important nearby exclusions in the frontmatter description so they are visible before loading. '
+            'Put important nearby exclusions in the description so they are visible before loading. '
             'For example, exclude questions that only ask for a definition or discuss the deliverable. '
             'Keep these boundaries grounded in the evidence and consistent with the skill body.'
         )
@@ -2185,6 +2240,9 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             'bounded rule fills a gap and does not conflict with current instructions. Copy rule and condition '
             'exactly without expanding scope. Cite its source ID. Leave skill_md, old_text, and new_text empty.'
         )
+    if not bound and config['automation']['create']:
+        output_schema = {**output_schema, 'required': [*output_schema['required'], 'description'],
+                         'properties': {**output_schema['properties'], 'description': {'type': 'string'}}}
     if catalog_is_empty:
         prompt += '\nThe catalog is empty. Omit "matches".'
         output_schema = {**output_schema,
@@ -2385,6 +2443,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         allowed_proposals.add(frozenset((*FIELDS, 'reference_changes')))
     if script_files and reference_files:
         allowed_proposals.add(frozenset((*FIELDS, 'script_changes', 'reference_changes')))
+    if isinstance(proposal, dict) and 'description' in proposal and 'description' in output_schema['properties']:
+        if proposal.get('decision') == 'draft' and proposal.get('name') and not proposal.get('matches'):
+            allowed_proposals = {fields | {'description'} for fields in allowed_proposals}
+        elif proposal['description'] == '':
+            del proposal['description']
     source_ids = {item['id'] for item in evidence}
 
     def valid_proposal(value, allowed_fields, choices):

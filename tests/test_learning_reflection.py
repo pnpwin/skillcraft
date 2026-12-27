@@ -16,7 +16,7 @@ from scripts import learning_reflection
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_candidates import load_candidate
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
-from scripts.utils import tree_hash
+from scripts.utils import parse_frontmatter, tree_hash
 
 
 class LearningReflectionTests(unittest.TestCase):
@@ -865,6 +865,68 @@ class LearningReflectionTests(unittest.TestCase):
             catalog, _, _ = learning_reflection._catalog(self.config, bound, [])
         self.assertIn("Protected owner content.", catalog["owner-notes"]["skills"][0]["excerpt"])
 
+    def test_generated_description_round_trips_before_staging_once(self):
+        body = "\n# Receipts\r\n\r\nReceived: 5 units.\n---\n#123\n"
+        description = 'Format incoming stock with Received: followed by the quantity and unit.'
+        header = "---\nname: inventory-receipts\ndescription: "
+        for index, (expected, fields) in enumerate((
+                (description, {"skill_md": header + description + "\n---\n" + body}),
+                (description, {"skill_md": header + json.dumps(description) + "\n---\n" + body}),
+                ("Stock: two\nTotal: three", {"skill_md": header + "|-\n  Stock: two\n  Total: three\n---\n" + body}),
+                ('Поступило: "пять" #123 📦\nЕдиниц: 5.\n', {"description": 'Поступило: "пять" #123 📦\nЕдиниц: 5.\n',
+                                                       "skill_md": body})), 1):
+            with self.subTest(index=index):
+                name = "inventory-receipts" if index == 1 else f"inventory-receipts-{index}"
+                row = self.add_turn(index=index, topic=name)
+                proposal = {**self.proposal(row, name=name), **fields}
+                proposal["skill_md"] = proposal["skill_md"].replace("name: inventory-receipts", "name: " + name)
+                calls = []
+                first = self.reflect_with_model(row, proposal, calls, batch_id=index)
+                self.assertEqual(first["status"], "awaiting_checks", first.get("reason"))
+                record, draft = load_candidate(state_dir=self.state, candidate_id=first["candidate_id"])
+                text = (draft / "SKILL.md").read_bytes().decode("utf-8")
+                metadata, saved_body = parse_frontmatter(text, required=True)
+                self.assertEqual((metadata["name"], metadata["description"]), (name, expected))
+                self.assertEqual(metadata["metadata"]["provenance"], "skillcraft")
+                self.assertEqual(saved_body, body)
+                self.assertEqual(tree_hash(draft), record["candidate_hash"])
+                again = self.reflect_with_model(row, proposal, calls, batch_id=index + 10)
+                self.assertEqual(again["status"], "already_reflected")
+                self.assertEqual(again["candidate_id"], first["candidate_id"])
+                (prompt, output, _, kwargs), = calls
+                self.assertIn("description", kwargs["output_schema"]["required"])
+                self.assertIn("Markdown body", prompt)
+                self.assertEqual(json.loads((output / "response.txt").read_text()), proposal)
+
+    def test_ambiguous_generated_metadata_stays_in_review(self):
+        header = "---\nname: meeting-actions\ndescription: "
+        body = "\n---\nPreserve the owner.\n"
+        for index, fields in enumerate((
+                {"skill_md": header + "Format totals #123: units." + body},
+                {"skill_md": header + "|\n  Format totals.\n  Keep each unit." + body},
+                {"skill_md": header + ">\n  Format totals.\n  Keep each unit." + body},
+                {"skill_md": header + "Format: totals.\ndescription: Duplicate." + body},
+                {"skill_md": header + "First.\ndescription: Second." + body},
+                {"skill_md": header + '"Open: quote' + body},
+                {"skill_md": header + "Format: totals.\n  notes: extra" + body},
+                {"skill_md": header + "Valid." + body, "description": "Different."},
+                {"skill_md": "Body.", "description": "x" * 1025},
+                {"skill_md": "Body.", "description": ["not a string"]},
+                {"skill_md": "Body.", "description": "  "},
+                {"skill_md": "", "description": "Valid."}), 1):
+            with self.subTest(index=index):
+                name = f"meeting-actions-{index}"
+                row = self.add_turn(index=index, topic=name)
+                calls = []
+                proposal = {**self.proposal(row, name=name), **fields}
+                proposal["skill_md"] = proposal["skill_md"].replace("name: meeting-actions", "name: " + name)
+                result = self.reflect_with_model(row, proposal, calls, batch_id=index)
+                self.assertEqual(result["status"], "needs_review", result.get("reason"))
+                self.assertTrue(result["reason"])
+                self.assertNotIn("#123", result["reason"])
+                self.assertIsNone(result.get("candidate_id"))
+                self.assertEqual(len(calls), 1)
+
     def test_reflect_rejects_complete_holdout_before_staging_new_skill(self):
         from scripts.learning_automation import automation_approval
 
@@ -880,6 +942,19 @@ class LearningReflectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "protected holdout"):
             learning_reflection._draft(self.config, "meeting-actions", None, proposal, "protected-answer", {}, [row])
         self.assertFalse((self.state / "candidates/protected-answer").exists())
+
+        # Formatting the old response must not make a protected copy eligible.
+        original = proposal["skill_md"].replace("Create an action list", "Create actions: an action list")
+        for field in ("skill_md", "description"):
+            with self.subTest(field=field):
+                fixture.write_text(original)
+                self.config["automation_inputs"] = automation_approval(self.config)
+                data = {**proposal, field: original}
+                if field == "description":
+                    data["skill_md"] = "Create an action list.\n"
+                with self.assertRaisesRegex(ValueError, "protected holdout"):
+                    learning_reflection._draft(self.config, "meeting-actions", None, data, "protected-answer", {}, [row])
+                self.assertFalse((self.state / "candidates/protected-answer").exists())
 
     def test_strict_ab_reference_only_scope_stages_candidate_for_review(self):
         source = self.root / ".agents/skills/meeting-actions"
@@ -1597,8 +1672,12 @@ class LearningReflectionTests(unittest.TestCase):
             dataset.write_bytes(content)
             approved[split] = {"path": dataset.name, "sha256": sha256(content).hexdigest(), "fixtures": {}}
 
+        proposal = self.proposal(row)
+        del proposal["matches"]
+        metadata, body = parse_frontmatter(proposal["skill_md"], required=True)
+        proposal.update(description=metadata["description"], skill_md=body)
         calls = []
-        with (patch("scripts.runtime.run_model", side_effect=self.fake_model(self.proposal(row), calls)),
+        with (patch("scripts.runtime.run_model", side_effect=self.fake_model(proposal, calls)),
               patch("scripts.learning_worker.approved_runner", return_value=nullcontext())):
             draft = run_batch(self.config, self.db, update=self.fail, reload_config=lambda: self.config, now=now)
             candidate_id = draft["items"][0]["result"]["candidate"]["candidate_id"]
@@ -1607,8 +1686,6 @@ class LearningReflectionTests(unittest.TestCase):
             self.assertNotIn("Independent holdout request", calls[0][0])
             self.assertIn("Return exactly one JSON object", calls[0][0])
             self.assertIn('"source_ids"', calls[0][0])
-            proposal = self.proposal(row)
-            del proposal["matches"]
             validate_output_schema(proposal, calls[0][3]["output_schema"])
             self.assertEqual([], learning_reflection.plan(self.db, self.config, existing=[]))
 

@@ -189,7 +189,7 @@ Set these fields inside `automation`.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `create` | `false` | Prepare a new skill from qualifying topic evidence. Requires `selection: all`. |
+| `create` | `false` | Prepare a new skill from qualifying topic evidence. Reflect formats the name and description locally. Ambiguous metadata stays in review. Requires `selection: all`. |
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
