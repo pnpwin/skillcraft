@@ -164,6 +164,33 @@ class ProcedureComparisonRetryTests(TestCase):
         self.assertEqual(self.prompts, ['comparison'])
         self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
 
+    def test_explicit_worker_keeps_only_issued_attempt_after_reserved_retry_is_declined(self):
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        original = after.reserve_attempt
+        reserved = []
+
+        def reserve(db, witness, *args, **kwargs):
+            result = original(db, witness, *args, **kwargs)
+            if result == 'reserved':
+                reserved.append(witness)
+                if ':retry:' in witness:
+                    self.current = {**self.config, 'automation_needs_approval': True}
+            return result
+
+        def run(*args, **kwargs):
+            self.prompts.append('comparison')
+            return {'status': 'rate_limited'}
+
+        with (patch.object(after, 'reserve_attempt', side_effect=reserve),
+              patch.object(runtime, '_run_once', run), patch.object(retries.time, 'sleep'),
+              self.assertRaises(InspectionStopped), self.db):
+            self.group(background=False)
+        base = 'fixture-turn:procedure-comparison'
+        self.assertEqual(reserved, [base, base + ':retry:procedure-comparison:0'])
+        self.assertEqual(self.prompts, ['comparison'])
+        self.assertEqual(self.attempts(), [base])
+
     def test_approval_is_rechecked_before_retry(self):
         from scripts.learning_scheduler_registry import InspectionStopped
 

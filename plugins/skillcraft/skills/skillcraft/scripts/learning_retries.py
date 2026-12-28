@@ -315,6 +315,10 @@ def run(once, prompt, output, model, *, retry_transient=True, **kwargs):
             # admission. Retain its charge as well as earlier attempts.
             if retry_witness and not error.previous_attempts:
                 release_attempt(db, retry_witness, batch)
+                if dispatch.current() is None:
+                    # Explicit retries were prepaid in their own transaction.
+                    # A stop in the caller must not roll back this refund.
+                    db.commit()
             error.previous_attempts += index
             raise
         if retry_witness and preflight_wait(result):
