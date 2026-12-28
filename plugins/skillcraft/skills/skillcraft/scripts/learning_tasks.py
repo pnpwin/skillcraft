@@ -82,16 +82,22 @@ def _contains_fixture(text, body):
     return not body.isalnum() or any(m[0] == body for m in re.finditer(r'\w+', text))
 
 
-def _quoted_fixture(text, body):
-    """Allow a common Markdown prefix without changing the example's own indentation."""
+def _catalog_fixture(text, body):
+    """A multiline example can have prose before it or a common Markdown prefix."""
     first, newline, _ = body.partition('\n')
-    if not newline or len(body) > len(text) or first not in text:
-        return False
-    prefixes = {line.removesuffix(first) for line in text.split('\n') if line.endswith(first)}
-    line_count = 1 + body.count('\n')
-    for prefix in prefixes:
-        if (prefix and not prefix.strip(' \t>') and len(body) + len(prefix) * line_count <= len(text)
-                and prefix + body.replace('\n', '\n' + prefix) in text):
+    if not newline:
+        return _contains_fixture(text, body)
+    start = 0
+    while (at := text.find(first + newline, start)) >= 0:
+        start = at + len(first) + 1
+        prefix = text[text.rfind('\n', 0, at) + 1:at]
+        # A substring starting partway through a line's indentation can
+        # change YAML structure. Require the same prefix on every line.
+        if not prefix or prefix.strip(' \t>'):
+            if text.startswith(body, at):
+                return True
+        elif (len(body) + len(prefix) * body.count('\n') <= len(text) - at
+              and text.startswith(body.replace('\n', '\n' + prefix), at)):
             return True
     return False
 
@@ -110,8 +116,7 @@ def catalog_guard(config):
         if not data or path is None or path.name != 'SKILL.md':
             return False
         text = data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
-        return _protected_copy(protected, text) or any(
-            _contains_fixture(text, body) or _quoted_fixture(text, body) for body in fixtures)
+        return _protected_copy(protected, text) or any(_catalog_fixture(text, body) for body in fixtures)
 
     return check
 

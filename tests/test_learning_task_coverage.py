@@ -326,17 +326,19 @@ class TaskCoverageTests(TestCase):
 
         f = self.prepare(mode='near')
         path = self.paths[self.target]
-        data = '  targets:\n  limit: 2'
         fixture = f.project / 'evals/shape.yaml'
-        fixture.write_text(data)
-        item = {'path': 'evals/shape.yaml', 'split': 'holdout', 'sha256': sha256(fixture.read_bytes()).hexdigest()}
-        guard = catalog_guard({'root': f.project, 'approval': {self.target: {'fixtures': [item]}}})
-        self.assertFalse(guard(path, data.lstrip().encode()))
-        for prefix in ('', '    ', '> ', '> > '):
-            with self.subTest(prefix=prefix):
-                quoted = '\n'.join(prefix + line for line in data.splitlines())
-                self.assertTrue(guard(path, quoted.encode()))
-                self.assertFalse(guard(path, quoted.replace('limit:', '  limit:').encode()))
+        for data, changed in (('  targets:\n  limit: 2', 'targets:\n  limit: 2'),
+                              ('  targets:\n    limit: 2', '    targets:\n    limit: 2')):
+            fixture.write_text(data)
+            item = {'path': 'evals/shape.yaml', 'split': 'holdout', 'sha256': sha256(fixture.read_bytes()).hexdigest()}
+            guard = catalog_guard({'root': f.project, 'approval': {self.target: {'fixtures': [item]}}})
+            for prefix in ('', '    ', '> ', '> > '):
+                with self.subTest(data=data, prefix=prefix):
+                    quoted = '\n'.join(prefix + line for line in data.splitlines())
+                    independent = '\n'.join(prefix + line for line in changed.splitlines())
+                    self.assertTrue(guard(path, quoted.encode()))
+                    self.assertFalse(guard(path, independent.encode()))
+                    self.assertFalse(guard(path, quoted.replace('limit:', '  limit:').encode()))
 
     def test_a_similar_independent_example_still_allows_catalog_comparison(self):
         f = self.prepare(mode='near')
