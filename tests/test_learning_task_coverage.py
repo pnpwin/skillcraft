@@ -326,7 +326,7 @@ class TaskCoverageTests(TestCase):
 
         f = self.prepare(mode='near')
         path = self.paths[self.target]
-        data = 'targets:\n  alpha: 1\nlimit: 2'
+        data = '  targets:\n    alpha: 1\n  limit: 2'
         fixture = f.project / 'evals/shape.yaml'
         fixture.write_text(data)
         item = {'path': 'evals/shape.yaml', 'split': 'holdout', 'sha256': sha256(fixture.read_bytes()).hexdigest()}

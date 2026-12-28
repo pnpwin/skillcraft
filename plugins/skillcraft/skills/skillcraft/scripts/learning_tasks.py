@@ -62,10 +62,15 @@ def _holdout_text_files(config, *, include_datasets=False):
         root = config['root']
         data = _read_inspection_input(root, local_path(root, name), digest, max_bytes=None)
         try:
-            body = data.decode('utf-8-sig').strip()
+            raw = data.decode('utf-8-sig')
         except UnicodeDecodeError:
             continue
+        body = raw.strip()
         if body:
+            # Keep the first line's indentation when finding the common
+            # prefix of a quoted file. Messages still use stripped text.
+            if include_datasets and (original := raw.strip('\r\n')) != body:
+                yield original
             yield body
             clean = _excerpt(body, limit=None)
             if clean and clean != body and clean != '[redacted]':
