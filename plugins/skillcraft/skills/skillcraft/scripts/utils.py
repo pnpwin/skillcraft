@@ -119,7 +119,7 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def tree_hash(path, *, recheck=None):
+def tree_hash(path, *, recheck=None, read_file=None):
     h = hashlib.sha256()
     if Path(path).is_symlink():
         raise ValueError(f'Symlink in snapshot: {path}')
@@ -129,7 +129,8 @@ def tree_hash(path, *, recheck=None):
         if p.is_file():
             if recheck is not None:
                 recheck()
-            h.update(p.relative_to(path).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+            content = p.read_bytes() if read_file is None else read_file(p)
+            h.update(p.relative_to(path).as_posix().encode() + b'\0' + content + b'\0')
     return h.hexdigest()
 
 

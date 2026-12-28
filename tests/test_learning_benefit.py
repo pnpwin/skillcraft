@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -234,8 +235,15 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(self.pending(reload_config=lambda: next(reloads))['results'], {'withdrawn': 1})
             self.assertEqual(self.summary()['judge']['calls_24h'], 0)
         with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
-            reloads = iter([self.config, self.config, denied])
-            self.assertEqual(self.pending(reload_config=lambda: next(reloads))['results'], {'discarded': 1})
+            current = self.config
+
+            def withdraw(*args, **kwargs):
+                nonlocal current
+                current = denied
+                return self.judge(*args, **kwargs)
+
+            with patch('scripts.learning_benefit_judge.run_model', side_effect=withdraw):
+                self.assertEqual(self.pending(reload_config=lambda: current)['results'], {'discarded': 1})
             self.assertEqual(self.summary()['judge']['calls_24h'], 1)
             self.assertEqual(self.summary()['versions'][0]['applied_tasks'], 0)
             self.assertEqual(self.pending()['results'], {})
@@ -267,7 +275,7 @@ class AssessmentTests(unittest.TestCase):
             model.assert_called_once()
 
     def test_scheduled_pass_runs_without_a_draft_but_manual_and_early_passes_do_not_judge(self):
-        from scripts import learning_worker
+        from scripts import learning_dispatch, learning_worker
 
         self.opt_in()
         self.turn('first')
@@ -275,14 +283,16 @@ class AssessmentTests(unittest.TestCase):
               patch('scripts.learning_worker.run_model', side_effect=self.fail),
               patch('scripts.runtime.run_model', side_effect=self.fail),
               patch('scripts.learning_batch._plan', return_value=[])):
-            report = learning_worker.work(self.config)
+            with learning.private_worker_file(self.config['state'] / 'worker.lock') as lock:
+                report = learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
             self.assertEqual(report['trigger']['kind'], 'scheduled')
             self.assertEqual(report['benefit_judge']['results'], {'judged': 1})
             self.turn('later')
             for trigger in ('manual', 'after_turn', 'catchup'):
                 early = {'status': 'done', 'trigger': {'kind': trigger}}
-                with learning.connection(self.config) as db:
-                    learning_worker._assess_due(self.config, db, early, self.fail, background=True)
+                with (learning.connection(self.config) as db,
+                      learning_dispatch.automatic(self.config, db, background=True)):
+                    learning_worker._assess_due(self.config, db, early, self.fail)
                 self.assertNotIn('benefit_judge', early)
             model.assert_called_once()
 
@@ -457,3 +467,78 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(row['loaded_tasks'], 1)
         self.assertEqual(row['models'], {'unknown': 1})
         self.assertIsNone(row['resources']['cost_usd']['total'])
+
+    def test_foreground_work_even_when_due_cannot_send_a_background_judgment(self):
+        from scripts import learning_worker
+
+        self.opt_in()
+        self.turn('first')
+        with (patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model,
+              patch('scripts.learning_worker.run_model', side_effect=self.fail),
+              patch('scripts.runtime.run_model', side_effect=self.fail),
+              patch('scripts.learning_batch._plan', return_value=[])):
+            report = learning_worker.work(self.config)
+            self.assertEqual(report['trigger']['kind'], 'scheduled')
+            self.assertNotIn('benefit_judge', report)
+            model.assert_not_called()
+
+    def test_withdrawal_while_collecting_evidence_stops_dispatch(self):
+        self.check_withdrawal(False, 'withdrawn')
+
+    def test_withdrawal_while_collecting_evidence_stops_commit(self):
+        self.check_withdrawal(True, 'discarded')
+
+    def check_withdrawal(self, after_call, state):
+        from scripts import learning_benefit_judge as judge
+
+        self.opt_in()
+        self.turn('first')
+        current = self.config
+        collect = judge._items
+
+        def withdraw(*args, **kwargs):
+            nonlocal current
+            for item in collect(*args, **kwargs):
+                if kwargs.get('focus') and model.called == after_call:
+                    current = None
+                yield item
+
+        with (patch.object(judge, '_items', side_effect=withdraw),
+              patch.object(judge, 'run_model', side_effect=self.judge) as model):
+            self.assertEqual(self.pending(reload_config=lambda: current)['results'], {state: 1})
+            self.assertEqual(model.call_count, int(after_call))
+            self.assertEqual(self.summary()['versions'][0]['applied_tasks'], 0)
+
+    def test_only_the_instruction_bytes_in_the_loaded_tree_can_be_sent(self):
+        self.opt_in()
+        self.turn('first')
+        read = learning.read_regular
+        skill = self.project / '.agents/skills/ledger/SKILL.md'
+
+        def different_revision(path, **kw):
+            if path == skill:
+                return b'Instruction from another revision.', 0o644
+            return read(path, **kw)
+
+        with (patch.object(learning, 'read_regular', side_effect=different_revision),
+              patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model):
+            self.assertEqual(self.pending()['results'], {})
+            model.assert_not_called()
+
+    def test_protected_json_is_independent_of_key_and_row_order(self):
+        self.automation['cases'] = {'ledger': {'train': 'train.json', 'holdout': 'holdout.json'}}
+        expected = [{'row': 42, 'qty': 11}, {'row': 31, 'qty': 27}]
+        for split, prompt in [('train', 'Collect yellow widgets.'), ('holdout', 'Find the copper bins.')]:
+            write_json(self.project / f'{split}.json',
+                       {'evals': [{'id': split, 'prompt': prompt, 'expectations': ['Include the count.'],
+                                   'checks': [{'type': 'json_multiset_equals', 'file': 'bins.json',
+                                               'text': 'Both bins are present.', 'value': expected}]}]})
+        self.opt_in()
+        self.turn('keys', answer='Report ' + json.dumps(expected, sort_keys=True))
+        self.turn('rows', answer=json.dumps(expected[::-1]))
+        self.turn('both', answer=json.dumps(expected[::-1], sort_keys=True))
+        self.turn('different', answer='Report [{"row": 31, "qty": 56}]')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(model.call_count, 1)
+            self.assertIn('56', model.call_args.args[0])

@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 from pathlib import Path
+import re
 import sqlite3
 from tempfile import TemporaryDirectory
 
@@ -91,8 +92,17 @@ def _instructions(config, receipt, protect, held):
     if _digest(str(path)) != source or tree_hash(path) != version:
         return None
     file = path / 'SKILL.md'
-    snapshot = learning.read_regular(file, max_bytes=128_000)
-    if not snapshot or protect(file, snapshot[0]) or tree_hash(path) != version:
+    snapshot = None
+
+    def read_file(member):
+        nonlocal snapshot
+        if member != file:
+            return member.read_bytes()
+        # The bytes we quote must themselves participate in the hash.
+        snapshot = learning.read_regular(file, max_bytes=128_000)
+        return snapshot[0] if snapshot else b''
+
+    if tree_hash(path, read_file=read_file) != version or not snapshot or protect(file, snapshot[0]):
         return None
     text = _excerpt(snapshot[0].decode('utf-8-sig'), limit=None)
     return text if not held(text) else None
@@ -102,15 +112,44 @@ def _protected(cases):
     from scripts.learning_reflection import _holdout_text_matches
 
     fields = list(cases)
+    structured = []
+
+    def words(text):
+        return Counter(re.findall(r'\w+', text.casefold()))
+
+    def add(case, value):
+        if isinstance(value, (dict, list)):
+            # Object keys and multiset rows can occur in any order, including
+            # inside a prose answer. Do not mask an unrelated single number.
+            raw = json.dumps(value, ensure_ascii=False)
+            tokens = words(_excerpt(raw, limit=None))
+            if tokens:
+                structured.append(tokens)
+            for child in value.values() if isinstance(value, dict) else value:
+                if isinstance(child, (str, dict, list)):
+                    add(case, child)
+        else:
+            text = value if isinstance(value, str) else json.dumps(value)
+            fields.append({'id': case['id'], 'prompt': text})
+
     for case in cases:
         protected = list(case.get('expectations') or ())
         for check in case.get('checks') or ():
             if isinstance(check, dict):
                 protected.extend(check[k] for k in ('text', 'value') if k in check)
         for content in protected:
-            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-            fields.append({'id': case['id'], 'prompt': text})
-    return _holdout_text_matches(fields, task_text=True)[0]
+            add(case, content)
+    matches, _ = _holdout_text_matches(fields, task_text=True)
+
+    def held(text):
+        if matches(text):
+            return True
+        if structured:
+            present = words(text)
+            return any(expected <= present for expected in structured)
+        return False
+
+    return held
 
 
 def _items(config, db, *, focus=None):
@@ -171,14 +210,20 @@ def _items(config, db, *, focus=None):
                    'other': [snapshots[r] for r in a['reads'] if r != receipt]}
 
 
-def _current(config, reload_config):
+def _enrollment(config, reload_config):
     from scripts.learning_batch import _scope_hash
 
     current = reload_config()
     if (not _allowed(current) or any(current.get(key) != config.get(key) for key in
             ('root', 'state', '_project_identity', 'task_profile', '_profile_journal'))
-            or _scope_hash(current) != _scope_hash(config)
-            or automation_approval(current) != current.get('automation_inputs')
+            or _scope_hash(current) != _scope_hash(config)):
+        raise ModelLaunchDenied('Benefit assessment enrollment changed')
+    return current
+
+
+def _current(config, reload_config):
+    current = _enrollment(config, reload_config)
+    if (automation_approval(current) != current.get('automation_inputs')
             or not learning.approval_still_current(current, learning.require_model_approval(current))):
         raise ModelLaunchDenied('Benefit assessment approval changed')
     return current
@@ -194,6 +239,9 @@ def _run(config, db, reload_config, item, seq):
         try:
             current = _current(config, reload_config)
             if any(proposal == item for proposal in _items(current, db, focus=item['attempt'])):
+                # Reading the retained pair and instruction tree can take time.
+                # Recheck external consent after the last evidence read.
+                _enrollment(config, reload_config)
                 return
         except (OSError, ValueError, EnrollmentUnavailable, InspectionStopped, sqlite3.Error):
             pass

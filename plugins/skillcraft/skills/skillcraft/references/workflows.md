@@ -176,7 +176,7 @@ flowchart TD
     ATTR -->|Yes| EXACT["Record the checked outcome for the loaded version"]
     ATTR -->|No| JOINT["Keep only a task result"]
     ATTEMPT -.-> ASSESS["Match the retained delivery to checks and independent Reflect verdicts"]
-    ASSESS --> MORE{"Ordinary scheduled pass, evidence gap and explicit judge permission?"}
+    ASSESS --> MORE{"Scheduled background pass, evidence gap and explicit judge permission?"}
     MORE -->|No| CURRENT_ESTIMATE["Report loads, supported applications, outcomes and uncertainty separately"]
     MORE -->|Yes| READY_JUDGE{"Exact local snapshot, unprotected pair, approved runner and both budgets?"}
     READY_JUDGE -->|No| CURRENT_ESTIMATE

@@ -551,8 +551,7 @@ cannot guarantee a provider charge or token cap. Inspect
 `current_assessment.judge` for measured usage and missing data.
 Reservations remain active through admission waits. The rolling charge
 starts at completion or when a later worker recovers an interrupted job.
-Proven unissued
-preflights release it. A timeout or transient failure can retry on a later
+Proven unissued preflights release it. A timeout or transient failure can retry on a later
 scheduled pass within budget when `scheduler.retry_transient_errors` allows it.
 
 The worker requires continuous Learning, session and full task capture,
@@ -565,10 +564,17 @@ enrolled auto-importing profile and matching project approval.
 A Hermes profile and the shared project have separate
 budgets. The shared journal never dispatches on a mirrored turn.
 
+Only a scheduled background worker with a native dispatch channel can
+start a judgment. Running `work` manually skips this step even when a batch
+is due. The worker rechecks enrollment after collecting evidence, before
+native submission and before saving a decision.
+
 The judge can receive the redacted request, the delivered answer, the
 exact read version of the local SKILL.md and categorical action and check
 records. Only eligible retained work is considered. Unavailable snapshots,
-linked sources and protected examples are skipped. The judge cannot call
+linked sources and protected examples are skipped. The check covers quoted
+expectations and structured answers, including reordered keys and rows.
+Approximate text matches can also withhold an unrelated example. The judge cannot call
 tools, run the task again or approve changes. Enabling this judge never
 enables A/B. Remove the object or set `enabled` to `false` and re-enable to
 stop new requests. Prior decisions remain available while their evidence

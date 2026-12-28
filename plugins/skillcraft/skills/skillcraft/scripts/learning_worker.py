@@ -2224,8 +2224,14 @@ def _follow_up(config, db, reader, **options):
     return run_batch(config, db, **options)
 
 
-def _assess_due(config, db, report, reload_config, *, background):
+def _assess_due(config, db, report, reload_config):
     """Only ordinary scheduled passes own the optional assessment queue."""
+    from scripts.learning_dispatch import current
+
+    # Explicit work can consume a due batch but has no native admission
+    # channel to recheck consent immediately before sending a model request.
+    if current() is None:
+        return
     setting = (config.get('automation') or {}).get('benefit_judge') or {}
     scheduled = report.get('trigger', {}).get('kind') == 'scheduled'
     if not setting.get('enabled') or not (
@@ -2235,8 +2241,7 @@ def _assess_due(config, db, report, reload_config, *, background):
     from scripts.learning_benefit_judge import run_pending
 
     def fresh():
-        if background:
-            require_worker_enrollment(config)
+        require_worker_enrollment(config)
         return reload_config()
 
     report['benefit_judge'] = run_pending(config, db, reload_config=fresh)
@@ -2291,7 +2296,7 @@ def work_profile(project, profile, lock_fd, *, selected=None, revoked_only=False
                 from scripts.learning_scheduler import next_queued
                 require_worker_enrollment(config)
                 report = run_batch(config, db, reload_config=reload_config)
-                _assess_due(config, db, report, reload_config, background=True)
+                _assess_due(config, db, report, reload_config)
                 allow_queue = service_queue_allowed(config)
                 reader = worker_reader(config, db, background=True)
                 if allow_queue and report.get('status') in {'not_due', 'no_evidence'}:
@@ -2433,7 +2438,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     report = run_batch(config, db, reflect_topic=reflect_topic,
                                        reload_config=reload_config, update=update, reserved_transfers=reserved)
                     if reflect_topic is None and not retry_blocked:
-                        _assess_due(config, db, report, reload_config, background=lock_fd is not None)
+                        _assess_due(config, db, report, reload_config)
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, budget_available

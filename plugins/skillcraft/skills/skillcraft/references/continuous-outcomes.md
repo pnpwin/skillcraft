@@ -272,7 +272,10 @@ Read `current_assessment` in `learning.py status PROJECT` next to
 `publications`. The latter retains the original lesson and its publication
 checks. Match its `source_id`, name and `candidate_hash` to a version row.
 The new report describes retained observations as of `as_of` in UTC.
-Reading status never runs a model. Missing history stays missing.
+Reading status recomputes the view locally from retained rows and never
+runs a model. Compare `data_version` to identify a changed estimate.
+`as_of` is the report time and can change on an identical reading.
+Missing history stays missing.
 
 Each row separates scope, profile, source, skill name, snapshot hash and
 client. The same task can load multiple skills. Its joint result alone
