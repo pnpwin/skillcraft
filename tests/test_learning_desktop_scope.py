@@ -313,6 +313,21 @@ class DesktopScopeTests(TestCase):
             self.path.rename(self.path.with_suffix('.archived'))
             self.assertFalse(priority.foreground())
 
+    def test_scoped_expiry_with_an_already_visible_terminal_stays_retired(self):
+        _, b = self.projects
+        x = self.turns[0]
+        with (mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64) as boot,
+              mock.patch.object(terminal.clock, 'now_ms', return_value=1000) as tick,
+              mock.patch.object(terminal.time, 'time', return_value=int(self.stamp.timestamp()))):
+            self.add_turn(b, x, submit=True)
+            self.assertTrue(priority.foreground())
+            self.finish(x)
+            tick.return_value += priority.MAX_OPEN_SECONDS * 1000
+            self.assertFalse(priority.foreground())
+            self.path.rename(self.path.with_suffix('.archived'))
+            boot.return_value = None
+            self.assertFalse(priority.foreground())
+
     def test_inactive_project_cannot_keep_the_shared_registry_unreadable_for_older_clients(self):
         _, b = self.projects
         (b / learning.CONFIG).write_text('{"schema_version":1,"enabled":false}')

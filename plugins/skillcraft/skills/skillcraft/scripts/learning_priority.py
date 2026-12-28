@@ -158,13 +158,14 @@ def live(db, *, record=None, dry_run=True, config=None):
     fallback = {}
     previous = _fallback_clocks(record)
     for seq, source_boot, start, provider, observed in starts:
-        key = sha256(str(seq).encode()).hexdigest() if isinstance(seq, tuple) else str(seq)
-        if previous.get(key) == 0:
+        scoped = isinstance(seq, tuple)
+        if seq in ended and not scoped:
+            continue
+        key = sha256(str(seq).encode()).hexdigest() if scoped else str(seq)
+        if previous.get(key) == 0 or seq in ended:
             # A peer seeing a terminal event cannot delete the SQLite start.
             # Keep its marker until the owner actually removes that row.
             fallback[key] = 0
-            continue
-        if seq in ended:
             continue
         if source_boot and boot:
             comparable = source_boot == boot and clock.number(start) is not None
