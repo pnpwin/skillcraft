@@ -59,23 +59,26 @@ def _date_sort(request, tail):
             return False
     # Ordering and grouping modifiers cannot be treated as retained fields.
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:within|inside|ties|order|sorted|grouped|alphabet\w*|a-z|z-a|revers\w*|'
+            or re.search(r'\b(?:within|inside|ties|order|sorted|group\w*|alphabet\w*|a-z|z-a|revers\w*|'
                          r'внутри|поряд\w*|алфавит\w*|отдельн\w*|наоборот|обратн\w*|(?:от)?сортирован\w*|'
-                         r'сгруппирован\w*)\b', text + ' ' + tail)):
+                         r'с?групп\w*)\b', text + ' ' + tail)):
         return False
-    # Accept a short field name or an explicit field marker. Two arbitrary
-    # words could be an ordering constraint, e.g. "keep names alphabetical".
+    # Only skip a recognizable field or output clause. Even a single
+    # arbitrary word can change the operation ("preserve partitions").
     sorts = []
     for part in re.split(r'\s*(?:[,.;!]|\b(?:and|и)\b)\s*', text):
         if not part:
             continue
         if re.fullmatch(r'(?:keep|keeping|retain|retaining|preserve|preserving) (?:the )?'
-                        r'[\w-]+(?: (?:ids?|numbers?|names?|codes?|values?|amounts?))?(?: column| field)?(?: in)?|'
-                        r'(?:сохрани|сохранив|сохраняя|с сохранением) (?:(?:поле|столбец|колонку) )?'
-                        r'(?:(?:номера?|коды?|имя|имена|значени[ея]|сумм[уы]) )?[\w-]+(?: в)?', part):
+                        r'(?:[\w-]+ (?:column|field)|(?:[\w-]+ )?'
+                        r'(?:ids?|numbers?|names?|codes?|values?|amounts?|totals?|owners?|labels?))(?: in)?|'
+                        r'(?:сохрани|сохранив|сохраняя|с сохранением) '
+                        r'(?:(?:поле|столбец|колонку) [\w-]+|(?:номера?|коды?|имя|имена|значени[ея]|'
+                        r'сумм[уы]|владельц(?:а|ев)|метк[уи])(?: [\w-]+)?)(?: в)?', part):
             continue
         if re.fullmatch(r'(?:save|export|return|write|сохрани|верни|запиши|выгрузи)'
-                        r'(?: (?:the )?[\w-]+)?(?: (?:as|in|to|в))?', part):
+                        r'(?: (?:the )?(?:csv|tsv|txt|md|markdown|json|file|result|output|records|rows|tasks|'
+                        r'файл|результат|записи|строки))?(?: (?:as|in|to|в))?', part):
             continue
         sorts.append(part)
     if len(sorts) != 1:
