@@ -127,6 +127,15 @@ non-macOS systems and does not accept a custom permission profile. Hermes rules
 are ignored for the evaluation command so the purpose-built OS profile, rather
 than a user's path rules, defines command access.
 
+## Optional Learning assessment
+
+The [benefit judge](configuration.md#optional-benefit-judge) can examine
+already delivered work in a connected profile. It uses a fresh one-turn
+profile with `platform_toolsets.cli` set to an empty list. It omits the
+toolset flag. The native receipt must report an empty catalog and zero
+tool definitions. A tool attempt invalidates the response. Hermes file
+evaluation and blind comparison retain their existing restrictions.
+
 ## Deterministic paired evaluation
 
 Every Hermes expectation must be covered by deterministic file checks; Hermes

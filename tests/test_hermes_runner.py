@@ -55,6 +55,31 @@ class HermesRunnerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(after={**self.after, 'api_request_id': 'unrelated'})
 
+    def test_text_judge_requires_an_empty_native_tool_list(self):
+        self.request.update(mode='judge', text_only=True)
+        self.assertEqual(self.check(before={**self.before, 'tools': []})['response_models'], ['example-served'])
+        for tools in (['read_file', 'write_file'], ['terminal']):
+            with self.assertRaises(ValueError):
+                self.check(before={**self.before, 'tools': tools})
+
+    def test_judge_mode_is_available_only_for_isolated_structured_text(self):
+        from unittest.mock import patch
+        from scripts.runtime import run_model
+
+        with tests.isolated_home() as home, patch.dict(os.environ, {'SKILLCRAFT_TEMP': str(home)}):
+            output = home / 'assessment'
+            options = dict(mode='judge', harness='hermes', output_schema={'type': 'object'})
+            with self.assertRaisesRegex(ValueError, 'Unsupported Hermes'):
+                run_model('Review the totals.', output, 'fixture:demo', **options)
+            with (patch('scripts.runtime.subprocess.Popen', side_effect=RuntimeError('stop before model')),
+                  self.assertRaisesRegex(RuntimeError, 'stop before model')):
+                run_model('Review the totals.', output, 'fixture:demo', text_only=True, **options)
+            request = read_json(output / 'request.json')
+            self.assertTrue(request['text_only'])
+            self.assertEqual(request['permissions'], [{'action': '*', 'resource': '*', 'effect': 'deny'}])
+            self.assertFalse(request['attach_skill'])
+            self.assertIsNone(request['skill_id'])
+
     def test_identical_provider_request_retry_keeps_native_proof(self):
         rows = [self.before, dict(self.before), self.after]
         self.assertEqual(hermes_runner.check_requests(

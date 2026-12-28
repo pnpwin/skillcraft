@@ -137,17 +137,21 @@ def _input_scope(entry):
             tuple(sorted((entry.get('multiple') or {}).items())))
 
 
-def _blocked_turns(db, tables, successes):
+def _blocked_turns(db, tables, successes, *, assessment=False):
     # A verified result can supply the native outcome for its own completed
     # turn. Other evidence (including later corrections) still takes priority.
     blocked = set()
-    for row in db.execute("SELECT id,harness,session,turn,details FROM observations "
+    for row in db.execute("SELECT id,harness,session,turn,details,kind FROM observations "
                           "WHERE kind IN ('success','failure','correction','historical_context',"
                           "'historical_repeated_source')"):
         if successes.get(_turn_key(row), {}).get('id') == row['id']:
             continue
-        blocked.add(_turn_key(row))
         details = json.loads(row['details'])
+        # A checked failure is ineligible for training. An independent
+        # examiner still needs to see the actual delivered answer.
+        if not (assessment and row['kind'] in ('success', 'failure', 'correction') and isinstance(details, dict)
+                and not (details.get('history_import') or details.get('historical_context'))):
+            blocked.add(_turn_key(row))
         if isinstance(details, dict) and isinstance(details.get('review_turn'), str):
             blocked.add((row['harness'], row['session'], details['review_turn']))
     for table, field in (('pending_feedback', 'target'), ('home_lesson_routes', 'source_turn')):
@@ -157,7 +161,7 @@ def _blocked_turns(db, tables, successes):
                 blocked.add((row['harness'], row['session'], row[field]))
     if 'home_skill_reads' in tables:
         blocked.update(map(tuple, db.execute('SELECT harness,session,turn FROM home_skill_reads')))
-    if 'evidence' in tables:
+    if 'evidence' in tables and not assessment:
         for row in db.execute("SELECT harness,session,turn,origin,kind FROM evidence "
                               "WHERE kind IN ('success','failure','correction')"):
             if not (row['origin'] == 'tool_check' and row['kind'] != 'failure' and _turn_key(row) in successes):
@@ -165,7 +169,7 @@ def _blocked_turns(db, tables, successes):
     return blocked
 
 
-def _entries(db, config, *, original=None, for_dispatch=False):
+def _entries(db, config, *, original=None, for_dispatch=False, assessment=False, only_turn=None):
     if 'sources' in config and 'sessions' not in config['sources']:
         return []
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -176,10 +180,15 @@ def _entries(db, config, *, original=None, for_dispatch=False):
 
     from scripts.learning_task_receipts import checked_diagnostics, checked_tasks
 
-    successes = checked_tasks(db, config, original=original)
-    successes.update(task_successes(db, config, original=original))
-    diagnostics = checked_diagnostics(db, config, original=original)
-    blocked = _blocked_turns(db, tables, successes)
+    if assessment:
+        # Never substitute a derived condition, diagnostic or checked file
+        # for the actual request and answer being assessed.
+        successes, diagnostics = {}, {}
+    else:
+        successes = checked_tasks(db, config, original=original)
+        successes.update(task_successes(db, config, original=original))
+        diagnostics = checked_diagnostics(db, config, original=original)
+    blocked = _blocked_turns(db, tables, successes, assessment=assessment)
     # A later result must not overwrite an inference already cited by a lesson.
     # Keep the original witness for tasks that were checked on first sight.
     inferred, checked, result_only = {}, set(), set()
@@ -217,6 +226,7 @@ def _entries(db, config, *, original=None, for_dispatch=False):
         order += """ OR (u.harness='codex' AND a.bindings='{}'
             AND u.diagnostic='Recovered Desktop text only. No skill or tool evidence.'
             AND EXISTS (SELECT 1 FROM codex_dialogue_order o WHERE o.session=u.session AND o.turn=u.turn))"""
+    selected = ' AND (t.harness,t.session,t.turn)=(?,?,?)' if only_turn else ''
     rows = db.execute(f"""
         SELECT t.*, u.case_key, u.excerpt AS user_excerpt, a.excerpt AS assistant_excerpt, a.bindings,
                {columns}
@@ -224,8 +234,8 @@ def _entries(db, config, *, original=None, for_dispatch=False):
         JOIN messages u ON u.harness=t.harness AND u.session=t.session AND u.turn=t.turn AND u.role='user'
         JOIN messages a ON a.harness=t.harness AND a.session=t.session AND a.turn=t.turn AND a.role='assistant'
         {joins}
-        WHERE {order} ORDER BY u.seq
-    """)
+        WHERE ({order}){selected} ORDER BY u.seq
+    """, only_turn or ())
     from scripts.learning_codex_continuity import digest, sources
 
     continuations, unread = sources(db, config, tables)
@@ -241,7 +251,8 @@ def _entries(db, config, *, original=None, for_dispatch=False):
     matches_holdout, _ = _holdout_text_matches(holdout, task_text=True)
     # Even short turns can be sent with a catalog checked against these
     # fixtures. Reopen them by approved hash before dispatch, once per pass.
-    holdout_text = tuple(_holdout_text_files(config)) if for_dispatch else None
+    holdout_text = tuple(_holdout_text_files(config, include_datasets=True) if assessment
+                         else _holdout_text_files(config)) if for_dispatch else None
     excluded = set(config.get('excluded_skills', ()))
     skills = config.get('skills', {})
     for row in rows:
@@ -257,7 +268,7 @@ def _entries(db, config, *, original=None, for_dispatch=False):
         if evidence and any(_excerpt(fact, limit=None) != fact or '[redacted]' in fact
                             for fact in evidence.get('checks', ())):
             continue
-        if _turn_key(row) in checked and _turn_key(row) not in successes:
+        if not assessment and _turn_key(row) in checked and _turn_key(row) not in successes:
             # A valid owner check does not attest a later answer. Withdrawing
             # it still invalidates the source instead of creating an inference.
             continue
@@ -314,7 +325,7 @@ def _entries(db, config, *, original=None, for_dispatch=False):
             # No inferred method from a truncated or untrusted answer.
             details['answer'] = ''
             details['result_only'] = True
-        if row['full_prompt'] or row['full_answer'] or continued:
+        if assessment or row['full_prompt'] or row['full_answer'] or continued:
             if holdout_text is None:
                 holdout_text = tuple(_holdout_text_files(config))
             if any(_contains_fixture(text, body) for body in holdout_text for text in (prompt, original_answer, answer)):
@@ -354,6 +365,8 @@ def _entries(db, config, *, original=None, for_dispatch=False):
     relations = _holdout_relation_turns(db, config)
     eligible = [row for row in entries if not _relation_holdout_turn(row, relations)]
     eligible = list(_without_holdout(db, eligible, holdout, relation_turns=relations))
+    if assessment:
+        return eligible  # Each completed attempt, with no preceding dialogue.
     from scripts.learning_dialogue import attach_previous_dialogue
 
     eligible = attach_previous_dialogue(db, eligible)

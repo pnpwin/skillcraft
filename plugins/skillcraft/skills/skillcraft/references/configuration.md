@@ -194,6 +194,7 @@ Set these fields inside `automation`.
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
 | `permissions` | Existing policy | Optional boolean [operation permissions](#learning-permissions). |
+| `benefit_judge` | Disabled | Optional [independent assessment of delivered work](#optional-benefit-judge) with two required budgets. |
 | `ab_before_apply` | `false` for the automatic preset, built-in policy and implicit local `all`. Authored policies with an explicit selection mode or a legacy source list retain `true` when omitted. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
 | `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
@@ -525,6 +526,74 @@ inherits periodic Improve when `periodic_review` is omitted.
   `learning.py rollback PROJECT --linked LESSON_ID` reverses an eligible
   linked Reflect publication.
 
+### Optional benefit judge
+
+The [current estimate](continuous-outcomes.md#current-assessment) uses local
+evidence by default. To allow extra model calls on completed tasks, add this
+object inside an authored `automation` policy and re-run `enable` for the
+affected scope. These example limits are per journal over a rolling 24 hours.
+
+```json
+{
+  "benefit_judge": {
+    "enabled": true,
+    "max_calls_24h": 3,
+    "max_input_bytes_24h": 64000
+  }
+}
+```
+
+Both limits must be positive integers when enabled. Each judge job reserves
+one runner attempt and the UTF-8 bytes of its assessment prompt. A runner
+can send several provider requests. The byte limit excludes the runner's
+system instructions, transport overhead and generated output. These limits
+cannot guarantee a provider charge or token cap. Inspect
+`current_assessment.judge` for measured usage and missing data.
+Reservations remain active through admission waits. The rolling charge
+starts at completion or when a later worker recovers an interrupted job.
+Proven unissued preflights release the reservation.
+
+The worker skips prompts larger than 128,000 UTF-8 bytes before queuing,
+regardless of the budget. For a queued prompt that exceeds the entire
+approved byte limit, it records `over_input_limit` without a charge
+and continues with shorter jobs.
+An approved increase can make that prompt eligible. Temporary exhaustion
+of either rolling allowance pauses the queue with `budget_exhausted`.
+A timeout or transient failure can retry on a later
+scheduled pass within budget when `scheduler.retry_transient_errors` allows it.
+
+The worker requires continuous Learning, session and full task capture,
+reuse tracking, background work, Reflect, and an approved model for that
+client. It uses the skill's harness settings first, then the automation
+harnesses, choosing `judge_model` or `model` for the matching harness.
+Every skill in a shared delivery must permit the same route.
+The [Codex runner](codex-runner.md#evaluation-and-evidence) requires
+confirmation of an isolated thread before submitting the task.
+The Hermes profile worker requires macOS, `ab_before_apply: false`, an
+enrolled auto-importing profile and matching project approval.
+A Hermes profile and the shared project have separate
+budgets. The shared journal never dispatches on a mirrored turn.
+
+Only a scheduled background worker with a native dispatch channel can
+start a judgment. Running `work` manually skips this step even when a batch
+is due. An empty scheduled Hermes scan can assess a completed task even
+when there is no draft. An early wake for a pair of tasks cannot. The
+worker rechecks enrollment after collecting evidence, before native
+submission and before saving a decision.
+
+The judge can receive the redacted request, the delivered answer, the
+exact read version of the local SKILL.md and categorical action and check
+records. Only eligible retained work is considered. Unavailable snapshots,
+linked sources and protected examples are skipped. The check covers quoted
+expectations and structured answers, including reordered keys and rows.
+The worker also skips JSON text that needs more redaction after decoding
+Unicode escapes. Approximate text matches can withhold an unrelated
+example. The judge cannot call
+tools, run the task again or approve changes. Enabling this judge never
+enables A/B. Remove the object or set `enabled` to `false` and re-enable to
+stop new requests. Prior decisions remain available while their evidence
+is retained. Existing approvals grant no new calls on upgrade.
+
 ### Periodic review
 
 Add an optional `periodic_review` object inside `automation` and re-run `enable`
@@ -738,6 +807,7 @@ are supported only with OpenCode. Codex and Hermes reject them.
 | Natural trigger evaluation and trigger-based optimization loop | Yes | Yes | macOS, native skill loading |
 | Schema-checked description proposal with `improve_description.py` | Yes | Yes | Yes, with the configured Hermes runner |
 | Model-judged grading and blind comparison | Yes | Yes | Unavailable |
+| [Assessment of delivered work](#optional-benefit-judge) | Opt-in | Opt-in | Opt-in on macOS with a connected no-A/B profile |
 
 Controlled Codex comparisons use an isolated profile with web search, apps and
 plugins disabled. The runner checks the effective feature flags and MCP server

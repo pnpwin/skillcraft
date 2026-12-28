@@ -163,6 +163,19 @@ def permission_status(config):
             'requires_ab': policy['ab_before_apply'], 'reasons': reasons}
 
 
+def benefit_budget(policy):
+    """Only explicit, bounded, separately approved requests can use a judge."""
+    settings = policy.get('benefit_judge', {})
+    limits = ('max_calls_24h', 'max_input_bytes_24h')
+    if (not isinstance(settings, dict) or set(settings) - {'enabled', *limits}
+            or type(settings.get('enabled', False)) is not bool
+            or any(type(settings[k]) is not int or not 1 <= settings[k] < 2**63 for k in limits if k in settings)
+            or (settings.get('enabled') and any(k not in settings for k in limits))):
+        raise ValueError('automation.benefit_judge needs boolean enabled and positive integer budgets '
+                         'max_calls_24h and max_input_bytes_24h when enabled')
+    return settings if settings.get('enabled') else {}
+
+
 def parse_automation(raw):
     if 'automation' not in raw:
         return None
@@ -175,8 +188,9 @@ def parse_automation(raw):
         if section in value:
             options(value, section)
     permission_settings(value.get('permissions', {}))
+    benefit_budget(value)
     accepted = flags | CONTINUOUS_DEFAULTS.keys() | {'permissions', 'interval_days', 'max_candidates_per_batch',
-                'cases', 'harnesses', 'periodic_review'}
+                'cases', 'harnesses', 'periodic_review', 'benefit_judge'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')
     selection = selection_mode(raw)

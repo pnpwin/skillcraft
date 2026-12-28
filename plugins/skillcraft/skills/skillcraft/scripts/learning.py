@@ -2755,6 +2755,11 @@ def staged_candidates(state, *, limit=20):
                 continue
             details = {key: record.get(key) for key in
                        ('id', 'name', 'kind', 'status', 'candidate_hash', 'source_hash', 'created_at', 'catalog')}
+            source = record.get('source_path') or record.get('target_path')
+            if isinstance(source, str):
+                from scripts.learning_journal import _digest
+
+                details['source_id'] = _digest(source)
             if record.get('basic_checks'):
                 details['basic_checks'] = record['basic_checks']
             if record.get('code_verification'):
@@ -3443,13 +3448,16 @@ def main(argv=None):
                         'status': 'ready' if rules['harnesses'] else 'waiting_for_native_model',
                         'cost': 'Reflect and review can use model quota. A/B adds separate model calls.',
                     }
+                records = (staged_candidates(config['state'], limit=None)
+                           if home is None or args.command == 'status' else [])
                 if args.command == 'status':
                     from scripts.learning_journal import status as turn_status
-
+                    from scripts.learning_outcomes import current_assessment
                     from scripts.learning_timing_store import status as timing_status
 
                     summary['turn_capture'] = turn_status(db, config)
                     summary['request_timing'] = timing_status(db)
+                    summary['current_assessment'] = current_assessment(db, config, candidates=records)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':
@@ -3485,7 +3493,6 @@ def main(argv=None):
                     capture_diagnostics = codex_diagnostics(config['root'])
                     if capture_diagnostics:
                         summary['codex_capture'] = {'recent': capture_diagnostics}
-                records = staged_candidates(config['state'], limit=None)
                 summary['candidates'] = records[:20]
                 publication_states = {'applied_checked', 'applied_verified', 'applied_manual',
                                       'applied_manual_unverified', 'rolled_back'}

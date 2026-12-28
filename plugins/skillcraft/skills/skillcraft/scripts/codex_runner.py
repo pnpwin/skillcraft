@@ -549,7 +549,7 @@ def _verify_candidate_description(path, name, candidate):
 
 
 def _environment(candidate, skills, controlled, version, mode="quality", *, catalog_only=False,
-                 text_only=False, descriptions_visible=False):
+                 text_only=False, descriptions_visible=False, isolated_judge=False):
     background = []
     for skill in skills:
         if skill.get("name") == (candidate or {}).get("id"):
@@ -575,6 +575,8 @@ def _environment(candidate, skills, controlled, version, mode="quality", *, cata
     evidence = {}
     if text_only:
         profile.update(features=dict.fromkeys(_TEXT_FEATURES, False), mcp_servers=[])
+    if isolated_judge:
+        profile["isolated_dynamic_tools"] = evidence["isolated_dynamic_tools"] = True
     if descriptions_visible:
         profile.update(features=dict.fromkeys(_CONTROLLED_FEATURES, False), mcp_servers=[])
         evidence["skill_descriptions"] = "visible"
@@ -657,6 +659,9 @@ def _validate_request(r):
     if float(r.get("timeout_seconds", 180)) <= 0:
         raise ValueError("timeout_seconds must be positive")
     skill_path = r.get("skill_path")
+    if r.get("isolated_judge") and (r.get("text_only") is not True or r["mode"] != "judge"
+                                   or r.get("operation", "run") != "run" or skill_path):
+        raise ValueError("An isolated judge requires a text-only baseline")
     if skill_path and not Path(skill_path).is_absolute():
         raise ValueError("skill_path must be absolute")
     if "trigger_context" in r:
@@ -794,6 +799,22 @@ def _trigger_result(telemetry, skill_id):
     return False if telemetry.get("transport_health") else None
 
 
+def _start_thread(rpc, params, *, isolated_judge=False):
+    if isolated_judge:
+        params = {**params, "isolatedDynamicTools": True, "dynamicTools": [], "environments": [],
+                  "baseInstructions": "Independently judge the supplied text. Never use tools."}
+    reply = rpc.request("thread/start", params)
+    if isolated_judge:
+        # Older App Servers may ignore an unfamiliar field. Require positive
+        # confirmation before admitting the turn or sending any task text.
+        thread = reply.get("thread") if isinstance(reply, dict) else None
+        if (not isinstance(thread, dict) or reply.get("isolatedDynamicTools") is not True
+                or reply.get("instructionSources") != [] or thread.get("ephemeral") is not True
+                or thread.get("environments") != [] or thread.get("turns") != []):
+            raise RuntimeError("Codex did not confirm an isolated judge thread without built-in tools")
+    return reply
+
+
 def run_request(r, *, dispatch=None):
     _validate_request(r)
     output = Path(r["output"])
@@ -915,7 +936,7 @@ def run_request(r, *, dispatch=None):
                             "permissions": "skillcraft", "approvalPolicy": "never",
                             "runtimeWorkspaceRoots": [r["directory"]], "serviceName": "skillcraft",
                             "developerInstructions": r.get("instructions")}
-            thread = rpc.request("thread/start", start_params)
+            thread = _start_thread(rpc, start_params, isolated_judge=r.get("isolated_judge", False))
             thread_obj = thread.get("thread", thread) if isinstance(thread, dict) else {}
             thread_id = thread_obj.get("id")
             if not thread_id:
@@ -926,7 +947,7 @@ def run_request(r, *, dispatch=None):
                 _verify_empty_mcp(rpc, thread_id=thread_id)
         env_result = _environment(candidate, skill_list, r.get("controlled", False), version, r["mode"],
                                   catalog_only=operation == "probe", text_only=r.get("text_only", False),
-                                  descriptions_visible=controlled_catalog)
+                                  descriptions_visible=controlled_catalog, isolated_judge=r.get("isolated_judge", False))
         _json(output / "environment.json", env_result)
         if operation == "probe":
             status = "completed"
