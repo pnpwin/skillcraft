@@ -568,7 +568,8 @@ def _attempted(db, scope_hash, defer_since):
 
 
 def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
-         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None, checkpoint=None):
+         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None, checkpoint=None,
+         on_commit=None):
     """Plan ordinary comparisons, or count them without materializing task evidence."""
     empty = {'ready_groups': 0, 'ready_tasks': 0, 'waiting_for_pair': 0,
              'deferred_tasks': 0} if queue_view else []
@@ -684,7 +685,7 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     from scripts.learning_codex_continuity import checkpoints_current
 
     for group in groups:
-        if not checkpoints_current(db, config, group):
+        if not checkpoints_current(db, config, group, on_commit=on_commit):
             continue
         rows = [materialize(entry) for entry in group]
         ids = sorted(row['id'] for row in rows)

@@ -1293,7 +1293,7 @@ def _rank_scheduled_candidates(config, db, candidates):
 
 
 def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None, pair_only=False,
-          catchup_only=False, schedule_pass=None, defer_since=None, semantic=None, reserved_sources=()):
+          catchup_only=False, schedule_pass=None, defer_since=None, semantic=None, reserved_sources=(), on_commit=None):
     profile_tasks = config.get('task_profile') is not None
     reflection_only = reflect_topic is not None or profile_tasks or pair_only or catchup_only
     cap = limit or candidate_limit(automation)
@@ -1305,7 +1305,7 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
             (schedule_pass if cap > 1 else schedule_pass // 2) % 2))
         tasks = learning_tasks.plan(db, config, reserve_topic=reflect_topic, pair_only=pair_only,
                                     recent_first=recent_first, scope_hash=scope_hash, defer_since=defer_since,
-                                    semantic=semantic)
+                                    semantic=semantic, on_commit=on_commit)
     if reflection_only:
         groups = []
     else:
@@ -1637,6 +1637,19 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
         if batch is not None and reflect_topic is not None and after_turn_id is None:
             return {'status': 'blocked', 'reason': 'Resume the running batch before requesting early review', 'items': []}
         if batch is None:
+            # Scheduled work normally uses the raw connection. Only a plan
+            # with a live Goal dependency needs an interruptible commit.
+            claim = reader
+
+            def check_at_commit(approved):
+                nonlocal claim
+                from scripts.learning_scheduler_registry import WorkerInspection
+
+                if claim is db:
+                    claim = WorkerInspection(db, approved)
+                else:
+                    claim.require_at_commit(approved)
+
             scheduled = reflect_topic is None and due(db, automation, now=now, include_tasks=False, paused=paused)
             pair_only = reflect_topic is None and not scheduled and _pair_ready(db, automation)
             catchup_only = reflect_topic is None and not scheduled and not pair_only
@@ -1665,7 +1678,8 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 from scripts.learning_reflection import POLICY
                 from scripts import learning_activity
                 if queued['witness'].startswith(learning_activity.PREFIX) and not row_ids:
-                    planned = learning_activity.plan(config, db, queued, scope_hash, reload_config, reader=reader)
+                    planned = learning_activity.plan(config, db, queued, scope_hash, reload_config, reader=reader,
+                                                     on_commit=check_at_commit)
                 else:
                     slot = sha256(f'{POLICY}:{queued["topic"]}'.encode()).hexdigest()[:20]
                     planned = ([{'operation': 'reflect', 'name': slot, 'topic': queued['topic'],
@@ -1677,7 +1691,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 planned = _plan(config, db, automation, scope_hash, reflect_topic=reflect_topic,
                                 limit=1 if reflect_topic is not None else None, pair_only=pair_only,
                                 catchup_only=catchup_only, schedule_pass=schedule_pass, defer_since=defer_since,
-                                semantic=semantic, reserved_sources=reserved_sources)
+                                semantic=semantic, reserved_sources=reserved_sources, on_commit=check_at_commit)
             if claim_check:
                 claim_check()
             if reflect_topic is None and _table_exists(db, 'task_wakes'):
@@ -1700,7 +1714,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     # Leave later turns and the underlying observations intact.
                     db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=? AND status='pending'",
                                (stamp, after_turn_id))
-                reader.commit()
+                claim.commit()
                 return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
             db.execute(
                 "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic,after_turn_id,schedule_kind) "
@@ -1737,9 +1751,9 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 if reserve_attempt(db, PREFIX + retry_lesson, batch_id, now=now, claim_reader=claim_reader) != 'reserved':
                     db.execute("UPDATE learning_batches SET status='blocked' WHERE id=?", (batch_id,))
                     db.execute("UPDATE learning_batch_items SET status='blocked' WHERE batch_id=?", (batch_id,))
-                    reader.commit()
+                    claim.commit()
                     return {'status': 'deferred_budget', 'items': []}
-            reader.commit()
+            claim.commit()
             batch = reader.execute("SELECT * FROM learning_batches WHERE id=?", (batch_id,)).fetchone()
         else:
             batch_id = batch["id"]

@@ -337,6 +337,12 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
             self.assertEqual(json.loads(item['rows'][0]['details'])['previous_dialogue']['answer'], ANSWER)
 
     def test_goal_queue_rechecks_home_when_a_reader_delays_commit(self):
+        self.check_blocked_goal_commit(clear=False)
+
+    def test_goal_queue_rechecks_unread_clear_when_a_reader_delays_commit(self):
+        self.check_blocked_goal_commit(clear=True)
+
+    def check_blocked_goal_commit(self, *, clear):
         from contextlib import closing
         import sqlite3
         from scripts import learning_home
@@ -355,7 +361,10 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
             other.execute('SELECT COUNT(*) FROM observations').fetchone()
 
             def withdraw(_):
-                home['excluded_skills'] = ['local-only']
+                if clear:
+                    self.write([fixture.event('thread_goal_cleared', threadId=SESSION)])
+                else:
+                    home['excluded_skills'] = ['local-only']
                 other.rollback()
 
             with patch('scripts.learning_scheduler_registry.time.sleep', side_effect=withdraw) as waiting:
@@ -364,6 +373,9 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         self.assertEqual(self.queue(), [pending])
         with learning.connection(self.config) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='task'").fetchone()[0], 0)
+            if clear:
+                self.assertEqual(learning_tasks._entries(db, self.config), [])
+                return
             reader = WorkerInspection(db, lambda: True)
             self.assertEqual(len(learning_activity.plan(self.config, db, pending, 'fixture', None, reader=reader)), 1)
             reader.commit()
@@ -371,6 +383,68 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
             with patch.object(learning_home, 'home_configuration', return_value=home):
                 db.execute('BEGIN')
                 reader.commit()
+
+    def test_scheduled_goal_claim_rechecks_before_consuming_the_deadline(self):
+        from scripts import learning_batch, learning_home, learning_reflection
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.finish(self.root())
+        pending, = self.queue()
+        home = {'selection': 'all'}
+
+        def exclude(statement):
+            if statement.lstrip().startswith('INSERT INTO learning_batch_items'):
+                home['excluded_skills'] = ['local-only']
+
+        with patch.object(learning_reflection, 'reflect', return_value={'status': 'nothing_to_save'}) as reflect:
+            with (patch.object(learning_home, 'home_configuration', return_value=home),
+                  self.assertRaises(InspectionStopped), learning.connection(self.config) as db):
+                db.set_trace_callback(exclude)
+                learning_batch.run_batch(self.config, db, update=self.fail)
+            self.assertTrue(home.get('excluded_skills'))
+            reflect.assert_not_called()
+            self.assertEqual(self.queue(), [pending])
+            with learning.connection(self.config) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='task'").fetchone()[0], 0)
+                learning_batch.run_batch(self.config, db, update=self.fail)
+            reflect.assert_called_once()
+            row, = reflect.call_args.args[3]
+            self.assertEqual(json.loads(row['details'])['answer'], ANSWER)
+
+    def test_unavailable_home_does_not_remove_a_goal_exclusion(self):
+        from scripts import learning_desktop
+
+        policy = self.enable_improvement()
+        self.finish(self.root())
+        settings = self.home / learning.CONFIG
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps(dict(policy, scope='home', exclude=['local-only'])))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        marker = learning.learning_state(self.home) / 'enabled'
+        original = learning.read_learning_config
+
+        def unavailable(root):
+            if root == self.home:
+                raise PermissionError('synthetic read failure')
+            return original(root)
+
+        with patch.object(learning_desktop, '_desktop_rollout', wraps=learning_desktop._desktop_rollout) as opened:
+            for path in (settings, marker):
+                with self.subTest(path=path.name):
+                    saved = path.read_bytes()
+                    try:
+                        path.write_text('{')
+                        self.assertEqual(self.entries(), [])
+                    finally:
+                        path.write_bytes(saved)
+            with patch.object(learning, 'read_learning_config', unavailable):
+                self.assertEqual(self.entries(), [])
+            opened.assert_not_called()
+        settings.write_text(json.dumps(dict(policy, scope='home')))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
 
     def pause(self, text=ANSWER):
         self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL, text))

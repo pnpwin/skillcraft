@@ -106,14 +106,16 @@ def _policy_identity(config, *, check=None):
     return _recorded_identity(config)
 
 
-def home_configuration(config, *, clock_only=False):
+def home_configuration(config, *, clock_only=False, strict=False):
     from scripts.learning import config_for
 
     if config.get('scope') != 'project' or not _enabled(config):
         return None
     try:
-        home = config_for(Path.home(), trusted_internal=True, _clock_only=clock_only)
+        home = config_for(Path.home(), trusted_internal=True, _clock_only=clock_only, _for_recovery=strict)
     except (OSError, KeyError, TypeError, ValueError):
+        if strict:
+            raise
         return None
     return home if _enabled(home) and home.get('scope') == 'home' else None
 

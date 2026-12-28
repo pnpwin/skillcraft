@@ -176,13 +176,15 @@ def previous(db, session, turn):
 
 def _current_stamp(config, profile):
     from scripts import learning_desktop as desktop
+    from scripts.learning_scheduler_registry import EnrollmentUnavailable, checking_enrollment
 
     try:
         # A Home exclusion can change independently of the project grant.
-        current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
+        with checking_enrollment():
+            current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
         if current and current['fingerprint'] == config['fingerprint']:
             return desktop._approval_stamp(current)
-    except (OSError, KeyError, ValueError):
+    except (OSError, KeyError, TypeError, ValueError, EnrollmentUnavailable):
         return None
 
 
@@ -238,7 +240,7 @@ def _sources(db, config, profile, stamp, *, owners=None):
     return result, unread
 
 
-def checkpoints_current(db, config, group):
+def checkpoints_current(db, config, group, *, on_commit=None):
     """Recheck only the selected Goal results after acquiring the journal writer."""
     expected = {(entry['session'], turn): answer for entry in group
                 for turn, answer in entry.get('goal_sources', {}).items()}
@@ -255,12 +257,18 @@ def checkpoints_current(db, config, group):
     stamp = _current_stamp(config, profile)
     if stamp is None:
         return False
-    current, _ = _sources(db, config, profile, stamp, owners=expected)
-    if current != expected:
+
+    def eligible():
+        current, _ = _sources(db, config, profile, stamp, owners=expected)
+        return current == expected
+
+    if not eligible():
         return False
-    if isinstance(db, WorkerInspection):
-        # A separate reader can still delay the automatic queue commit.
-        db.require_at_commit(lambda: _current_stamp(config, profile) == stamp)
+    # A reader can delay commit while Home changes or the Goal resumes.
+    if on_commit is not None:
+        on_commit(eligible)
+    elif isinstance(db, WorkerInspection):
+        db.require_at_commit(eligible)
     return True
 
 

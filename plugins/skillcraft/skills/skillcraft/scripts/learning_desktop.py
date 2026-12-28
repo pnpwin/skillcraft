@@ -37,7 +37,7 @@ def _policy(project, profile, *, live=False, denial=None, recheck=False, priorit
     if priority_only or not runner or config.get('automation_needs_approval'):
         return {**config, 'context_only': True} if live else None
     # Without the original inventory we cannot rule out a read of an excluded skill.
-    home = learning_home.home_configuration(config, clock_only=recheck)
+    home = learning_home.home_configuration(config, clock_only=recheck, strict=recheck)
     if any(c and (c.get('excluded_skills') or c.get('excluded_sources') or c.get('selection') != 'all')
            for c in (config, home)):
         return {**config, 'context_only': True} if live else None
