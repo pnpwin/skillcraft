@@ -128,6 +128,17 @@ class LearningRankingTests(unittest.TestCase):
         self.assertEqual(holdout[0]["prompt"], train[0]["checks"][0]["value"])
         self.assertEqual(5, _ranking_priority(config, self.db, item))
 
+    def test_json_check_keys_also_reach_the_author(self):
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo")])
+        item, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        train, holdout = derived_cases(item["rows"])
+        rows = [dict(row) for row in item["rows"]]
+        details = json.loads(rows[0]["details"])
+        for key, priority in (("owner", 4), (holdout[0]["prompt"], 5)):
+            check = {"type": "json_equals", "file": "output.json", "value": {"data": [{key: "Ada"}]}}
+            rows[0]["details"] = json.dumps(dict(details, proof={}, case=dict(train[0], checks=[check])))
+            self.assertEqual(priority, _ranking_priority(config, self.db, dict(item, rows=rows)))
+
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",
                      "session": "s1", "turn": "t1"}

@@ -1144,7 +1144,7 @@ def _has_independent_pair(config, db, name, rows, *, candidate=None, creation_to
                 # beyond the excerpt, without comparing the holdout to itself.
                 rows, payload = _creation_training_inputs(name, creation_topic, rows, splits['train'])
                 matches, _ = _holdout_text_matches(splits['holdout'])
-                if not payload['evidence'] or _contains_holdout_text(payload, matches):
+                if not payload['evidence'] or _contains_holdout_text(payload, matches, include_keys=True):
                     return False
         else:
             return False

@@ -496,12 +496,15 @@ def _holdout_text_matches(holdout, *, task_text=False):
     return matches, prompts
 
 
-def _contains_holdout_text(value, matches):
+def _contains_holdout_text(value, matches, *, include_keys=False):
     if isinstance(value, str):
         return matches(value)
     if isinstance(value, dict):
-        return any(_contains_holdout_text(item, matches) for item in value.values())
-    return isinstance(value, (list, tuple)) and any(_contains_holdout_text(item, matches) for item in value)
+        # A JSON check can use user-provided strings as property names.
+        value = value.items() if include_keys else value.values()
+    elif not isinstance(value, (list, tuple)):
+        return False
+    return any(_contains_holdout_text(item, matches, include_keys=include_keys) for item in value)
 
 
 def _holdout_relation_turns(db, config):
