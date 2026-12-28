@@ -2341,6 +2341,11 @@ is initialized. A fresh completed turn or accepted evaluation checks the deadlin
 An explicit `work` checks it when no new event has arrived. An early lesson keeps
 the next batch date. The due batch ranks candidates with approved independent
 checks ahead of drafts awaiting cases and prioritizes reproducible defects.
+When comparison is permitted for a new skill with session-derived checks,
+the scheduler checks the holdout against the same training observations
+and check values the author will see. The held-out task stays available
+for evaluation. An existing draft still needs a check
+independent of its full source history.
 It uses the oldest available journal order as a tie-breaker, with a stable
 source-local order for legacy records that share no timestamp.
 `verify-now` evaluates a chosen candidate immediately. Each project or

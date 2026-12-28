@@ -7,22 +7,23 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "plugins/skillcraft/skills/skillcraft"
-sys.path.insert(0, str(SCRIPTS))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import isolated_home
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA
+from scripts.learning_automation import apply_permissions, parse_automation
 from scripts.learning_batch import (
-    _has_independent_pair, _ranking_priority, _rank_scheduled_candidates,
-    _revision_has_independent_holdout,
+    _ensure_schema, _has_independent_pair, _plan, _ranking_priority,
+    _rank_scheduled_candidates, _revision_has_independent_holdout,
 )
-from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
+from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA, classify, derived_cases, save_feedback
 from scripts.learning_reflection import SCHEMA as REFLECTION_SCHEMA
-from scripts.learning_batch import _ensure_schema
 
 
 class LearningRankingTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_home())
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         base = Path(self.temp.name)
@@ -52,6 +53,91 @@ class LearningRankingTests(unittest.TestCase):
             "operation": operation, "name": name, "topic": topic,
             "source_table": source, "rows": rows or [],
         }
+
+    def confirmed_topics(self, tasks, *, comparison=True, permissions=None, first_check=None):
+        raw = {"selection": "all", "automation": dict(
+            self.config["automation"], max_candidates_per_batch=1, ab_before_apply=comparison)}
+        if permissions is not None:
+            raw["automation"]["permissions"] = permissions
+        config = apply_permissions(dict(self.config, automation=parse_automation(raw),
+                                        sources=["sessions"], managed_defaults=False), raw)
+        for i, (topic, owner) in enumerate(tasks):
+            session = f"session-{i}"
+            prompt = f"Create an action list in {topic}.csv from the meeting notes: {owner} owns this action."
+            check = {"file": topic + ".csv", "contains": "Owner"}
+            feedback = "I verified it works.\n"
+            if first_check and i == 0:
+                # The structured check survives even when it is beyond the retained excerpt.
+                feedback += "More context. " * 60 + "\n"
+                check["contains"] = first_check
+            feedback += "[skillcraft-check:" + json.dumps(check) + "]"
+            self.db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
+                            "VALUES('codex',?,'task','assistant','{}')", (session,))
+            self.db.execute("INSERT INTO observed_turns VALUES('codex',?,'task',?,'saved')", (session, prompt))
+            save_feedback(self.db, "codex", session, "feedback", "task", feedback, classify(feedback), reflect=True)
+        return config
+
+    def test_ready_creation_precedes_older_repeated_example_before_the_limit(self):
+        config = self.confirmed_topics([("solo", "Ada"), ("solo", "Ada"), ("team", "Mira"), ("team", "Jo")])
+        first = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        both = _plan(config, self.db, config["automation"], "scope", schedule_pass=2, limit=2)
+        self.assertEqual(["team"], [item["name"] for item in first])
+        self.assertEqual([("create", "team"), ("create", "solo")],
+                         [(item["operation"], item["name"]) for item in both])
+        self.assertEqual([2, 1], [len(item["rows"]) for item in both])
+        self.assertEqual([4, 5], [_ranking_priority(config, self.db, item) for item in both])
+
+    def test_ready_creation_keeps_the_holdout_and_rejects_source_overlap(self):
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo"), ("solo", "Mira")])
+        item, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        self.assertEqual(("create", "team"), (item["operation"], item["name"]))
+        train, holdout = derived_cases(item["rows"])
+        self.assertEqual((1, 1), (len(train), len(holdout)))
+        self.assertEqual(4, _ranking_priority(config, self.db, item))
+        # A staged draft might already have seen either row. Keep its full source check.
+        self.assertFalse(_has_independent_pair(config, self.db, "team", item["rows"], candidate={"kind": "new"}))
+        self.assertEqual(5, _ranking_priority(config, self.db, dict(item, operation="reflect")))
+        rows = [dict(row) for row in item["rows"]]
+        rows[0]["case_id"] = holdout[0]["id"]
+        self.assertEqual(5, _ranking_priority(config, self.db, dict(item, rows=rows)))
+        # A training ID on a held-out row also puts that row in the author's input.
+        rows = [dict(row) for row in item["rows"]]
+        rows[1]["case_id"] = train[0]["id"]
+        self.assertEqual(5, _ranking_priority(config, self.db, dict(item, rows=rows)))
+
+    def test_no_comparison_keeps_reflection_first(self):
+        config = self.confirmed_topics([("solo", "Ada"), ("team", "Mira"), ("team", "Jo")], comparison=False)
+        with patch("scripts.learning_batch._rank_scheduled_candidates", side_effect=AssertionError):
+            first, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        self.assertEqual("reflect", first["operation"])
+
+    def test_denied_comparison_does_not_promote_a_fresh_pair(self):
+        config = self.confirmed_topics([("solo", "Ada"), ("team", "Mira"), ("team", "Jo")],
+                                       permissions={"comparison": False})
+        self.assertTrue(config["automation"]["ab_before_apply"])
+        self.assertFalse(config["learning_permissions"]["comparison"])
+        first, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        self.assertEqual(("create", "solo"), (first["operation"], first["name"]))
+
+    def test_check_value_containing_held_out_prompt_is_not_independent(self):
+        held = "Create an action list in team.csv from the meeting notes: Jo owns this action."
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo")], first_check=held)
+        item, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        train, holdout = derived_cases(item["rows"])
+        self.assertNotIn(held, item["rows"][0]["excerpt"])
+        self.assertEqual(holdout[0]["prompt"], train[0]["checks"][0]["value"])
+        self.assertEqual(5, _ranking_priority(config, self.db, item))
+
+    def test_json_check_keys_also_reach_the_author(self):
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo")])
+        item, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        train, holdout = derived_cases(item["rows"])
+        rows = [dict(row) for row in item["rows"]]
+        details = json.loads(rows[0]["details"])
+        for key, priority in (("owner", 4), (holdout[0]["prompt"], 5)):
+            check = {"type": "json_equals", "file": "output.json", "value": {"data": [{key: "Ada"}]}}
+            rows[0]["details"] = json.dumps(dict(details, proof={}, case=dict(train[0], checks=[check])))
+            self.assertEqual(priority, _ranking_priority(config, self.db, dict(item, rows=rows)))
 
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",
@@ -114,6 +200,8 @@ class LearningRankingTests(unittest.TestCase):
             snapshots[split] = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
         self.config["automation_inputs"] = {"cases": {"draft": snapshots}}
         self.assertTrue(_has_independent_pair(self.config, self.db, "draft", []))
+        source = {"case_id": holdout[0]["id"], "details": "{}", "independent": "different"}
+        self.assertFalse(_has_independent_pair(self.config, self.db, "draft", [source], creation_topic="draft"))
 
         holdout_path = self.root / "holdout.json"
         holdout_path.write_text(json.dumps({"evals": train}), encoding="utf-8")

@@ -418,7 +418,7 @@ flowchart TD
     CLAIM -->|No or unreadable| KEEP_FIRST
     CLAIM -->|After-turn task| PAIR_INPUTS
     CLAIM -->|Lesson retry| RETRY
-    DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
+    DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit. For a fresh creation from sessions, check the holdout against author training rows"]
     SCAN --> PAIR_INPUTS{"Cross-session comparison with eligible turns and unchanged summaries after waiting?"}
     PAIR_INPUTS -->|Yes| PAIRS["Compare procedures with grounded quotes"]
     PAIR_INPUTS -->|No comparison needed| ANY
