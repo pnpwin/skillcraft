@@ -119,8 +119,14 @@ class DesktopScopeTests(TestCase):
             worker = learning_dispatch.Worker(self.configs[0], worker_db)
             busy.execute('BEGIN IMMEDIATE')
             self.hook(event, missing_receipt=True)
-            self.assertEqual(worker.demand(provider), 'foreground_active')
-            self.assertIsNone(worker.demand(timing._tag('provider', 'independent')))
+            # Background Learning sets INTERNAL after opening the worker.
+            with mock.patch.dict(os.environ, {learning.INTERNAL: '1'}):
+                self.assertEqual(worker.demand(provider), 'foreground_active')
+                self.assertIsNone(worker.demand(timing._tag('provider', 'independent')))
+                send = mock.Mock()
+                with self.assertRaises(BrokenPipeError):
+                    worker.grant(send, route=provider, alive=lambda: False)
+                send.assert_not_called()
             self.assertFalse(priority.live(worker_db))
             self.assertFalse(priority.live(busy))
             busy.rollback()
@@ -209,6 +215,8 @@ class DesktopScopeTests(TestCase):
         turn = self.turns[1]
         config = self.configs[1]
         learning_scheduler.register(config)
+        # An initialized cursor allows reads while a writer holds the journal.
+        desktop.reconcile(str(b), self.event(b))
         self.add_turn(b, turn)
         with learning.connection(config) as busy:
             busy.execute('BEGIN IMMEDIATE')
@@ -219,7 +227,8 @@ class DesktopScopeTests(TestCase):
                 self.assertEqual(kwargs.get('timeout'), 0)
                 return original(path, **kwargs)
 
-            with mock.patch.object(learning.sqlite3, 'connect', side_effect=connect):
+            with mock.patch.object(learning.sqlite3, 'connect', side_effect=connect), \
+                    mock.patch.object(desktop, '_scan', side_effect=AssertionError('busy writer before scan')):
                 self.hook(self.event(b, turn=turn, name='UserPromptSubmit'))
             self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
         self.assertEqual(self.collected(), [[], []])
@@ -260,11 +269,49 @@ class DesktopScopeTests(TestCase):
         self.add_turn(nested, turn)
         self.hook(self.event(nested, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
         self.assertTrue(priority.foreground())
+        original = learning.read_learning_config
+
+        def temporary(path):
+            if path == nested:
+                raise PermissionError('workspace temporarily unavailable')
+            return original(path)
+
+        with mock.patch.object(learning, 'read_learning_config', side_effect=temporary):
+            self.assertIn(priority.UNAVAILABLE, priority.foreground())
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
         (nested / '.skillcraft').mkdir()
         (nested / learning.CONFIG).write_text(json.dumps({'schema_version': 1, 'enabled': False}))
         with mock.patch.object(terminal, '_probe', side_effect=AssertionError('workspace opted out')):
             self.assertFalse(priority.foreground(dry_run=True))
             self.assertFalse(priority.foreground())
+
+    def test_pending_signal_rechecks_after_waits_and_never_grants_new_capture(self):
+        from scripts import learning_scheduler
+
+        nested = self.projects[1] / 'nested'
+        nested.mkdir()
+        turn = self.turns[0]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(nested, turn)
+        entry = self.event(nested, turn=turn, name='UserPromptSubmit')
+        config = desktop._policy(str(nested), self.profile, live=True)
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        opt_out = json.dumps({'schema_version': 1, 'enabled': False})
+        policy.write_text(opt_out)
+        with mock.patch.object(terminal, 'reference', side_effect=AssertionError('stale callback')):
+            terminal.pending_activity(config, entry, 'fixture')
+        policy.unlink()
+        self.hook(entry, missing_receipt=True)
+        self.assertTrue(priority.foreground())
+
+        def change_during_probe(*args, **kwargs):
+            policy.write_text(opt_out)
+            return None
+
+        with mock.patch.object(terminal, '_probe', side_effect=change_during_probe):
+            self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
 
     def test_scoped_submit_protects_only_its_provider_without_recording_text(self):
         a, b = self.projects

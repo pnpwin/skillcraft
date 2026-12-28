@@ -706,6 +706,11 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                 return {'status': 'transcript_rejected'}
             # Never spend the interactive hook deadline waiting for a writer.
             with learning.connection(config, **({'timeout': 0} if live_submit else {})) as db:
+                if live_submit:
+                    # A fully provisioned journal can be read under a competing
+                    # writer. Detect that conflict before scanning the transcript.
+                    db.execute('BEGIN IMMEDIATE')
+                    db.rollback()
                 db.execute(CURSOR)
                 cursor = db.execute('SELECT position,latest,progress FROM codex_recovery_cursor WHERE source=?',
                                     (source,)).fetchone()

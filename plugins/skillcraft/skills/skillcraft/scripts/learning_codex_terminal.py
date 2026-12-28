@@ -103,14 +103,18 @@ def reference(config, session, turn, meta, *, scoped=False):
         return None
 
 
-def approved(config, ref):
-    """Check under the writer lock without rediscovering skills."""
-    from scripts import learning
+def approved(config, ref, *, peer=False):
+    """Recheck the live workspace. Only a scheduler reader can run inside a worker."""
+    from scripts import learning, learning_scheduler_registry as registry
 
     try:
-        current = learning.config_for(config.get('desktop_workspace', config['root']), _clock_only=True)
+        current = learning.config_for(config.get('desktop_workspace', config['root']),
+                                      trusted_internal=peer, _clock_only=True)
         return bool(current and timing.enabled(current) and current['state'] == config['state']
-                    and _approval(current) == ref[2])
+                    and _approval(current) == (ref[2] if ref else _approval(config)))
+    except OSError as error:
+        registry.enrollment_error(error)
+        return False
     except _INVALID:
         return False
 
@@ -212,6 +216,8 @@ def pending_activity(config, event, provider):
     if not record or (stop and identity not in _pending(record)):
         return
     if not stop:
+        if not approved(config, None):
+            return
         meta = {'timing': {'live': True}, 'rollout': event['transcript_path']}
         ref = reference(config, session, turn, meta, scoped=True)
         if not ref:
@@ -256,8 +262,9 @@ def pending_providers(db, record, config, *, dry_run):
                     or not clock.number(position)):
                 del pending[identity]
                 continue
+            selected = {**config, 'desktop_workspace': workspace}
             with registry.checking_enrollment():
-                if not approved({**config, 'desktop_workspace': workspace}, item['ref']):
+                if not approved(selected, item['ref'], peer=True):
                     del pending[identity]
                     continue
         except (FileNotFoundError, NotADirectoryError):
@@ -277,6 +284,10 @@ def pending_providers(db, record, config, *, dry_run):
                 pending[identity] = {**item, 'ref': [stamp, result[0], grant, result[1]]}
         except _INVALID:
             pass  # An unavailable rollout cannot prove the request ended.
+        with registry.checking_enrollment():
+            if not approved(selected, item['ref'], peer=True):
+                del pending[identity]
+                continue
         active.add(timing._opaque(item.get('provider')))
     if not dry_run and pending != original:
         db.check()
