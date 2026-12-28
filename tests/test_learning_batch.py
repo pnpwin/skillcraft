@@ -12,6 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import isolated_home
+from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_batch import batch_status, due, run_batch
 
 
@@ -735,6 +736,7 @@ class LearningBatchTests(unittest.TestCase):
     def test_draft_hides_holdout_from_optimizer_and_failed_check_never_applies(self):
         from scripts.learning_batch import create_candidate
 
+        self.db.executescript(JOURNAL_SCHEMA)
         self.db.execute("""CREATE TABLE observations(
             id INTEGER PRIMARY KEY, witness TEXT UNIQUE, harness TEXT, session TEXT, turn TEXT,
             kind TEXT, topic TEXT, skill TEXT, version TEXT, independent TEXT, excerpt TEXT,
@@ -786,10 +788,12 @@ class LearningBatchTests(unittest.TestCase):
         from scripts.learning_batch import create_candidate
         from scripts.learning_observations import declared_check
 
+        self.db.executescript(JOURNAL_SCHEMA)
         self.config['automation'].update(ab_before_apply=True, auto_apply=False)
         settings = {'harnesses': {'codex': {'model': 'stand-in'}}}
         check = declared_check('[skillcraft-check:{"file":"team.csv","contains":"PrivateColumn"}]')
         rows = [{'id': i, 'kind': 'success', 'case_id': None, 'independent': f'family-{i}',
+                 'harness': 'codex', 'session': f'session-{i}', 'turn': 'task',
                  'excerpt': 'Confirmed', 'details': json.dumps({
                      'prompt': f'Create team.csv from the meeting notes: {owner} agreed to call.',
                      'check': check})} for i, owner in enumerate(('OwnerTrain', 'OwnerHoldout'), 1)]
@@ -849,6 +853,7 @@ class LearningBatchTests(unittest.TestCase):
         from scripts.learning_batch import create_candidate
         from scripts.learning_dispatch import Deferred
 
+        self.db.executescript(JOURNAL_SCHEMA)
         self.config["automation"]["auto_apply"] = True
         settings = {"harnesses": {"opencode": {"model": "provider/test"}}}
         if lost_node:
@@ -858,6 +863,7 @@ class LearningBatchTests(unittest.TestCase):
         holdout = {"id": "holdout", "prompt": "Create a receipt for order 21.",
                    "trigger_negatives": [*negative, negative[0]]}
         observations = [{"id": 1, "case_id": "train", "independent": "training",
+                         "harness": "codex", "session": "receipt", "turn": "task",
                          "kind": "success", "excerpt": "Verified receipt",
                          "details": json.dumps({"prompt": train["prompt"]})}]
         counts = {"tp": 3, "fp": 1, "tn": 5, "fn": 0, "valid": 9, "errors": 0}
@@ -918,7 +924,7 @@ class LearningBatchTests(unittest.TestCase):
         from scripts.learning_batch import create_candidate
         from scripts.learning_observations import SCHEMA
 
-        self.db.executescript(SCHEMA)
+        self.db.executescript(JOURNAL_SCHEMA + SCHEMA)
         self.config['automation']['harnesses'] = ({'opencode': {'model': 'fixture/offline'}}
                                                    if interruption == 'issued' else {'codex': {'model': 'test'}})
         self.config['automation']['auto_apply'] = True

@@ -728,6 +728,10 @@ approval, valid model and input settings, and eligible training evidence. For
 `selection: all`, ordinary per-skill revisions also require current approved
 train/holdout datasets and fixtures. Scheduled creation can use approved
 deterministic cases and may save a draft before an independent holdout exists.
+When a holdout exists, SkillCraft checks the source turns and the actual author
+input, including structured checks, before drafting. If they overlap, the item
+returns `awaiting_checks` without calling the author. This check also applies
+to later batch slots and to drafts with automatic comparison disabled.
 Without scheduled `automation`, the ordinary revision worker may call models
 only for a skill with its own approved model settings and eligible evidence. A
 due scan with no eligible items records an empty batch and makes no model calls.
