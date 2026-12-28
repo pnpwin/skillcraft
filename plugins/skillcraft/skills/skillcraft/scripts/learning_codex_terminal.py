@@ -278,6 +278,13 @@ def pending_providers(db, record, config, *, dry_run):
         except _INVALID:
             del pending[identity]
             continue
+        # A duplicate Submit can take both paths. A direct Stop may have
+        # committed before its rollout gets a terminal line. Check just
+        # the indexed receipt for this exact turn, never the message text.
+        if db.execute("""SELECT 1 FROM messages WHERE harness='codex' AND session=? AND turn=?
+                         AND role IN ('assistant','abandoned')""", (session, turn)).fetchone():
+            del pending[identity]
+            continue
         try:
             result = _probe(config, grant, session, turn, stamp, position, token, not dry_run, scoped=True)
             if result is True:

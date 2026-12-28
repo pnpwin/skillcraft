@@ -390,6 +390,33 @@ class DesktopScopeTests(TestCase):
                 self.assertEqual(states.count(str(self.configs[0]['state'])), 1)
                 self.assertEqual(states.count(str(self.configs[1]['state'])), 3)
 
+    def test_direct_stop_releases_a_duplicate_busy_submit_in_either_order(self):
+        from scripts import learning_scheduler as scheduler
+
+        a, _ = self.projects
+        config = self.configs[0]
+        scheduler.register(config)
+        inventory = {'root': str(a), 'versions': [], 'automation': True}
+        for turn, busy_first in zip(self.turns[:2], (False, True)):
+            self.add_turn(a, turn)
+            event = {**self.event(a, turn=turn, name='UserPromptSubmit'), 'prompt': 'Check the plan.'}
+            with (self.subTest(busy_first=busy_first), mock.patch.object(capture, 'inventory', return_value=inventory),
+                  mock.patch.object(learning, 'wake'), mock.patch.object(scheduler, 'arm')):
+                if not busy_first:
+                    self.hook(event)
+                with learning.connection(config) as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    self.hook(event)
+                    db.rollback()
+                if busy_first:
+                    self.hook(event)
+                self.assertTrue(any(row.get('codex_pending') for row in registry.read().values()))
+                self.assertTrue(priority.foreground())
+                self.hook(self.event(a, turn=turn, name='Stop'))
+                self.assertFalse(priority.foreground())
+                self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+        self.assertEqual(self.collected(), [self.turns[:2], []])
+
     def test_lost_stop_receipt_retires_the_hold_without_a_terminal(self):
         from scripts import learning_scheduler as scheduler
 

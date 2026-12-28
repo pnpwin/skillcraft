@@ -1358,7 +1358,9 @@ live turn and workspace.
 The entry holds the session and turn IDs, relative workspace, a reference
 to the rollout, approval and timing metadata and a provider digest.
 It contains no prompt or reply and adds no attempt or latency sample.
-Stop clears that turn's entry. A verified end, changed approval, new boot
+Stop clears that turn's entry. If a duplicate Submit took both paths,
+the next check can also see the matching reply receipt in the journal
+without reading message text. A verified end, changed approval, new boot
 or the usual time limit ends its effect even without Stop. A dry run leaves
 the registry unchanged. The timer checks for new or finished turns before
 each admission. It can reuse an empty result from an unchanged journal
