@@ -1199,6 +1199,9 @@ unverified edit as an instruction.
 
 Reflect checks the file identity, ownership and current permission before
 including the body. It binds the fresh proposal to the checked version.
+The initial task catalog, focused comparisons and extra pages withhold
+instructions that quote a complete approved holdout fixture, even inside
+a larger example. A missing comparison cannot justify creating a new skill.
 Before sending a follow-up, including after a wait, Reflect checks the
 tasks and comparison text against the current protected examples. If the
 tasks are no longer eligible or the text now contains a protected example,

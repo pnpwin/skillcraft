@@ -463,7 +463,7 @@ flowchart TD
     CHECK_PAGE -->|No match, more entries| CHECK_PAGE
     CHECK_PAGE -->|Already covered| NO_TASK_EDIT
     CHECK_PAGE -->|One eligible edit or all pages clear| TASK_CHECK
-    CHECK_PAGE -->|Conflict or incomplete check| PREVIEW
+    CHECK_PAGE -->|Protected example, conflict or incomplete check| PREVIEW
     COVERAGE -->|Linked| LINKED["Verify source grant, patch and independent review"]
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK

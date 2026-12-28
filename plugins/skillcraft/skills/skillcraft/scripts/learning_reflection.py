@@ -1021,6 +1021,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
     )
     from scripts.learning_selection import _scope_candidates
     from scripts.learning_task_target import TargetGap
+    from scripts.learning_tasks import catalog_guard
     from scripts.learning_worker import EDITABLE, editable_path
     from scripts.utils import parse_frontmatter, tree_hash
 
@@ -1127,10 +1128,10 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                                 and skill_source(owner, owner_settings) == source):
                             if owner is home:
                                 if home_protected is None:
-                                    home_protected = holdout_resource_guard(home)
+                                    home_protected = catalog_guard(home)
                                 owner_protected = home_protected
                             else:
-                                owner_protected = holdout_resource_guard(owner)
+                                owner_protected = catalog_guard(owner) if tasks else holdout_resource_guard(owner)
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
                 if owner_protected is None:
@@ -1169,13 +1170,26 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                 continue
             except ValueError:
                 continue
+            def withheld(text):
+                if protect_text and protect_text(text):
+                    return True
+                if not tasks or not text:
+                    return False
+                try:
+                    encoded = text.encode('utf-8')
+                except UnicodeError:
+                    return True
+                return any(guard(path, encoded) for guard in guards)
+
+            # YAML can remove indentation and decode escapes before the
+            # description is included in the catalog.
             raw_description = str(metadata.get('description', ''))
-            if protect_text and protect_text(raw_description):
+            if withheld(raw_description):
                 gap = TargetGap('policy')
                 descriptions.append({'description': '', 'excerpt': ''})
                 continue
             description = _excerpt(raw_description, limit=350) if protect_text else sanitize(raw_description)[:350]
-            if tasks and protect_text and protect_text(description):
+            if tasks and description != raw_description and withheld(description):
                 gap = TargetGap('policy')
                 descriptions.append({'description': '', 'excerpt': '', 'complete': False})
                 continue
@@ -1238,7 +1252,7 @@ def _catalog(config, bound, evidence, *, repeated_lesson=None, protect_text=None
                     body = body.replace('\r\n', '\n').replace('\r', '\n')
                     clean_body = _excerpt(body, limit=None)
                     size = len(json.dumps(clean_body, ensure_ascii=False).encode('utf-8'))
-                    if protect_text and protect_text(clean_body):
+                    if withheld(clean_body):
                         gap = TargetGap('policy')
                     elif not owner_only and size > remaining:
                         gap = (TargetGap('context', source, initial) if name not in bound and size <= TASK_CATALOG_BODY_BYTES
@@ -1891,7 +1905,11 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             _persist(db, identity, topic, rows, linked)
         return linked
     try:
-        protected = holdout_resource_guard(config)
+        if tasks or home_inference:
+            from scripts.learning_tasks import catalog_guard
+            protected = catalog_guard(config)
+        else:
+            protected = holdout_resource_guard(config)
     except (OSError, KeyError, TypeError, ValueError):
         return {'status': 'reflection_preflight_error',
                 'reason': 'Could not verify approved holdout before reading skill context'}

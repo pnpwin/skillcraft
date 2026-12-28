@@ -6,10 +6,10 @@ import json
 import re
 import sqlite3
 
+from scripts import learning_experience
 from scripts.harness import HARNESSES
 from scripts.learning import CASE_TAG, prompt_key
 from scripts.learning_defaults import candidate_limit
-from scripts.learning_experience import holdout_resource_guard
 from scripts.learning_observations import (LEGACY_EXCERPT_LIMIT, OUTCOMES, STOP,
                                            WORD, topic_for, write_observation)
 from scripts.learning_reflection import (MAX_TURNS, SCHEMA, _holdout_cases, _holdout_relation_turns,
@@ -42,8 +42,8 @@ def _protected_copy(protected, text):
     return False
 
 
-def _holdout_text_files(config):
-    """Also recognize literal fixture copies surrounded by prose in extended messages."""
+def _holdout_text_files(config, *, include_datasets=False):
+    """Recognize complete approved text files even when surrounded by prose."""
     from scripts.learning import local_path
     from scripts.learning_history import _excerpt
     from scripts.learning_observations import _read_inspection_input
@@ -52,19 +52,26 @@ def _holdout_text_files(config):
     for splits in (config.get('automation_inputs') or {}).get('cases', {}).values():
         if snapshot := splits.get('holdout'):
             fixtures.update(snapshot.get('fixtures', {}))
+            if include_datasets:
+                fixtures[snapshot['path']] = snapshot['sha256']
     for approval in (config.get('approval') or {}).values():
         fixtures.update((f['path'], f['sha256']) for f in approval.get('fixtures', []) if f['split'] == 'holdout')
+        if include_datasets and (snapshot := approval.get('datasets', {}).get('holdout')):
+            fixtures[snapshot['path']] = snapshot['sha256']
     for name, digest in fixtures.items():
         root = config['root']
         data = _read_inspection_input(root, local_path(root, name), digest, max_bytes=None)
         try:
-            body = data.decode('utf-8-sig').strip()
+            raw = data.decode('utf-8-sig')
         except UnicodeDecodeError:
             continue
-        if body:
+        # A catalog quotation preserves the first line's indentation.
+        # Stripping it alone could change the structure of a YAML example.
+        body = raw.strip('\r\n') if include_datasets else raw.strip()
+        if body.strip():
             yield body
             clean = _excerpt(body, limit=None)
-            if clean and clean != body and clean != '[redacted]':
+            if clean and clean != body.strip() and clean != '[redacted]':
                 yield clean
 
 
@@ -73,6 +80,52 @@ def _contains_fixture(text, body):
         return False
     # A single scalar such as "1" should not match part of an unrelated number.
     return not body.isalnum() or any(m[0] == body for m in re.finditer(r'\w+', text))
+
+
+def _catalog_fixture(text, body):
+    """A multiline example can have prose before it or a common Markdown prefix."""
+    def inside_word(position):
+        return position > 0 and re.match(r'\w\w', text[position - 1:position + 1])
+
+    first, newline, _ = body.partition('\n')
+    head = first + newline
+    breaks = body.count('\n')
+    start = 0
+    while (at := text.find(head, start)) >= 0:
+        # A partial word can overlap the next complete example.
+        start = at + 1
+        if inside_word(at):
+            continue
+        prefix = text[text.rfind('\n', 0, at) + 1:at] if newline else ''
+        # A substring starting partway through a line's indentation can
+        # change YAML structure. Require the same prefix on every line.
+        if prefix.strip(' \t>'):
+            prefix = ''
+        end = at + len(body) + len(prefix) * breaks
+        if end > len(text) or inside_word(end):
+            continue
+        if text.startswith(body.replace('\n', '\n' + prefix) if prefix else body, at):
+            return True
+    return False
+
+
+def catalog_guard(config):
+    """Check embedded examples as well as the complete instruction file."""
+    protected = learning_experience.holdout_resource_guard(config)
+    fixtures = tuple(body.replace('\r\n', '\n').replace('\r', '\n')
+                     for body in _holdout_text_files(config, include_datasets=True))
+    if not fixtures:
+        return protected
+
+    def check(path, data):
+        if protected(path, data):
+            return True
+        if not data or path is None or path.name != 'SKILL.md':
+            return False
+        text = data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+        return _protected_copy(protected, text) or any(_catalog_fixture(text, body) for body in fixtures)
+
+    return check
 
 
 def _turn_key(row):
@@ -183,7 +236,7 @@ def _entries(db, config, *, original=None):
         waiting = {(s, t) for s, t, prior in db.execute(
             "SELECT session,turn,target FROM dialogue_targets WHERE harness='codex'") if (s, prior) in unread}
     entries = []
-    protected = holdout_resource_guard(config)
+    protected = learning_experience.holdout_resource_guard(config)
     holdout = _holdout_cases(config, db)
     matches_holdout, _ = _holdout_text_matches(holdout, task_text=True)
     holdout_text = None

@@ -147,8 +147,10 @@ class MissingContextTests(unittest.TestCase):
                 self.assertFalse(f.calls)
 
     def test_reconsideration_permission_read_only_limits_and_protected_text(self):
+        fixture = json.dumps(['held', 'held-last'], indent=2)
         for options, issue in (({'reconsider': False}, 'policy'), ({'read_only': True}, 'filesystem'),
                                ({'extra': 'Write a report of account owners from the supplied ledger: held.'}, 'policy'),
+                               ({'extra': f'```json\n{fixture}\n```'}, 'policy'),
                                ({'extra': 'a' * 160_001}, 'context')):
             with self.subTest(issue=issue):
                 f, calls, before, after = self.run_unbound(**options)
