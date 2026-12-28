@@ -141,7 +141,7 @@ def enqueue(db, config, harness, session, turn, *, fresh, now=None, continuation
     return bool(cursor.rowcount)
 
 
-def plan(config, db, queued, scope_hash, reload_config, *, reader=None):
+def plan(config, db, queued, scope_hash, reload_config, *, reader=None, on_commit=None):
     from scripts import learning_tasks
 
     # Keep the original journal connection for comparison timing and dispatch.
@@ -154,7 +154,7 @@ def plan(config, db, queued, scope_hash, reload_config, *, reader=None):
     witness = queued['witness']
     checkpoint = witness.removeprefix(PREFIX).partition(':')[2] or None
     items = learning_tasks.plan(reader, config, focus=key, scope_hash=scope_hash, semantic=semantic,
-                                checkpoint=checkpoint)
+                                checkpoint=checkpoint, on_commit=on_commit)
     if items:
         item = items[0]
         ids = json.dumps(sorted(row['id'] for row in item['rows']))

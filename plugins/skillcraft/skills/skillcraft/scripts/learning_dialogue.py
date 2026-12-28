@@ -78,6 +78,8 @@ def attach_previous_dialogue(db, entries):
                 or not previous_details['prompt'] or not previous_details['answer']):
             continue
         dialogue = {'request': previous_details['prompt'], 'answer': previous_details['answer']}
+        if previous_details.get('continuation'):
+            current.setdefault('goal_sources', {})[previous] = previous_details['answer']
         details['previous_dialogue'] = dialogue
         current['details'] = json.dumps(details, ensure_ascii=False)
         # If context is later disqualified, the ordinary task remains eligible

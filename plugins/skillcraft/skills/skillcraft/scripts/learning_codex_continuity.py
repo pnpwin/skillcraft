@@ -174,31 +174,57 @@ def previous(db, session, turn):
     return row[0] if row else None
 
 
+def _current_stamp(config, profile):
+    from scripts import learning_desktop as desktop
+    from scripts.learning_scheduler_registry import EnrollmentUnavailable, checking_enrollment
+
+    try:
+        # A Home exclusion can change independently of the project grant.
+        with checking_enrollment():
+            current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
+        if current and current['fingerprint'] == config['fingerprint']:
+            return desktop._approval_stamp(current)
+    except (OSError, KeyError, TypeError, ValueError, EnrollmentUnavailable):
+        return None
+
+
 def sources(db, config, tables):
     """Use the original owner identity and expose only a current safe checkpoint."""
     if 'codex_continuations' not in tables:
         return {}, set()
+    profile = _profile(config)
+    return _sources(db, config, profile, _current_stamp(config, profile))
+
+
+def _sources(db, config, profile, stamp, *, owners=None):
     from scripts import learning_desktop as desktop
 
-    result = {}
-    unread = set()
-    profile = _profile(config)
+    # Acquire the read snapshot with owner keys only. SQLite can evaluate an
+    # answer inside execute(), before Python sees the first row. Keep the keys
+    # even on denial so a provisional response cannot replace a held result.
+    db.execute('SAVEPOINT goal_sources')
     try:
-        # A Home exclusion can change independently of the project grant.
-        current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
-        stamp = (desktop._approval_stamp(current)
-                 if current and current['fingerprint'] == config['fingerprint'] else None)
-    except (OSError, KeyError, ValueError):
-        stamp = None
-    grant = approval(config, stamp) if stamp is not None else None
-    rows = db.execute('SELECT c.*, w.path, k.position FROM codex_continuations c '
-                      'LEFT JOIN codex_continuation_rollouts w ON w.source=c.source '
-                      'LEFT JOIN codex_recovery_cursor k ON k.source=c.source')
+        keys = owners or db.execute('SELECT session,owner FROM codex_continuations')
+        result = dict.fromkeys(map(tuple, keys))
+        if not result or stamp is None or _current_stamp(config, profile) != stamp:
+            return result, set()
+        query = ('SELECT c.session, c.owner, c.source, c.answer, w.path, k.position FROM codex_continuations c '
+                 'LEFT JOIN codex_continuation_rollouts w ON w.source=c.source '
+                 'LEFT JOIN codex_recovery_cursor k ON k.source=c.source '
+                 'WHERE c.grant=? AND c.answer IS NOT NULL AND w.path IS NOT NULL')
+        params = [approval(config, stamp)]
+        if owners:
+            query += ' AND (c.session,c.owner) IN (' + ','.join('(?,?)' for _ in owners) + ')'
+            params.extend(value for key in owners for value in key)
+        rows = db.execute(query, params).fetchall()
+    finally:
+        db.execute('RELEASE goal_sources')
+
+    unread = set()
     for row in rows:
+        if _current_stamp(config, profile) != stamp:
+            return dict.fromkeys(result), set()
         key = row['session'], row['owner']
-        result[key] = None
-        if not (profile and row['grant'] == grant and row['answer'] and row['path']):
-            continue
         try:
             with desktop._desktop_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
                                           profile, allow_cli=True) as (_, size, native, strict):
@@ -209,7 +235,41 @@ def sources(db, config, tables):
                         unread.add(key)
         except (OSError, KeyError, TypeError, ValueError):
             continue
+    if rows and _current_stamp(config, profile) != stamp:
+        return dict.fromkeys(result), set()
     return result, unread
+
+
+def checkpoints_current(db, config, group, *, on_commit=None):
+    """Recheck only the selected Goal results after acquiring the journal writer."""
+    expected = {(entry['session'], turn): answer for entry in group
+                for turn, answer in entry.get('goal_sources', {}).items()}
+    if not expected:
+        return True
+    from scripts.learning_scheduler_registry import WorkerInspection
+
+    if not db.in_transaction:
+        if isinstance(db, WorkerInspection):
+            db.begin_immediate()
+        else:
+            db.execute('BEGIN IMMEDIATE')
+    profile = _profile(config)
+    stamp = _current_stamp(config, profile)
+    if stamp is None:
+        return False
+
+    def eligible():
+        current, _ = _sources(db, config, profile, stamp, owners=expected)
+        return current == expected
+
+    if not eligible():
+        return False
+    # A reader can delay commit while Home changes or the Goal resumes.
+    if on_commit is not None:
+        on_commit(eligible)
+    elif isinstance(db, WorkerInspection):
+        db.require_at_commit(eligible)
+    return True
 
 
 def watch(db, source, session, transcript, now):
