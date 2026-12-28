@@ -156,7 +156,8 @@ def reviews(db, config, groups):
             continue
         for receipt in a['reads']:
             if (receipt[0], receipt[2]) == (row['source_id'], row['version']):
-                result[a['id'], *receipt] = {**decision, 'method': 'judge', 'id': row['job']}
+                result.setdefault((a['id'], *receipt), []).append(
+                    {**decision, 'method': 'judge', 'id': row['job']})
     return result
 
 

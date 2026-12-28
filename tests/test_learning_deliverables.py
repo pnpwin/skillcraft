@@ -138,6 +138,66 @@ class DeliverableTests(unittest.TestCase):
         self.db.execute("UPDATE messages SET excerpt='Another answer' WHERE role='assistant'")
         self.assertEqual(result(), 0)
 
+    def _checked_delivery(self, verdict):
+        from scripts import learning_benefit_judge as judge, learning_outcomes
+
+        self.old = self.current_instruction = 'Show accepted and total as a fraction.'
+        self.policy['automation']['benefit_judge'] = {
+            'enabled': True, 'max_calls_24h': 2, 'max_input_bytes_24h': 64000}
+        self.enable(existing=True, native=False)
+        key = self.project, 'codex', 'session', 'delivery'
+        learning.observe(*key, 'user', self.request, [])
+        learning.observe(*key, 'assistant', self.answer, learning.source_inventory(self.config),
+                         capture_facts={'journal': {'client': 'codex_cli'}})
+
+        def evaluate(prompt, output, model, **kwargs):
+            output.mkdir()
+            write_json(output / 'response.txt', {
+                'applied': True, 'task_outcome': verdict,
+                'instruction_effect': 'harmed' if verdict == 'failure' else 'helped',
+                'instruction': self.old, 'requirement': self.request, 'result': self.answer,
+                'check': 'Compare the labelled fraction with the input.',
+                'alternative': 'The task also asked for a denominator.', 'avoidable_work': '', 'possible_error': '',
+                'references': ['request', 'answer', 'instructions']})
+            return {'status': 'completed'}
+
+        def assess():
+            judge.run_pending(self.config, self.db, reload_config=lambda: learning.config_for(self.project))
+            candidates = learning.staged_candidates(self.config['state'])
+            row, = learning_outcomes.current_assessment(self.db, self.config, candidates=candidates)['versions']
+            return row
+
+        with patch.object(judge, 'run_model', side_effect=evaluate) as model:
+            if verdict:
+                before = assess()
+                self.assertEqual(before['task_outcomes'][verdict], 1)
+            self.batch()
+            after = assess()
+            self.assertEqual(after['data_version'], assess()['data_version'])
+            self.assertEqual(model.call_count, int(bool(verdict)))
+        if verdict:
+            self.assertEqual(after['methods'], {'judge': 1, 'reflect_review': 1})
+            self.assertEqual((after['loaded_tasks'], after['applied_tasks']), (1, 1))
+            self.assertLess(set(before['recent'][0]['event_ids']), set(after['recent'][0]['event_ids']))
+        return after
+
+    def test_reflect_after_conflicting_judge_preserves_both_checks_without_success(self):
+        row = self._checked_delivery('failure')
+        self.assertEqual((row['conflicts'], row['measured_tasks'], row['first_pass']), (1, 0, 0))
+        self.assertEqual(row['task_outcomes']['unknown'], 1)
+        self.assertEqual(row['instruction_effects']['unknown'], 1)
+        checks = row['recent'][0]['independent_checks']
+        self.assertEqual({c['method']: c['task_outcome'] for c in checks},
+                         {'judge': 'failure', 'reflect_review': 'success'})
+
+    def test_reflect_after_agreeing_judge_retains_attribution_without_double_counting(self):
+        row = self._checked_delivery('success')
+        self.assertEqual((row['conflicts'], row['measured_tasks'], row['first_pass']), (0, 1, 1))
+        self.assertEqual(row['instruction_effects']['helped'], 1)
+
+    def test_existing_reflect_verdict_needs_no_additional_judgment(self):
+        self.assertEqual(self._checked_delivery(None)['methods'], {'reflect_review': 1})
+
     def incomplete(self, *, existing=True, twice=False, duplicate=False, **fields):
         self.current_instruction = self.old
         self.enable(existing=existing, native=False)

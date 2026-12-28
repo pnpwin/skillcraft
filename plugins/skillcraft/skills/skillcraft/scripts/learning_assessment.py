@@ -104,10 +104,21 @@ def _fact(a, receipt):
     return outcome, pending, conflict, methods, ids, family
 
 
+def _conclusion(checks):
+    """Reconcile checks of one delivery before folding later corrections."""
+    outcomes = {check['task_outcome'] for check in checks} - {'unknown'}
+    if 'failure' in outcomes and len(outcomes) > 1:
+        return 'unknown', True
+    if 'corrected' in outcomes:
+        return 'corrected', False
+    return next(iter(outcomes), 'unknown'), False
+
+
 def _task(group, receipt, client, reviews):
     selected = [a for a in group if receipt in a['reads'] and a['client'] == client]
     ambiguous = any(a['missing'] or a['client'] != client or set(a['reads']) - {receipt} for a in group)
     methods, ids, effects, steps = set(), [], set(), set()
+    independent = []
     result = 'unknown'
     applied = conflict = changed = False
     family = None
@@ -122,32 +133,42 @@ def _task(group, receipt, client, reviews):
             outcome = 'unknown'
         else:
             methods.update(basis)
-        review = reviews.get((a['id'], *receipt))
-        if review:
+        checks = reviews.get((a['id'], *receipt), ())
+        if any(r['method'] == 'judge' for r in checks):
+            ids.extend(e['event_id'] for e in a['events'] if e['kind'] == 'action')
+        for review in checks:
+            independent.append({k: review[k] for k in
+                                ('id', 'method', 'applied', 'task_outcome', 'instruction_effect')})
             if review.get('instruction'):
                 steps.add(review['instruction'])
-            if review['method'] == 'judge':
-                ids.extend(e['event_id'] for e in a['events'] if e['kind'] == 'action')
             ids.append(review['id'])
             methods.add(review['method'])
             applied |= review['applied']
-            inferred = review['task_outcome']
+            if review['instruction_effect'] != 'unknown':
+                effects.add(review['instruction_effect'])
+        if checks:
+            inferred, disputed = _conclusion(checks)
+            if disputed:
+                conflict = True
+                if outcome != 'failure':
+                    outcome = 'unknown'
             if ambiguous and inferred != 'unknown':
                 # A joint result cannot grant individual credit, but a
                 # contradictory check of that same delivery still counts.
                 for other in a['reads']:
-                    peer = reviews.get((a['id'], *other))
-                    if (peer and peer['task_outcome'] != 'unknown'
-                            and (peer['task_outcome'] == 'failure') != (inferred == 'failure')):
-                        ids.append(peer['id'])
-                        disagreement = True
+                    for peer in reviews.get((a['id'], *other), ()):
+                        if (peer['task_outcome'] != 'unknown'
+                                and (peer['task_outcome'] == 'failure') != (inferred == 'failure')):
+                            ids.append(peer['id'])
+                            disagreement = True
                 if observed != 'unknown' and (observed == 'failure') != (inferred == 'failure'):
                     disagreement = True
                 if disagreement:
                     conflict = True
                     methods.update(basis)
                     inferred = 'unknown'
-            if pending and (inferred in ('success', 'corrected') or review['instruction_effect'] == 'helped'):
+            if pending and (inferred in ('success', 'corrected')
+                            or any(r['instruction_effect'] == 'helped' for r in checks)):
                 conflict = True
             if inferred != 'unknown' and not pending:
                 if outcome != 'unknown' and (outcome == 'failure') != (inferred == 'failure'):
@@ -155,8 +176,6 @@ def _task(group, receipt, client, reviews):
                     outcome = 'failure'
                 elif outcome == 'unknown':
                     outcome = inferred
-            if review['instruction_effect'] != 'unknown':
-                effects.add(review['instruction_effect'])
         changed |= pending or outcome == 'corrected' or a['ordinal'] > 1
         result = outcome
     if len(group) > 1 and group[-1] is not selected[-1]:
@@ -178,7 +197,7 @@ def _task(group, receipt, client, reviews):
     return {'task_id': group[0]['task'], 'applied': applied, 'ambiguous': ambiguous, 'conflict': conflict,
             'task_outcome': result, 'instruction_effect': effect, 'controlled_delta': None,
             'instruction_ids': sorted(steps), 'problem': problem,
-            'methods': sorted(methods) or ['read'], 'event_ids': evidence,
+            'methods': sorted(methods) or ['read'], 'event_ids': evidence, 'independent_checks': independent,
             'data_version': _digest(evidence, [a['id'] for a in group], result, effect, applied),
             'last_seq': max(a['answer_seq'] or 0 for a in selected), 'family': family,
             'attempts': selected if ambiguous else group}
@@ -267,7 +286,8 @@ def current_assessment(db, config, *, candidates=()):
     groups = defaultdict(list)
     tasks = attempts(db, config)
     reviews = learning_benefit_store.reviews(db, config, tasks)
-    reviews.update(reflect_reviews(db, config, candidates, tasks))
+    for key, checks in reflect_reviews(db, config, candidates, tasks).items():
+        reviews.setdefault(key, []).extend(checks)
     result['judge'] = learning_benefit_store.status(db, benefit_budget(config['automation']))
     if result['judge']['enabled'] and config.get('hermes') and config['automation']['ab_before_apply']:
         result['judge']['unavailable'] = 'hermes_profile_requires_ab_before_apply_false'

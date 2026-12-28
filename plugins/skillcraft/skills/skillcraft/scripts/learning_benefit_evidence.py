@@ -88,11 +88,11 @@ def reflect_reviews(db, config, candidates, groups):
                 if (not a or receipt not in a['reads']
                         or (task['request'], task['answer']) != answers[a['id']]):
                     continue
-                reusable[a['id'], *receipt] = {
+                reusable.setdefault((a['id'], *receipt), []).append({
                     'id': _digest('reflect', c['id'], c['basic_checks']['dialogue_digest'], task['id']),
                     'method': 'reflect_review', 'applied': applied,
                     'task_outcome': 'corrected' if task['basis'] == 'correction' else 'success',
-                    'instruction_effect': 'unknown'}
+                    'instruction_effect': 'unknown'})
         except (AttributeError, KeyError, TypeError, ValueError):
             continue  # Incomplete legacy checks cannot prove a delivered result.
     return reusable

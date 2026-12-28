@@ -618,8 +618,8 @@ class AssessmentTests(unittest.TestCase):
         attempt, = group
         receipts = sorted(attempt['reads'])
         reviews = {
-            (attempt['id'], *receipt): {'id': str(i), 'applied': True, 'method': 'judge',
-                                        'task_outcome': verdict, 'instruction_effect': 'helped' if not i else 'harmed'}
+            (attempt['id'], *receipt): [{'id': str(i), 'applied': True, 'method': 'judge',
+                                         'task_outcome': verdict, 'instruction_effect': 'helped' if not i else 'harmed'}]
             for i, (receipt, verdict) in enumerate(zip(receipts, ('success', 'failure')))
         }
         for receipt in receipts:
@@ -704,3 +704,25 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(self.pending()['results'], {})
         self.assertEqual(self.summary()['judge']['states'], {})
         self.assertEqual(self.summary()['judge']['input_bytes_24h'], 0)
+
+    def test_independent_assessments_from_two_approved_profiles_do_not_overwrite_each_other(self):
+        def disagree(prompt, output, model, **kwargs):
+            result = self.judge(prompt, output, model, **kwargs)
+            path = output / 'response.txt'
+            write_json(path, dict(json.loads(path.read_text()), task_outcome='failure', instruction_effect='harmed'))
+            return result
+
+        self.opt_in()
+        self.turn('one')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+        self.automation['harnesses']['codex']['model'] = 'another-test-model'
+        self.enable()
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=disagree) as judge:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(self.pending()['results'], {})
+            judge.assert_called_once()
+        row, = self.summary()['versions']
+        self.assertEqual((row['loaded_tasks'], row['conflicts'], row['measured_tasks']), (1, 1, 0))
+        self.assertEqual({c['task_outcome'] for c in row['recent'][0]['independent_checks']}, {'failure', 'success'})
+        self.assertEqual(self.summary()['judge']['calls_24h'], 2)

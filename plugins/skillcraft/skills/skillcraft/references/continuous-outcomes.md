@@ -313,6 +313,13 @@ receipt stores categories and hashes. The profile shares only a validated
 receipt on the next Hermes import. Unchanged inputs and judge profile
 reuse the decision, including an abstention.
 
+If Reflect later verifies a delivery the judge already assessed, the
+report keeps both conclusions in `recent[].independent_checks`. Each
+entry identifies the method, evidence ID, use of the instruction, outcome
+and estimated effect. Agreement counts once. Opposing independent
+outcomes flag a conflict and leave the outcome and effect unknown.
+A directly observed failure still counts as a failure.
+
 `comparisons` uses only shared task families of a published revision and
 its recorded source, within one profile and client. Inspect sample sizes,
 model mix and missing observations on each side before interpreting
