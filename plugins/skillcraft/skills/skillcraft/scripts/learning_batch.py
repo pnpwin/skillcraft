@@ -1107,6 +1107,7 @@ def _splits_are_independent(db, splits, evidence_rows, *, candidate=None):
 
 def _has_independent_pair(config, db, name, rows, *, candidate=None, fresh_creation=False):
     """Check that the exact approved train/holdout pair can be used without a model call."""
+    from scripts.learning_automation import permits
     from scripts.learning_observations import derived_cases
     from scripts.learning_reflection import approved_cases
 
@@ -1131,6 +1132,9 @@ def _has_independent_pair(config, db, name, rows, *, candidate=None, fresh_creat
         elif candidate is None or candidate.get('kind') == 'new':
             splits = dict(zip(('train', 'holdout'), derived_cases(rows)))
             if fresh_creation and candidate is None:
+                if (not permits(config, 'comparison')
+                        or config.get('learning_permissions', {}).get('comparison') is False):
+                    return False
                 # The split was just made from these rows. Compare the held-out
                 # task with the author's evidence, never with itself.
                 rows = _creation_training_rows(rows, splits['train'])

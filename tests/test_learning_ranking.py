@@ -54,9 +54,11 @@ class LearningRankingTests(unittest.TestCase):
             "source_table": source, "rows": rows or [],
         }
 
-    def confirmed_topics(self, tasks, *, comparison=True):
+    def confirmed_topics(self, tasks, *, comparison=True, permissions=None):
         raw = {"selection": "all", "automation": dict(
             self.config["automation"], max_candidates_per_batch=1, ab_before_apply=comparison)}
+        if permissions is not None:
+            raw["automation"]["permissions"] = permissions
         config = apply_permissions(dict(self.config, automation=parse_automation(raw),
                                         sources=["sessions"], managed_defaults=False), raw)
         for i, (topic, owner) in enumerate(tasks):
@@ -102,6 +104,14 @@ class LearningRankingTests(unittest.TestCase):
         with patch("scripts.learning_batch._rank_scheduled_candidates", side_effect=AssertionError):
             first, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
         self.assertEqual("reflect", first["operation"])
+
+    def test_denied_comparison_does_not_promote_a_fresh_pair(self):
+        config = self.confirmed_topics([("solo", "Ada"), ("team", "Mira"), ("team", "Jo")],
+                                       permissions={"comparison": False})
+        self.assertTrue(config["automation"]["ab_before_apply"])
+        self.assertFalse(config["learning_permissions"]["comparison"])
+        first, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        self.assertEqual(("create", "solo"), (first["operation"], first["name"]))
 
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",
