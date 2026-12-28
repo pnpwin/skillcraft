@@ -108,6 +108,83 @@ class SelectionExamplesTests(unittest.TestCase):
         self.assertIn('вместе с повторами', pair['trigger_negatives'][0])
         self.assertEqual(pair['prompt'].split('. ', 1)[1], pair['trigger_negatives'][0].split('. ')[-1])
 
+    def test_require_an_unambiguous_date_sort_before_adding_a_positive(self):
+        source = self.held[0]
+        for request in ('Sort rows by owner and keep the date column.',
+                        'Order records by owner, keeping the date column.',
+                        'Export the records and order them by owner, keeping the date column.',
+                        'Отсортируй строки по имени, сохрани поле даты.',
+                        'Sort dates by owner.', 'Упорядочь даты по имени.',
+                        'Sort rows by date and owner.', 'Сортируй по дате, затем по имени.',
+                        'Sort the rows with dates.', 'Отсортируй строки по датчику.',
+                        'Sort rows by updated date.', 'Упорядочь записи по дате создания.',
+                        'Sort rows by date and keep ties in alphabetical order.',
+                        'Sort rows by date and keep the original order.',
+                        'Sort rows by date and keep names sorted.',
+                        'Sort rows by date and keep names alphabetical.',
+                        'Sort rows by date and keep batches separate.',
+                        'Sort rows by date and preserve grouping.',
+                        'Сортируй по дате, сохраняя группировку.',
+                        'Sort by date, keeping partitions.',
+                        'Упорядочь строки по дате, сохраняя разделы.',
+                        'Sort rows by date and preserve nesting.',
+                        'Сортируй по дате, сохраняя вложенность.',
+                        'Sort by date and keep specialHandling.',
+                        'Сортируй по дате и сохрани структуру.',
+                        'Sort rows by date and keep names A-Z.',
+                        'Сортируй по дате, сохраняя границы групп.',
+                        'Сортируй строки по дате и сохрани имена отсортированными.',
+                        'Сортируй по дате, сохраняя группы отдельно.',
+                        'Отсортируй по дате, сохрани исходный порядок.',
+                        'Sort requests by name then by date.',
+                        'Упорядочь список по дате и сохрани порядок.',
+                        'Sort by date: then by owner.', 'Сортируй по дате:\nзатем по сумме.',
+                        'Sort dates:\n2026-03-11, 2025-02-01\nReverse.',
+                        'Sort dates: 2026-03-11, 2025-02-01\nA-Z.',
+                        'Сортируй даты: 2026-03-11, 2025-02-01\nНаоборот.',
+                        'Sort rows by date: names alphabetically within ties.',
+                        'Упорядочь счета по дате: при равенстве имена в алфавитном порядке.',
+                        'Sort invoices within groups by date.',
+                        'Отсортируй строки внутри групп по дате.'):
+            with self.subTest(request=request):
+                held = dict(source, prompt=request)
+                self.assertIsNone(session_pair(self.config, self.train, [held]))
+                self.assertEqual(held['prompt'], request)
+                self.assertTrue(held['protect'])
+
+    def test_explicit_date_key_and_sorting_dates_keep_the_session_pair(self):
+        for request, key in [('Sort the records by date and save meetings-Cordelia.csv.', 'by date'),
+                             ('Order by date.', 'by date'),
+                             ('Order records by date.', 'by date'),
+                             ('Export receipts and sort them by date.', 'by date'),
+                             ('Sort by date, keeping currency.', 'by date'),
+                             ('Sort by date, keeping the specialHandling field.', 'by date'),
+                             ('Сортируй по дате, сохраняя столбец категории.', 'по дате'),
+                             ('Упорядочь счета по дате и верни таблицу.', 'по дате'),
+                             ('Order by date. Save the table to meetings-Cordelia.csv.', 'by date'),
+                             ('Сортируй по дате и сохрани список в meetings-Cordelia.csv.', 'по дате'),
+                             ('Export the records and order them by date.', 'by date'),
+                             ('Sort by date: 2026-03-11,Zoe, 2025-02-01,Ada.', 'by date'),
+                             ('Sort dates: 2026-03-02, 2025-02-01.', 'by date'),
+                             ('Sort invoices by date, keeping totals: Alpha 11/09, Beta 06/02.', 'by date'),
+                             ('Упорядочь счета по дате, сохранив сумму.', 'по дате'),
+                             ('Отсортируй строки по дате, сохрани поле имени.', 'по дате'),
+                             ('Упорядочь даты.', 'по дате'),
+                             ('Sort invoices by date. Return CSV.', 'by date'),
+                             ('Отсортируй обращения по дате в meetings-Cordelia.csv.', 'по дате'),
+                             ('Export the tasks and sort them by date.', 'by date'),
+                             ('Сохрани результат, отсортируй его по дате.', 'по дате'),
+                             ('Sort invoices by date, keeping the total column.', 'by date'),
+                             ('Sort invoices by date, retaining the account number.', 'by date'),
+                             ('Упорядочь счета по дате, сохраняя номер договора.', 'по дате'),
+                             ('Упорядочь платежи по дате, сохранив столбец суммы.', 'по дате')]:
+            with self.subTest(request=request):
+                held = dict(self.held[0], prompt=request)
+                pair = session_pair(self.config, self.train, [held])
+                self.assertIsNotNone(pair)
+                self.assertIn(key, pair['prompt'])
+                self.assertEqual(pair['group'], held['group'])
+
     def test_check_for_overrides_after_a_colon_or_newline_but_allow_data(self):
         source = self.held[0]
         for request in ('Sort entries by date: keep the original order instead.',

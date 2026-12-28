@@ -45,6 +45,53 @@ _RU = {
 }
 
 
+def _date_sort(request, tail):
+    """The fictional sort uses one date key. A retained column is not a key."""
+    text = re.sub(r'^(?:please|пожалуйста),? ', '', ' '.join(request.split()))
+    # A colon can introduce a different key. Only accept simple dated data
+    # (including an optional label), never interpret prose here as input.
+    date = r'\d{1,4}[-./]\d{1,2}(?:[-./]\d{1,4})?'
+    for line in tail.strip().splitlines():
+        cells = re.split(r'[,;]', line.strip().rstrip('.!'))
+        if not re.search(date, line) or any(
+                not re.fullmatch(rf'(?:[\w-]+ +)?{date}(?: +[\w-]+)?|[\w-]+', cell.strip())
+                for cell in cells):
+            return False
+    # Ordering and grouping modifiers cannot be treated as retained fields.
+    if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
+            or re.search(r'\b(?:within|inside|ties|order|sorted|alphabet\w*|a-z|z-a|revers\w*|'
+                         r'group\w*|partition\w*|nested|nesting|'
+                         r'внутри|поряд\w*|алфавит\w*|отдельн\w*|наоборот|обратн\w*|(?:от)?сортирован\w*|'
+                         r'(?:с?групп|раздел|вложенн)\w*)\b', text + ' ' + tail)):
+        return False
+    # "Keep X" may constrain the procedure. Require an explicit field marker
+    # or a familiar attribute. Output verbs can name the object being sorted.
+    sorts = []
+    for part in re.split(r'\s*(?:[,.;!]|\b(?:and|и)\b)\s*', text):
+        if not part:
+            continue
+        if re.fullmatch(r'(?:keep|keeping|retain|retaining|preserve|preserving) (?:the )?'
+                        r'(?:[\w-]+ (?:column|field)|(?:[\w-]+ )?(?:ids?|numbers?|names?|codes?|values?|'
+                        r'amounts?|totals?|owners?|labels?|currency|priority|priorities))(?: in)?|'
+                        r'(?:сохрани|сохранив|сохраняя|с сохранением) '
+                        r'(?:(?:поле|столбец|колонку) [\w-]+|(?:номера?|коды?|имя|имена|значени[ея]|'
+                        r'сумм[уы]|владельц(?:а|ев)|метк[уи]|валют[уы]|приоритеты?)(?: [\w-]+)?)(?: в)?', part):
+            continue
+        if re.fullmatch(r'(?:(?:export|return|write|верни|запиши|выгрузи)(?: (?:the )?[\w-]+)?|'
+                        r'(?:save|сохрани)(?: (?:the )?(?:file|result|output|list|table|файл|результат|список|'
+                        r'таблицу|csv|tsv|txt|md|markdown|json))?)'
+                        r'(?: (?:as|in|to|в))?', part):
+            continue
+        sorts.append(part)
+    if len(sorts) != 1:
+        return False
+    # The checked filename has already been removed, sometimes leaving "in".
+    return re.fullmatch(
+        r'(?:sort (?:(?:the )?dates|(?:the )?(?:[\w-]+ ){0,2}by (?:the )?date(?: column| field)?)|'
+        r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:[\w-]+ ){0,2}по (?:дате|датам)))'
+        r'(?: (?:in|into|to|в))?', sorts[0]) is not None
+
+
 def hypothesis(prompt, checks):
     """Retain a local hypothesis even when comparison is off. No generated prompts here."""
     from scripts.learning import CASE_TAG, SECRET
@@ -95,6 +142,9 @@ def hypothesis(prompt, checks):
             r"latest|newest|oldest|последн\w*|"
             r"первы\w*|ascending|descending|возрастан\w*|убыван\w*)\b", text)):
         return None
+    # Normalize the verb before classifying a request such as "order records
+    # by date". Leave the noun in "keep the original order" intact.
+    request = re.sub(r'(^|[,.;!]\s*|\band\s+)(?:please,? )?order\b', r'\1sort', request)
     intents = [key for key, pattern in _INTENTS if re.search(pattern, request)]
     # Meeting notes are source material. A table made from them is not
     # necessarily an action list or a summary.
@@ -106,7 +156,7 @@ def hypothesis(prompt, checks):
     if len(intents) != 1:
         return None
     action = intents[0]
-    if action == 'sort' and not re.search(r'\b(?:dates?|дат\w*)\b', request):
+    if action == 'sort' and not _date_sort(request, '\n'.join(rest)):
         return None
     if action == 'unique' and any(check['type'] == 'json_multiset_matches_input' for check in checks):
         return None
