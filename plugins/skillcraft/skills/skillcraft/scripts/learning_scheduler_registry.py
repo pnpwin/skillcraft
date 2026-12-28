@@ -8,6 +8,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path, PosixPath
+import re
 import sqlite3
 import stat
 import tempfile
@@ -15,6 +16,7 @@ import time
 
 # Largest whole Unix timestamp representable as a UTC datetime.
 MAX_TIMESTAMP = 253402300799
+_SCOPED_DIGEST = re.compile('[0-9a-f]{64}')
 
 # Enrollment lookups normally return no grant on any failure. A foreground
 # check must also distinguish a temporary read failure from a withdrawn grant.
@@ -271,6 +273,11 @@ def journal_stat(path):
     return info
 
 
+def scoped_retirement(key, stamp):
+    # SQLite sequence IDs fit in 64 bits. Even an all-decimal digest is distinct.
+    return type(stamp) is int and stamp == 0 and bool(_SCOPED_DIGEST.fullmatch(key))
+
+
 def _valid_record(identity, record):
     if not isinstance(record, dict) or not {'root', 'state', 'profile', 'journal_kind', 'registered_at'} <= record.keys():
         return False
@@ -288,9 +295,15 @@ def _valid_record(identity, record):
             if type(value) not in (float, int) or not 0 <= value <= MAX_TIMESTAMP:
                 return False
     legacy = record.get('legacy_prompts', {})
+    # Early Desktop builds stored retired scoped starts alongside numeric
+    # sequence IDs. Only the exact digest and zero marker can be recovered.
     if not isinstance(legacy, dict) or not all(
-            seq.isascii() and seq.isdecimal() and type(value) in (float, int) and 0 <= value <= MAX_TIMESTAMP
+            (seq.isascii() and seq.isdecimal() and type(value) in (float, int) and 0 <= value <= MAX_TIMESTAMP)
+            or scoped_retirement(seq, value)
             for seq, value in legacy.items()):
+        return False
+    retired = record.get('codex_retired', [])
+    if not isinstance(retired, list) or not all(isinstance(k, str) and _SCOPED_DIGEST.fullmatch(k) for k in retired):
         return False
     return all(type(record.get(field, 0)) is int and record.get(field, 0) >= 0
                for field in ('consecutive_failures', 'last_message_seq', 'root_misses'))
