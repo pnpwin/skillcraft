@@ -307,6 +307,20 @@ class DesktopScopeTests(TestCase):
         self.hook(entry, missing_receipt=True)
         self.assertTrue(priority.foreground())
 
+        execute = registry.Inspection.execute
+
+        def finish_receipt_check(db, sql, *args):
+            cursor = execute(db, sql, *args)
+            if "SELECT 1 FROM messages WHERE harness='codex'" in sql:
+                policy.write_text(opt_out)
+            return cursor
+
+        with (mock.patch.object(registry.Inspection, 'execute', finish_receipt_check),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('withdrawn during receipt lookup'))):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertTrue(policy.exists())
+        policy.unlink()
+
         def change_during_probe(*args, **kwargs):
             policy.write_text(opt_out)
             return None

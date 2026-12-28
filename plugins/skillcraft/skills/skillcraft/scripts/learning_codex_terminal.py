@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 from scripts import learning_desktop as desktop, learning_timing as clock, learning_timing_store as timing
@@ -243,6 +244,20 @@ def pending_activity(config, event, provider):
             record.pop('codex_pending', None)
 
 
+def _peer_approved(config, ref):
+    """Recheck the exact workspace after each wait, including a receipt lookup."""
+    from scripts import learning_scheduler_registry as registry
+
+    workspace = config['desktop_workspace']
+    try:
+        if workspace.resolve(strict=True) != workspace or not stat.S_ISDIR(workspace.lstat().st_mode):
+            return False
+    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError):
+        return False
+    with registry.checking_enrollment():
+        return approved(config, ref, peer=True)
+
+
 def pending_providers(db, record, config, *, dry_run):
     """Only retire matching references in the scheduler. Never edit another project's journal."""
     from scripts import learning_scheduler_registry as registry
@@ -259,30 +274,24 @@ def pending_providers(db, record, config, *, dry_run):
             stamp, position, grant, token = item['ref']
             relative = Path(item['workspace'])
             workspace = config['root'] / relative
-            if (relative.is_absolute() or '..' in relative.parts
-                    or workspace.resolve(strict=True) != workspace or not desktop.UUID.fullmatch(session)
+            if (relative.is_absolute() or '..' in relative.parts or not desktop.UUID.fullmatch(session)
                     or not desktop.UUID.fullmatch(turn) or not _DATE.fullmatch(stamp) or not timing._opaque(token)
                     or not clock.number(position)):
                 del pending[identity]
                 continue
             selected = {**config, 'desktop_workspace': workspace}
-            with registry.checking_enrollment():
-                if not approved(selected, item['ref'], peer=True):
-                    del pending[identity]
-                    continue
-        except (FileNotFoundError, NotADirectoryError):
+        except _INVALID:
             del pending[identity]
             continue
-        except OSError:
-            raise
-        except _INVALID:
+        if not _peer_approved(selected, item['ref']):
             del pending[identity]
             continue
         # A duplicate Submit can take both paths. A direct Stop may have
         # committed before its rollout gets a terminal line. Check just
         # the indexed receipt for this exact turn, never the message text.
-        if db.execute("""SELECT 1 FROM messages WHERE harness='codex' AND session=? AND turn=?
-                         AND role IN ('assistant','abandoned')""", (session, turn)).fetchone():
+        closed = db.execute("""SELECT 1 FROM messages WHERE harness='codex' AND session=? AND turn=?
+                               AND role IN ('assistant','abandoned')""", (session, turn)).fetchone()
+        if closed or not _peer_approved(selected, item['ref']):
             del pending[identity]
             continue
         try:
@@ -294,10 +303,9 @@ def pending_providers(db, record, config, *, dry_run):
                 pending[identity] = {**item, 'ref': [stamp, result[0], grant, result[1]]}
         except _INVALID:
             pass  # An unavailable rollout cannot prove the request ended.
-        with registry.checking_enrollment():
-            if not approved(selected, item['ref'], peer=True):
-                del pending[identity]
-                continue
+        if not _peer_approved(selected, item['ref']):
+            del pending[identity]
+            continue
         active.add(timing._opaque(item.get('provider')))
     if not dry_run and pending != original:
         db.check()
