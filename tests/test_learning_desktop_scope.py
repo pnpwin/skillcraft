@@ -172,7 +172,8 @@ class DesktopScopeTests(TestCase):
         record = registry.read()[registry.key(registry.scope(config))]
         self.assertNotIn(turn, json.dumps(learning_scheduler._public(record)))
         self.assertNotIn('fixture', json.dumps(record['codex_pending']))
-        with mock.patch.object(terminal.time, 'time', return_value=terminal.time.time() + priority.MAX_OPEN_SECONDS), \
+        with mock.patch.object(terminal.clock, 'boot_id', return_value=None), \
+                mock.patch.object(terminal.time, 'time', return_value=terminal.time.time() + priority.MAX_OPEN_SECONDS), \
                 mock.patch.object(terminal, '_probe', side_effect=AssertionError('expired hint')):
             self.assertFalse(priority.foreground())
         marker = config['state'] / 'enabled'
@@ -200,6 +201,70 @@ class DesktopScopeTests(TestCase):
         self.hook(self.event(a, turn=y, name='Stop'))
         self.assertFalse(priority.foreground())
         self.assertEqual(self.collected(), [[], []])
+
+    def test_busy_submit_reserves_without_waiting_for_the_sqlite_writer(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        config = self.configs[1]
+        learning_scheduler.register(config)
+        self.add_turn(b, turn)
+        with learning.connection(config) as busy:
+            busy.execute('BEGIN IMMEDIATE')
+            # Bound a regression without relying on process startup timings.
+            original = learning.sqlite3.connect
+
+            def connect(path, **kwargs):
+                self.assertEqual(kwargs.get('timeout'), 0)
+                return original(path, **kwargs)
+
+            with mock.patch.object(learning.sqlite3, 'connect', side_effect=connect):
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'))
+            self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.assertEqual(self.collected(), [[], []])
+        self.hook(self.event(b, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [turn]])
+
+    def test_pending_signal_cannot_return_after_a_verified_end_or_reboot(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        x, y = self.turns[:2]
+        learning_scheduler.register(self.configs[1])
+        with mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64) as boot:
+            self.add_turn(b, x)
+            self.hook(self.event(b, turn=x, name='UserPromptSubmit'), missing_receipt=True)
+            self.finish(x)
+            self.assertFalse(priority.foreground())
+            self.add('response_item', text='.' * 4096)
+            with mock.patch.object(terminal, '_TAIL', 2048):
+                self.assertFalse(priority.foreground())
+            self.add_turn(b, y)
+            self.hook(self.event(b, turn=y, name='UserPromptSubmit'), missing_receipt=True)
+            self.assertTrue(priority.foreground())
+            boot.return_value = '2' * 64
+            self.assertFalse(priority.foreground())
+            boot.return_value = None
+            self.assertFalse(priority.foreground())
+            self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+
+    def test_pending_signal_checks_the_inherited_workspace_before_reading_the_terminal(self):
+        from scripts import learning_scheduler
+
+        nested = self.projects[1] / 'nested'
+        nested.mkdir()
+        turn = self.turns[0]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(nested, turn)
+        self.hook(self.event(nested, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        self.assertTrue(priority.foreground())
+        (nested / '.skillcraft').mkdir()
+        (nested / learning.CONFIG).write_text(json.dumps({'schema_version': 1, 'enabled': False}))
+        with mock.patch.object(terminal, '_probe', side_effect=AssertionError('workspace opted out')):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertFalse(priority.foreground())
 
     def test_scoped_submit_protects_only_its_provider_without_recording_text(self):
         a, b = self.projects

@@ -145,7 +145,7 @@ flowchart TD
     INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
     INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Verified rollout, approved turn workspace and completed request?"}
-    INTAKE -->|Desktop Submit without a scan receipt| LIVE_SCOPE{"Verified live turn, approved workspace and scheduler registration?"}
+    INTAKE -->|Desktop Submit with busy journal or missing receipt| LIVE_SCOPE{"Verified live turn, approved workspace and scheduler registration?"}
     LIVE_SCOPE -->|Yes| PENDING_TURN["Hold the provider in the private registry using only turn metadata"]
     LIVE_SCOPE -->|No| WAIT
     GAP -->|Moved workspace or voice thread| SCOPED{"Root composer text with matching turn metadata and no conflicting capture receipt?"}

@@ -851,7 +851,7 @@ def require_worker_enrollment(config, *, route_grants=None):
 
 
 @contextmanager
-def connection(config, *, worker=False, route_grants=None):
+def connection(config, *, worker=False, route_grants=None, timeout=10):
     guarded = worker or route_grants is not None
 
     def check():
@@ -875,7 +875,7 @@ def connection(config, *, worker=False, route_grants=None):
     else:
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         # The Home handoff attaches the existing project journal in mode=rw.
-        database = closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True))
+        database = closing(sqlite3.connect(state / 'journal.sqlite', timeout=timeout, uri=True))
     with database as db:
         # Opening SQLite can wait behind a change in owner or profile policy.
         check()

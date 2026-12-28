@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 from time import monotonic, time
 
@@ -684,14 +685,16 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
         stamp = _approval_stamp(config)
     except (OSError, ValueError):
         return {'status': 'policy_inactive'}
+    live_submit = False
     try:
         route = {'owner': str(config['root'])}
         with _desktop_rollout(event, session, project, profile, route=route, allow_cli=True) as (stream, size, native, strict):
             from scripts.learning_codex_terminal import pending_activity, scoped_activity
 
             live_desktop = expected_source is None and not route.get('cli')
+            live_submit = live_desktop and event['hook_event_name'] == 'UserPromptSubmit'
             if priority_only:
-                if live_desktop and event['hook_event_name'] == 'UserPromptSubmit':
+                if live_submit:
                     pending_activity(config, event, route['provider'])
                 return {'status': 'scan_pending', 'require_typed': True}
             if live_desktop and event['hook_event_name'] == 'Stop':
@@ -701,7 +704,8 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
             source = continuity.source_key(config, stamp, native, strict=strict, context_only=context_only)
             if expected_source is not None and expected_source != source:
                 return {'status': 'transcript_rejected'}
-            with learning.connection(config) as db:
+            # Never spend the interactive hook deadline waiting for a writer.
+            with learning.connection(config, **({'timeout': 0} if live_submit else {})) as db:
                 db.execute(CURSOR)
                 cursor = db.execute('SELECT position,latest,progress FROM codex_recovery_cursor WHERE source=?',
                                     (source,)).fetchone()
@@ -752,6 +756,12 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                     continuity.unwatch(db, source)
                 db.execute('INSERT OR REPLACE INTO codex_recovery_cursor VALUES (?,?,?,?)',
                            (source, offset, latest, json.dumps(progress)))
+    except sqlite3.OperationalError as error:
+        if not live_submit or (getattr(error, 'sqlite_errorcode', 0) & 255) not in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        pending_activity(config, event, route['provider'])
+        return {'status': 'scan_pending', 'require_typed': True}
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return {'status': 'transcript_rejected'}
     if context_only:

@@ -182,9 +182,18 @@ def _pending(record):
     pending = record.get('codex_pending') if record else None
     if not isinstance(pending, dict):
         return {}
-    now = int(time.time())
-    return {k: v for k, v in pending.items() if isinstance(v, list) and len(v) == 8
-            and type(v[-1]) is int and 0 <= now - v[-1] < MAX_OPEN_SECONDS}
+    now, boot, tick = int(time.time()), clock.boot_id(), clock.now_ms()
+
+    def fresh(item):
+        if not isinstance(item, dict):
+            return False
+        if boot and item.get('boot'):
+            start = clock.number(item.get('start'))
+            return item['boot'] == boot and start is not None and 0 <= tick - start < MAX_OPEN_SECONDS * 1000
+        wall = clock.number(item.get('wall'))
+        return wall is not None and 0 <= now - wall < MAX_OPEN_SECONDS
+
+    return {k: v for k, v in pending.items() if fresh(v)}
 
 
 def pending_activity(config, event, provider):
@@ -192,7 +201,8 @@ def pending_activity(config, event, provider):
     from scripts import learning_scheduler as scheduler, learning_scheduler_registry as registry
 
     session, turn = event['session_id'], event.get('turn_id')
-    if not isinstance(turn, str) or not desktop.UUID.fullmatch(turn) or not scheduler.policy(config):
+    if (not isinstance(turn, str) or not desktop.UUID.fullmatch(turn)
+            or not scheduler.policy(config) or not timing.enabled(config)):
         return
     scope = registry.scope(config)
     key = registry.key(scope)
@@ -214,37 +224,70 @@ def pending_activity(config, event, provider):
         if stop:
             pending.pop(identity, None)
         elif approved(config, ref):
-            pending.setdefault(identity, [*ref, clock.boot_id(), clock.now_ms(),
-                                          timing._tag('provider', provider), int(time.time())])
+            workspace = str(Path(event['cwd']).relative_to(config['root']))
+            pending.setdefault(identity, dict(ref=list(ref), boot=clock.boot_id(), start=clock.now_ms(),
+                                              provider=timing._tag('provider', provider),
+                                              workspace=workspace, wall=int(time.time())))
         if pending:
             record['codex_pending'] = pending
         else:
             record.pop('codex_pending', None)
 
 
-def pending_starts(db, record, config):
-    """Discount a matching terminal on a peer scan without editing the registration."""
+def pending_providers(db, record, config, *, dry_run):
+    """Only retire matching references in the scheduler. Never edit another project's journal."""
+    from scripts import learning_scheduler_registry as registry
+
+    original = record.get('codex_pending') if record else None
+    if not original or not isinstance(original, dict) or not timing._supported(db):
+        return set()
+    active = set()
     pending = _pending(record)
-    if not pending or not timing._supported(db):
-        return []
-    starts = []
-    for identity, values in pending.items():
+    for identity, item in list(pending.items()):
+        db.check()
         try:
-            db.check()
             session, turn = identity.split(':')
-            stamp, position, grant, token, boot, tick, provider, wall = values
-            if (grant != _approval(config) or not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn)
-                    or not _DATE.fullmatch(stamp) or not timing._opaque(token) or clock.number(position) is None):
+            stamp, position, grant, token = item['ref']
+            relative = Path(item['workspace'])
+            workspace = config['root'] / relative
+            if (relative.is_absolute() or '..' in relative.parts
+                    or workspace.resolve(strict=True) != workspace or not desktop.UUID.fullmatch(session)
+                    or not desktop.UUID.fullmatch(turn) or not _DATE.fullmatch(stamp) or not timing._opaque(token)
+                    or not clock.number(position)):
+                del pending[identity]
                 continue
+            with registry.checking_enrollment():
+                if not approved({**config, 'desktop_workspace': workspace}, item['ref']):
+                    del pending[identity]
+                    continue
+        except (FileNotFoundError, NotADirectoryError):
+            del pending[identity]
+            continue
+        except OSError:
+            raise
         except _INVALID:
+            del pending[identity]
             continue
         try:
-            if _probe(config, grant, session, turn, stamp, position, token, False, scoped=True) is True:
+            result = _probe(config, grant, session, turn, stamp, position, token, not dry_run, scoped=True)
+            if result is True:
+                del pending[identity]
                 continue
+            if result:
+                pending[identity] = {**item, 'ref': [stamp, result[0], grant, result[1]]}
         except _INVALID:
             pass  # An unavailable rollout cannot prove the request ended.
-        starts.append(((session, turn), boot, tick, provider, wall))
-    return starts
+        active.add(timing._opaque(item.get('provider')))
+    if not dry_run and pending != original:
+        db.check()
+        with registry.edit() as records:
+            current = records.get(registry.key(record))
+            if current and current['state'] == record['state'] and current.get('codex_pending') == original:
+                if pending:
+                    current['codex_pending'] = pending
+                else:
+                    current.pop('codex_pending', None)
+    return active
 
 
 def scoped_starts(db):
