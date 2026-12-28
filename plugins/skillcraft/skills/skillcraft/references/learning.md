@@ -728,6 +728,10 @@ approval, valid model and input settings, and eligible training evidence. For
 `selection: all`, ordinary per-skill revisions also require current approved
 train/holdout datasets and fixtures. Scheduled creation can use approved
 deterministic cases and may save a draft before an independent holdout exists.
+When a holdout exists, SkillCraft checks the source turns and the actual author
+input, including structured checks, before drafting. If they overlap, the item
+returns `awaiting_checks` without calling the author. This check also applies
+to later batch slots and to drafts with automatic comparison disabled.
 Without scheduled `automation`, the ordinary revision worker may call models
 only for a skill with its own approved model settings and eligible evidence. A
 due scan with no eligible items records an empty batch and makes no model calls.
@@ -2341,9 +2345,11 @@ is initialized. A fresh completed turn or accepted evaluation checks the deadlin
 An explicit `work` checks it when no new event has arrived. An early lesson keeps
 the next batch date. The due batch ranks candidates with approved independent
 checks ahead of drafts awaiting cases and prioritizes reproducible defects.
-When comparison is permitted for a new skill with session-derived checks,
-the scheduler checks the holdout against the same training observations
-and check values the author will see. The held-out task stays available
+When comparison is permitted for a new skill, the scheduler checks the
+holdout against the same training observations and check values the author
+will see. For an explicit dataset, link a confirmation to a training case
+by its ID or matching group. Identical prompt text alone leaves the draft
+waiting for linked evidence. The held-out task stays available
 for evaluation. An existing draft still needs a check
 independent of its full source history.
 It uses the oldest available journal order as a tie-breaker, with a stable

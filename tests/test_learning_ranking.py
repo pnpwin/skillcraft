@@ -15,7 +15,7 @@ from scripts.learning import SCHEMA as JOURNAL_SCHEMA
 from scripts.learning_automation import apply_permissions, parse_automation
 from scripts.learning_batch import (
     _ensure_schema, _has_independent_pair, _plan, _ranking_priority,
-    _rank_scheduled_candidates, _revision_has_independent_holdout,
+    _rank_scheduled_candidates, _revision_has_independent_holdout, create_candidate, run_batch,
 )
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA, classify, derived_cases, save_feedback
 from scripts.learning_reflection import SCHEMA as REFLECTION_SCHEMA
@@ -138,6 +138,104 @@ class LearningRankingTests(unittest.TestCase):
             check = {"type": "json_equals", "file": "output.json", "value": {"data": [{key: "Ada"}]}}
             rows[0]["details"] = json.dumps(dict(details, proof={}, case=dict(train[0], checks=[check])))
             self.assertEqual(priority, _ranking_priority(config, self.db, dict(item, rows=rows)))
+
+    def test_second_slot_cannot_author_a_draft_from_a_held_out_check(self):
+        held = "Create an action list in team.csv from the meeting notes: Jo owns this action."
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo"),
+                                        ("work", "Luis"), ("work", "Mira")], first_check=held)
+        config["automation"]["max_candidates_per_batch"] = 2
+        before = self.db.execute("SELECT id,details FROM observations ORDER BY id").fetchall()
+
+        def update(name, settings, rows, batch_id):
+            if name == "work":
+                return {"status": "no_change"}
+            return create_candidate(config, self.db, name, settings, rows, batch_id)
+
+        with patch("scripts.runtime.run_model", side_effect=AssertionError("unexpected author call")) as author:
+            result = run_batch(config, self.db, update=update)
+        self.assertEqual(["work", "team"], [item["name"] for item in result["items"]])
+        author.assert_not_called()
+        self.assertEqual("awaiting_checks", result["items"][1]["result"]["status"])
+        self.assertNotIn(held, json.dumps(result))
+        self.assertEqual(before, self.db.execute("SELECT id,details FROM observations ORDER BY id").fetchall())
+
+    def test_case_id_collision_blocks_authoring_even_without_comparison(self):
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo")], comparison=False)
+        rows = [dict(row) for row in self.db.execute("SELECT * FROM observations ORDER BY id")]
+        train, holdout = derived_cases(rows)
+        for index, case_id in ((1, train[0]["id"]), (0, holdout[0]["id"])):
+            with self.subTest(index=index):
+                source = [dict(row) for row in rows]
+                source[index]["case_id"] = case_id
+                with patch("scripts.runtime.run_model", side_effect=AssertionError("unexpected author call")):
+                    result = create_candidate(config, self.db, "team", {}, source, index + 1)
+                self.assertEqual("awaiting_checks", result["status"])
+                self.assertFalse((self.state / "batches" / str(index + 1) / "team" / "optimizer").exists())
+
+    def test_explicit_datasets_cannot_put_a_held_out_request_in_a_training_check(self):
+        config = self.confirmed_topics([("team", "Ada")])
+        row = dict(self.db.execute("SELECT * FROM observations").fetchone(), case_id="train")
+        long_task = "Create " + "a" * 1300
+        minutes = "Prepare minutes using the closed agenda."
+        for batch, (held, excerpt) in enumerate((
+            ("Build the private action list for the Friday meeting.", None),
+            ("[skillcraft-topic:team] Build the agenda.", None),
+            ("[skillcraft-case:holdout] " + minutes, minutes),
+            ("Build the private action list with fixture token: demo-fixture-value only.", None),
+            (long_task, None),
+            (long_task, long_task[:700]),
+            (long_task, long_task[:500]),
+            ("+++", None),
+            ("984153068421", {"fixture": 984153068421}),
+        ), 1):
+            with self.subTest(batch=batch):
+                self.assert_disjoint_check_required(config, row, held, excerpt or held, batch)
+
+    def approve_team_tasks(self, config, train, held):
+        snapshots = {}
+        for split, task in (("train", train), ("holdout", {"prompt": held})):
+            path = self.root / f"{split}.json"
+            path.write_text(json.dumps({"evals": [{"id": split, **task}]}), encoding="utf-8")
+            snapshots[split] = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
+        config["automation_inputs"] = {"cases": {"team": snapshots}}
+        return snapshots
+
+    def assert_disjoint_check_required(self, config, row, held, quote, batch):
+        value = quote if isinstance(quote, dict) else {f"Quoted request: {quote} (expected)": "Ada"}
+        check = {"type": "json_equals", "file": "output.json", "value": [value]}
+        train = {"prompt": "Create the ordinary action list.", "checks": [check]}
+        snapshots = self.approve_team_tasks(config, train, held)
+        with patch("scripts.runtime.run_model", side_effect=AssertionError("unexpected author call")):
+            result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, [row], batch)
+        self.assertEqual("awaiting_checks", result["status"])
+        self.assertNotIn(held, json.dumps(result))
+        self.assertFalse(_has_independent_pair(config, self.db, "team", [row], creation_topic="team"))
+
+        # A disjoint check with the same observations remains ready.
+        check["value"] = [{"owner": "Ada"}]
+        self.approve_team_tasks(config, train, held)
+        self.assertTrue(_has_independent_pair(config, self.db, "team", [row], creation_topic="team"))
+
+    def test_explicit_creation_needs_the_same_confirmation_link_as_the_author(self):
+        config = self.confirmed_topics([("team", "Ada")])
+        row = dict(self.db.execute("SELECT * FROM observations").fetchone())
+        prompt = json.loads(row["details"])["prompt"]
+        for batch, (case_id, group, ready) in enumerate((
+            (None, None, False), ("other", None, False),
+            ("train", None, True), (None, row["independent"], True),
+        ), 1):
+            with self.subTest(batch=batch):
+                train = {"prompt": prompt}
+                if group:
+                    train["group"] = group
+                snapshots = self.approve_team_tasks(config, train, "Write a distinct receipt.")
+                source = [dict(row, case_id=case_id)]
+                self.assertEqual(ready, _has_independent_pair(config, self.db, "team", source, creation_topic="team"))
+                with patch("scripts.runtime.run_model", return_value={"status": "stopped"}) as author:
+                    result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, source, batch)
+                self.assertEqual(int(ready), author.call_count)
+                if not ready:
+                    self.assertEqual("awaiting_checks", result["status"])
 
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",

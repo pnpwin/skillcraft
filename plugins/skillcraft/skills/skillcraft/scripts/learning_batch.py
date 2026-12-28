@@ -443,6 +443,10 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                 'Review the saved draft and results before publication.'}
 
 
+_PROMPT_EXCERPT = 700
+_CONFIRMATION_EXCERPT = 500
+
+
 def _creation_training_inputs(name, topic, observations, train):
     """Only observations mapped to a training case can inform the author."""
     from scripts.learning import sanitize
@@ -459,13 +463,23 @@ def _creation_training_inputs(name, topic, observations, train):
         prompt = detail.get("prompt")
         excerpt = row["excerpt"]
         if isinstance(prompt, str) and isinstance(excerpt, str):
-            evidence.append({"kind": row["kind"], "prompt": sanitize(prompt)[:700],
-                             "confirmation": sanitize(excerpt)[:500],
+            evidence.append({"kind": row["kind"], "prompt": sanitize(prompt)[:_PROMPT_EXCERPT],
+                             "confirmation": sanitize(excerpt)[:_CONFIRMATION_EXCERPT],
                              "check": detail.get("check")})
     # Only training cases and sanitized confirmations enter the optimizer call.
     train_payload = [{"id": row["id"], "prompt": row["prompt"],
                       "checks": row.get("checks", [])} for row in train]
     return rows, {"name": name, "topic": topic, "evidence": evidence, "training_cases": train_payload}
+
+
+def _independent_creation_inputs(db, splits, rows, payload):
+    """Check both source identities and the structured material actually sent to the author."""
+    from scripts.learning_reflection import _contains_holdout_text, _holdout_text_matches
+
+    matches, _ = _holdout_text_matches(
+        splits['holdout'], author_limits=(_PROMPT_EXCERPT, _CONFIRMATION_EXCERPT))
+    return (not _contains_holdout_text(payload, matches, json_fields=True)
+            and _splits_are_independent(db, splits, rows))
 
 
 def _create_candidate(config, db, name, settings, observations, batch_id, attempt, candidate_id, staged_id):
@@ -687,9 +701,14 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
             if row.get('session_fixture_hashes') and set(row['session_fixture_hashes']) != {
                     item['destination'] for item in frozen_files}:
                 return {"status": "blocked", "reason": "Protected case fixture is missing"}
-    _, author_input = _creation_training_inputs(name, topic, observations, splits["train"])
+    training_rows, author_input = _creation_training_inputs(name, topic, observations, splits["train"])
     if not author_input["evidence"] and not staged_id:
         return {"status": "awaiting_checks", "reason": "No confirmed observations map to approved training cases"}
+    # Ranking is advisory. A later slot or a resumed batch can still select
+    # this draft, even when automatic comparison is disabled.
+    if (not staged_id and splits['holdout']
+            and not _independent_creation_inputs(db, splits, training_rows, author_input)):
+        return {"status": "awaiting_checks", "reason": "The draft needs a holdout independent of its training inputs"}
 
     compare = ((config.get('automation') or {}).get('ab_before_apply') is not False
                and config.get('learning_permissions', {}).get('comparison') is not False)
@@ -1128,26 +1147,24 @@ def _has_independent_pair(config, db, name, rows, *, candidate=None, creation_to
                 config, name, {'source_path': str(source), 'source_hash': tree_hash(source), 'kind': 'revision'})
         else:
             approved = (config.get('automation_inputs') or {}).get('cases', {}).get(name)
-        if isinstance(approved, dict) and {'train', 'holdout'} <= approved.keys():
+        explicit = isinstance(approved, dict) and {'train', 'holdout'} <= approved.keys()
+        if explicit:
             splits = _load_approved_splits(config, approved)
             if not splits:
                 return False
         elif candidate is None or candidate.get('kind') == 'new':
             splits = dict(zip(('train', 'holdout'), derived_cases(rows)))
-            if creation_topic is not None and candidate is None:
-                from scripts.learning_reflection import _contains_holdout_text, _holdout_text_matches
-
-                if (not splits['holdout'] or not permits(config, 'comparison')
-                        or config.get('learning_permissions', {}).get('comparison') is False):
-                    return False
-                # Check the actual author input, including structured values
-                # beyond the excerpt, without comparing the holdout to itself.
-                rows, payload = _creation_training_inputs(name, creation_topic, rows, splits['train'])
-                matches, _ = _holdout_text_matches(splits['holdout'])
-                if not payload['evidence'] or _contains_holdout_text(payload, matches, include_keys=True):
-                    return False
         else:
             return False
+        if creation_topic is not None and candidate is None:
+            if (not splits['holdout'] or not permits(config, 'comparison')
+                    or config.get('learning_permissions', {}).get('comparison') is False):
+                return False
+            training, payload = _creation_training_inputs(name, creation_topic, rows, splits['train'])
+            # Approved datasets keep the existing provenance check over all
+            # sources. Session splits include the holdout observation itself.
+            sources = rows if explicit else training
+            return bool(payload['evidence'] and _independent_creation_inputs(db, splits, sources, payload))
         return bool(splits['train'] and splits['holdout']
                     and _splits_are_independent(db, splits, rows, candidate=candidate))
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):

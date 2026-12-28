@@ -556,7 +556,10 @@ flowchart TD
     NATIVE -->|Mismatch| RESTORE["Restore prior content from rollback data"]
     NATIVE -->|Interrupted| RECOVER["Resume from saved intent; recheck required review and hashes before retrying a write"]
     RECOVER --> NATIVE
-    ANY -->|Yes, ordinary creation or revision| ORDINARY["Draft from approved training evidence"]
+    ANY -->|Ordinary creation| AUTHOR_CHECK{"Do the source turns or author input overlap an existing holdout?"}
+    AUTHOR_CHECK -->|Yes| WAIT_CREATION["Keep the evidence and wait for independent checks without calling the author"]
+    AUTHOR_CHECK -->|No or no holdout yet| ORDINARY["Draft from approved training evidence"]
+    ANY -->|Ordinary revision| ORDINARY
     ORDINARY -->|Revision changes scripts| SCRIPT["Stage and check eligibility for static script publication"]
     ORDINARY -->|Eligible text draft| POLICY{"Scheduled A/B enabled?"}
     POLICY -->|No| MANUAL["Save the draft for explicit verification"]
