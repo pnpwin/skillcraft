@@ -1,0 +1,172 @@
+"""Durable, text-free receipts and per-journal reservations for the optional judge."""
+from collections import Counter
+import json
+import time
+
+from scripts.learning_assessment import EFFECTS, OUTCOMES
+from scripts.learning_benefit_evidence import _retained
+from scripts.learning_journal import DIGEST, _digest
+from scripts.learning_resources import resource_totals
+from scripts.runtime import ModelLaunchDenied
+
+_RETRY = ('transient', 'timeout', 'deferred', 'withdrawn', 'budget_exhausted')
+
+
+def _exists(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='benefit_jobs'").fetchone()
+
+
+def _ensure(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS benefit_jobs (
+        seq INTEGER PRIMARY KEY, job TEXT NOT NULL, attempt TEXT, source_id TEXT, version TEXT,
+        created INTEGER NOT NULL, input_bytes INTEGER, status TEXT NOT NULL,
+        tokens INTEGER, cost REAL, decision TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS benefit_key ON benefit_jobs(job,seq)")
+    db.execute("CREATE INDEX IF NOT EXISTS benefit_attempt ON benefit_jobs(attempt)")
+    # Forget decisions with their source. Keep already spent quota anonymous.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS benefit_deleted AFTER DELETE ON outcome_attempts BEGIN
+        DELETE FROM benefit_jobs WHERE attempt=OLD.id AND status='mirror';
+        UPDATE benefit_jobs SET attempt=NULL,source_id=NULL,version=NULL,decision=NULL WHERE attempt=OLD.id;
+    END""")
+
+
+def _spent(db, now):
+    return db.execute("""SELECT count(*),coalesce(sum(input_bytes),0) FROM benefit_jobs
+                         WHERE input_bytes IS NOT NULL AND created>?""", (now - 86400,)).fetchone()
+
+
+def claim(db, item, budget, *, retry):
+    """Commit a reservation *before* dispatch. Never replay an interrupted launch."""
+    def previous():
+        return db.execute('SELECT status FROM benefit_jobs WHERE job=? ORDER BY seq DESC LIMIT 1',
+                          (item['job'],)).fetchone()
+
+    def done(row):
+        return row and (row[0] not in _RETRY or row[0] in ('timeout', 'transient') and not retry)
+
+    if _exists(db) and done(previous()):
+        return 'seen', None
+    now = int(time.time())
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if not _exists(db):
+            _ensure(db)
+        row = previous()
+        if done(row):
+            return 'seen', None
+        calls, size = _spent(db, now)
+        length = len(item['prompt'].encode())
+        if calls >= budget['max_calls_24h'] or size + length > budget['max_input_bytes_24h']:
+            if not row or row[0] != 'budget_exhausted':
+                db.execute("""INSERT INTO benefit_jobs(job,attempt,created,status)
+                              VALUES(?,?,?,'budget_exhausted')""", (item['job'], item['attempt'], now))
+            return 'budget_exhausted', None
+        seq = db.execute("""INSERT INTO benefit_jobs(job,attempt,source_id,version,created,input_bytes,status)
+            VALUES(?,?,?,?,?,?,'reserved')""", (item['job'], item['attempt'], item['source_id'],
+                                                item['version'], now, length)).lastrowid
+    return 'reserved', seq
+
+
+def finish(db, seq, state, *, check, decision=None, tokens=None, cost=None, issued=True):
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        # A writer can delay this commit past a withdrawal or a new answer.
+        if decision:
+            try:
+                check()
+            except ModelLaunchDenied:
+                state, decision = 'discarded', None
+        db.execute("""UPDATE benefit_jobs SET status=?,tokens=?,cost=?,
+                      decision=CASE WHEN attempt IS NOT NULL THEN ? END,
+                      input_bytes=CASE WHEN ? THEN input_bytes END
+                      WHERE seq=? AND status='reserved'""",
+                   (state, tokens, cost, json.dumps(decision) if decision else None, issued, seq))
+    return state
+
+
+def status(db, budget):
+    calls, size = 0, 0
+    history = []
+    if _exists(db):
+        calls, size = _spent(db, int(time.time()))
+        history = db.execute("""SELECT status, input_bytes, tokens, cost FROM benefit_jobs
+                                WHERE status!='mirror'""").fetchall()
+    charged = [row for row in history if row['input_bytes'] is not None]
+    return {'enabled': bool(budget), 'calls_24h': calls, 'input_bytes_24h': size,
+            'limits': {k: v for k, v in budget.items() if k != 'enabled'},
+            'states': dict(Counter(r['status'] for r in history)),
+            'tokens': resource_totals(r['tokens'] for r in charged),
+            'cost_usd': resource_totals(r['cost'] for r in charged)}
+
+
+def events(a):
+    # Late feedback belongs to the task fold. It cannot change which quoted
+    # instruction was used in the original response or trigger a new charge.
+    return [{**{k: e[k] for k in ('kind', 'status', 'area', 'operation')}, 'id': e['event_id']}
+            for e in a['events'] if e['origin'] != 'feedback' and e['kind'] in ('action', 'verdict')]
+
+
+def _decision(raw):
+    try:
+        decision = json.loads(raw)
+        if (type(decision['applied']) is bool and decision['task_outcome'] in OUTCOMES
+                and decision['instruction_effect'] in EFFECTS
+                and all(DIGEST.fullmatch(decision[k]) for k in ('dialogue', 'facts', 'check'))
+                and (decision['instruction'] is None or DIGEST.fullmatch(decision['instruction']))
+                and decision['applied'] == bool(decision['instruction'])
+                and (decision['applied'] or decision['instruction_effect'] == 'unknown')):
+            return {k: decision[k] for k in ('task_outcome', 'instruction_effect', 'applied', 'dialogue',
+                                             'facts', 'check', 'instruction')}
+    except (TypeError, KeyError, ValueError):
+        pass
+    return None
+
+
+def reviews(db, config, groups):
+    if not _exists(db):
+        return {}
+    answers = dict(_retained(db, config))
+    attempts = {a['id']: a for group in groups for a in group}
+    result = {}
+    for row in db.execute("""SELECT * FROM benefit_jobs WHERE decision IS NOT NULL ORDER BY seq"""):
+        a = attempts.get(row['attempt'])
+        decision = _decision(row['decision'])
+        if not a or not decision or not DIGEST.fullmatch(row['job']) or a['missing']:
+            continue
+        if a['origin'] == 'live':
+            if row['status'] != 'judged' or _digest(answers.get(a['id'])) != decision['dialogue']:
+                continue
+        elif a['origin'] != 'hermes_mirror' or row['status'] != 'mirror':
+            continue
+        if decision['facts'] != _digest(events(a)):
+            continue
+        for receipt in a['reads']:
+            if (receipt[0], receipt[2]) == (row['source_id'], row['version']):
+                result[a['id'], *receipt] = {**decision, 'method': 'judge', 'id': row['job']}
+    return result
+
+
+def mirror(db, hermes, config, copied):
+    """Only import typed conclusions on already accepted, identical Hermes attempts."""
+    if not copied or not (_exists(db) or _exists(hermes)):
+        return
+    _ensure(db)
+    if _exists(hermes):
+        answers = dict(_retained(hermes, config))
+    else:
+        answers = {}
+    for attempt in copied:
+        db.execute("DELETE FROM benefit_jobs WHERE status='mirror' AND attempt=?", (attempt,))
+        if attempt not in answers:
+            continue
+        for row in hermes.execute("""SELECT * FROM benefit_jobs
+                WHERE attempt=? AND status='judged' ORDER BY seq""", (attempt,)):
+            decision = _decision(row['decision'])
+            if (not decision or not DIGEST.fullmatch(row['job'])
+                    or decision['dialogue'] != _digest(answers[attempt])
+                    or not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=?
+                            AND source_id=? AND version=?""", (attempt, row['source_id'], row['version'])).fetchone()):
+                continue
+            db.execute("""INSERT INTO benefit_jobs(job,attempt,source_id,version,created,status,decision)
+                          VALUES(?,?,?,?,?,'mirror',?)""",
+                       (row['job'], attempt, row['source_id'], row['version'], int(time.time()), json.dumps(decision)))

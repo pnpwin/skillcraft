@@ -173,8 +173,16 @@ flowchart TD
     VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
     VERDICT -->|No| UNKNOWN["Leave the task outcome unknown"]
     RESULT --> ATTR{"Exactly one known source and version?"}
-    ATTR -->|Yes| EXACT["Count the measured application once"]
+    ATTR -->|Yes| EXACT["Record the checked outcome for the loaded version"]
     ATTR -->|No| JOINT["Keep only a task result"]
+    ATTEMPT -.-> ASSESS["Match the retained delivery to checks and independent Reflect verdicts"]
+    ASSESS --> MORE{"Ordinary scheduled pass, evidence gap and explicit judge permission?"}
+    MORE -->|No| CURRENT_ESTIMATE["Report loads, supported applications, outcomes and uncertainty separately"]
+    MORE -->|Yes| READY_JUDGE{"Exact local snapshot, unprotected pair, approved runner and both budgets?"}
+    READY_JUDGE -->|No| CURRENT_ESTIMATE
+    READY_JUDGE -->|Yes| ASK_STEP["Assess one skill in a fresh text-only request and check citations"]
+    ASK_STEP -->|Recheck evidence and consent| CURRENT_ESTIMATE
+    CURRENT_ESTIMATE --> OBS_ONLY["Keep the publication snapshot intact. No A/B or automatic action"]
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
     HISTORY -->|No| HISTORY_STOP["Reject before saving"]

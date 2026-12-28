@@ -2373,6 +2373,12 @@ Use [request timing](continuous-outcomes.md#request-timing) in the status
 report for local queue wait, response times, incomplete runs and token costs.
 Compare only groups with comparable routes and available event coverage.
 
+Read [current_assessment](continuous-outcomes.md#current-assessment) in
+`status` for a later estimate by source, version and client. A load can
+have a checked outcome while the particular instruction remains unconfirmed.
+The [optional benefit judge](configuration.md#optional-benefit-judge)
+requires its own permission and budgets. It never schedules a replay.
+
 For promotion, confirmed feedback belongs to the previous completed turn.
 The [turn journal](continuous-outcomes.md#turn-capture) can also revise an
 earlier task when explicit feedback identifies its original completed turn

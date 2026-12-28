@@ -113,6 +113,31 @@ class DeliverableTests(unittest.TestCase):
         self.assertIn('both counts', (self.skill / 'SKILL.md').read_text())
         self.assertEqual(self.batch(3)['items'], [])
 
+    def test_only_the_delivered_independent_review_applies_to_the_read_version(self):
+        from scripts.learning_outcomes import current_assessment
+
+        self.current_instruction = self.old
+        self.enable(existing=True, native=False)
+        original = tree_hash(self.skill)
+        self.capture()
+        self.batch()
+        candidate, = learning.staged_candidates(self.config['state'])
+        self.assertNotEqual(candidate['candidate_hash'], original)
+
+        def result():
+            row, = current_assessment(self.db, self.config, candidates=[candidate])['versions']
+            self.assertEqual(row['version'], original)
+            self.assertEqual(row['instruction_effects']['unknown'], 1)
+            return row['task_outcomes']['success']
+
+        self.assertEqual(result(), 1)
+        checks = candidate['basic_checks']
+        saved = checks.pop('dialogue_review')
+        self.assertEqual(result(), 0)  # A passed patch review alone proves nothing about the answer.
+        checks['dialogue_review'] = saved
+        self.db.execute("UPDATE messages SET excerpt='Another answer' WHERE role='assistant'")
+        self.assertEqual(result(), 0)
+
     def incomplete(self, *, existing=True, twice=False, duplicate=False, **fields):
         self.current_instruction = self.old
         self.enable(existing=existing, native=False)

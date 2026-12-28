@@ -1,0 +1,257 @@
+"""Read-only, versioned assessment. Never consumed by publication or rollback."""
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from math import sqrt
+
+from scripts import learning_timing_store as timing
+from scripts.learning_journal import DIGEST, _digest
+from scripts.learning_journal_schema import enabled, installed
+from scripts.learning_resources import resource_totals
+
+OUTCOMES = ('success', 'corrected', 'failure', 'unknown')
+EFFECTS = ('helped', 'harmed', 'neutral', 'unknown')
+KEY = ('scope_id', 'profile_id', 'source_id', 'name', 'version', 'client')
+
+
+def _ratio(n, d):
+    """Descriptive 95% Wilson interval over unique tasks, not attempts."""
+    interval = None
+    if d:
+        z = 1.959963984540054
+        p = n / d
+        center = p + z*z / (2*d)
+        radius = z * sqrt((p*(1-p) + z*z / (4*d)) / d)
+        scale = 1 + z*z / d
+        interval = [0 if not n else (center-radius) / scale, 1 if n == d else (center+radius) / scale]
+    return {'numerator': n, 'denominator': d, 'rate': n / d if d else None, 'interval': interval}
+
+
+def attempts(db, config, *, focus=None):
+    """One bounded journal scan. Never re-bind old reads to the current file."""
+    authorized = set(config.get('skills', ())) - set(config.get('excluded_skills', ()))
+    rows = {}
+    tasks = defaultdict(list)
+    for row in db.execute("""
+        SELECT a.*,t.scope_id,t.profile_id,t.harness,u.case_key,v.session,v.turn,
+               CASE WHEN c.status='verified' AND json_valid(c.receipt)
+                    THEN json_extract(c.receipt,'$.result.family') END AS checked_family
+        FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
+        LEFT JOIN messages u ON u.seq=a.user_seq LEFT JOIN messages v ON v.seq=a.answer_seq
+        LEFT JOIN task_checks c ON c.harness=v.harness AND c.session=v.session AND c.turn=v.turn
+        WHERE a.state='completed' AND (? IS NULL OR a.id=?) ORDER BY a.task,a.ordinal""", (focus, focus)):
+        item = dict(row, reads=defaultdict(list), events=[], sample={},
+                    missing=row['reason'] in ('missing_snapshot', 'unbound_read'))
+        rows[row['id']] = item
+        tasks[row['task']].append(item)
+    where, params = (' WHERE attempt=?', (focus,)) if focus else ('', ())
+    for r in db.execute('SELECT * FROM outcome_reads' + where, params):
+        a = rows.get(r['attempt'])
+        if not a:
+            continue
+        if (r['skill'] not in authorized or r['basis'] not in ('bound', 'snapshot')
+                or not DIGEST.fullmatch(r['version'] or '') or not DIGEST.fullmatch(r['source_id'])):
+            a['missing'] = True
+            continue
+        a['reads'][r['source_id'], r['skill'], r['version']].append(r['read_id'])
+    relevant = {a['id'] for group in tasks.values() if any(x['reads'] for x in group) for a in group}
+    for event in db.execute("""
+            SELECT e.*,o.skill,o.version,o.topic,o.case_id FROM outcome_events e
+            LEFT JOIN observations o ON o.id=e.observation_id""" + where + ' ORDER BY e.seq', params):
+        if event['attempt'] in relevant:
+            rows[event['attempt']]['events'].append(dict(event))
+    if not focus and timing.active(db):
+        for key, raw in db.execute('SELECT attempt,sample FROM request_timings WHERE attempt IS NOT NULL'):
+            if key in relevant:
+                rows[key]['sample'] = timing._decode(raw) or {}
+    return [group for group in tasks.values() if group[0]['id'] in relevant]
+
+
+def _fact(a, receipt):
+    """Only checks of this loaded snapshot may establish its individual result."""
+    _, name, version = receipt
+    native, feedback, ids = set(), [], []
+    family = a['case_key']
+    methods = set()
+    for e in a['events']:
+        if e['kind'] != 'verdict':
+            continue
+        if e['origin'] == 'feedback':
+            feedback.append(e['status'])
+        elif e['origin'] in ('artifact', 'task_check'):
+            if e['origin'] == 'task_check' and a['checked_family']:
+                family = _digest('task_check', a['checked_family'])
+            if e['observation_id'] is not None:
+                if (e['skill'], e['version']) != (name, version):
+                    continue
+                family = _digest('approved_case', e['topic'], e['case_id'])
+            native.add(e['status'])
+        else:
+            continue
+        methods.add(e['origin'])
+        ids.append(e['event_id'])
+    # An explicit repair request supersedes praise. It cannot certify the repair.
+    pending = 'correction' in feedback
+    negative = pending or 'failure' in feedback or 'failure' in native
+    positive = 'success' in feedback or bool(native & {'success', 'correction'})
+    conflict = positive and negative
+    outcome = ('failure' if negative and not pending else 'unknown' if pending else
+               'corrected' if 'correction' in native else 'success' if positive else 'unknown')
+    return outcome, pending, conflict, methods, ids, family
+
+
+def _task(group, receipt, client, reviews):
+    selected = [a for a in group if receipt in a['reads'] and a['client'] == client]
+    ambiguous = any(a['missing'] or a['client'] != client or set(a['reads']) - {receipt} for a in group)
+    methods, ids, effects, steps = set(), [], set(), set()
+    result = 'unknown'
+    applied = conflict = changed = False
+    family = None
+    for a in selected:
+        ids.extend(a['reads'][receipt])
+        outcome, pending, disagreement, basis, facts, key = _fact(a, receipt)
+        ids.extend(facts)
+        conflict |= disagreement
+        family = family or key
+        if ambiguous:
+            outcome = 'unknown'
+        else:
+            methods.update(basis)
+        review = reviews.get((a['id'], *receipt))
+        if review:
+            if review.get('instruction'):
+                steps.add(review['instruction'])
+            if review['method'] == 'judge':
+                ids.extend(e['event_id'] for e in a['events'] if e['kind'] == 'action')
+            ids.append(review['id'])
+            methods.add(review['method'])
+            applied |= review['applied']
+            inferred = review['task_outcome']
+            if pending and (inferred in ('success', 'corrected') or review['instruction_effect'] == 'helped'):
+                conflict = True
+            if inferred != 'unknown' and not pending:
+                if outcome != 'unknown' and (outcome == 'failure') != (inferred == 'failure'):
+                    conflict = True
+                    outcome = 'failure'
+                elif outcome == 'unknown':
+                    outcome = inferred
+            if review['instruction_effect'] != 'unknown':
+                effects.add(review['instruction_effect'])
+        changed |= pending or outcome == 'corrected' or a['ordinal'] > 1
+        result = outcome
+    if len(group) > 1 and group[-1] is not selected[-1]:
+        # A retry without this version cannot lend its verdict to this version.
+        result = 'unknown'
+    if result == 'success' and changed:
+        result = 'corrected'
+    if conflict and result == 'success':
+        result = 'unknown'
+    if len(effects) > 1:
+        conflict = True
+    effect = next(iter(effects)) if len(effects) == 1 and not conflict else 'unknown'
+    evidence = list(dict.fromkeys(ids))
+    problem = None
+    if not ambiguous and methods & {'artifact', 'task_check', 'feedback'}:
+        if any(e['kind'] == 'verdict' and e['status'] in ('failure', 'correction')
+               and e['event_id'] in evidence for a in selected for e in a['events']):
+            problem = 'observed_correction_or_failure'
+    return {'task_id': group[0]['task'], 'applied': applied, 'ambiguous': ambiguous, 'conflict': conflict,
+            'task_outcome': result, 'instruction_effect': effect, 'controlled_delta': None,
+            'instruction_ids': sorted(steps), 'problem': problem,
+            'methods': sorted(methods) or ['read'], 'event_ids': evidence,
+            'data_version': _digest(evidence, [a['id'] for a in group], result, effect, applied),
+            'last_seq': max(a['answer_seq'] or 0 for a in selected), 'family': family,
+            'attempts': selected if ambiguous else group}
+
+
+def _cohort(tasks):
+    attempts = [a for task in tasks for a in task['attempts']]
+    measured = [t for t in tasks if t['applied'] and t['task_outcome'] != 'unknown']
+    outcomes = Counter(t['task_outcome'] for t in measured)
+    n = len(measured)
+    resources = {
+        'tokens': resource_totals(a['input_tokens'] + a['output_tokens']
+                                  if None not in (a['input_tokens'], a['output_tokens']) else None
+                                  for a in attempts),
+        'tool_calls': resource_totals(a['tool_calls'] for a in attempts),
+        'cost_usd': resource_totals(a['sample'].get('cost_usd') for a in attempts),
+    }
+    return {'loaded_tasks': len(tasks), 'applied_tasks': sum(t['applied'] for t in tasks),
+            'measured_tasks': n, 'first_pass': outcomes['success'], 'corrections': outcomes['corrected'],
+            'failures': outcomes['failure'], 'first_pass_rate': _ratio(outcomes['success'], n),
+            'correction_rate': _ratio(outcomes['corrected'], n), 'resources': resources,
+            'models': dict(Counter(a['sample'].get('model') or 'unknown' for a in attempts))}
+
+
+def _version(key, tasks, as_of):
+    summary = _cohort(tasks)
+    outcomes = Counter(t['task_outcome'] for t in tasks)
+    effects = Counter(t['instruction_effect'] for t in tasks)
+    support = defaultdict(Counter)
+    for task in tasks:
+        origin = 'judge' if 'judge' in task['methods'] else 'unknown'
+        support[origin][task['instruction_effect']] += 1
+    recent = sorted(tasks, key=lambda x: x['last_seq'], reverse=True)[:20]
+    return {**dict(zip(KEY, key)), **summary, 'controlled_delta': None,
+            'data_version': _digest(key, [t['data_version'] for t in tasks], summary),
+            'observed_problems': sum(bool(t['problem']) for t in tasks),
+            'methods': dict(Counter(m for t in tasks for m in t['methods'])),
+            'ambiguous_tasks': sum(t['ambiguous'] for t in tasks),
+            'conflicts': sum(t['conflict'] for t in tasks),
+            'task_outcomes': {k: outcomes[k] for k in OUTCOMES},
+            'instruction_effects': {k: effects[k] for k in EFFECTS},
+            'effect_sources': dict(support),
+            'coverage': _ratio(summary['measured_tasks'], summary['applied_tasks']),
+            'judge_share': _ratio(sum('judge' in t['methods'] for t in tasks), len(tasks)),
+            'recent': [dict({k: v for k, v in t.items() if k not in ('family', 'last_seq', 'attempts')},
+                            as_of=as_of) for t in recent]}
+
+
+def _comparisons(groups, candidates):
+    # Compare only an explicitly linked source and published revision. A
+    # read date is not a release order. Never pool clients or profile owners.
+    pairs = {(c.get('source_id'), c['name'], c['candidate_hash']): c['source_hash'] for c in candidates
+             if c.get('status') in ('applied_checked', 'applied_verified', 'applied_manual', 'rolled_back')
+             and c.get('kind') == 'revision' and c.get('source_hash') and c.get('candidate_hash')}
+    for key, current in groups.items():
+        scope, profile, source, name, version, client = key
+        prior = pairs.get((source, name, version))
+        previous = groups.get((scope, profile, source, name, prior, client))
+        if not previous or prior == version:
+            continue
+        families = ({t['family'] for t in previous} & {t['family'] for t in current}) - {None}
+        if families:
+            left, right = [_cohort([t for t in tasks if t['family'] in families])
+                           for tasks in (previous, current)]
+            delta = {}
+            for metric in ('tokens', 'tool_calls', 'cost_usd'):
+                old, new = (v['resources'][metric]['total'] for v in (left, right))
+                delta[metric] = (new / right['loaded_tasks'] - old / left['loaded_tasks']
+                                 if old is not None and new is not None else None)
+            yield {**dict(zip(KEY, key)), 'kind': 'observational', 'previous_version': prior,
+                   'matched_families': len(families), 'controlled_delta': None,
+                   'previous': left, 'current': right, 'observed_change_per_loaded_task': delta}
+
+
+def current_assessment(db, config, *, candidates=()):
+    """No model, dispatch, migration or mutation is allowed on the status path."""
+    as_of = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    result = {'schema_version': 1, 'as_of': as_of, 'versions': [], 'comparisons': [],
+              'controlled_comparison': 'not_measured', 'interval': 'wilson_95'}
+    if not enabled(config) or not installed(db):
+        return dict(result, status='disabled' if not enabled(config) else 'unavailable')
+    from scripts import learning_benefit_store
+    from scripts.learning_automation import benefit_budget
+    from scripts.learning_benefit_evidence import reflect_reviews
+
+    groups = defaultdict(list)
+    tasks = attempts(db, config)
+    reviews = learning_benefit_store.reviews(db, config, tasks)
+    reviews.update(reflect_reviews(db, config, candidates, tasks))
+    result['judge'] = learning_benefit_store.status(db, benefit_budget(config['automation']))
+    for group in tasks:
+        for receipt, client in {(r, a['client']) for a in group for r in a['reads']}:
+            key = group[0]['scope_id'], group[0]['profile_id'], *receipt, client
+            groups[key].append(_task(group, receipt, client, reviews))
+    result['versions'] = [_version(k, groups[k], as_of) for k in sorted(groups)]
+    result['comparisons'] = list(_comparisons(groups, candidates))
+    return dict(result, status='ok')

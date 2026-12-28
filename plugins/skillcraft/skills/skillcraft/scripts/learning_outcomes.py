@@ -267,6 +267,13 @@ def status(db, config):
     }
 
 
+def current_assessment(db, config, *, candidates=()):
+    """Keep the live estimate independent of Curator and frozen review plans."""
+    from scripts.learning_assessment import current_assessment as assess
+
+    return assess(db, config, candidates=candidates)
+
+
 def publication_outcomes(db, config):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)

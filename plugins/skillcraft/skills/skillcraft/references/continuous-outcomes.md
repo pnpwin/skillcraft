@@ -19,7 +19,7 @@ cannot establish a new positive publication result.
 | --- | --- |
 | `completed_turns`, `abandoned_turns`, `attempts` | Matched request and answer pairs, explicit cancellations and all terminal attempts including unpaired replies. Prior pairs without an outcome row appear under `legacy_completed_turns`. |
 | `tasks`, `current_results`, `first_pass` | An explicit native task ID or verified link can join attempts in one session. Equal prompt text cannot. Later feedback appends a verdict. A failed or corrected attempt prevents a first-pass success. |
-| `loaded_turns`, `applications`, `versions` | Loads include missing snapshots. Each known source and tree version counts once per task, even with repeated reads. The exact version breakdown distinguishes measured and unmeasured uses. |
+| `loaded_turns`, `applications`, `versions` | Loads include missing snapshots. The legacy `applications` count means exact reads per task and version. Use [current_assessment](#current-assessment) to distinguish supported use from a read. |
 | `attributed_tasks`, `ambiguous_tasks`, `unknown_outcomes` | A checked joint result stays at task level. A missing version cannot earn credit. An answer, tool exit or lack of complaints alone leaves the result unknown. |
 | `instructions` | Grounded Reflect matches stay labeled as inferred. A skill read or an action alone cannot confirm compliance. No supported adapter supplies an independent instruction-confirmation signal. |
 | `tool_calls`, `attempts_with_tool_counts`, `tool_errors`, `tool_retries` | Count completed calls where observable, report their coverage and preserve failures. Only an explicit retry link to an earlier call counts as a retry. |
@@ -266,7 +266,59 @@ characters. The lesson records only hashes of matching excerpts in
 `inferred_instruction_use`, with the source ID, skill and version. This is a model inference. It cannot
 certify a result, qualify a publication or turn a load into a measured success.
 
+## Current assessment
+
+Read `current_assessment` in `learning.py status PROJECT` next to
+`publications`. The latter retains the original lesson and its publication
+checks. Match its `source_id`, name and `candidate_hash` to a version row.
+The new report describes retained observations as of `as_of` in UTC.
+Reading status never runs a model. Missing history stays missing.
+
+Each row separates scope, profile, source, skill name, snapshot hash and
+client. The same task can load multiple skills. Its joint result alone
+cannot establish which instruction contributed. Duplicate deliveries,
+repeated reads, attempts at a correction and a reimported mirror do not
+create additional tasks. The newest 20 decisions per row include the
+method, evidence IDs, data revision, conflicts and any observed problem.
+
+| Field | Interpretation |
+| --- | --- |
+| `loaded_tasks` | Unique completed tasks with an exact read of this version. |
+| `task_outcomes` | Known success, corrected answer, failure or unknown across loaded tasks. An artifact check, a verified native check, linked feedback or a validated independent assessment can support a result. A successful command alone cannot. |
+| `applied_tasks` | Tasks with a grounded instruction match in an independently reviewed delivery. A review of a patch cannot establish application. |
+| `measured_tasks` | Applied tasks with a known outcome. |
+| `coverage`, `first_pass_rate`, `correction_rate` | Measured / applied, first-pass successes / measured, and corrected / measured. Each ratio includes both counts and a descriptive 95% Wilson interval. A zero denominator gives a null rate and interval. Related tasks can be correlated. |
+| `instruction_effects`, `effect_sources`, `judge_share` | Counts of helped, harmed, neutral and unknown, their origins and the share of loaded tasks with judge conclusions. These inferences cannot authorize a change, rollback or archive. |
+| `resources`, `models` | Known sums, coverage and complete totals across attempts. Tokens require both input and output. Unknown totals stay null. Model identities are opaque. Costs of joint attempts can appear in more than one row and cannot be summed across skills. |
+
+For example, ten supported applications with six measured outcomes and
+four first-pass successes give coverage 6/10 and a first-pass rate of 4/6.
+A later explicitly linked correction invalidates the first success. A
+completed repair needs its own support. Earlier evidence stays in the journal.
+Each exact snapshot starts a separate series.
+
+The worker can reuse an independent Reflect check only when its source
+version, lesson, request and delivered result still match. The
+[optional judge](configuration.md#optional-benefit-judge) can inspect
+remaining gaps. It must quote the requirement, answer and any claimed
+instruction, provide an independent check and consider an alternative.
+The prompt hides the optimizer's forecast. Invalid references and
+unattributable statements cannot supply a positive conclusion. The local
+receipt stores categories and hashes. The profile shares only a validated
+receipt on the next Hermes import. Unchanged inputs and judge profile
+reuse the decision, including an abstention.
+
+`comparisons` uses only shared task families of a published revision and
+its recorded source, within one profile and client. Inspect sample sizes,
+model mix and missing observations on each side before interpreting
+resource changes per loaded task. This estimate never requests a control
+run. `controlled_comparison` stays `not_measured` and `controlled_delta`
+stays null even for a positive observation.
+
 ## First-pass success
+
+The older `outcomes` view used by existing maintenance checks keeps its
+original calculation.
 
 A skill load is counted when the native capture records the exact skill snapshot hash
 on a completed turn with a matching user request. A measured outcome additionally

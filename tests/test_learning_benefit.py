@@ -1,0 +1,398 @@
+"""Versioned estimates use direct, independent evidence without granting publication."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+import unittest
+from unittest.mock import patch
+
+from scripts import learning, learning_outcomes
+from scripts.learning_automation import automatic_policy
+from scripts.utils import write_json
+from tests import isolated_home
+
+
+class AssessmentTests(unittest.TestCase):
+    def setUp(self):
+        self.home = self.enterContext(isolated_home())
+        self.enterContext(patch.object(learning, 'wake'))
+        self.project = self.home / 'work'
+        self.project.mkdir()
+        for name in ('ledger', 'summary'):
+            self.install(name)
+        self.policy = automatic_policy('project', 'codex', 'test-model')
+        self.automation = self.policy['automation']
+        self.automation.update(auto_apply=False, periodic_review={'enabled': False})
+        self.enable()
+
+    def install(self, name, suffix=''):
+        path = self.project / '.agents' / 'skills' / name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'SKILL.md').write_text(
+            f'---\nname: {name}\ndescription: Check supplied counts.\n---\n'
+            f'Label the two counts Approved and Pending.\n{suffix}')
+        return path
+
+    def cli(self, command, profile=None, *options):
+        out = StringIO()
+        args = ['--hermes-home', str(profile)] if profile else []
+        with redirect_stdout(out):
+            self.assertEqual(learning.main([*args, command, str(self.project), *options]), 0)
+        return json.loads(out.getvalue())
+
+    def enable(self):
+        write_json(self.project / learning.CONFIG, self.policy)
+        self.cli('enable')
+        self.config = learning.config_for(self.project)
+        self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+
+    def turn(self, turn, *, client='codex_cli', count=1, target=None, events=None, usage=None, profile=None,
+             prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.'):
+        harness = 'codex' if client.startswith('codex') else client
+        key = self.project, harness, 'session', turn
+        learning.observe(*key, 'user', prompt, [], target_turn=target, defer_feedback=True, hermes_home=profile)
+        learning.observe(*key, 'assistant', answer, self.inventory[:count], tool_events=events,
+                         capture_facts={'journal': {'client': client, 'usage': usage or {}}}, hermes_home=profile)
+
+    def summary(self):
+        with learning.connection(self.config) as db:
+            return learning_outcomes.current_assessment(db, self.config)
+
+    def test_reads_and_command_completion_do_not_establish_a_result(self):
+        self.assertEqual(self.cli('status')['current_assessment']['versions'], [])
+        event = {'id': 'calculation', 'tool': 'read', 'status': 'ok', 'completed': True}
+        for client in ('codex_cli', 'codex_desktop', 'opencode', 'hermes'):
+            profile = None
+            if client == 'hermes':
+                profile = self.home / 'hermes'
+                profile.mkdir()
+                self.cli('enable', profile)
+            for _ in range(2):
+                self.turn(client, client=client, answer='Approved 16, Pending 7.', events=[event], profile=profile)
+                if profile:
+                    learning.import_hermes(self.project, profile)
+        with patch('scripts.runtime.run_model', side_effect=self.fail):
+            result = self.cli('status')['current_assessment']
+        self.assertEqual(len(result['versions']), 4)
+        self.assertNotIn('Approved', json.dumps(result))
+        self.assertNotIn(str(self.project), json.dumps(result))
+        for row in result['versions']:
+            self.assertEqual((row['loaded_tasks'], row['applied_tasks'], row['measured_tasks']), (1, 0, 0))
+            self.assertIsNone(row['coverage']['rate'])
+            self.assertIsNone(row['first_pass_rate']['interval'])
+            self.assertIsNone(row['controlled_delta'])
+            self.assertEqual(row['resources']['tool_calls']['total'], 1)
+            self.assertIsNone(row['resources']['tokens']['total'])
+
+    def test_feedback_preserves_outcome_history_without_assuming_instruction_effect(self):
+        self.turn('first', usage={'input_tokens': 60, 'output_tokens': 14})
+        self.turn('feedback', count=0, target='first', prompt='I verified it works.')
+        row, = self.summary()['versions']
+        self.assertEqual(row['task_outcomes']['success'], 1)
+        self.assertEqual(row['instruction_effects']['unknown'], 1)
+        self.assertEqual(row['resources']['tokens']['total'], 74)
+        for _ in range(2):
+            self.turn('fix', target='first', prompt='Fix the second count.')
+        self.turn('confirmed', count=0, target='fix', prompt='I verified it works.')
+        report = self.summary()
+        row, = report['versions']
+        self.assertEqual((row['loaded_tasks'], row['first_pass']), (1, 0))
+        self.assertEqual(row['task_outcomes']['corrected'], 1)
+        self.assertEqual(row['resources']['tokens']['known_sum'], 74)
+        self.assertIsNone(row['resources']['tokens']['total'])
+        self.assertIsNone(row['controlled_delta'])
+
+    def test_joint_feedback_and_an_unknown_snapshot_cannot_assign_success(self):
+        self.turn('both', count=2)
+        self.turn('ok', count=0, target='both', prompt='I verified it works.')
+        self.inventory[1].pop('snapshot_hash')
+        self.turn('partial', count=2)
+        self.turn('ok2', count=0, target='partial', prompt='I verified it works.')
+        rows = self.summary()['versions']
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row['measured_tasks'], 0)
+            self.assertEqual(row['task_outcomes']['success'], 0)
+            self.assertEqual(row['ambiguous_tasks'], row['loaded_tasks'])
+
+    def opt_in(self, calls=25, size=1_000_000, *, harnesses=None):
+        self.automation['benefit_judge'] = {'enabled': True, 'max_calls_24h': calls, 'max_input_bytes_24h': size}
+        if harnesses:
+            models = {'codex': 'test-model', 'hermes': 'fixture:test-model', 'opencode': 'fixture/test-model'}
+            self.automation['harnesses'] = {name: {'model': models[name]} for name in harnesses}
+        self.enable()
+
+    def judge(self, prompt, output, model, **options):
+        self.assertTrue(options['text_only'])
+        self.assertFalse(options['retry_transient'])
+        self.assertNotIn('skill', options)
+        self.assertEqual(options['mode'], 'optimizer' if options['harness'] == 'hermes' else 'judge')
+        self.assertEqual(model, self.automation['harnesses'][options['harness']]['model'])
+        data = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(set(data), {'request', 'answer', 'skill', 'instructions', 'events'})
+        self.assertNotIn(str(self.project), prompt)
+        output.mkdir()
+        correct = data['answer'] == 'Approved 8, Pending 7.'
+        self.assertNotIn('previous', data)
+        write_json(output / 'response.txt', {
+            'task_outcome': 'success' if correct else 'failure',
+            'instruction_effect': 'helped' if correct else 'neutral', 'applied': True,
+            'requirement': data['request'], 'result': data['answer'],
+            'instruction': 'Label the two counts Approved and Pending.',
+            'check': 'Compare the labelled counts with 8 and 7.', 'avoidable_work': '', 'possible_error': '',
+            'alternative': 'The labels could also come from the request.',
+            'references': ['request', 'answer', 'instructions']})
+        write_json(output / 'usage.json', {'executor': {'total_tokens': 123, 'cost': 0.02}})
+        return {'status': 'completed'}
+
+    def pending(self, **kw):
+        from scripts.learning_benefit_judge import run_pending
+
+        config = kw.pop('config', self.config)
+        with learning.connection(config) as db:
+            kw.setdefault('reload_config', lambda: learning.config_for(self.project))
+            return run_pending(config, db, **kw)
+
+    def test_judge_is_off_by_default_reuses_decisions_and_never_grants_comparison(self):
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.turn('first')
+            self.assertEqual(self.pending(), {'status': 'disabled'})
+            model.assert_not_called()
+            self.opt_in()
+            self.turn('second', answer='Approved 16, Pending 7.')
+            self.assertEqual(self.pending()['results'], {'judged': 2})
+            first = self.summary()
+            version, = first['versions']
+            self.assertEqual((version['applied_tasks'], version['first_pass'], version['failures']), (2, 1, 1))
+            self.assertEqual(first['judge']['tokens']['total'], 246)
+            self.assertAlmostEqual(first['judge']['cost_usd']['total'], 0.04)
+            self.assertEqual(first['controlled_comparison'], 'not_measured')
+            self.assertEqual(self.pending()['results'], {})
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(self.cli('status')['current_assessment']['judge'], first['judge'])
+            self.assertEqual(model.call_count, 2)
+            self.assertFalse(self.config['automation']['ab_before_apply'])
+            self.assertFalse(self.config['automation']['auto_apply'])
+
+    def test_explicit_bounds_and_two_budgets_survive_restarts_and_config_changes(self):
+        from scripts.learning_automation import parse_automation
+
+        for setting in (False, {'enabled': True}, {'enabled': 1}, {'max_calls_24h': 1.5},
+                        {'enabled': True, 'max_calls_24h': True, 'max_input_bytes_24h': 1},
+                        {'enabled': True, 'max_calls_24h': 1, 'max_input_bytes_24h': 0}):
+            with self.assertRaises(ValueError):
+                parse_automation({'automation': {'benefit_judge': setting}})
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.opt_in(size=5)
+            self.turn('one')
+            self.turn('two')
+            self.assertEqual(self.pending()['results'], {'budget_exhausted': 1})
+            model.assert_not_called()
+            self.opt_in(calls=1)
+            self.assertEqual(self.pending()['results'], {'judged': 1, 'budget_exhausted': 1})
+            self.assertEqual(self.pending()['results'], {'budget_exhausted': 1})
+            self.assertEqual(model.call_count, 1)
+            with learning.connection(self.config) as db:
+                db.execute("DELETE FROM messages WHERE turn='one'")
+            self.assertEqual(self.summary()['versions'][0]['measured_tasks'], 0)
+            self.assertEqual(self.pending()['results'], {'budget_exhausted': 1})
+            self.opt_in(calls=2)
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(self.summary()['judge']['calls_24h'], 2)
+
+    def test_timeout_retry_is_bounded_and_invalid_proof_is_not_replayed(self):
+        self.opt_in(calls=5)
+        self.turn('first')
+        with patch('scripts.learning_benefit_judge.run_model', return_value={'status': 'timeout'}) as model:
+            self.assertEqual(self.pending()['results'], {'timeout': 1})
+            model.assert_called_once()
+
+        def invalid(prompt, output, model, **kw):
+            run = self.judge(prompt, output, model, **kw)
+            answer = json.loads((output / 'response.txt').read_text())
+            answer['references'].append('not-a-fact')
+            write_json(output / 'response.txt', answer)
+            return run
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=invalid) as model:
+            self.assertEqual(self.pending()['results'], {'invalid': 1})
+            self.assertEqual(self.pending()['results'], {})
+            model.assert_called_once()
+        result = self.summary()
+        self.assertEqual(result['versions'][0]['task_outcomes']['success'], 0)
+        self.assertEqual(result['judge']['calls_24h'], 2)
+        self.assertIsNone(result['judge']['tokens']['total'])
+
+    def test_changed_consent_or_evidence_before_and_after_admission(self):
+        self.opt_in()
+        self.turn('first')
+        denied = {**self.config, 'learning_permissions': {'background': False}}
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.fail):
+            self.assertEqual(self.pending(config=denied)['status'], 'disabled')
+            self.assertEqual(self.pending(reload_config=lambda: None)['status'], 'unavailable')
+            reloads = iter([self.config, denied])
+            self.assertEqual(self.pending(reload_config=lambda: next(reloads))['results'], {'withdrawn': 1})
+            self.assertEqual(self.summary()['judge']['calls_24h'], 0)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            reloads = iter([self.config, self.config, denied])
+            self.assertEqual(self.pending(reload_config=lambda: next(reloads))['results'], {'discarded': 1})
+            self.assertEqual(self.summary()['judge']['calls_24h'], 1)
+            self.assertEqual(self.summary()['versions'][0]['applied_tasks'], 0)
+            self.assertEqual(self.pending()['results'], {})
+            self.turn('another')
+            self.install('ledger', 'Require different counts.')
+            self.assertEqual(self.pending()['results'], {})
+
+    def test_per_task_step_must_belong_to_only_one_skill_and_be_supported(self):
+        self.opt_in()
+        self.turn('both', count=2)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'invalid': 2})
+            for row in self.summary()['versions']:
+                self.assertEqual(row['measured_tasks'], 0)
+            self.assertEqual(self.pending()['results'], {})
+
+    def test_negative_feedback_overrides_even_a_positive_judge_without_rebilling(self):
+        self.opt_in()
+        self.turn('first')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(self.summary()['versions'][0]['first_pass'], 1)
+            self.turn('correction', prompt='Fix the second count.', target='first', count=0)
+            self.assertEqual(self.pending()['results'], {})
+            row, = self.summary()['versions']
+            self.assertEqual((row['first_pass'], row['applied_tasks']), (0, 1))
+            self.assertEqual(row['instruction_effects']['helped'], 0)
+            self.assertEqual(row['conflicts'], 1)
+            model.assert_called_once()
+
+    def test_scheduled_pass_runs_without_a_draft_but_manual_and_early_passes_do_not_judge(self):
+        from scripts import learning_worker
+
+        self.opt_in()
+        self.turn('first')
+        with (patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model,
+              patch('scripts.learning_worker.run_model', side_effect=self.fail),
+              patch('scripts.runtime.run_model', side_effect=self.fail),
+              patch('scripts.learning_batch._plan', return_value=[])):
+            report = learning_worker.work(self.config)
+            self.assertEqual(report['trigger']['kind'], 'scheduled')
+            self.assertEqual(report['benefit_judge']['results'], {'judged': 1})
+            self.turn('later')
+            for trigger in ('manual', 'after_turn', 'catchup'):
+                early = {'status': 'done', 'trigger': {'kind': trigger}}
+                with learning.connection(self.config) as db:
+                    learning_worker._assess_due(self.config, db, early, self.fail, background=True)
+                self.assertNotIn('benefit_judge', early)
+            model.assert_called_once()
+
+    def test_four_client_routes_profile_import_and_no_duplicate_review(self):
+        from scripts import learning_profile
+
+        self.opt_in(harnesses=['codex', 'opencode', 'hermes'])
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        self.cli('enable', profile, '--auto-import')
+        for client in ('codex_cli', 'codex_desktop', 'opencode'):
+            self.turn(client, client=client)
+        self.turn('hermes', client='hermes', profile=profile)
+        scope = learning_profile.profile_context(self.project, profile)
+
+        def fresh():
+            return learning_profile.profile_policy(scope)
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 3})
+            self.assertIsNotNone(fresh())
+            self.assertEqual(self.pending(config=fresh(), reload_config=fresh)['results'], {'judged': 1})
+            for _ in range(2):
+                learning.import_hermes(self.project, profile, completed_session='session', automatic=True)
+                self.assertEqual(self.pending()['results'], {})
+            model_harnesses = [call.kwargs['harness'] for call in model.call_args_list]
+            self.assertCountEqual(model_harnesses, ['codex', 'codex', 'opencode', 'hermes'])
+            direct = self.cli('status', profile)['current_assessment']
+            shared = self.cli('status')['current_assessment']
+            self.assertEqual((shared['judge']['calls_24h'], direct['judge']['calls_24h']), (3, 1))
+            self.assertEqual(len(shared['versions']), 4)
+            self.assertEqual([r['first_pass'] for r in shared['versions']], [1] * 4)
+            source, = direct['versions']
+            mirror, = [r for r in shared['versions'] if r['client'] == 'hermes']
+            self.assertEqual(source['recent'][0]['data_version'], mirror['recent'][0]['data_version'])
+            self.assertNotIn('Approved', json.dumps(shared))
+            with learning.connection(fresh()) as db:
+                db.execute("DELETE FROM messages WHERE role='assistant'")
+            learning.import_hermes(self.project, profile)
+            self.assertEqual(len(self.summary()['versions']), 3)
+
+    def test_hash_rotation_matches_only_shared_families_and_preserves_publication(self):
+        self.opt_in()
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.turn('one', usage={'input_tokens': 100, 'output_tokens': 25})
+            self.turn('unrelated', prompt='Make a label for this stationery item.')
+            self.assertEqual(self.pending()['results'], {'judged': 2})
+            previous, = self.summary()['versions']
+            root = self.install('ledger', 'Use whole numbers.')
+            self.inventory = learning.source_inventory(self.config)
+            self.inventory.sort(key=lambda i: i['path'])
+            current = self.inventory[0]['snapshot_hash']
+            self.assertNotEqual(current, previous['version'])
+            publication = {'id': 'example', 'name': 'ledger', 'kind': 'revision',
+                           'candidate_hash': current, 'source_hash': previous['version'],
+                           'source_path': str(root), 'status': 'applied_checked', 'created_at': 7,
+                           'lesson': {'benefit': 'unmeasured'}}
+            path = self.config['state'] / 'candidates' / 'example' / 'candidate.json'
+            path.parent.mkdir(parents=True)
+            write_json(path, publication)
+            frozen = path.read_bytes()
+            self.turn('another', usage={'input_tokens': 90, 'output_tokens': 10})
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            status = self.cli('status')
+            self.assertEqual(path.read_bytes(), frozen)
+            self.assertEqual(status['publications'][0]['lesson'], publication['lesson'])
+            result = status['current_assessment']
+            self.assertEqual(len(result['versions']), 2)
+            old, = [v for v in result['versions'] if v['version'] == previous['version']]
+            self.assertEqual(previous['data_version'], old['data_version'])
+            match, = result['comparisons']
+            self.assertEqual(match['matched_families'], 1)
+            self.assertEqual([match[k]['loaded_tasks'] for k in ('previous', 'current')], [1, 1])
+            self.assertEqual(match['observed_change_per_loaded_task']['tokens'], -25)
+            self.assertIsNone(match['controlled_delta'])
+            self.assertEqual(model.call_count, 3)
+
+    def test_protected_task_or_instruction_is_not_a_judge_input(self):
+        self.automation['cases'] = {'ledger': {'train': 'train.json', 'holdout': 'holdout.json'}}
+        held = 'Sort the red and green counters for warehouse Omega.'
+        for split, prompt in [('train', 'Show all yellow widgets in a table.'), ('holdout', held)]:
+            write_json(self.project / f'{split}.json',
+                       {'evals': [{'id': split, 'prompt': prompt, 'expectations': ['Include the count.']}]})
+        self.opt_in()
+        self.turn('protected', prompt=held)
+        self.turn('quoted', answer='Report follows. ' + held)
+        self.install('ledger', held)
+        self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+        self.turn('instruction')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.fail):
+            self.assertEqual(self.pending()['results'], {})
+            self.assertEqual(self.summary()['judge']['calls_24h'], 0)
+
+    def test_confirmed_unissued_preflight_is_not_a_model_call(self):
+        from hashlib import sha256
+
+        self.opt_in(calls=1)
+        self.turn('one')
+
+        def preflight(prompt, output, model, **options):
+            output.mkdir()
+            write_json(output / 'request.json', {'run_id': 'a' * 32, 'output': str(output), 'admission_required': False})
+            write_json(output / 'timing.json', {'request': None})
+            return {'status': 'preflight_error', 'run_id': 'a' * 32,
+                    'evidence_hashes': {k: sha256((output / k).read_bytes()).hexdigest()
+                                        for k in ('request.json', 'timing.json')}}
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=preflight):
+            self.assertEqual(self.pending()['results'], {'deferred': 1})
+            self.assertEqual(self.summary()['judge']['calls_24h'], 0)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(self.summary()['judge']['calls_24h'], 1)

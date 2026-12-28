@@ -267,3 +267,6 @@ def mirror(db, hermes, source, target, session, destination):
             if (attempt, event[0]) not in retained:
                 db.execute("DELETE FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?",
                            (attempt, event[0]))
+    from scripts.learning_benefit_store import mirror as mirror_assessments
+
+    mirror_assessments(db, hermes, source, copied)
