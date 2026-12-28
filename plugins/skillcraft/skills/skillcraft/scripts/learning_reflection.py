@@ -466,7 +466,7 @@ def holdout_identities(cases):
                               ensure_ascii=False).encode()).hexdigest() for case in cases}
 
 
-def _holdout_text_matches(holdout, *, task_text=False, raw_checks=False):
+def _holdout_text_matches(holdout, *, task_text=False, author_limits=()):
     from scripts.learning import CASE_TAG, sanitize
     from scripts.learning_observations import TOPIC_TAG
     from scripts.learning_worker import families
@@ -475,11 +475,25 @@ def _holdout_text_matches(holdout, *, task_text=False, raw_checks=False):
     prompts = [case['prompt'] for case in holdout]
     prompts.extend(prompt for case in holdout for prompt in (case.get('trigger_negatives') or [])
                    if isinstance(prompt, str) and prompt.strip())
+
+    def untagged(value):
+        value = TOPIC_TAG.sub('', value)
+        return CASE_TAG.sub('', value).strip() if author_limits else value
+
     variants = [sanitize(prompt) for prompt in prompts]
-    if raw_checks:
-        # Explicit training checks retain full strings, even as JSON keys.
-        # Strip routing tags on both sides and keep the excerpt forms too.
-        variants.extend(TOPIC_TAG.sub('', item) for item in (*prompts, *variants))
+    literals = set()
+    if author_limits:
+        # JSON checks retain full strings. Observations can carry the same
+        # tasks as tagged, sanitized or clipped prompt and confirmation text.
+        for prompt in prompts:
+            raw = untagged(prompt)
+            if raw and not re.search(r'\w', raw):
+                literals.add(raw)
+            variants.append(raw)
+            for value in {prompt, raw}:
+                excerpt = sanitize(value)
+                variants.append(untagged(excerpt))
+                variants.extend(untagged(excerpt[:limit]) for limit in author_limits if len(excerpt) > limit)
     if task_text:
         from scripts.learning_history import _excerpt
 
@@ -494,9 +508,10 @@ def _holdout_text_matches(holdout, *, task_text=False, raw_checks=False):
     def matches(field):
         if ids.intersection(CASE_TAG.findall(field)):
             return True
-        if raw_checks and field in prompts:
+        field = untagged(field)
+        if literals and any(literal in field for literal in literals):
             return True
-        text = re.sub(r'\W+', ' ', TOPIC_TAG.sub('', field).casefold()).strip()
+        text = re.sub(r'\W+', ' ', field.casefold()).strip()
         return any(f' {prompt} ' in f' {text} ' for prompt in withheld)
 
     return matches, prompts

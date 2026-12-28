@@ -175,22 +175,28 @@ class LearningRankingTests(unittest.TestCase):
     def test_explicit_datasets_cannot_put_a_held_out_request_in_a_training_check(self):
         config = self.confirmed_topics([("team", "Ada")])
         row = dict(self.db.execute("SELECT * FROM observations").fetchone(), case_id="train")
-        for batch, held in enumerate((
-            "Build the private action list for the Friday meeting.",
-            "[skillcraft-topic:team] Build the agenda.",
-            "Build the private action list with fixture token: demo-fixture-value only.",
-            "Create " + "a" * 1200,
-            "+++",
+        long_task = "Create " + "a" * 1300
+        minutes = "Prepare minutes using the closed agenda."
+        for batch, (held, excerpt) in enumerate((
+            ("Build the private action list for the Friday meeting.", None),
+            ("[skillcraft-topic:team] Build the agenda.", None),
+            ("[skillcraft-case:holdout] " + minutes, minutes),
+            ("Build the private action list with fixture token: demo-fixture-value only.", None),
+            (long_task, None),
+            (long_task, long_task[:700]),
+            (long_task, long_task[:500]),
+            ("+++", None),
         ), 1):
             with self.subTest(batch=batch):
-                self.assert_disjoint_check_required(config, row, held, batch)
+                self.assert_disjoint_check_required(config, row, held, excerpt or held, batch)
 
-    def assert_disjoint_check_required(self, config, row, held, batch):
+    def assert_disjoint_check_required(self, config, row, held, quote, batch):
         snapshots = {}
         for split, task in (("train", "Create the ordinary action list."), ("holdout", held)):
             case = {"id": split, "prompt": task}
             if split == "train":
-                case["checks"] = [{"type": "json_equals", "file": "output.json", "value": [{held: "Ada"}]}]
+                case["checks"] = [{"type": "json_equals", "file": "output.json",
+                                   "value": [{f"Quoted request: {quote} (expected)": "Ada"}]}]
             path = self.root / f"{split}.json"
             path.write_text(json.dumps({"evals": [case]}), encoding="utf-8")
             snapshots[split] = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
@@ -198,6 +204,16 @@ class LearningRankingTests(unittest.TestCase):
             result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, [row], batch)
         self.assertEqual("awaiting_checks", result["status"])
         self.assertNotIn(held, json.dumps(result))
+        config["automation_inputs"] = {"cases": {"team": snapshots}}
+        self.assertFalse(_has_independent_pair(config, self.db, "team", [row], creation_topic="team"))
+
+        # A disjoint check with the same observations remains ready.
+        path = self.root / "train.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["evals"][0]["checks"][0]["value"] = [{"owner": "Ada"}]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        snapshots["train"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+        self.assertTrue(_has_independent_pair(config, self.db, "team", [row], creation_topic="team"))
 
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",
