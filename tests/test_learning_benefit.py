@@ -628,3 +628,37 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(task['task_outcome'], 'unknown')
             self.assertEqual(task['instruction_effect'], 'unknown')
             self.assertTrue({'0', '1'} <= set(task['event_ids']))
+
+    def test_judge_withholds_a_turn_when_decoding_json_changes_redaction(self):
+        self.opt_in()
+        self.turn('answer', answer=r'{"note": "fixture\u0040example.invalid"}')
+        self.turn('question', prompt=r'{"note": "https\u003a//example.invalid/file"}')
+        self.turn('ordinary', prompt=json.dumps({'note': 'Итоги по ведомости'}))
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(model.call_count, 1)
+            self.assertNotIn('example.invalid', model.call_args.args[0])
+            self.assertTrue(model.call_args.kwargs.get('isolated_judge'))
+
+    def test_isolated_judgment_requires_a_structured_text_only_request(self):
+        from scripts import runtime
+
+        with self.assertRaisesRegex(ValueError, 'isolated judge'):
+            runtime._run_once('unrelated', self.project / 'absent', 'fixture',
+                              harness='codex', mode='quality', isolated_judge=True)
+        self.assertFalse((self.project / 'absent').exists())
+
+    def test_isolation_request_reaches_the_codex_adapter_only_for_the_assessment(self):
+        from scripts import learning_benefit_judge, learning_dispatch, runtime
+
+        with (learning.connection(self.config) as db, learning_dispatch.automatic(self.config, db, background=True),
+              patch.dict(os.environ, {'SKILLCRAFT_TEMP': str(self.home)}),
+              patch.object(learning_dispatch, 'run', side_effect=InterruptedError('before dispatch')) as adapter):
+            for isolated in (False, True):
+                with self.assertRaisesRegex(InterruptedError, 'before dispatch'):
+                    runtime._run_once('Example', self.config['state'] / str(isolated), 'test-model', mode='judge',
+                                      harness='codex', text_only=True, isolated_judge=isolated,
+                                      output_schema=learning_benefit_judge._SCHEMA)
+                request = adapter.call_args.args[1]
+                self.assertIs(request.get('isolated_judge', False), isolated)
+                self.assertTrue(request['text_only'])

@@ -58,6 +58,15 @@ own sandbox. If the runner reports this, launch the evaluation from a regular
 terminal or authorize the evaluation command through the parent harness. The
 child App Server applies the SkillCraft permission profile either way.
 
+The [optional benefit judge](configuration.md#optional-benefit-judge)
+requires an App Server that confirms `isolatedDynamicTools` on a fresh
+ephemeral thread with no inherited instruction sources, environments or
+turns. The adapter supplies the judge instructions and an empty tool list.
+It checks the thread response before sending the task. If the server cannot
+confirm isolation, the worker defers the assessment without falling back
+to a regular thread. Existing revision reviews and file-based evaluations
+keep their own tool policies.
+
 Trigger runs send the original task prompt and collect
 `codex.skill_invocation` on a loopback OTLP endpoint. A matching implicit event
 is bound to the skill and turn. A completed turn with healthy telemetry and no

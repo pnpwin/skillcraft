@@ -180,7 +180,9 @@ flowchart TD
     MORE -->|No| CURRENT_ESTIMATE["Report loads, supported applications, outcomes and uncertainty separately"]
     MORE -->|Yes| READY_JUDGE{"Exact local snapshot, unprotected pair, approved runner and both budgets?"}
     READY_JUDGE -->|No| CURRENT_ESTIMATE
-    READY_JUDGE -->|Yes| ASK_STEP["Assess one skill in a fresh text-only request and check citations"]
+    READY_JUDGE -->|Yes| CLEAN_JUDGE{"Fresh text-only context confirmed by the adapter?"}
+    CLEAN_JUDGE -->|No| CURRENT_ESTIMATE
+    CLEAN_JUDGE -->|Yes| ASK_STEP["Assess one skill in a fresh text-only request and check citations"]
     ASK_STEP -->|Recheck evidence and consent| CURRENT_ESTIMATE
     CURRENT_ESTIMATE --> OBS_ONLY["Keep the publication snapshot intact. No A/B or automatic action"]
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]

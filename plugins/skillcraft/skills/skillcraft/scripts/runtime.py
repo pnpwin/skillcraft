@@ -191,7 +191,8 @@ def cancel_runner(proc, output, request):
 def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=None,
               attach=False, files=(), timeout=180, profile=None, operation='run', preparation=None,
               harness='opencode', output_schema=None, additional_instructions=None, text_only=False,
-              trigger_context=None, expected_entry_hash=None, expected_fixtures=None, lesson_id=None):
+              trigger_context=None, expected_entry_hash=None, expected_fixtures=None, lesson_id=None,
+              isolated_judge=False):
     require_model_consent()
     model_config = model_ref(model, harness)
     selection = harness_metadata(harness)
@@ -206,6 +207,8 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     if text_only and (mode not in {'optimizer', 'judge'} or operation != 'run' or output_schema is None
                       or skill or attach or files or preparation or profile):
         raise ValueError('Text-only Learning needs an isolated, structured model request')
+    if isolated_judge and (not text_only or mode != 'judge'):
+        raise ValueError('An isolated judge needs a text-only assessment')
     if harness == 'opencode' and operation not in ('run', 'probe', 'catalog_probe'):
         raise ValueError('OpenCode operation must be run, probe or catalog_probe')
     if harness == 'hermes' and (operation != 'run' or preparation or
@@ -335,6 +338,8 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         request['admission_required'] = gated
     if text_only:
         request['text_only'] = True
+    if isolated_judge and harness == 'codex':
+        request['isolated_judge'] = True
     request_path = output / ('request.pending.json' if gated else 'request.json')
     write_json(request_path, request)
     write_json(output / 'fixtures.json', fixture_hashes)

@@ -559,6 +559,8 @@ reuse tracking, background work, Reflect, and an approved model for that
 client. It uses the skill's harness settings first, then the automation
 harnesses, choosing `judge_model` or `model` for the matching harness.
 Every skill in a shared delivery must permit the same route.
+The [Codex runner](codex-runner.md#evaluation-and-evidence) requires
+confirmation of an isolated thread before submitting the task.
 The Hermes profile worker requires macOS, `ab_before_apply: false`, an
 enrolled auto-importing profile and matching project approval.
 A Hermes profile and the shared project have separate
@@ -576,7 +578,9 @@ exact read version of the local SKILL.md and categorical action and check
 records. Only eligible retained work is considered. Unavailable snapshots,
 linked sources and protected examples are skipped. The check covers quoted
 expectations and structured answers, including reordered keys and rows.
-Approximate text matches can also withhold an unrelated example. The judge cannot call
+The worker also skips JSON text that needs more redaction after decoding
+Unicode escapes. Approximate text matches can withhold an unrelated
+example. The judge cannot call
 tools, run the task again or approve changes. Enabling this judge never
 enables A/B. Remove the object or set `enabled` to `false` and re-enable to
 stop new requests. Prior decisions remain available while their evidence

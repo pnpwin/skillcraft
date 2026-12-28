@@ -146,10 +146,12 @@ def _protected(cases):
             return True
         # A quoted JSON document can spell any letter as a Unicode escape.
         # Check the decoded spelling too. Never change what the judge sees.
-        if '\\u' in text:
-            text = re.sub(r'(?:\\u[\da-fA-F]{4})+', lambda m: json.loads('"' + m[0] + '"'), text,
-                          flags=re.ASCII)
-            if matches(text):
+        if '\\u' in text or '\\/' in text:
+            text = re.sub(r'(?:\\u[0-9a-fA-F]{4})+', lambda m: json.loads('"' + m[0] + '"'), text)
+            text = text.replace('\\/', '/')
+            # Keep the original dialogue binding. Withhold a turn that needs
+            # additional masking once the string values are decoded.
+            if '\\u' in text or _excerpt(text, limit=None) != text or matches(text):
                 return True
         if structured:
             present = words(text)
@@ -267,7 +269,7 @@ def _run(config, db, reload_config, item, seq):
                 run = run_model(item['prompt'], folder, models.get('judge_model') or models['model'],
                                 mode='judge', harness=harness,
                                 timeout=item['settings'].get('timeout', 180), output_schema=_SCHEMA,
-                                text_only=True, retry_transient=False)
+                                text_only=True, isolated_judge=True, retry_transient=False)
             usage = _read(folder / 'usage.json', config['state']).get('executor')
             if isinstance(usage, dict):
                 total, amount = usage.get('total_tokens'), usage.get('cost')
