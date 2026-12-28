@@ -474,6 +474,178 @@ class DesktopScopeTests(TestCase):
             self.assertFalse(priority.foreground())
             self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
 
+    def _nested_start(self):
+        nested = self.projects[1] / 'nested'
+        nested.mkdir()
+        turn = self.turns[0]
+        self.add_turn(nested, turn, submit=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        return nested, turn
+
+    def _retire_scoped(self):
+        from scripts import learning_scheduler
+
+        config = self.configs[1]
+        with learning.connection(config) as db:
+            guarded = learning_scheduler._inspection(db, config, registry.scope(config))
+            return terminal.ended(guarded, config, retire=True)
+
+    def test_scoped_workspace_withdrawal_closes_only_its_hold_without_a_terminal_read(self):
+        nested, turn = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        (nested / learning.CONFIG).write_text('{"schema_version":1,"enabled":false}')
+        before = registry.read()
+        with (mock.patch.dict(os.environ, {learning.INTERNAL: '1'}),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('workspace opted out'))):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertEqual(registry.read(), before)
+            self.assertFalse(priority.foreground())
+            with learning.connection(self.configs[1]) as db:
+                self.assertTrue(terminal.scoped_starts(db))  # A peer never edits the journal.
+            self.assertEqual(self._retire_scoped(), {(self.session, turn)})
+        with learning.connection(self.configs[1]) as db:
+            self.assertFalse(terminal.scoped_starts(db))
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_scoped_workspace_with_a_new_owner_does_not_authorize_the_old_reader(self):
+        nested, turn = self._nested_start()
+        self.enroll(nested)
+        other = self.turns[1]
+        self.add_turn(self.projects[1], other, submit=True)
+        probe = terminal._probe
+
+        def check(config, grant, session, candidate, *args, **kwargs):
+            self.assertEqual(candidate, other)
+            return probe(config, grant, session, candidate, *args, **kwargs)
+
+        with mock.patch.object(terminal, '_probe', side_effect=check):
+            self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+            self.assertEqual(self._retire_scoped(), {(self.session, turn)})
+        self.finish(other)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self._retire_scoped(), {(self.session, other)})
+
+    def test_temporary_scoped_policy_failure_defers_without_discarding_the_start(self):
+        nested, turn = self._nested_start()
+        original = learning.read_learning_config
+
+        def temporary(path):
+            if path == nested:
+                raise PermissionError('workspace temporarily unavailable')
+            return original(path)
+
+        with (mock.patch.object(learning, 'read_learning_config', side_effect=temporary),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('workspace unavailable'))):
+            self.assertIn(priority.UNAVAILABLE, priority.foreground())
+            with self.assertRaises(registry.EnrollmentUnavailable):
+                self._retire_scoped()
+        with mock.patch.dict(os.environ, {learning.INTERNAL: '1'}):
+            self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+            self.finish(turn)
+            self.assertFalse(priority.foreground())
+            self.assertEqual(self._retire_scoped(), {(self.session, turn)})
+
+    def test_scoped_start_without_workspace_keeps_its_bounded_hold_but_cannot_read_the_rollout(self):
+        nested, turn = self._nested_start()
+        config = self.configs[1]
+        self.finish(turn)
+        for previous in (terminal._approval(config), 'invalid'):
+            with self.subTest(previous=previous), learning.connection(config) as db:
+                db.execute('UPDATE codex_scoped_starts SET approval=?', (previous,))
+                db.commit()
+                with mock.patch.object(terminal, '_probe', side_effect=AssertionError('unbound workspace')):
+                    self.assertTrue(priority.foreground())
+                    self.assertFalse(self._retire_scoped())
+        self.hook(self.event(nested, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
+
+    def test_scoped_policy_is_checked_after_the_journal_lookup(self):
+        nested, turn = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        execute = registry.Inspection.execute
+
+        def withdraw(db, sql, *args):
+            cursor = execute(db, sql, *args)
+            if 'approval FROM codex_scoped_starts' in sql:
+                policy.write_text('{"schema_version":1,"enabled":false}')
+            return cursor
+
+        with (mock.patch.object(registry.Inspection, 'execute', withdraw),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('stale grant'))):
+            self.assertFalse(priority.foreground())
+            self.assertTrue(policy.exists())
+            policy.unlink()
+            self.assertEqual(self._retire_scoped(), {(self.session, turn)})
+            self.assertTrue(policy.exists())
+
+    def test_scoped_cursor_cannot_advance_after_withdrawal_while_waiting_for_the_owner_lock(self):
+        from scripts import learning_scheduler
+
+        nested, _ = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        for _ in range(6):
+            self.add('response_item', type='other', text='.' * 240)
+
+        def withdraw(sql):
+            if sql.startswith('BEGIN EXCLUSIVE'):
+                policy.write_text('{"schema_version":1,"enabled":false}')
+
+        config = self.configs[1]
+        with learning.connection(config) as db, mock.patch.object(terminal, '_TAIL', 256):
+            cursor = 'SELECT position,token FROM codex_scoped_starts'
+            before = tuple(db.execute(cursor).fetchone())
+            db.set_trace_callback(withdraw)
+            guarded = learning_scheduler._inspection(db, config, registry.scope(config))
+            terminal.ended(guarded, config, retire=True)
+            self.assertTrue(policy.exists())
+            self.assertEqual(tuple(db.execute(cursor).fetchone()), before)
+
+    def test_unavailable_scoped_directory_never_falls_back_to_parent_approval(self):
+        nested, _ = self._nested_start()
+        nested.rename(nested.with_name('offline'))
+        with mock.patch.object(terminal, '_probe', side_effect=AssertionError('missing workspace')):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertFalse(priority.foreground())
+            self._retire_scoped()
+
+    def test_incomplete_nested_policy_cannot_revoke_an_active_hold(self):
+        nested, _ = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        before = registry.read()
+        for contents in (b'{"schema_version":', b'\xf0\x9f'):
+            policy.write_bytes(contents)
+            with self.subTest(contents=contents), mock.patch.object(
+                    terminal, '_probe', side_effect=AssertionError('policy update incomplete')):
+                self.assertIn(priority.UNAVAILABLE, priority.foreground())
+                self.assertEqual(registry.read(), before)
+                with self.assertRaises(registry.EnrollmentUnavailable):
+                    self._retire_scoped()
+            policy.unlink()
+            self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+
+    def test_nested_policy_is_checked_after_the_parent_approval_wait(self):
+        nested, turn = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        config = self.configs[1]
+        approval = terminal._approval
+        parents = []
+
+        def withdraw(current):
+            if current is config:
+                parents.append(True)
+                if len(parents) == 2:
+                    policy.write_text('{"schema_version":1,"enabled":false}')
+            return approval(current)
+
+        with (learning.connection(config) as db, mock.patch.object(terminal, '_approval', side_effect=withdraw),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('stale after parent lookup'))):
+            self.assertEqual(terminal.ended(registry.Inspection(db, lambda: True), config), {(self.session, turn)})
+            self.assertTrue(policy.exists())
+
     def test_pending_signal_checks_the_inherited_workspace_before_reading_the_terminal(self):
         from scripts import learning_scheduler
 

@@ -128,6 +128,10 @@ def approved(config, ref, *, peer=False):
     except OSError as error:
         registry.enrollment_error(error)
         return False
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        if peer:
+            raise registry.EnrollmentUnavailable from error
+        return False
     except _INVALID:
         return False
 
@@ -171,6 +175,24 @@ def _scoped(db, *, create=False):
     return bool(row and row[0] == _SCOPED)
 
 
+def _workspace_approval(grant, session, turn, relative):
+    # Bind the workspace to this receipt without changing the existing table.
+    digest = sha256(json.dumps([grant, session, turn, relative]).encode()).hexdigest()
+    return f'{digest}:{relative}'
+
+
+def _bound_workspace(config, grant, session, turn, approval):
+    if not isinstance(approval, str):
+        return
+    _, _, relative = approval.partition(':')
+    if not relative or '\x00' in relative or approval != _workspace_approval(grant, session, turn, relative):
+        return  # An older reference proves only the parent, never the live workspace.
+    path = Path(relative)
+    if path.is_absolute() or '..' in path.parts or str(path) != relative:
+        return
+    return {**config, 'desktop_workspace': config['root'] / path}
+
+
 def scoped_activity(db, config, event, provider):
     """Track only a live Submit or its matching Stop under the verified project grant."""
     from scripts.learning_priority import MAX_OPEN_SECONDS
@@ -191,10 +213,14 @@ def scoped_activity(db, config, event, provider):
     ref, anchor = start
     if not approved(config, ref) or not _fresh(anchor) or not _scoped(db, create=True):
         return
+    stamp, position, grant, token = ref
+    relative = Path(config.get('desktop_workspace', config['root'])).relative_to(config['root'])
+    approval = _workspace_approval(grant, session, turn, str(relative))
     now = int(time.time())
     db.execute('DELETE FROM codex_scoped_starts WHERE observed_at<=?', (now - MAX_OPEN_SECONDS,))
     db.execute('INSERT OR IGNORE INTO codex_scoped_starts VALUES(?,?,?,?,?,?,?,?,?,?)',
-               (session, turn, *ref, anchor['boot'], anchor['start'], timing._tag('provider', provider), anchor['wall']))
+               (session, turn, stamp, position, approval, token, anchor['boot'], anchor['start'],
+                timing._tag('provider', provider), anchor['wall']))
     return True
 
 
@@ -371,7 +397,8 @@ def _probe(config, grant, session, turn, stamp, position, token, advance, *, sco
         return
     profile = _profile(config)
     event = {'transcript_path': _rollout(profile, stamp, session)}
-    with _source(event, session, str(config['root']), profile, scoped) as (stream, size, source, *_):
+    root = config.get('desktop_workspace', config['root']) if scoped else config['root']
+    with _source(event, session, str(root), profile, scoped) as (stream, size, source, *_):
         if (position >= size or position < stream.tell()
                 or token != _token(stream, source, grant, turn, position)):
             return
@@ -408,19 +435,35 @@ def ended(db, config, *, retire=False):
         grant = _approval(config)
     except _INVALID:
         return set()
-    closed, progress = {}, {}
+    closed, progress, bindings = {}, {}, {}
     boot = clock.boot_id()
     for seq, session, turn, stamp, position, token, observed, approval in rows:
-        if approval != grant or (observed and boot and boot != observed):
+        if observed and boot and boot != observed:
             continue
+        scoped = isinstance(seq, tuple)
+        if not scoped and approval != grant:
+            continue
+        selected = _bound_workspace(config, grant, session, turn, approval) if scoped else config
+        if selected is None:
+            continue  # Keep the bounded hold until Stop or expiry. Do not consult the rollout.
         db.check()
         try:
             if _approval(config) != grant:
                 return set()
-            result = _probe(config, grant, session, turn, stamp, position, token, retire, scoped=isinstance(seq, tuple))
         except _INVALID:
             continue
-        if result is True:
+        if scoped:
+            # The parent lookup can wait. Check the actual working directory last.
+            ref = stamp, position, grant, token
+            bindings[seq] = selected, ref, approval
+            if not _peer_approved(selected, ref):
+                closed[seq] = token
+                continue
+        try:
+            result = _probe(selected, grant, session, turn, stamp, position, token, retire, scoped=scoped)
+        except _INVALID:
+            continue
+        if result is True or (scoped and not _peer_approved(selected, ref)):
             closed[seq] = token
         elif result:
             progress[seq] = (*result, token)
@@ -438,14 +481,18 @@ def ended(db, config, *, retire=False):
     if retire:
         for seq, token in closed.items():
             if isinstance(seq, tuple):
-                db.execute('DELETE FROM codex_scoped_starts WHERE session=? AND turn=? AND token=?', (*seq, token))
+                db.execute('DELETE FROM codex_scoped_starts WHERE session=? AND turn=? AND token=? AND approval=?',
+                           (*seq, token, bindings[seq][2]))
                 continue
             db.execute("""DELETE FROM request_starts WHERE seq=? AND EXISTS (
                           SELECT 1 FROM codex_open_rollouts WHERE seq=? AND token=?)""", (seq, seq, token))
         for seq, (position, updated, previous) in progress.items():
             if isinstance(seq, tuple):
-                db.execute('UPDATE codex_scoped_starts SET position=?,token=? WHERE session=? AND turn=? AND token=?',
-                           (position, updated, *seq, previous))
+                selected, ref, approval = bindings[seq]
+                if _peer_approved(selected, ref):
+                    db.execute('UPDATE codex_scoped_starts SET position=?,token=? '
+                               'WHERE session=? AND turn=? AND token=? AND approval=?',
+                               (position, updated, *seq, previous, approval))
                 continue
             db.execute('UPDATE codex_open_rollouts SET position=?,token=? WHERE seq=? AND token=?',
                        (position, updated, seq, previous))

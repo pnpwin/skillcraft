@@ -337,7 +337,12 @@ flowchart TD
     RECHECK -->|Other condition unmet| WAIT
     RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
     TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
-    TIMING_SCOPE -->|Match or other client| NATIVE_END{"Verified end for an exact live Codex turn in the journal or registry?"}
+    TIMING_SCOPE -->|Match or other client| TURN_SCOPE{"Scoped Desktop turn with current approval at its working directory?"}
+    TURN_SCOPE -->|Approved or ordinary turn| NATIVE_END{"Verified end for an exact live Codex turn in the journal or registry?"}
+    TURN_SCOPE -->|Local opt-out or new owner| RELEASE_ONE
+    TURN_SCOPE -->|Temporary policy read error| HOLD
+    TURN_SCOPE -->|Older unbound entry| BOUNDED_HOLD["Keep the hold until Stop, restart or timeout without opening the rollout"]
+    BOUNDED_HOLD --> PROVIDER
     NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold without recording an outcome"]
     NATIVE_END -->|No| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
     RELEASE_ONE --> PROVIDER
