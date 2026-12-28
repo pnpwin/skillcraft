@@ -230,6 +230,68 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         with learning.connection(self.config) as db, self.assertRaises(ValueError):
             learning_tasks.validate(db, self.config, item['rows'])
 
+    def test_goal_lookup_rechecks_home_after_the_query_before_reading_answer_or_rollout(self):
+        from scripts import learning_desktop, learning_home
+
+        self.finish(self.root())
+        home = {'selection': 'all'}
+        loaded = []
+        with learning.connection(self.config) as db:
+            factory = db.row_factory
+
+            def observe(cursor, row):
+                if ANSWER in row:
+                    loaded.append(True)
+                return factory(cursor, row)
+
+            def exclude(statement):
+                if 'from codex_continuations' in statement.lower():
+                    home['excluded_skills'] = ['local-only']
+
+            db.row_factory = observe
+            db.set_trace_callback(exclude)
+            with (patch.object(learning_home, 'home_configuration', return_value=home),
+                  patch.object(learning_desktop, '_desktop_rollout', wraps=learning_desktop._desktop_rollout) as opened):
+                entries = learning_tasks._entries(db, self.config)
+            self.assertTrue(home.get('excluded_skills'))
+            self.assertEqual((opened.call_count, loaded, entries), (0, [], []))
+        self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
+
+    def test_goal_write_rechecks_home_after_wait_including_a_correction_with_goal_context(self):
+        from scripts import learning_home
+        from scripts.learning_scheduler_registry import WorkerInspection
+
+        correction = fixture.user_item(FINAL, 'user.text', 'user', 'That count was wrong. Recheck the duplicates.')
+        self.write(self.root() + self.goal() + [self.status('complete')] + self.end(GOAL) +
+                   self.begin(FINAL, 'composer') + [correction] + self.end(FINAL, 'The corrected count is thirteen.'))
+        self.reconcile()
+        for turn, queued in ((OWNER, False), (OWNER, True), (FINAL, False)):
+            with self.subTest(turn=turn, queued=queued), learning.connection(self.config) as db:
+                home = {'selection': 'all'}
+
+                def exclude(statement):
+                    if statement.lstrip().upper().startswith('BEGIN'):
+                        home['excluded_skills'] = ['local-only']
+
+                db.set_trace_callback(exclude)
+                with patch.object(learning_home, 'home_configuration', return_value=home):
+                    if queued:
+                        row = db.execute('SELECT * FROM after_turn_queue WHERE source_turn=?', (OWNER,)).fetchone()
+                        reader = WorkerInspection(db, lambda: True)
+                        items = learning_activity.plan(self.config, db, row, 'fixture', None, reader=reader)
+                        self.assertEqual(db.execute('SELECT row_ids FROM after_turn_queue WHERE id=?',
+                                                    (row['id'],)).fetchone()[0], '[]')
+                    else:
+                        items = learning_tasks.plan(db, self.config, focus=('codex', SESSION, turn))
+                self.assertTrue(home.get('excluded_skills'))
+                self.assertEqual(items, [])
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='task'").fetchone()[0], 0)
+                db.rollback()
+        self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
+        with learning.connection(self.config) as db:
+            item, = learning_tasks.plan(db, self.config, focus=('codex', SESSION, FINAL))
+            self.assertEqual(json.loads(item['rows'][0]['details'])['previous_dialogue']['answer'], ANSWER)
+
     def pause(self, text=ANSWER):
         self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL, text))
         self.reconcile()

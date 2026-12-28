@@ -174,30 +174,47 @@ def previous(db, session, turn):
     return row[0] if row else None
 
 
-def sources(db, config, tables):
+def _current_stamp(config, profile):
+    from scripts import learning_desktop as desktop
+
+    try:
+        # A Home exclusion can change independently of the project grant.
+        current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
+        if current and current['fingerprint'] == config['fingerprint']:
+            return desktop._approval_stamp(current)
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def sources(db, config, tables, *, owners=None):
     """Use the original owner identity and expose only a current safe checkpoint."""
     if 'codex_continuations' not in tables:
         return {}, set()
     from scripts import learning_desktop as desktop
 
+    profile = _profile(config)
+    stamp = _current_stamp(config, profile)
+    if stamp is not None:
+        query = ('SELECT c.session, c.owner, c.source, CASE WHEN c.grant=? THEN c.answer END AS answer, '
+                 'w.path, k.position FROM codex_continuations c '
+                 'LEFT JOIN codex_continuation_rollouts w ON w.source=c.source '
+                 'LEFT JOIN codex_recovery_cursor k ON k.source=c.source')
+        params = [approval(config, stamp)]
+        if owners:
+            query += ' WHERE (c.session,c.owner) IN (' + ','.join('(?,?)' for _ in owners) + ')'
+            params.extend(value for key in owners for value in key)
+        rows = db.execute(query, params)
+    # SQLite can wait for another writer. Recheck before fetching any answer
+    # or opening a rollout. Keep owner keys to suppress the provisional reply.
+    if stamp is None or _current_stamp(config, profile) != stamp:
+        keys = owners or db.execute('SELECT session,owner FROM codex_continuations')
+        return dict.fromkeys(map(tuple, keys)), set()
     result = {}
     unread = set()
-    profile = _profile(config)
-    try:
-        # A Home exclusion can change independently of the project grant.
-        current = desktop._policy(str(config['root']), profile, recheck=True) if profile else None
-        stamp = (desktop._approval_stamp(current)
-                 if current and current['fingerprint'] == config['fingerprint'] else None)
-    except (OSError, KeyError, ValueError):
-        stamp = None
-    grant = approval(config, stamp) if stamp is not None else None
-    rows = db.execute('SELECT c.*, w.path, k.position FROM codex_continuations c '
-                      'LEFT JOIN codex_continuation_rollouts w ON w.source=c.source '
-                      'LEFT JOIN codex_recovery_cursor k ON k.source=c.source')
     for row in rows:
         key = row['session'], row['owner']
         result[key] = None
-        if not (profile and row['grant'] == grant and row['answer'] and row['path']):
+        if not (row['answer'] and row['path']):
             continue
         try:
             with desktop._desktop_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
@@ -210,6 +227,23 @@ def sources(db, config, tables):
         except (OSError, KeyError, TypeError, ValueError):
             continue
     return result, unread
+
+
+def checkpoints_current(db, config, group):
+    """Recheck only the selected Goal results after acquiring the journal writer."""
+    expected = {(entry['session'], turn): answer for entry in group
+                for turn, answer in entry.get('goal_sources', {}).items()}
+    if not expected:
+        return True
+    if not db.in_transaction:
+        from scripts.learning_scheduler_registry import WorkerInspection
+
+        if isinstance(db, WorkerInspection):
+            db.begin_immediate()
+        else:
+            db.execute('BEGIN IMMEDIATE')
+    current, _ = sources(db, config, {'codex_continuations'}, owners=expected)
+    return current == expected
 
 
 def watch(db, source, session, transcript, now):

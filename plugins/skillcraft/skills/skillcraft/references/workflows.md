@@ -246,7 +246,9 @@ flowchart TD
     CODEX_GOAL -->|Yes| CODEX_CHECKPOINT{"Pause or completion and matching terminal result?"}
     CODEX_CHECKPOINT -->|Pending| CODEX_WAIT["Recheck the bound rollout on a later callback or idle tick"]
     CODEX_WAIT --> CODEX_CHECKPOINT
-    CODEX_CHECKPOINT -->|Yes| CODEX_REVIEW["Make the result eligible on the original request"]
+    CODEX_CHECKPOINT -->|Yes| CODEX_CURRENT{"Project, Home and rollout still eligible after journal waits?"}
+    CODEX_CURRENT -->|No| CODEX_HOLD["Keep the checkpoint out of the task and follow-up context"]
+    CODEX_CURRENT -->|Yes| CODEX_REVIEW["Make the result eligible on the original request"]
     CODEX_REVIEW --> WORKER
     JOURNAL --> WORKER{"Background analysis permitted?"}
     WORKER -->|No| WAIT

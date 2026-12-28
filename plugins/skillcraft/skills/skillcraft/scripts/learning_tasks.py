@@ -345,6 +345,8 @@ def _entries(db, config, *, original=None):
             'case_id': case[1] if case else None,
             'details': json.dumps(details, ensure_ascii=False),
         })
+        if continued:
+            entries[-1]['goal_sources'] = {row['turn']: answer}
     if not entries:
         return []
     relations = _holdout_relation_turns(db, config)
@@ -679,7 +681,11 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
         return {'ready_groups': len(groups), 'waiting_for_pair': awaiting_pair,
                 'ready_tasks': sum(entry['id'] not in reviewed for group in groups for entry in group),
                 'deferred_tasks': sum(entry['id'] in deferred and entry['id'] not in reviewed for entry in eligible)}
+    from scripts.learning_codex_continuity import checkpoints_current
+
     for group in groups:
+        if not checkpoints_current(db, config, group):
+            continue
         rows = [materialize(entry) for entry in group]
         ids = sorted(row['id'] for row in rows)
         slot = sha256(json.dumps(ids).encode()).hexdigest()[:24]
