@@ -157,10 +157,19 @@ def _input_version(config, db):
     return db.execute('PRAGMA data_version').fetchone()[0], files, shared
 
 
-@contextmanager
 def comparison_inputs(config, db, rows, material, *, current=None):
-    """Recheck only this comparison's inputs at admission, including after a wait."""
+    """Resolve the materialized task rows for a Reflect comparison."""
     from scripts import learning_tasks
+
+    def select():
+        return learning_tasks.validate(db, config, rows, for_dispatch=True)
+
+    return prepared_inputs(config, db, material, select, current=current)
+
+
+@contextmanager
+def prepared_inputs(config, db, material, select, *, current=None):
+    """Recheck only this comparison's inputs at admission, including after a wait."""
     from scripts.learning_codex_continuity import checkpoint_guard
     from scripts.learning_reflection import _contains_holdout_text, _holdout_cases, _holdout_text_matches
     from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs
@@ -171,7 +180,7 @@ def comparison_inputs(config, db, rows, material, *, current=None):
             # inputs can be unrelated. Allow one fresh pass before deferring.
             for _pass in range(2):
                 before = _input_version(config, db)
-                selected = learning_tasks.validate(db, config, rows, for_dispatch=True)
+                selected = select()
                 withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
                 if _contains_holdout_text(material, withheld) or (current is not None and not current()):
                     break

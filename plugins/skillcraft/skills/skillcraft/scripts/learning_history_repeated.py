@@ -243,6 +243,7 @@ def review_repeated(config, evidence, attempt, *, skill_name=None, reserve_initi
         interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
     if attempt.exists() and interrupted_retry is None:
         raise ValueError('attempt path already exists; use a fresh attempt directory')
+    returned = False
     try:
         require_model_consent()
         if reserve_initial is not None and interrupted_retry is None:
@@ -252,13 +253,21 @@ def review_repeated(config, evidence, attempt, *, skill_name=None, reserve_initi
             run = run_model(prompt, attempt, optimizer_model, mode='optimizer', harness=harness,
                             timeout=timeout, output_schema=output_schema,
                             text_only=True)
+            returned = True
     except Exception as error:
         from scripts.learning_dispatch import Deferred
         from scripts.learning_scheduler_registry import InspectionStopped
+        from scripts.runtime import ModelLaunchDenied
 
         # A stopped worker cannot fall back to ordinary grouping just
         # because the same approval becomes readable during cleanup.
         if isinstance(error, (Deferred, InspectionStopped)):
+            raise
+        if reserve_initial is not None and isinstance(error, ModelLaunchDenied):
+            # A profile rechecks consent on leaving approved_runner. Losing
+            # it after a result cannot undo an already issued attempt.
+            if returned:
+                error.previous_attempts = max(1, error.previous_attempts)
             raise
         raise ValueError('approved optimizer request failed') from error
     if not isinstance(run, dict) or run.get('status') != 'completed':
@@ -277,7 +286,7 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
     from scripts.learning import prompt_key
     from scripts.learning_history import _history_event, _prior_observation
     from scripts.learning_observations import topic_for, write_observation
-    from scripts.learning_reflection import POLICY, SCHEMA, ReviewConflict, _key, _persist, historical_rule
+    from scripts.learning_reflection import SCHEMA, _key, _persist, historical_rule
     from scripts.learning_after_turn import ensure_schema
 
     ensure_schema(db)

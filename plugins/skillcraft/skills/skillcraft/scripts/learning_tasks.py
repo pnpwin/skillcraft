@@ -384,6 +384,14 @@ def _entries(db, config, *, original=None, for_dispatch=False):
     return list(distinct.values())
 
 
+def current_candidates(db, config, rows):
+    """Keep the original order and planning metadata of still-eligible turns."""
+    eligible = {entry['witness']: entry for entry in _entries(db, config, for_dispatch=True)}
+    fields = (*_ROW_FIELDS, 'details', 'multiple', 'goal_sources')
+    return [row for row in rows if (entry := eligible.get(row['witness'])) is not None
+            and all(row.get(k) == entry.get(k) for k in fields)]
+
+
 def _details(db, entry):
     details = json.loads(entry['details'])
     if entry['independent'].startswith('prompt:'):
@@ -677,7 +685,16 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
                 continue
             entry['reopened'] = key in seen_inputs
         available.append(entry)
-    pairs = semantic(available, reviewed) if semantic and not queue_view else None
+    pairs = None
+    if semantic and not queue_view:
+        pairs = semantic(available, reviewed)
+        if pairs is None:
+            # A denied comparison invalidates the old candidate list. Keep
+            # unrelated work without requesting another comparison.
+            try:
+                available = current_candidates(db, config, available)
+            except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+                return []
     groups, awaiting_pair = _groups(available, reviewed, limit, recent_first=recent_first,
                                    focus=focus, semantic_pairs=pairs, pair_only=pair_only)
     if queue_view:

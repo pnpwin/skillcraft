@@ -416,10 +416,14 @@ flowchart TD
     EARLY -->|No| WAIT["Keep the evidence and schedule"]
     EARLY -->|Yes| CLAIM{"Approval current after lock waits and before committing the claim?"}
     CLAIM -->|No or unreadable| KEEP_FIRST
-    CLAIM -->|After-turn task| REFLECT
+    CLAIM -->|After-turn task| PAIR_INPUTS
     CLAIM -->|Lesson retry| RETRY
     DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
-    SCAN --> PAIRS["Compare eligible cross-session procedures with grounded quotes"]
+    SCAN --> PAIR_INPUTS{"Cross-session comparison with eligible turns and unchanged summaries after waiting?"}
+    PAIR_INPUTS -->|Yes| PAIRS["Compare procedures with grounded quotes"]
+    PAIR_INPUTS -->|No comparison needed| ANY
+    PAIR_INPUTS -->|Changed input| RECHECK_GROUP["Recheck eligible work before recording local tasks"] --> ANY
+    PAIR_INPUTS -->|Project approval lost| KEEP_FIRST
     QUEUE -.->|Tracking enabled| ENQUEUED["Remember original queue time"]
     SCAN -.->|Tracking enabled| ENQUEUED
     REFLECT -.->|Measured runner launches| BG_TIMES["Associate each dispatch and retry with its job"]
@@ -429,7 +433,7 @@ flowchart TD
     BG_SAVE -.->|Yes| REQUEST_STATS
     BG_SAVE -.->|Lost, unreadable or timed out| BG_SKIP["Roll back unfinished samples and links. Keep results and attempt counts"]
     PAIRS --> ANY{"Any eligible batch items?"}
-    ANY -->|No| EMPTY["Record an empty scan; no model calls"]
+    ANY -->|No| EMPTY["Record an empty scan and keep previously issued attempts"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON

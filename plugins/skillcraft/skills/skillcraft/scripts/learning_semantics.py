@@ -3,6 +3,30 @@ from itertools import combinations
 import json
 
 from scripts.learning_automation import options
+from scripts.runtime import ModelLaunchDenied, model_consent
+
+
+class _ProjectDenied(ModelLaunchDenied):
+    """Losing the project stops planning, including local fallback."""
+
+
+def _records(config, reader, selected):
+    from scripts.learning_history import _excerpt
+    from scripts.learning_tasks import _turn_key
+    from scripts.learning_turn_facts import turn_facts
+
+    records = []
+    for index, row in enumerate(selected, 1):
+        values = json.loads(row['details'])
+        request, answer = (_excerpt(values[key], limit=None) for key in ('prompt', 'answer'))
+        actions = turn_facts(reader, *_turn_key(row), config=config).get('actions', [])
+        sequence = ['/'.join(str(a.get(k, '')) for k in ('area', 'operation', 'status')) for a in actions]
+        outcome = {'answer': answer[:500], 'actions': sequence[-12:]}
+        if previous := values.get('previous_dialogue'):
+            outcome['prior_result'] = _excerpt(previous['answer'], limit=None)[:180]
+        records.append({'id': index, 'session': str((row['harness'], row['session'])), 'turn': str(index),
+                        'request': request[:500], 'outcome': json.dumps(outcome, ensure_ascii=False)})
+    return records
 
 
 def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witness=None, reader=None):
@@ -12,8 +36,8 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
     from scripts.learning_profile import reflection_harnesses, reflection_optimizer
     from scripts.learning_retries import retry_policy
     from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
-    from scripts.learning_tasks import _details, _turn_key
-    from scripts.runtime import model_consent
+    from scripts.learning_task_target import prepared_inputs
+    from scripts.learning_tasks import current_candidates, _turn_key
 
     if (not reload_config or not config.get('activity_v1') or not config.get('continuous_v1')
             or not options(config['automation'], 'continuous_learning')['semantic_grouping']):
@@ -32,9 +56,7 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         except (OSError, ValueError, EnrollmentUnavailable) as error:
             # A denied automatic claim must not become an ordinary failed
             # comparison, even if the same policy is immediately restored.
-            if claim_reader is not None:
-                raise InspectionStopped from error
-            raise
+            raise _ProjectDenied('Learning approval changed before comparison') from error
 
     def group(available, reviewed):
         pool = []
@@ -69,19 +91,16 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         name, version = cohort[0]['skill'], cohort[0]['version']
         selected = [row for row in cohort if (row['skill'], row['version']) == (name, version)]
         settings = config.get('skills', {}).get(name, {})
-        from scripts.learning_history import _excerpt
-        records = []
-        for index, row in enumerate(selected, 1):
-            values = _details(reader, row)
-            request, answer = (_excerpt(values[key], limit=None) for key in ('prompt', 'answer'))
-            from scripts.learning_turn_facts import turn_facts
-            actions = turn_facts(reader, *_turn_key(row), config=config).get('actions', [])
-            sequence = ['/'.join(str(a.get(k, '')) for k in ('area', 'operation', 'status')) for a in actions]
-            outcome = {'answer': answer[:500], 'actions': sequence[-12:]}
-            if previous := values.get('previous_dialogue'):
-                outcome['prior_result'] = _excerpt(previous['answer'], limit=None)[:180]
-            records.append({'id': index, 'session': str((row['harness'], row['session'])), 'turn': str(index),
-                            'request': request[:500], 'outcome': json.dumps(outcome, ensure_ascii=False)})
+        records = _records(config, reader, selected)
+
+        def reselect():
+            # Planning precedes materialization. Several turns can still have
+            # no observation ID. Match their witnesses in the original order.
+            live = current_candidates(reader, config, selected)
+            if len(live) != len(selected) or _records(config, reader, live) != records:
+                raise ValueError('Procedure comparison sources changed')
+            return live
+
         harnesses = reflection_harnesses(config, settings, skill_name=name)
         override = reflection_optimizer(config, settings, skill_name=name)
         if not harnesses:
@@ -100,24 +119,52 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
                 batch_id = previous[0]
         attempt = config['state'] / 'batches' / str(batch_id) / 'procedure-comparison'
 
+        reserved = False
+        refunds = []
+        explicit = learning_dispatch.current() is None
+
         def reserve_initial():
+            nonlocal reserved
             if not witness:
                 return
             from scripts.learning_after_turn import reserve_attempt
 
             if reserve_attempt(db, witness, batch_id, claim_reader=claim_reader) != 'reserved':
                 raise ValueError('The procedure comparison has no available initial attempt')
+            reserved = True
 
         try:
             from scripts.learning_timing_background import job as timing_job, timing_policy
             if claim_reader is not None:
                 claim_reader.check()
-            with (model_consent(current), retry_policy(config, db, batch_id, witness),
+            # Check values, without treating JSON keys as example text.
+            material = [(row['request'], json.loads(row['outcome'])) for row in records]
+            with (model_consent(current, after_inputs=current), prepared_inputs(config, reader, material, reselect),
+                  retry_policy(config, db, batch_id, witness, on_declined_retry=refunds.append if explicit else None),
                   timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
                              early_witness=early_witness, rows=selected, origin='observations', reader=reader,
                              reload_config=lambda: timing_policy(config))):
                 lessons = review_repeated(approved, records, attempt, skill_name=name,
                                           reserve_initial=reserve_initial)
+        except ModelLaunchDenied as error:
+            # Settle explicit prepayments outside the model error handler.
+            # A busy journal must never turn a denial into ordinary grouping.
+            if explicit and reserved and not error.previous_attempts:
+                refunds.append(witness)
+            if refunds:
+                from scripts.learning_after_turn import release_attempt
+
+                for key in refunds:
+                    release_attempt(db, key, batch_id)
+                db.commit()
+            if isinstance(error, _ProjectDenied):
+                raise InspectionStopped from error
+            # A rejected input can end the check before its final policy read.
+            try:
+                current()
+            except _ProjectDenied as stopped:
+                raise InspectionStopped from stopped
+            return None  # The planner must refresh the local fallback as well.
         except (ValueError, OSError):
             # A failed comparison has no authority over the ordinary planner.
             return set()
