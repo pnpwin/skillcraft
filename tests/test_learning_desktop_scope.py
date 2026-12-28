@@ -298,6 +298,36 @@ class DesktopScopeTests(TestCase):
         self.assertEqual(restored.get('legacy_prompts', {}), {})
         self.assertEqual(restored['codex_retired'], [digest])
 
+    def test_scoped_reboot_marker_outlives_a_peers_terminal_observation(self):
+        _, b = self.projects
+        x = self.turns[0]
+        with mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64) as boot:
+            self.add_turn(b, x, submit=True)
+            self.assertTrue(priority.foreground())
+            boot.return_value = '2' * 64
+            self.assertFalse(priority.foreground())
+            boot.return_value = None
+            self.finish(x)
+            self.assertFalse(priority.foreground())
+            # A peer saw the end but did not delete the owner's SQLite row.
+            self.path.rename(self.path.with_suffix('.archived'))
+            self.assertFalse(priority.foreground())
+
+    def test_inactive_project_cannot_keep_the_shared_registry_unreadable_for_older_clients(self):
+        _, b = self.projects
+        (b / learning.CONFIG).write_text('{"schema_version":1,"enabled":false}')
+        key = registry.key(registry.scope(self.configs[1]))
+        with registry.edit() as records:
+            records[key]['legacy_prompts'] = {'a' * 64: 0, '9': 0}
+        path = registry.directory() / 'registry.json'
+        before = path.read_bytes()
+        self.assertFalse(priority.foreground(dry_run=True))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(priority.foreground())
+        restored = registry.read()[key]
+        self.assertEqual(restored['legacy_prompts'], {'9': 0})
+        self.assertEqual(restored['codex_retired'], ['a' * 64])
+
     def test_scoped_retirement_does_not_allow_arbitrary_legacy_keys_or_values(self):
         from scripts import learning_scheduler
 

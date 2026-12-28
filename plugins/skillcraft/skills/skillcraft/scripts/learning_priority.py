@@ -103,6 +103,20 @@ def _store_clocks(record, clocks):
         record.pop('codex_retired', None)
 
 
+def _restore_clocks(records):
+    # One early Desktop registration can prevent older clients from reading
+    # the whole file, even when its project is absent. Only move registry
+    # metadata under the lock. Never open an inactive project's journal.
+    def misplaced(row):
+        return any(registry.scoped_retirement(k, v) for k, v in row.get('legacy_prompts', {}).items())
+
+    if any('registered_at' in row and misplaced(row) for row in records.values()):
+        with registry.edit() as current:
+            for row in current.values():
+                if misplaced(row):
+                    _store_clocks(row, _fallback_clocks(row))
+
+
 def _fallback_open(record, previous, estimates, now, dry_run):
     """Keep fallback clocks and retired starts across changes in boot visibility."""
     # Use the earliest defensible receipt. A retired start (zero) cannot
@@ -112,8 +126,7 @@ def _fallback_open(record, previous, estimates, now, dry_run):
         # Unregistered scope supplied by the active worker. The scheduler
         # directory might not exist and a live read must not create it.
         _store_clocks(record, seen)
-    elif record and not dry_run and (seen != previous or any(
-            registry.scoped_retirement(k, v) for k, v in record.get('legacy_prompts', {}).items())):
+    elif record and not dry_run and seen != previous:
         from scripts import learning_scheduler as scheduler
 
         with registry.edit() as records:
@@ -136,10 +149,10 @@ def live(db, *, record=None, dry_run=True, config=None):
 
     starts = store.open_starts(db) + learning_codex_terminal.scoped_starts(db)
     active = set()
+    ended = set()
     if config is not None and not config.get('task_profile'):
         if starts:
             ended = learning_codex_terminal.ended(db, config)
-            starts = [row for row in starts if row[0] not in ended]
         active.update(learning_codex_terminal.pending_providers(db, record, config, dry_run=dry_run))
     boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     fallback = {}
@@ -147,7 +160,11 @@ def live(db, *, record=None, dry_run=True, config=None):
     for seq, source_boot, start, provider, observed in starts:
         key = sha256(str(seq).encode()).hexdigest() if isinstance(seq, tuple) else str(seq)
         if previous.get(key) == 0:
+            # A peer seeing a terminal event cannot delete the SQLite start.
+            # Keep its marker until the owner actually removes that row.
             fallback[key] = 0
+            continue
+        if seq in ended:
             continue
         if source_boot and boot:
             comparable = source_boot == boot and clock.number(start) is not None
@@ -243,9 +260,13 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
     from scripts import learning_scheduler as scheduler
 
     active = set()
+    if records is None:
+        records = registry.read()
+    if not dry_run:
+        _restore_clocks(records)
     # Older callers may pass a cached 'current' configuration. Scans shared
     # by several workers have no such hint. Neither path can reuse a grant.
-    for key, record in (registry.read() if records is None else records).items():
+    for key, record in records.items():
         # A returning project can have an interactive prompt before its first
         # completion re-registers it. Only skip an absent root on this path.
         if record.get('root_probe_at') and scheduler._missing_project(record):
