@@ -58,7 +58,7 @@ def _date_sort(request, tail):
                 for cell in cells)):
             return False
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:within|inside|ties|внутри|поряд\w*)\b', text)):
+            or re.search(r'\b(?:within|inside|ties|order(?! by\b)|внутри|поряд\w*)\b', text)):
         return False
     # Keep object names local. Accept a separate output or field instruction,
     # but never discard an arbitrary continuation such as "keep ties in ...".
@@ -66,8 +66,10 @@ def _date_sort(request, tail):
     for part in re.split(r'\s*(?:[,.;!]|\b(?:and|и)\b)\s*', text):
         if not part:
             continue
-        if re.fullmatch(r'(?:keep|keeping|preserve|preserving) (?:the )?(?!order\b)[\w-]+(?: column| field)?(?: in)?|'
-                        r'(?:сохрани|сохранив|сохраняя|с сохранением) (?:(?:поле|столбец|колонку) )?[\w-]+(?: в)?', part):
+        if re.fullmatch(r'(?:keep|keeping|retain|retaining|preserve|preserving) (?:the )?'
+                        r'[\w-]+(?: [\w-]+)?(?: column| field)?(?: in)?|'
+                        r'(?:сохрани|сохранив|сохраняя|с сохранением) (?:(?:поле|столбец|колонку) )?'
+                        r'[\w-]+(?: [\w-]+)?(?: в)?', part):
             continue
         if re.fullmatch(r'(?:save|export|return|write|сохрани|верни|запиши|выгрузи)'
                         r'(?: (?:the )?[\w-]+)?(?: (?:as|in|to|в))?', part):

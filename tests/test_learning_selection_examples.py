@@ -145,6 +145,8 @@ class SelectionExamplesTests(unittest.TestCase):
                              ('Export the tasks and sort them by date.', 'by date'),
                              ('Сохрани результат, отсортируй его по дате.', 'по дате'),
                              ('Sort invoices by date, keeping the total column.', 'by date'),
+                             ('Sort invoices by date, retaining the account number.', 'by date'),
+                             ('Упорядочь счета по дате, сохраняя номер договора.', 'по дате'),
                              ('Упорядочь платежи по дате, сохранив столбец суммы.', 'по дате')]:
             with self.subTest(request=request):
                 held = dict(self.held[0], prompt=request)
