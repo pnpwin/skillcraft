@@ -9,8 +9,8 @@ from time import time
 import unittest
 from unittest.mock import patch
 
-from scripts import learning, learning_codex_continuity as continuity, learning_desktop, learning_publications
-from scripts import learning_tasks, learning_worker
+from scripts import learning, learning_batch, learning_codex_continuity as continuity, learning_desktop
+from scripts import learning_publications, learning_tasks, learning_worker
 from scripts.utils import tree_hash
 from tests import isolated_home
 
@@ -270,7 +270,14 @@ class CodexContinuationPublicationTests(unittest.TestCase):
             with self.subTest(client=client, mode=mode, effort=effort, revision=existing):
                 with self.delivery(client, effort, existing) as (delivery, probe):
                     self.record_result(delivery, probe, client, mode, existing)
-                    self.check_publication(delivery, probe, existing)
+                    self.check_publication(delivery, probe, existing, early=mode != 'ordinary')
+
+    def test_scheduled_pass_can_still_take_a_completed_goal_before_early_review(self):
+        for existing in (False, True):
+            with self.subTest(revision=existing), self.delivery('desktop', 'persistent', existing) as fixture:
+                delivery, probe = fixture
+                self.record_result(delivery, probe, 'desktop', 'goal', existing)
+                self.check_publication(delivery, probe, existing, early=False)
 
     @contextmanager
     def delivery(self, client, effort, existing, *, publish=True):
@@ -294,6 +301,7 @@ class CodexContinuationPublicationTests(unittest.TestCase):
                                            PLUGIN_DATA=str(probe.profile / 'plugin')))
             delivery.policy['automation']['harnesses']['codex']['codex_home'] = str(probe.profile)
             delivery.policy['automation']['auto_apply'] = publish
+            delivery.policy['automation']['after_turn'] = {'enabled': True}
             delivery.enable(native=False, existing=existing)
             probe.config = delivery.config
             probe.now = datetime.now(timezone.utc)
@@ -308,6 +316,9 @@ class CodexContinuationPublicationTests(unittest.TestCase):
         # A CLI exec records an ordinary pair directly. Autonomous Goal turns
         # continue a composer request and do not submit a second user prompt.
         ordinary = mode == 'ordinary'
+        if not ordinary:
+            # Finish the initial scheduled pass before the first Goal wake.
+            self.assertEqual(delivery.batch()['items'], [])
         trigger = 'exec' if ordinary and client == 'cli' else 'composer'
         initial = delivery.answer if ordinary else 'I started checking the counts.'
         rows = probe.start + probe.begin(OWNER, trigger)
@@ -347,9 +358,27 @@ class CodexContinuationPublicationTests(unittest.TestCase):
         self.assertEqual((details['prompt'], details['answer']), (delivery.request, delivery.answer))
         self.assertEqual(bool(details.get('continuation')), not ordinary)
 
-    def check_publication(self, delivery, probe, existing):
+    def review_queue(self, delivery):
+        # A resumed Goal replaces its unclaimed checkpoint. Consume the final
+        # answer through that exact wake, before the next scheduled batch.
+        queued, = delivery.db.execute('SELECT * FROM after_turn_queue').fetchall()
+        self.assertEqual((queued['source_harness'], queued['source_session'], queued['source_turn']),
+                         ('codex', SESSION, OWNER))
+        self.assertEqual(queued['status'], 'pending')
+        self.assertTrue(queued['witness'].endswith(':' + continuity.digest(delivery.answer)))
+
+        def consume():
+            return learning_batch.run_batch(delivery.config, delivery.db, update=self.fail, after_turn_id=queued['id'])
+
+        report = consume()
+        self.assertEqual(report.get('trigger'), {'kind': 'after_turn', 'queue_id': queued['id'],
+                                                 'queue_status': 'done', 'after_turn_attempts': 1})
+        self.assertEqual(consume()['status'], 'no_evidence')
+        return report
+
+    def check_publication(self, delivery, probe, existing, *, early):
         before = tree_hash(delivery.skill) if existing else None
-        report = delivery.batch()
+        report = self.review_queue(delivery) if early else delivery.batch(2)
         calls = ['reflect', 'outcome', 'review', 'catalog']
         self.assertEqual(delivery.calls, calls, report['items'])
         outcome, review = learning_worker.run_model.call_args_list
@@ -381,15 +410,16 @@ class CodexContinuationPublicationTests(unittest.TestCase):
             self.assertEqual(delivery.db.execute(f'SELECT count(*) FROM {table}').fetchone()[0], 1)
 
     def test_restoring_a_goal_cannot_grant_publication(self):
-        for client in ('cli', 'desktop'):
-            with self.subTest(client=client), self.delivery(client, 'persistent', False, publish=False) as fixture:
-                delivery, probe = fixture
-                self.record_result(delivery, probe, client, 'restored', False)
-                delivery.batch()
+        for client, existing in product(('cli', 'desktop'), (False, True)):
+            with self.subTest(client=client, revision=existing), \
+                    self.delivery(client, 'persistent', existing, publish=False) as (delivery, probe):
+                before = tree_hash(delivery.skill) if existing else None
+                self.record_result(delivery, probe, client, 'restored', existing)
+                self.review_queue(delivery)
                 draft, = learning.staged_candidates(delivery.config['state'])
                 self.assertEqual(draft['status'], 'staged')
                 self.assertNotIn('catalog', delivery.calls)
-                self.assertFalse(delivery.skill.exists())
+                self.assertEqual(tree_hash(delivery.skill) if delivery.skill.exists() else None, before)
                 self.assertEqual(learning_publications.list_pending_publications(delivery.config['state']), [])
 
     def test_cancelled_cleared_or_unlinked_continuations_cannot_publish(self):
