@@ -9,10 +9,10 @@ from scripts.learning_automation import options
 from scripts.learning_history import _excerpt
 from scripts.learning_profile import reflection_harnesses, reflection_optimizer, reload_policy
 from scripts.learning_task_target import (
-    HOME_REVIEW_HINT, PageTooLarge, focused_proposal, has_targeted_edit, instruction_destinations,
+    HOME_REVIEW_HINT, PageTooLarge, comparison_inputs, focused_proposal, has_targeted_edit, instruction_destinations,
 )
 from scripts.learning_worker import source_identity
-from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs, require_model_consent
+from scripts.runtime import require_model_consent
 from scripts.utils import tree_hash
 
 
@@ -138,9 +138,7 @@ class CatalogScan:
     def compare(self, db, config, rows, material, proposal, examples, catalog, targets, valid_proposal, *, prompt,
                 attempt, harness, settings, model, timeout, lesson_id, batch_id, now, resume_only,
                 protected, protect_text, codex_only):
-        from scripts.learning_reflection import (
-            FIELDS, MAX_CATALOG, RESPONSE_SCHEMA, _catalog, _contains_holdout_text, _holdout_cases, _holdout_text_matches,
-        )
+        from scripts.learning_reflection import FIELDS, MAX_CATALOG, RESPONSE_SCHEMA, _catalog, _contains_holdout_text
 
         def stop(reason):
             return proposal, examples, reason
@@ -227,26 +225,14 @@ class CatalogScan:
             learning_dispatch.retire_prepared(folder)
 
             def reserve():
-                status = reserve_attempt(db, 'catalog:' + page_id, batch_id, now=now)
+                witness = 'catalog:' + page_id
+                status = reserve_attempt(db, witness, batch_id, now=now)
                 if status == 'limit':
                     raise learning_dispatch.Deferred('deferred_budget')
-                return status == 'reserved'
-
-            def recheck(_):
-                # Automatic admission can wait for foreground work. Check the
-                # exact inputs again when the runner is about to send them.
-                try:
-                    learning_tasks.validate(db, config, rows)
-                    withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
-                    if not _contains_holdout_text(payload, withheld) and self._current(config, compared):
-                        return
-                except (OSError, KeyError, TypeError, ValueError) as error:
-                    raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
-                raise ModelLaunchDenied('Task catalog inputs changed before dispatch')
+                return (db, witness, batch_id) if status == 'reserved' else None
 
             try:
-                with model_inputs():
-                    guard_model_input(recheck)
+                with comparison_inputs(config, db, rows, payload, current=lambda: self._current(config, compared)):
                     answer = focused_proposal(
                         config, payload, learning_task_review.with_examples(RESPONSE_SCHEMA), folder, harness,
                         settings, model, timeout=min(timeout, 180), skill_name=None, lesson_id=lesson_id, reserve=reserve,

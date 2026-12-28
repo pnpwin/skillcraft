@@ -2571,7 +2571,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             and not (retry and retry.get('recovery') == 'quote')
             and (omitted or (examples and len(reported_matches) > 1))):
         from scripts.learning_task_target import (
-            TargetGap, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
+            TargetGap, comparison_inputs, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
         )
 
         focused_attempt = attempt.with_name('reflector-target')
@@ -2602,19 +2602,26 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             def reserve_focus():
                 from scripts.learning_after_turn import reserve_attempt
 
-                if reserve_attempt(db, early_witness + ':focus', batch_id, now=now) == 'reserved':
-                    return True
+                witness = early_witness + ':focus'
+                if reserve_attempt(db, witness, batch_id, now=now) == 'reserved':
+                    return db, witness, batch_id
                 task_gaps[target_name] = TargetGap('budget')
-                return False
+                return None
 
             if not _contains_holdout_text(focused_material, catalog_checks['protect_text']):
                 focused_schema = learning_task_review.with_examples(RESPONSE_SCHEMA)
                 try:
-                    focused = focused_proposal(config, focused_material, focused_schema, focused_attempt,
-                                               harness, optimizer_settings, optimizer_model,
-                                               task_rows=rows,
-                                               timeout=min(timeout, 180), skill_name=target_name if omitted else skill_name,
-                                               lesson_id=identity, reserve=reserve_focus if omitted and early_witness else None)
+                    with comparison_inputs(config, db, rows, focused_material,
+                                           current=omitted.unchanged if omitted else None):
+                        focused = focused_proposal(
+                            config, focused_material, focused_schema, focused_attempt, harness, optimizer_settings,
+                            optimizer_model, task_rows=rows, timeout=min(timeout, 180),
+                            skill_name=target_name if omitted else skill_name, lesson_id=identity,
+                            reserve=reserve_focus if omitted and early_witness else None)
+                except ModelLaunchDenied:
+                    if omitted:
+                        task_gaps[target_name] = TargetGap('policy' if omitted.unchanged() else 'version')
+                    focused = None
                 except (OSError, KeyError, TypeError, ValueError):
                     focused = None
                 focused_examples = focused.pop('examples', None) if isinstance(focused, dict) else None

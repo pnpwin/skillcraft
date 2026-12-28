@@ -5,14 +5,20 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_learning_task_review
-from scripts import learning, learning_after_turn, learning_reflection, learning_retries, learning_task_target
+from scripts import learning, learning_after_turn, learning_observations, learning_reflection, learning_retries
+from scripts import learning_task_target, runtime
 from scripts.utils import tree_hash, write_json
+
+
+def protect(f, text):
+    case = dict(id='sample-report', group='held', prompt=text, protect=True)
+    learning_observations.save_protected_cases(f.db, f.skill.name, 'v1', [case])
 
 
 class MissingContextTests(unittest.TestCase):
     def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
                     early_limit=None, read_only=False, duplicate=False,
-                    description='Process ledger transfers.', extra=''):
+                    description='Process ledger transfers.', extra='', before_send=None):
         f = test_learning_task_review.TaskReviewTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
@@ -33,6 +39,9 @@ class MissingContextTests(unittest.TestCase):
         calls = []
 
         def propose(prompt, output, model, **kwargs):
+            if before_send:
+                before_send(f, output.name)
+                runtime.require_model_consent()
             payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"turns":'):])
             turns = payload['turns']
             self.assertTrue(kwargs['text_only'])
@@ -148,6 +157,57 @@ class MissingContextTests(unittest.TestCase):
                 self.assertEqual(f.lesson()['task_target_issue'], issue)
                 self.assertFalse(f.calls)
 
+    def test_newly_protected_instruction_cannot_reach_the_second_request(self):
+        instruction = 'Arrange the dated items into the approved monthly summary.'
+        for stage in ('reflector', 'reflector-target', 'unrelated'):
+            with self.subTest(stage=stage):
+                changes = []
+
+                def before_send(f, name):
+                    if name == stage or (stage == 'unrelated' and name == 'reflector-target'):
+                        protect(f, instruction if stage != 'unrelated' else 'Check a different report.')
+                        changes.append(name)
+
+                f, calls, before, after = self.run_unbound(
+                    extra=instruction, before_send=before_send, apply=False, second='skip', early_limit=2)
+                self.assertEqual(len(changes), 1)
+                self.assertEqual(before, after)
+                self.assertFalse(learning.staged_candidates(f.config['state']))
+                self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], len(calls))
+                if stage == 'unrelated':
+                    self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+                else:
+                    self.assertEqual(calls, [('reflector', False)])
+                    self.assertEqual(f.lesson()['task_target_issue'], 'policy')
+
+    def test_late_denial_cannot_undo_an_admitted_focus(self):
+        def admitted(f, name):
+            if name == 'reflector-target':
+                denied = runtime.ModelLaunchDenied('Stopped after one admission')
+                denied.previous_attempts = 1
+                raise denied
+
+        f, _, before, after = self.run_unbound(before_send=admitted, apply=False, early_limit=2)
+        self.assertEqual(before, after)
+        self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 2)
+
+    def test_sources_must_still_match_at_focused_dispatch(self):
+        for changed in ('task', 'file'):
+            with self.subTest(changed=changed):
+                def before_send(f, name):
+                    if name != 'reflector-target':
+                        return
+                    if changed == 'task':
+                        f.db.execute("UPDATE observations SET excerpt='Superseded outcome'")
+                    else:
+                        path = f.skill / 'SKILL.md'
+                        path.write_text(path.read_text() + 'Owner edit.')
+
+                f, calls, before, after = self.run_unbound(before_send=before_send, apply=False, second='skip')
+                self.assertEqual(calls, [('reflector', False)])
+                self.assertEqual(after, before + ('Owner edit.' if changed == 'file' else ''))
+                self.assertFalse(learning.staged_candidates(f.config['state']))
+
     def test_recheck_approval_and_never_adopt_changes_during_the_second_decision(self):
         def withdraw(path):
             policy = path.parents[3] / learning.CONFIG
@@ -231,7 +291,7 @@ class MissingContextTests(unittest.TestCase):
 
 
 class TaskTargetTests(unittest.TestCase):
-    def run_ambiguous(self, *, update_focused=None, first_decision='draft', fail_focused=False):
+    def run_ambiguous(self, *, update_focused=None, first_decision='draft', fail_focused=False, withhold=False):
         fixture = test_learning_task_review.TaskReviewTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -267,6 +327,9 @@ class TaskTargetTests(unittest.TestCase):
             result = json.loads(response.read_text(encoding='utf-8'))
             if output.name == 'reflector':
                 result['matches'] = ['search-ledger', 'report-owners']
+                if withhold:
+                    self.assertIn(fixture.old, prompt)
+                    protect(fixture, fixture.old)
             elif update_focused is not None:
                 update_focused(result)
             write_json(response, result)
@@ -276,6 +339,12 @@ class TaskTargetTests(unittest.TestCase):
             fixture.batch()
         self.assertEqual(tree_hash(related), unrelated_before)
         return fixture, before, phases
+
+    def test_newly_protected_text_stops_focused_owner_selection(self):
+        f, before, phases = self.run_ambiguous(withhold=True)
+        self.assertEqual(phases, ['reflector'])
+        self.assertEqual(tree_hash(f.skill), before)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
 
     def test_selects_responsible_skill_and_runs_normal_independent_checks(self):
         fixture, before, phases = self.run_ambiguous()
