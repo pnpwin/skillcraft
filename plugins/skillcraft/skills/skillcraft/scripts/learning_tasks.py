@@ -165,7 +165,7 @@ def _blocked_turns(db, tables, successes):
     return blocked
 
 
-def _entries(db, config, *, original=None):
+def _entries(db, config, *, original=None, for_dispatch=False):
     if 'sources' in config and 'sessions' not in config['sources']:
         return []
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -239,7 +239,9 @@ def _entries(db, config, *, original=None):
     protected = learning_experience.holdout_resource_guard(config)
     holdout = _holdout_cases(config, db)
     matches_holdout, _ = _holdout_text_matches(holdout, task_text=True)
-    holdout_text = None
+    # Even short turns can be sent with a catalog checked against these
+    # fixtures. Reopen them by approved hash before dispatch, once per pass.
+    holdout_text = tuple(_holdout_text_files(config)) if for_dispatch else None
     excluded = set(config.get('excluded_skills', ()))
     skills = config.get('skills', {})
     for row in rows:
@@ -701,17 +703,19 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     return items
 
 
-def validate(db, config, rows, *, original=None):
-    """Validate the materialized rows against live journal data and protection rules."""
+def validate(db, config, rows, *, original=None, for_dispatch=False):
+    """Check materialized rows and return their matching live entries."""
     try:
         if (not 0 < len(rows) <= MAX_TURNS or len({row['id'] for row in rows}) != len(rows)
                 or len({(row['skill'], row['version']) for row in rows}) != 1):
             raise ValueError('Ordinary reflection sources must form one bounded group')
-        eligible = {entry['witness']: entry for entry in _entries(db, config, original=original)}
+        entries = _entries(db, config, original=original, for_dispatch=for_dispatch)
+        eligible = {entry['witness']: entry for entry in entries}
         for row in rows:
             source = db.execute('SELECT * FROM observations WHERE id=?', (row['id'],)).fetchone()
             entry = eligible.get(row['witness'])
             if source is None or dict(source) != dict(row) or entry is None or not _same_source(db, row, entry):
                 raise ValueError('An ordinary reflection source is no longer eligible')
+        return [eligible[row['witness']] for row in rows]
     except (OSError, KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as error:
         raise ValueError('Unable to verify ordinary reflection sources') from error

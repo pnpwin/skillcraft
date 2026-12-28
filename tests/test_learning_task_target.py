@@ -159,6 +159,138 @@ class MissingContextTests(unittest.TestCase):
                 self.assertEqual(f.lesson()['task_target_issue'], issue)
                 self.assertFalse(f.calls)
 
+    def test_initial_comparison_rechecks_the_prepared_catalog_before_spending_an_attempt(self):
+        description = 'Process ledger transfers for the weekly summary.'
+        reached = []
+
+        def before_send(f, name):
+            reached.append(name)
+            protect(f, description)
+
+        f, calls, before, after = self.run_unbound(
+            before_send=before_send, apply=False, early_limit=2, description=description)
+        self.assertEqual(reached, ['reflector'])
+        self.assertEqual(calls, [])
+        self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 0)
+        self.assertEqual(before, after)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def check_late_protection(self, *, path=None, text=None):
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        if path:
+            before = f.prepare_native_resource(path)
+        else:
+            f.enable(existing=True)
+            before = tree_hash(f.skill)
+            # No native file proof or extended message that would independently
+            # require reading the holdout fixture during task validation.
+            f.native = False
+            f.capture('west')
+            f.capture('east')
+        prepared, sent = [], []
+
+        def send(prompt, output, model, **kwargs):
+            payload = prompt[prompt.index('{"turns":'):]
+            _, end = json.JSONDecoder().raw_decode(payload)
+            if path:
+                encoded = json.dumps(text)[1:-1]
+                self.assertNotIn(encoded, payload[:end])
+                self.assertIn(encoded, payload[end:])
+                protect(f, text)
+            else:
+                self.assertIn(f.old, payload[:end])
+                (f.project / 'evals/held.json').write_text(f.old)
+            prepared.append(output.name)
+            runtime.require_model_consent()
+            sent.append(output.name)
+            return {'status': 'failed'}
+
+        with patch.object(runtime, 'run_model', side_effect=send):
+            f.batch()
+        self.assertEqual(prepared, ['reflector'])
+        self.assertEqual(sent, [])
+        self.assertEqual(tree_hash(f.skill), before)
+
+    def test_initial_comparison_rechecks_an_appended_script(self):
+        self.check_late_protection(path='scripts/owners.py', text='VALUE = "initial"')
+
+    def test_initial_comparison_rechecks_an_appended_reference(self):
+        self.check_late_protection(path='references/owners.md', text='Inspect transfers.')
+
+    def test_initial_comparison_rechecks_holdout_files_for_short_tasks(self):
+        self.check_late_protection()
+
+    def check_refreshed_inputs(self, *, journal=False, unstable=False):
+        from scripts import learning_tasks
+
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.enable(existing=True)
+        f.capture('west')
+        f.capture('east')
+        task, = learning_tasks.plan(f.db, f.config)
+        f.db.commit()
+        checks = []
+
+        def current():
+            checks.append(True)
+            if unstable or len(checks) == 1:
+                if journal:
+                    with learning.connection(f.config) as writer:
+                        case = dict(id='other', group='other', prompt='Summarize an unrelated forecast.', protect=True)
+                        learning_observations.save_protected_cases(writer, f.skill.name, 'v1', [case])
+                else:
+                    # A new file identity with identical approved bytes is still eligible.
+                    path = f.project / 'evals/held.json'
+                    updated = path.with_suffix('.tmp')
+                    updated.write_bytes(path.read_bytes())
+                    updated.replace(path)
+            return True
+
+        with learning_task_target.comparison_inputs(f.config, f.db, task['rows'], {}, current=current):
+            if unstable:
+                with self.assertRaises(runtime.ModelLaunchDenied):
+                    runtime.require_model_consent()
+            else:
+                runtime.require_model_consent()
+        self.assertEqual(len(checks), 2)
+        self.assertFalse(f.db.in_transaction)
+
+    def test_comparison_tracks_protected_examples_in_the_shared_hermes_journal(self):
+        import sqlite3
+
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.enable(existing=True)
+        profile = f.project.parent / 'hermes'
+        state = learning.learning_state(f.project, profile)
+        state.mkdir(mode=0o700, parents=True)
+        config = {**f.config, 'task_profile': profile, 'state': state}
+        db = sqlite3.connect(state / 'journal.sqlite')
+        self.addCleanup(db.close)
+        version = db.execute('PRAGMA data_version').fetchone()[0]
+        # A second group can exclude a task even when the prompt and ID match.
+        for group in ('first', 'second'):
+            before = learning_task_target._input_version(config, db)
+            case = dict(id='forecast', group=group, prompt='Summarize a fictional forecast.', protect=True)
+            learning_observations.save_protected_cases(f.db, f.skill.name, 'v1', [case])
+            f.db.commit()
+            self.assertEqual(db.execute('PRAGMA data_version').fetchone()[0], version)
+            self.assertNotEqual(before, learning_task_target._input_version(config, db), group)
+
+    def test_comparison_rechecks_an_unrelated_journal_commit_without_losing_the_call(self):
+        self.check_refreshed_inputs(journal=True)
+
+    def test_comparison_rechecks_a_replaced_fixture_without_losing_the_call(self):
+        self.check_refreshed_inputs()
+
+    def test_comparison_defers_repeated_changes_without_looping(self):
+        self.check_refreshed_inputs(unstable=True)
+
     def test_newly_protected_instruction_cannot_reach_the_second_request(self):
         instruction = 'Arrange the dated items into the approved monthly summary.'
         for stage in ('reflector', 'reflector-target', 'unrelated'):

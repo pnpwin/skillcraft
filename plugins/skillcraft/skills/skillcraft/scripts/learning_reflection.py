@@ -1,4 +1,5 @@
 """Extract reusable lessons from enrolled, completed conversations."""
+from contextlib import nullcontext
 from hashlib import sha256
 from fnmatch import fnmatchcase
 import json
@@ -1707,6 +1708,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     retry = None
     if tasks:
         from scripts import learning_tasks, learning_task_review
+        from scripts.learning_task_target import comparison_inputs
 
         from scripts.learning_activity import PREFIX as ACTIVITY
         if ((early_witness and not early_witness.startswith(ACTIVITY))
@@ -2454,9 +2456,17 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             if text_only:
                 run_options['text_only'] = True
             try:
-                run = run_model(prompt, attempt, optimizer_model, **run_options)
+                # The first request can wait just like a focused comparison.
+                # Limit its input guard to this call, including native retries.
+                inputs = (material, script_files, reference_files)
+                with comparison_inputs(config, db, rows, inputs) if tasks else nullcontext():
+                    run = run_model(prompt, attempt, optimizer_model, **run_options)
             except ModelLaunchDenied as error:
-                if early_witness and not error.previous_attempts:
+                # Input checks may stop a saved retry before the retry loop
+                # starts. Its original request already consumed an attempt.
+                if error.previous_attempts or interrupted_retry is not None:
+                    return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
+                if early_witness:
                     from scripts.learning_after_turn import release_attempt
 
                     release_attempt(db, early_witness, batch_id)
@@ -2465,8 +2475,6 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
 
                         if current() is not None:
                             raise Deferred('approval_changed') from error
-                if error.previous_attempts:
-                    return {'lesson_id': identity, **reflect_failure('interrupted', INTERRUPTED)}
                 return {'lesson_id': identity, **reflect_failure(
                     'approval_changed', 'Check the current Learning approval before another Reflect pass.',
                     status='reflection_preflight_error', dispatch='not_sent', retry='after_approval')}
@@ -2589,7 +2597,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             and not (retry and retry.get('recovery') == 'quote')
             and (omitted or (examples and len(reported_matches) > 1))):
         from scripts.learning_task_target import (
-            TargetGap, comparison_inputs, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
+            TargetGap, focused_proposal, has_targeted_edit, instruction_destinations, local_context,
         )
 
         focused_attempt = attempt.with_name('reflector-target')

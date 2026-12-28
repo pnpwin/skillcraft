@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import sqlite3
 
 from scripts.learning_worker import EDITABLE, editable_path
 from scripts.utils import parse_json_response
@@ -136,20 +137,48 @@ class PageTooLarge(ValueError):
     """Split this catalog page before reserving a model attempt."""
 
 
+def _input_version(config, db):
+    """Detect input changes across a check, in addition to verifying approved bytes."""
+    from scripts.learning import local_path
+    from scripts.learning_experience import protected_file_paths
+
+    files = {}
+    for path in protected_file_paths(config):
+        root = config['root']
+        info = local_path(root, path.relative_to(root).as_posix()).lstat()
+        files[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    shared = None
+    if config.get('task_profile') is not None:
+        # A profile's data_version cannot see changes to the shared journal.
+        from scripts.learning_profile import shared_holdouts
+
+        # Compare full exclusions in memory. Groups also affect task eligibility.
+        shared = shared_holdouts(config)
+    return db.execute('PRAGMA data_version').fetchone()[0], files, shared
+
+
 @contextmanager
 def comparison_inputs(config, db, rows, material, *, current=None):
     """Recheck only this comparison's inputs at admission, including after a wait."""
     from scripts import learning_tasks
+    from scripts.learning_codex_continuity import checkpoint_guard
     from scripts.learning_reflection import _contains_holdout_text, _holdout_cases, _holdout_text_matches
     from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs
 
     def recheck(_):
         try:
-            learning_tasks.validate(db, config, rows)
-            withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
-            if not _contains_holdout_text(material, withheld) and (current is None or current()):
-                return
-        except (OSError, KeyError, TypeError, ValueError) as error:
+            # A journal commit or file replacement while checking other
+            # inputs can be unrelated. Allow one fresh pass before deferring.
+            for _pass in range(2):
+                before = _input_version(config, db)
+                selected = learning_tasks.validate(db, config, rows, for_dispatch=True)
+                withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
+                if _contains_holdout_text(material, withheld) or (current is not None and not current()):
+                    break
+                goals_current = checkpoint_guard(db, config, selected)
+                if before == _input_version(config, db) and goals_current():
+                    return
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
             raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
         raise ModelLaunchDenied('Task catalog inputs changed before dispatch')
 

@@ -1,6 +1,7 @@
 """Link native Codex Goal checkpoints to an independently captured owner request."""
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 
 
@@ -196,7 +197,7 @@ def sources(db, config, tables):
     return _sources(db, config, profile, _current_stamp(config, profile))
 
 
-def _sources(db, config, profile, stamp, *, owners=None):
+def _sources(db, config, profile, stamp, *, owners=None, rollouts=None):
     from scripts import learning_desktop as desktop
 
     # Acquire the read snapshot with owner keys only. SQLite can evaluate an
@@ -204,6 +205,10 @@ def _sources(db, config, profile, stamp, *, owners=None):
     # even on denial so a provisional response cannot replace a held result.
     db.execute('SAVEPOINT goal_sources')
     try:
+        if owners:
+            # A savepoint alone does not acquire a snapshot. Let a pending
+            # writer finish before checking Home, without selecting answers.
+            db.execute('SELECT 1 FROM codex_continuations LIMIT 1').fetchone()
         keys = owners or db.execute('SELECT session,owner FROM codex_continuations')
         result = dict.fromkeys(map(tuple, keys))
         if not result or stamp is None or _current_stamp(config, profile) != stamp:
@@ -227,9 +232,14 @@ def _sources(db, config, profile, stamp, *, owners=None):
         key = row['session'], row['owner']
         try:
             with desktop._desktop_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
-                                          profile, allow_cli=True) as (_, size, native, strict):
+                                          profile, allow_cli=True) as (stream, size, native, strict):
                 if not strict and row['source'] == source_key(config, stamp, native):
                     if row['position'] == size:
+                        if rollouts is not None:
+                            info = os.fstat(stream.fileno())
+                            if info.st_size != size:
+                                continue
+                            rollouts[Path(row['path'])] = _version(info)
                         result[key] = row['answer']
                     elif row['position'] is not None and row['position'] < size:
                         unread.add(key)
@@ -240,10 +250,38 @@ def _sources(db, config, profile, stamp, *, owners=None):
     return result, unread
 
 
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _selected(group):
+    return {(entry['session'], turn): answer for entry in group
+            for turn, answer in entry.get('goal_sources', {}).items()}
+
+
+def checkpoint_guard(db, config, group):
+    """Verify selected answers without a writer and watch their inputs through admission."""
+    expected = _selected(group)
+    if not expected:
+        return lambda: True
+    profile = _profile(config)
+    stamp = _current_stamp(config, profile)
+    rollouts = {}
+    current, _ = _sources(db, config, profile, stamp, owners=expected, rollouts=rollouts)
+    if stamp is None or current != expected:
+        raise ValueError('Selected Goal results are no longer current')
+
+    def unchanged():
+        return (_current_stamp(config, profile) == stamp
+                and all(path.resolve(strict=True) == path and _version(path.lstat()) == version
+                        for path, version in rollouts.items()))
+
+    return unchanged
+
+
 def checkpoints_current(db, config, group, *, on_commit=None):
     """Recheck only the selected Goal results after acquiring the journal writer."""
-    expected = {(entry['session'], turn): answer for entry in group
-                for turn, answer in entry.get('goal_sources', {}).items()}
+    expected = _selected(group)
     if not expected:
         return True
     from scripts.learning_scheduler_registry import WorkerInspection

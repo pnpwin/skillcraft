@@ -435,11 +435,14 @@ flowchart TD
     RECEIPT_MATCH -->|Yes| LESSON
     RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Keep any local charge and hold the unresolved inputs across model changes"]
     REFLECT -->|No approved model before dispatch| REFLECT_WAIT["Recheck eligible work on a later approved schedule"]
+    REFLECT -->|First task request or follow-up| TASK_ADMISSION{"Tasks and prepared inputs still eligible after waiting?"}
+    TASK_ADMISSION -->|No| TASK_WITHHELD["Withhold request and preserve any earlier admission"]
+    TASK_WITHHELD --> REFLECT_REPORT
+    TASK_ADMISSION -->|Yes| SAME_INPUT["Compare distinct outcomes for one input and cite it at most once"]
     REFLECT -->|Exhausted failure or unusable answer| REFLECT_BLOCKED
     REFLECT_BLOCKED --> REFLECT_REPORT["Record the queue outcome and lesson decision separately"]
     REFLECT_WAIT --> REFLECT_REPORT
     RECEIPT_MATCH -->|Approval withdrawn| BG_STOP
-    REFLECT -->|Ordinary lesson| SAME_INPUT["Compare distinct outcomes for one input and cite it at most once"]
     SAME_INPUT --> LESSON{"Inspectable work, checked transformation, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
     LESSON -->|Yes| SEARCH_COMPLETE{"Can the catalog rule out a hidden conflict for this name?"}

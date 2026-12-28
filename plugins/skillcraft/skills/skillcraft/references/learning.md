@@ -1202,10 +1202,19 @@ including the body. It binds the fresh proposal to the checked version.
 The initial task catalog, focused comparisons and extra pages withhold
 instructions that quote a complete approved holdout fixture, even inside
 a larger example. A missing comparison cannot justify creating a new skill.
-Before sending a follow-up, including after a wait, Reflect checks the
-tasks and comparison text against the current protected examples. If the
-tasks are no longer eligible or the text now contains a protected example,
-Reflect stops the comparison. This also applies when choosing between skills.
+Before sending the first task comparison or a follow-up, including after
+a wait, Reflect rechecks the selected tasks and prepared text against the
+current permissions and protected examples. This includes any appended
+script and reference text and the approved holdout file hashes, even for
+short tasks. Hermes profiles also check the shared protected examples.
+For selected Goal results, Reflect checks the current Home policy and
+the identity and size of each contributing transcript through this step.
+If another writer commits or a file changes during verification, Reflect
+can repeat the local check once. If the inputs remain unstable or are no
+longer eligible, the request stops before dispatch. A request that never
+started uses no attempt. A later denial during a retry or reconnect
+preserves the earlier admission. These checks also apply when choosing
+between skills.
 If the comparison fails, the first suggestion cannot change the skill.
 The lesson can distinguish missing context, an unverified version,
 ambiguous ownership, policy and filesystem restrictions in
