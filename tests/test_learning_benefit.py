@@ -689,3 +689,18 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(self.pending()['results'], {'judged': 1})
             self.assertEqual(model.call_count, 2)
             self.assertEqual(self.summary()['judge']['input_bytes_24h'], large + small)
+
+    def test_prompts_larger_than_the_worker_limit_are_not_queued(self):
+        from scripts import learning_benefit_judge as judge
+
+        path = self.install('ledger', 'a ' * 63500)
+        self.assertLess((path / 'SKILL.md').stat().st_size, 128000)
+        self.opt_in(size=200000)
+        self.turn('large', prompt='Show the two totals for the supplied account ledger. ' * 12)
+        with learning.connection(self.config) as db, patch.object(judge, '_PROMPT', ''):
+            data, = judge._items(self.config, db)
+        self.assertGreater(len((judge._PROMPT + data['prompt']).encode()), 128000)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.fail):
+            self.assertEqual(self.pending()['results'], {})
+        self.assertEqual(self.summary()['judge']['states'], {})
+        self.assertEqual(self.summary()['judge']['input_bytes_24h'], 0)

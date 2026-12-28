@@ -179,7 +179,7 @@ flowchart TD
     ASSESS --> MORE{"Scheduled background pass, evidence gap and explicit judge permission?"}
     MORE -->|No| CURRENT_ESTIMATE["Report loads, supported applications, outcomes and uncertainty separately"]
     MORE -->|Yes| READY_JUDGE{"Exact local snapshot, unprotected pair, approved runner and both budgets?"}
-    READY_JUDGE -->|Prompt exceeds full byte limit| NEXT_JUDGE["Skip without charging and consider later jobs"]
+    READY_JUDGE -->|Prompt over 128,000 bytes or full daily limit| NEXT_JUDGE["Skip without charging and consider later jobs"]
     NEXT_JUDGE --> CURRENT_ESTIMATE
     READY_JUDGE -->|Temporary exhaustion or missing requirements| CURRENT_ESTIMATE
     READY_JUDGE -->|Yes| CLEAN_JUDGE{"Fresh text-only context confirmed by the adapter?"}
