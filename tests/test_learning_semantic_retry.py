@@ -128,13 +128,32 @@ class ProcedureComparisonRetryTests(TestCase):
             self.eligible.pop()
 
         with patch.object(retries.time, 'sleep', side_effect=withdraw) as pause:
-            self.assertEqual(self.group(), set())
+            self.assertIsNone(self.group())
         pause.assert_called_once()
         self.assertEqual(len(self.prompts), 1)
         self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
         self.assertTrue((self.attempt / 'retry-pending.json').is_file())
         self.eligible[:] = self.rows
         self.assert_resumed_once()
+
+    def test_profile_exit_recheck_keeps_a_completed_comparison_charge(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def profile(*args, **kwargs):
+            yield
+            self.eligible.pop()
+            runtime.require_model_consent()
+
+        def run(*args, **kwargs):
+            dispatch.current().grant(lambda: self.prompts.append('comparison'))
+            return {'status': 'completed'}
+
+        with (patch.object(repeated, 'approved_runner', profile),
+              patch.object(runtime, '_run_once', run)):
+            self.assertFalse(self.group())
+        self.assertEqual(self.prompts, ['comparison'])
+        self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
 
     def test_approval_is_rechecked_before_retry(self):
         self.exhaust_budget()
@@ -143,7 +162,7 @@ class ProcedureComparisonRetryTests(TestCase):
             self.current = {**self.config, 'automation_needs_approval': True}
 
         with patch.object(retries.time, 'sleep', side_effect=revoke) as pause:
-            self.assertEqual(set(), self.group())
+            self.assertIsNone(self.group())
         pause.assert_called_once()
         self.assertEqual(1, len(self.prompts))
         self.assertEqual(['fixture-turn:procedure-comparison'], self.attempts())

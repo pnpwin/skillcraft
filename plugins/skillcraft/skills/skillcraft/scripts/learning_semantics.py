@@ -32,7 +32,7 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
     from scripts.learning_retries import retry_policy
     from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
     from scripts.learning_task_target import prepared_inputs
-    from scripts.learning_tasks import _entries, _ROW_FIELDS, _turn_key
+    from scripts.learning_tasks import current_candidates, _turn_key
     from scripts.runtime import ModelLaunchDenied, model_consent
 
     if (not reload_config or not config.get('activity_v1') or not config.get('continuous_v1')
@@ -52,9 +52,9 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         except (OSError, ValueError, EnrollmentUnavailable) as error:
             # A denied automatic claim must not become an ordinary failed
             # comparison, even if the same policy is immediately restored.
-            if claim_reader is not None:
+            if claim_reader is not None or (not early_witness and learning_dispatch.current() is not None):
                 raise InspectionStopped from error
-            raise
+            raise ModelLaunchDenied('Learning approval changed before comparison') from error
 
     def group(available, reviewed):
         pool = []
@@ -94,11 +94,8 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         def reselect():
             # Planning precedes materialization. Several turns can still have
             # no observation ID. Match their witnesses in the original order.
-            eligible = {entry['witness']: entry for entry in _entries(reader, config, for_dispatch=True)}
-            live = [eligible[row['witness']] for row in selected]
-            fields = (*_ROW_FIELDS, 'details', 'multiple', 'goal_sources')
-            if (any(row.get(k) != entry.get(k) for row, entry in zip(selected, live) for k in fields)
-                    or _records(config, reader, live) != records):
+            live = current_candidates(reader, config, selected)
+            if len(live) != len(selected) or _records(config, reader, live) != records:
                 raise ValueError('Procedure comparison sources changed')
             return live
 
@@ -136,8 +133,9 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
             from scripts.learning_timing_background import job as timing_job, timing_policy
             if claim_reader is not None:
                 claim_reader.check()
-            material = [(row['request'], row['outcome']) for row in records]
-            with (model_consent(current), prepared_inputs(config, reader, material, reselect),
+            # Check values, without treating JSON keys as example text.
+            material = [(row['request'], json.loads(row['outcome'])) for row in records]
+            with (model_consent(current, after_inputs=current), prepared_inputs(config, reader, material, reselect),
                   retry_policy(config, db, batch_id, witness),
                   timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
                              early_witness=early_witness, rows=selected, origin='observations', reader=reader,
@@ -149,7 +147,7 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
                 from scripts.learning_after_turn import release_attempt
 
                 release_attempt(db, witness, batch_id)
-            return set()
+            return None  # The planner must refresh the local fallback as well.
         except (ValueError, OSError):
             # A failed comparison has no authority over the ordinary planner.
             return set()
