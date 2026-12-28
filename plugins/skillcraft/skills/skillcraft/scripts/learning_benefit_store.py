@@ -32,7 +32,16 @@ def _ensure(db):
 
 def _spent(db, now):
     return db.execute("""SELECT count(*),coalesce(sum(input_bytes),0) FROM benefit_jobs
-                         WHERE input_bytes IS NOT NULL AND created>?""", (now - 86400,)).fetchone()
+                         WHERE input_bytes IS NOT NULL AND (status='reserved' OR created>?)""",
+                      (now - 86400,)).fetchone()
+
+
+def recover(db):
+    """Only under the worker lock. Start an uncertain charge's clock at recovery."""
+    if _exists(db) and db.execute("SELECT 1 FROM benefit_jobs WHERE status='reserved'").fetchone():
+        with db:
+            db.execute("UPDATE benefit_jobs SET status='interrupted',created=? WHERE status='reserved'",
+                       (int(time.time()),))
 
 
 def claim(db, item, budget, *, retry):
@@ -76,11 +85,13 @@ def finish(db, seq, state, *, check, decision=None, tokens=None, cost=None, issu
                 check()
             except ModelLaunchDenied:
                 state, decision = 'discarded', None
-        db.execute("""UPDATE benefit_jobs SET status=?,tokens=?,cost=?,
+        # Admission can wait for the foreground. Anchor the rolling charge
+        # to completion so it never expires early after a long wait.
+        db.execute("""UPDATE benefit_jobs SET status=?,tokens=?,cost=?,created=max(created,?),
                       decision=CASE WHEN attempt IS NOT NULL THEN ? END,
                       input_bytes=CASE WHEN ? THEN input_bytes END
                       WHERE seq=? AND status='reserved'""",
-                   (state, tokens, cost, json.dumps(decision) if decision else None, issued, seq))
+                   (state, tokens, cost, int(time.time()), json.dumps(decision) if decision else None, issued, seq))
     return state
 
 

@@ -78,7 +78,8 @@ def _allowed(config):
     policy = (config or {}).get('automation') or {}
     return (benefit_budget(policy) and config.get('continuous_v1') and enabled(config)
             and not config.get('automation_needs_approval') and permits(config, 'background')
-            and capture_tasks(policy) and (not config.get('hermes') or config.get('task_profile')))
+            and capture_tasks(policy) and (not config.get('hermes')
+                                           or config.get('task_profile') and policy['ab_before_apply'] is False))
 
 
 def _instructions(config, receipt, protect, held):
@@ -97,9 +98,24 @@ def _instructions(config, receipt, protect, held):
     return text if not held(text) else None
 
 
+def _protected(cases):
+    from scripts.learning_reflection import _holdout_text_matches
+
+    fields = list(cases)
+    for case in cases:
+        protected = list(case.get('expectations') or ())
+        for check in case.get('checks') or ():
+            if isinstance(check, dict):
+                protected.extend(check[k] for k in ('text', 'value') if k in check)
+        for content in protected:
+            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            fields.append({'id': case['id'], 'prompt': text})
+    return _holdout_text_matches(fields, task_text=True)[0]
+
+
 def _items(config, db, *, focus=None):
     """Derive the queue from retained completed turns. No raw second copy."""
-    from scripts.learning_reflection import _holdout_cases, _holdout_text_matches
+    from scripts.learning_reflection import _holdout_cases
 
     groups = attempts(db, config, focus=focus)
     if not groups:
@@ -110,7 +126,7 @@ def _items(config, db, *, focus=None):
     entries = {learning_tasks._turn_key(row): json.loads(row['details'])
                for row in learning_tasks._entries(db, config, for_dispatch=True, assessment=True, only_turn=only)}
     protect = learning_tasks.catalog_guard(config)
-    held, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
+    held = _protected(_holdout_cases(config, db))
     snapshots = {}
     ready = sorted((a for group in groups for a in group if a['origin'] == 'live' and a['reads']
                     and not a['missing'] and a['client'] in ('codex_cli', 'codex_desktop', 'opencode', 'hermes')
@@ -123,6 +139,13 @@ def _items(config, db, *, focus=None):
         request, answer = (_excerpt(task[k], limit=None) for k in ('prompt', 'answer'))
         if not request or not answer or held(request) or held(answer):
             continue
+        # Every question about a shared delivery includes the same request
+        # and answer. All participants must permit that exact runner.
+        routes = [reflection_harnesses(config, config['skills'][name], skill_name=name).get(harness)
+                  for _, name, _ in a['reads']]
+        models = routes[0]
+        if not models or any(route != models for route in routes):
+            continue
         for receipt in a['reads']:
             if receipt not in snapshots:
                 snapshots[receipt] = _instructions(config, receipt, protect, held)
@@ -133,9 +156,6 @@ def _items(config, db, *, focus=None):
             if (a['id'], *receipt) in reviewed:
                 continue
             settings = config['skills'][name]
-            models = reflection_harnesses(config, settings, skill_name=name).get(harness)
-            if not models:
-                continue
             data = {'request': request, 'answer': answer, 'skill': name,
                     'instructions': snapshots[receipt], 'events': store.events(a)}
             prompt = _PROMPT
@@ -190,7 +210,7 @@ def _run(config, db, reload_config, item, seq):
             with approved_runner(config, harness, models, skill_name=item['data']['skill']):
                 issued = True
                 run = run_model(item['prompt'], folder, models.get('judge_model') or models['model'],
-                                mode='optimizer' if harness == 'hermes' else 'judge', harness=harness,
+                                mode='judge', harness=harness,
                                 timeout=item['settings'].get('timeout', 180), output_schema=_SCHEMA,
                                 text_only=True, retry_transient=False)
             usage = _read(folder / 'usage.json', config['state']).get('executor')
@@ -235,6 +255,7 @@ def run_pending(config, db, *, reload_config):
     counts = Counter()
     try:
         current = _current(config, reload_config)
+        store.recover(db)
         for item in _items(current, db):
             state, seq = store.claim(db, item, budget, retry=retry)
             if state == 'seen':

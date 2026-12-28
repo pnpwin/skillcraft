@@ -543,11 +543,15 @@ affected scope. These example limits are per journal over a rolling 24 hours.
 }
 ```
 
-Both limits must be positive integers when enabled. Each submitted attempt
-reserves a call and the UTF-8 bytes of its full prompt. The hard limits
-bound requests and prompt volume. Provider charges and generated tokens
-can vary. Use `current_assessment.judge` for measured usage and missing
-data. An interrupted launch keeps its reservation. Proven unissued
+Both limits must be positive integers when enabled. Each judge job reserves
+one runner attempt and the UTF-8 bytes of its assessment prompt. A runner
+can send several provider requests. The byte limit excludes the runner's
+system instructions, transport overhead and generated output. These limits
+cannot guarantee a provider charge or token cap. Inspect
+`current_assessment.judge` for measured usage and missing data.
+Reservations remain active through admission waits. The rolling charge
+starts at completion or when a later worker recovers an interrupted job.
+Proven unissued
 preflights release it. A timeout or transient failure can retry on a later
 scheduled pass within budget when `scheduler.retry_transient_errors` allows it.
 
@@ -555,16 +559,18 @@ The worker requires continuous Learning, session and full task capture,
 reuse tracking, background work, Reflect, and an approved model for that
 client. It uses the skill's harness settings first, then the automation
 harnesses, choosing `judge_model` or `model` for the matching harness.
-Hermes also requires an enrolled auto-importing profile and matching
-project approval. A Hermes profile and the shared project have separate
+Every skill in a shared delivery must permit the same route.
+The Hermes profile worker requires macOS, `ab_before_apply: false`, an
+enrolled auto-importing profile and matching project approval.
+A Hermes profile and the shared project have separate
 budgets. The shared journal never dispatches on a mirrored turn.
 
 The judge can receive the redacted request, the delivered answer, the
 exact read version of the local SKILL.md and categorical action and check
 records. Only eligible retained work is considered. Unavailable snapshots,
 linked sources and protected examples are skipped. The judge cannot call
-tools, run the task again or approve changes. This option is independent
-of A/B. Remove the object or set `enabled` to `false` and re-enable to
+tools, run the task again or approve changes. Enabling this judge never
+enables A/B. Remove the object or set `enabled` to `false` and re-enable to
 stop new requests. Prior decisions remain available while their evidence
 is retained. Existing approvals grant no new calls on upgrade.
 
@@ -781,6 +787,7 @@ are supported only with OpenCode. Codex and Hermes reject them.
 | Natural trigger evaluation and trigger-based optimization loop | Yes | Yes | macOS, native skill loading |
 | Schema-checked description proposal with `improve_description.py` | Yes | Yes | Yes, with the configured Hermes runner |
 | Model-judged grading and blind comparison | Yes | Yes | Unavailable |
+| [Assessment of delivered work](#optional-benefit-judge) | Opt-in | Opt-in | Opt-in on macOS with a connected no-A/B profile |
 
 Controlled Codex comparisons use an isolated profile with web search, apps and
 plugins disabled. The runner checks the effective feature flags and MCP server

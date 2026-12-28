@@ -125,7 +125,7 @@ class AssessmentTests(unittest.TestCase):
         self.assertTrue(options['text_only'])
         self.assertFalse(options['retry_transient'])
         self.assertNotIn('skill', options)
-        self.assertEqual(options['mode'], 'optimizer' if options['harness'] == 'hermes' else 'judge')
+        self.assertEqual(options['mode'], 'judge')
         self.assertEqual(model, self.automation['harnesses'][options['harness']]['model'])
         data = json.loads(prompt.splitlines()[-1])
         self.assertEqual(set(data), {'request', 'answer', 'skill', 'instructions', 'events'})
@@ -365,10 +365,17 @@ class AssessmentTests(unittest.TestCase):
         held = 'Sort the red and green counters for warehouse Omega.'
         for split, prompt in [('train', 'Show all yellow widgets in a table.'), ('holdout', held)]:
             write_json(self.project / f'{split}.json',
-                       {'evals': [{'id': split, 'prompt': prompt, 'expectations': ['Include the count.']}]})
+                       {'evals': [{'id': split, 'prompt': prompt, 'expectations': ['Include the count.'],
+                                   'checks': [{'type': 'contains', 'value': 'Red and green.',
+                                               'text': 'Both warehouse groups are present.'}]}]})
         self.opt_in()
         self.turn('protected', prompt=held)
         self.turn('quoted', answer='Report follows. ' + held)
+        self.turn('expectation', answer='For the report, include the count.')
+        self.turn('rubric', answer='Both warehouse groups are present.')
+        self.turn('isolated-value', answer='Red and green.')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.fail):
+            self.assertEqual(self.pending()['results'], {})
         self.install('ledger', held)
         self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
         self.turn('instruction')
@@ -396,3 +403,57 @@ class AssessmentTests(unittest.TestCase):
         with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
             self.assertEqual(self.pending()['results'], {'judged': 1})
             self.assertEqual(self.summary()['judge']['calls_24h'], 1)
+
+    def test_wait_before_launch_cannot_free_the_quota_early(self):
+        self.opt_in(calls=1)
+        self.turn('one')
+        clock = [1_800_000_000]
+
+        def delayed(*args, **kwargs):
+            clock[0] += 3600
+            return self.judge(*args, **kwargs)
+
+        with (patch('scripts.learning_benefit_store.time.time', side_effect=lambda: clock[0]),
+              patch('scripts.learning_benefit_judge.run_model', side_effect=delayed) as model):
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.turn('two')
+            clock[0] += 23 * 3600 + 1
+            self.assertEqual(self.pending()['results'], {'budget_exhausted': 1})
+            model.assert_called_once()
+            clock[0] += 3600
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(model.call_count, 2)
+
+    def test_joint_delivery_requires_the_same_route_for_every_skill(self):
+        self.policy['skills'] = {
+            'summary': {'harnesses': {'codex': {'model': 'test-model', 'judge_model': 'other'}}}}
+        self.opt_in()
+        self.assertIn('judge_model', self.config['skills']['summary']['harnesses']['codex'])
+        self.turn('joint', count=2)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.fail):
+            self.assertEqual(self.pending()['results'], {})
+        self.assertEqual(self.summary()['judge']['calls_24h'], 0)
+
+    def test_profile_with_ab_required_does_not_acquire_another_workflow(self):
+        from scripts import learning_profile
+
+        self.automation.update(ab_before_apply=True, permissions={'capture': True})
+        self.opt_in(harnesses=['codex', 'hermes'])
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        self.cli('enable', profile, '--auto-import')
+        self.assertIsNone(learning_profile.profile_policy(learning_profile.profile_context(self.project, profile)))
+        status = self.cli('status', profile)
+        self.assertEqual(status['current_assessment']['judge']['unavailable'],
+                         'hermes_profile_requires_ab_before_apply_false')
+
+    def test_bad_optional_timing_does_not_obscure_a_loaded_version(self):
+        self.turn('one')
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT id FROM outcome_attempts').fetchone()
+            db.execute("INSERT OR REPLACE INTO request_timings(id,attempt,source,owner,sample) "
+                       "VALUES('example',?,'turn',NULL,CAST(X'80' AS TEXT))", (attempt,))
+        row, = self.cli('status')['current_assessment']['versions']
+        self.assertEqual(row['loaded_tasks'], 1)
+        self.assertEqual(row['models'], {'unknown': 1})
+        self.assertIsNone(row['resources']['cost_usd']['total'])

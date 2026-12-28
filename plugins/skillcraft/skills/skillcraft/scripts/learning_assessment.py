@@ -59,10 +59,15 @@ def attempts(db, config, *, focus=None):
             LEFT JOIN observations o ON o.id=e.observation_id""" + where + ' ORDER BY e.seq', params):
         if event['attempt'] in relevant:
             rows[event['attempt']]['events'].append(dict(event))
-    if not focus and timing.active(db):
-        for key, raw in db.execute('SELECT attempt,sample FROM request_timings WHERE attempt IS NOT NULL'):
+    if relevant and not focus and timing.active(db):
+        labels = {}
+        for key, raw in db.execute('SELECT attempt,CAST(sample AS BLOB) FROM request_timings '
+                                   'WHERE attempt IS NOT NULL ORDER BY rowid'):
             if key in relevant:
-                rows[key]['sample'] = timing._decode(raw) or {}
+                sample = timing._decode(raw) or {}
+                if model := sample.get('model'):
+                    sample['model'] = labels.setdefault(model, f'model_{len(labels) + 1}')
+                rows[key]['sample'] = sample
     return [group for group in tasks.values() if group[0]['id'] in relevant]
 
 
@@ -248,6 +253,8 @@ def current_assessment(db, config, *, candidates=()):
     reviews = learning_benefit_store.reviews(db, config, tasks)
     reviews.update(reflect_reviews(db, config, candidates, tasks))
     result['judge'] = learning_benefit_store.status(db, benefit_budget(config['automation']))
+    if result['judge']['enabled'] and config.get('hermes') and config['automation']['ab_before_apply']:
+        result['judge']['unavailable'] = 'hermes_profile_requires_ab_before_apply_false'
     for group in tasks:
         for receipt, client in {(r, a['client']) for a in group for r in a['reads']}:
             key = group[0]['scope_id'], group[0]['profile_id'], *receipt, client

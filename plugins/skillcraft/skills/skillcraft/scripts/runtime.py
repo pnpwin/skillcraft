@@ -212,8 +212,10 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
                                  (mode == 'quality' and bool(skill) != attach) or
                                  (mode == 'trigger' and (not skill or attach)) or
                                  (mode == 'optimizer' and (skill or attach or output_schema is None)) or
-                                 mode not in {'quality', 'trigger', 'optimizer'}):
-        raise ValueError('Unsupported Hermes run: use paired files, natural skill selection, or schema-checked optimization')
+                                 (mode == 'judge' and not text_only) or
+                                 mode not in {'quality', 'trigger', 'optimizer', 'judge'}):
+        raise ValueError('Unsupported Hermes run: use paired files, natural selection, structured optimization '
+                         'or a text-only judge')
     settings = profile_settings(profile, safe_id(skill_id or Path(skill).name) if skill else None, harness=harness)
     if timeout <= 0:
         raise ValueError('timeout must be positive')

@@ -3448,7 +3448,8 @@ def main(argv=None):
                         'status': 'ready' if rules['harnesses'] else 'waiting_for_native_model',
                         'cost': 'Reflect and review can use model quota. A/B adds separate model calls.',
                     }
-                records = staged_candidates(config['state'], limit=None) if home is None else []
+                records = (staged_candidates(config['state'], limit=None)
+                           if home is None or args.command == 'status' else [])
                 if args.command == 'status':
                     from scripts.learning_journal import status as turn_status
                     from scripts.learning_outcomes import current_assessment
