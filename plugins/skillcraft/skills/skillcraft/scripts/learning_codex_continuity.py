@@ -240,15 +240,15 @@ def _sources(db, config, profile, stamp, *, owners=None):
     return result, unread
 
 
-def checkpoints_current(db, config, group, *, on_commit=None):
-    """Recheck only the selected Goal results after acquiring the journal writer."""
+def checkpoints_current(db, config, group, *, on_commit=None, read_only=False):
+    """Recheck selected Goal results. Only materialization needs the journal writer."""
     expected = {(entry['session'], turn): answer for entry in group
                 for turn, answer in entry.get('goal_sources', {}).items()}
     if not expected:
         return True
     from scripts.learning_scheduler_registry import WorkerInspection
 
-    if not db.in_transaction:
+    if not read_only and not db.in_transaction:
         if isinstance(db, WorkerInspection):
             db.begin_immediate()
         else:
@@ -262,6 +262,8 @@ def checkpoints_current(db, config, group, *, on_commit=None):
         current, _ = _sources(db, config, profile, stamp, owners=expected)
         return current == expected
 
+    if read_only:
+        return eligible()
     if not eligible():
         return False
     # A reader can delay commit while Home changes or the Goal resumes.

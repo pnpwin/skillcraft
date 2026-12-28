@@ -704,7 +704,7 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
 
 
 def validate(db, config, rows, *, original=None, for_dispatch=False):
-    """Validate the materialized rows against live journal data and protection rules."""
+    """Check materialized rows and return their matching live entries."""
     try:
         if (not 0 < len(rows) <= MAX_TURNS or len({row['id'] for row in rows}) != len(rows)
                 or len({(row['skill'], row['version']) for row in rows}) != 1):
@@ -716,5 +716,6 @@ def validate(db, config, rows, *, original=None, for_dispatch=False):
             entry = eligible.get(row['witness'])
             if source is None or dict(source) != dict(row) or entry is None or not _same_source(db, row, entry):
                 raise ValueError('An ordinary reflection source is no longer eligible')
+        return [eligible[row['witness']] for row in rows]
     except (OSError, KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as error:
         raise ValueError('Unable to verify ordinary reflection sources') from error

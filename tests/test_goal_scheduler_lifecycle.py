@@ -152,6 +152,39 @@ class GoalSchedulerLifecycleTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM after_turn_queue').fetchone()[0], 1)
             self.assertEqual(db.execute('SELECT count(*) FROM learning_lessons').fetchone()[0], 1)
 
+    def test_scheduled_admission_finishes_with_a_read_only_check_of_the_selected_goal(self):
+        from scripts import learning_codex_continuity as continuity, learning_reflection
+
+        probe = self.probe
+        probe.write(probe.root() + probe.goal() + [probe.status('paused')] + probe.end(goal.GOAL, PAUSE))
+        self.assertEqual(probe.reconcile()['recovered'], 1)
+        self.regular_review_due()
+        events = []
+        sources, holdout = continuity._sources, learning_reflection._holdout_cases
+
+        def read_sources(db, *args, **kwargs):
+            owners = kwargs.get('owners')
+            events.append(('selected' if owners else 'journal', db.in_transaction))
+            return sources(db, *args, **kwargs)
+
+        def read_holdout(*args, **kwargs):
+            events.append(('holdout', None))
+            return holdout(*args, **kwargs)
+
+        def run(*args, **kwargs):
+            events.clear()
+            result = self.model(*args, **kwargs)
+            self.assertIn(('holdout', None), events)
+            self.assertEqual(events[-1], ('selected', False))
+            return result
+
+        with (patch.object(runtime, 'run_model', side_effect=run),
+              patch.object(continuity, '_sources', side_effect=read_sources),
+              patch.object(learning_reflection, '_holdout_cases', side_effect=read_holdout)):
+            self.tick('select-goal')
+            self.tick('admit')
+        self.assertEqual(self.calls, [[PAUSE]])
+
     def test_first_queued_review_rechecks_a_goal_cleared_while_waiting(self):
         self.check_first_admission(scheduled=False)
 

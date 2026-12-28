@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import sqlite3
 
 from scripts.learning_worker import EDITABLE, editable_path
 from scripts.utils import parse_json_response
@@ -140,16 +141,20 @@ class PageTooLarge(ValueError):
 def comparison_inputs(config, db, rows, material, *, current=None):
     """Recheck only this comparison's inputs at admission, including after a wait."""
     from scripts import learning_tasks
+    from scripts.learning_codex_continuity import checkpoints_current
     from scripts.learning_reflection import _contains_holdout_text, _holdout_cases, _holdout_text_matches
     from scripts.runtime import ModelLaunchDenied, guard_model_input, model_inputs
 
     def recheck(_):
         try:
-            learning_tasks.validate(db, config, rows, for_dispatch=True)
+            selected = learning_tasks.validate(db, config, rows, for_dispatch=True)
             withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
-            if not _contains_holdout_text(material, withheld) and (current is None or current()):
+            # Checking the catalog and protected examples can itself wait.
+            # Finish with just the selected checkpoints, without taking a writer.
+            if (not _contains_holdout_text(material, withheld) and (current is None or current())
+                    and checkpoints_current(db, config, selected, read_only=True)):
                 return
-        except (OSError, KeyError, TypeError, ValueError) as error:
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
             raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
         raise ModelLaunchDenied('Task catalog inputs changed before dispatch')
 
