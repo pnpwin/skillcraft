@@ -48,9 +48,17 @@ _RU = {
 def _date_sort(request, tail):
     """The fictional sort uses one date key. A retained column is not a key."""
     text = re.sub(r'^(?:please|пожалуйста),? ', '', ' '.join(request.split()))
+    # A colon can introduce a different key. Only accept simple dated data
+    # (including an optional label), never interpret prose here as input.
+    date = r'\d{1,4}[-./]\d{1,2}(?:[-./]\d{1,4})?'
+    if tail.strip():
+        cells = re.split(r'[,;]\s*', tail.strip().rstrip('.!'))
+        if (not re.search(date, tail) or any(
+                not re.fullmatch(rf'(?:[\w-]+\s+)?{date}(?:\s+[\w-]+)?|[\w-]+', cell.strip())
+                for cell in cells)):
+            return False
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:by|по|then|затем|order|поряд\w*)\b', tail)
-            or re.search(r'\b(?:ties|поряд\w*)\b', text)):
+            or re.search(r'\b(?:within|inside|ties|внутри|поряд\w*)\b', text)):
         return False
     # Keep object names local. Accept a separate output or field instruction,
     # but never discard an arbitrary continuation such as "keep ties in ...".
@@ -58,8 +66,8 @@ def _date_sort(request, tail):
     for part in re.split(r'\s*(?:[,.;!]|\b(?:and|и)\b)\s*', text):
         if not part:
             continue
-        if re.fullmatch(r'(?:keep|keeping|preserve|preserving) (?:the )?[\w-]+ (?:column|field)(?: in)?|'
-                        r'(?:сохрани|сохранив|сохраняя) (?:поле|столбец|колонку) [\w-]+(?: в)?', part):
+        if re.fullmatch(r'(?:keep|keeping|preserve|preserving) (?:the )?(?!order\b)[\w-]+(?: column| field)?(?: in)?|'
+                        r'(?:сохрани|сохранив|сохраняя|с сохранением) (?:(?:поле|столбец|колонку) )?[\w-]+(?: в)?', part):
             continue
         if re.fullmatch(r'(?:save|export|return|write|сохрани|верни|запиши|выгрузи)'
                         r'(?: (?:the )?[\w-]+)?(?: (?:as|in|to|в))?', part):
@@ -69,8 +77,8 @@ def _date_sort(request, tail):
         return False
     # The checked filename has already been removed, sometimes leaving "in".
     return re.fullmatch(
-        r'(?:(?:sort|order) (?:(?:the )?dates|(?:[\w-]+ )*by (?:the )?date(?: column| field)?)|'
-        r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:[\w-]+ )*по (?:дате|датам)))'
+        r'(?:(?:sort|order) (?:(?:the )?dates|(?:the )?(?:[\w-]+ ){0,2}by (?:the )?date(?: column| field)?)|'
+        r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:[\w-]+ ){0,2}по (?:дате|датам)))'
         r'(?: (?:in|into|to|в))?', sorts[0]) is not None
 
 

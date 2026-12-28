@@ -121,7 +121,11 @@ class SelectionExamplesTests(unittest.TestCase):
                         'Отсортируй по дате, сохрани исходный порядок.',
                         'Sort requests by name then by date.',
                         'Упорядочь список по дате и сохрани порядок.',
-                        'Sort by date: then by owner.', 'Сортируй по дате:\nзатем по сумме.'):
+                        'Sort by date: then by owner.', 'Сортируй по дате:\nзатем по сумме.',
+                        'Sort rows by date: names alphabetically within ties.',
+                        'Упорядочь счета по дате: при равенстве имена в алфавитном порядке.',
+                        'Sort invoices within groups by date.',
+                        'Отсортируй строки внутри групп по дате.'):
             with self.subTest(request=request):
                 held = dict(source, prompt=request)
                 self.assertIsNone(session_pair(self.config, self.train, [held]))
@@ -132,6 +136,8 @@ class SelectionExamplesTests(unittest.TestCase):
         for request, key in [('Sort the records by date and save meetings-Cordelia.csv.', 'by date'),
                              ('Order by date.', 'by date'),
                              ('Sort dates: 2026-03-02, 2025-02-01.', 'by date'),
+                             ('Sort invoices by date, keeping totals: Alpha 11/09, Beta 06/02.', 'by date'),
+                             ('Упорядочь счета по дате, сохранив сумму.', 'по дате'),
                              ('Отсортируй строки по дате, сохрани поле имени.', 'по дате'),
                              ('Упорядочь даты.', 'по дате'),
                              ('Sort invoices by date. Return CSV.', 'by date'),
