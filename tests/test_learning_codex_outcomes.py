@@ -55,6 +55,175 @@ class CodexOutcomeCaptureTests(unittest.TestCase):
         self.append({'type': 'event_msg', 'payload': {'type': 'token_count', **changes, 'info': {
             'total_token_usage': usage(count), 'last_token_usage': usage(1)}}})
 
+    def message(self, role, text, *, turn=None, kinds=(), provenance=(), extra=(), **identity):
+        metadata = {'internal_chat_message_metadata_passthrough': {
+            'turn_id': turn, 'content_item_kinds': list(kinds),
+            'content_item_metadata': [{'provenance': item} for item in provenance],
+        }} if kinds else {}
+        self.append({'type': 'response_item', 'payload': {'type': 'message', 'role': role, **metadata, **identity,
+                     'content': [{'type': 'input_text', 'text': part} for part in (text, *extra)]}})
+
+    def catalog(self, *entries):
+        return ('<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is '
+                'stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes '
+                'a name, description, and a short path that can be expanded into an absolute path using the '
+                'skill roots table.\n### Skill roots\n'
+                f'- `r2` = `{self.root / "skills"}`\n### Available skills\n'
+                + '\n'.join(entries) + '\n</skills_instructions>')
+
+    def catalog_message(self, turn, text, *, role='developer', source='skills'):
+        self.message(role, text, turn=turn, kinds=('host_skills.instructions', 'permissions.instructions'),
+                     provenance=({'type': source}, {'type': 'harness', 'hook': False}),
+                     extra=('<permissions instructions>\nsynthetic\n</permissions instructions>',))
+
+    def catalog_version(self, name):
+        return {'path': str(self.root / 'skills' / name / 'SKILL.md'), 'hash': 'a' * 64,
+                'snapshot_hash': 'b' * 64}
+
+    def test_description_visibility_uses_only_unchanged_catalog_versions(self):
+        for source in ('cli', 'desktop'):
+            with self.subTest(source=source):
+                self.rollout.write_text('')
+                self.append({'type': 'session_meta', 'payload': {'id': 'session', **(
+                    {'source': 'cli', 'originator': 'codex_cli_rs'} if source == 'cli'
+                    else {'source': 'vscode', 'originator': 'Codex Desktop'})}})
+                shown, hidden, changed, absent = map(self.catalog_version, ('shown', 'hidden', 'changed', 'absent'))
+                self.inventory.return_value = [shown, hidden, changed, absent]
+                self.native('task_started', turn_id=source)
+                self.catalog_message(source, self.catalog(
+                    '- shown: Private catalog text (file: r2/shown/SKILL.md)',
+                    '- hidden: (file: r2/hidden/SKILL.md)',
+                    '- changed: (file: r2/changed/SKILL.md)',
+                    '- unenrolled: (file: r2/unenrolled/SKILL.md)',
+                    '- plugin:absent: (file: r2/absent/SKILL.md)',
+                ))
+                self.message('user', '<environment_context>synthetic</environment_context>')
+                self.append({'type': 'turn_context', 'payload': {'turn_id': source}})
+                self.hook('UserPromptSubmit', turn_id=source, prompt='Go')
+                self.inventory.return_value = [shown, hidden, {**changed, 'snapshot_hash': 'c' * 64}, absent]
+                self.hook('Stop', turn_id=source, last_assistant_message='Done')
+                outcome = self.outcomes()[-1]
+                self.assertEqual(outcome['capture_facts']['available'], ['shown', 'hidden', 'absent'])
+                self.assertEqual(outcome['capture_facts']['description_visibility'], [
+                    {'path': shown['path'], 'snapshot_hash': shown['snapshot_hash'], 'state': 'shown'},
+                    {'path': hidden['path'], 'snapshot_hash': hidden['snapshot_hash'], 'state': 'hidden'},
+                ])
+                self.assertEqual(outcome['loaded'], [])
+                self.assertNotIn('Private catalog text', json.dumps(outcome))
+                self.assertNotIn('unenrolled', json.dumps(outcome))
+
+    def test_description_visibility_omits_ambiguous_or_unbound_catalogs(self):
+        reference = '- target: (file: r2/target/SKILL.md)'
+        catalog = self.catalog(reference)
+        before = self.rollout.read_bytes()
+        for case in ('no_start', 'previous', 'overlap', 'duplicate_start', 'wrong_root', 'child',
+                     'after_context', 'after_user', 'assistant', 'user', 'tool', 'unwrapped',
+                     'partial', 'no_boundary', 'conflicting_catalogs', 'duplicate_name', 'no_metadata',
+                     'wrong_metadata_turn', 'wrong_provenance', 'duplicate_path',
+                     'foreign_metadata_turn', 'foreign_user_turn', 'foreign_user_root',
+                     'foreign_user_thread', 'foreign_user_event',
+                     'wrong_path', 'wrong_name', 'wrong_alias', 'parent_traversal', 'duplicate_root'):
+            with self.subTest(case=case):
+                self.rollout.write_bytes(before)
+                self.inventory.return_value = [self.catalog_version('target')]
+                self.hook('UserPromptSubmit', turn_id=case, prompt='Go')
+                if case == 'previous':
+                    self.native('task_started', turn_id='previous')
+                    self.catalog_message('previous', catalog)
+                    self.native('task_complete', turn_id='previous')
+                if case != 'no_start':
+                    self.native('task_started', turn_id=case, root_turn_id='wrong' if case == 'wrong_root' else case)
+                if case in ('overlap', 'duplicate_start'):
+                    self.native('task_started', turn_id='another' if case == 'overlap' else case)
+                if case == 'after_context':
+                    self.append({'type': 'turn_context', 'payload': {'turn_id': case}})
+                if case == 'after_user':
+                    self.message('user', 'Go')
+                if case != 'previous':
+                    samples = {
+                        'unwrapped': reference,
+                        'partial': catalog.removesuffix('</skills_instructions>'),
+                        'duplicate_name': self.catalog(reference, '- target: Public (file: r2/other/SKILL.md)'),
+                        'duplicate_path': self.catalog(reference, '- plugin:target: (file: r2/target/SKILL.md)'),
+                        'wrong_path': self.catalog('- target: (file: r2/unrelated/target/SKILL.md)'),
+                        'wrong_name': self.catalog('- unrelated: (file: r2/target/SKILL.md)'),
+                        'wrong_alias': self.catalog(reference.replace('r2/', 'r3/')),
+                        'parent_traversal': self.catalog(reference.replace('r2/', 'r2/another/../')),
+                        'duplicate_root': catalog.replace('### Available skills',
+                                                          '- `r2` = `/unrelated`\n### Available skills'),
+                    }
+                    if case == 'no_metadata':
+                        self.message('developer', catalog)
+                    else:
+                        self.catalog_message('previous' if case == 'wrong_metadata_turn' else case,
+                                             samples.get(case, catalog),
+                                             role=case if case in ('assistant', 'user', 'tool') else 'developer',
+                                             source='user' if case == 'wrong_provenance' else 'skills')
+                if case == 'conflicting_catalogs':
+                    self.catalog_message(case, self.catalog('- target: Public (file: r2/target/SKILL.md)'))
+                foreign = {'foreign_user_turn': {'turn_id': 'other'}, 'foreign_user_root': {'root_turn_id': 'other'},
+                           'foreign_user_thread': {'thread_id': 'other'}}
+                if case in foreign:
+                    self.message('user', 'Foreign input', **foreign[case])
+                elif case == 'foreign_metadata_turn':
+                    self.message('user', 'Foreign input', turn='other', kinds=('user.text',))
+                elif case == 'foreign_user_event':
+                    self.native('user_message', turn_id='other')
+                elif case != 'no_boundary':
+                    self.message('user', 'Go')
+                self.hook('Stop', turn_id=case, last_assistant_message='Done',
+                          **({'agent_type': 'worker'} if case == 'child' else {}))
+                outcome = self.outcomes()[-1]
+                self.assertEqual(outcome['turn'], case)
+                self.assertEqual(outcome['capture_facts']['available'], ['target'])
+                self.assertNotIn('description_visibility', outcome['capture_facts'])
+                if case in ('no_start', 'overlap', 'duplicate_start', 'no_boundary', 'child', *foreign,
+                            'foreign_metadata_turn', 'foreign_user_event'):
+                    self.assertIs(outcome['capture_facts'].get('selection_uncertain'), True)
+
+    def test_explicit_selection_requires_native_metadata_for_current_root_turn(self):
+        for case in ('current', 'other_turn', 'wrong_role', 'unstructured', 'user_text', 'after_terminal'):
+            with self.subTest(case=case):
+                self.hook('UserPromptSubmit', turn_id=case, prompt='Go')
+                self.native('task_started', turn_id=case)
+                self.message('user', 'Go')
+                if case == 'after_terminal':
+                    self.native('task_complete', turn_id=case)
+                self.message('assistant' if case == 'wrong_role' else 'user', 'Private injection text',
+                             turn='other' if case == 'other_turn' else case,
+                             kinds={'unstructured': (), 'user_text': ('user.text', 'skills.selected_skill_instructions')}
+                             .get(case, ('skills.selected_skill_instructions',)),
+                             provenance=({'type': 'skills'},))
+                self.hook('Stop', turn_id=case, last_assistant_message='Done')
+                outcome = self.outcomes()[-1]
+                self.assertEqual(outcome['capture_facts'].get('explicit_selection'),
+                                 True if case == 'current' else None)
+                self.assertNotIn('selection_uncertain', outcome['capture_facts'])
+                self.assertNotIn('Private injection text', json.dumps(outcome))
+                if case != 'after_terminal':
+                    self.native('task_complete', turn_id=case)
+
+    def test_explicit_selection_survives_damage_to_visibility_evidence(self):
+        version = self.catalog_version('target')
+        self.inventory.return_value = [version]
+        for case in ('damaged', 'overlap'):
+            with self.subTest(case=case):
+                self.hook('UserPromptSubmit', turn_id=case, prompt='Go')
+                self.native('task_started', turn_id=case)
+                self.catalog_message(case, self.catalog('- target: (file: r2/target/SKILL.md)'))
+                self.message('user', 'Selection', turn=case, kinds=('skills.selected_skill_instructions',))
+                if case == 'overlap':
+                    self.native('task_started', turn_id='concurrent')
+                else:
+                    with self.rollout.open('a', encoding='utf-8') as stream:
+                        stream.write('{damaged\n')
+                self.hook('Stop', turn_id=case, last_assistant_message='Done')
+                facts = self.outcomes()[-1]['capture_facts']
+                self.assertIs(facts.get('explicit_selection'), True)
+                self.assertIs(facts.get('selection_uncertain'), True)
+                self.assertNotIn('description_visibility', facts)
+                self.native('task_complete', turn_id=case)
+
     def test_untagged_usage_requires_unambiguous_totals_and_exact_request_count(self):
         self.native('task_started', turn_id='previous')
         self.token_sample(1)

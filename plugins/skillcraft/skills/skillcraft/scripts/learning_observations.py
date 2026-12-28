@@ -230,6 +230,17 @@ def protected_session_cases(db, skill, version):
 def write_observation(db, harness, session, turn, event, kind, topic, independent,
                       *, bindings=None, excerpt='', case_id=None, details=None):
     skill, version = next(iter(bindings.items())) if bindings and len(bindings) == 1 else (None, None)
+    if kind in {'success', 'correction'} and details and (details.get('check') or details.get('case')):
+        from scripts.learning_selection_examples import hypothesis
+
+        # A local hint, never a comparison request or an extra outcome.
+        case = details.get('case')
+        if isinstance(case, dict) and isinstance(details.get('proof'), dict):
+            checks = case.get('checks')
+        else:
+            case, checks = details, [details.get('check')]
+        if hint := hypothesis(case.get('prompt'), checks):
+            details = {**details, 'selection_hypothesis': hint}
     return db.execute(
         'INSERT OR IGNORE INTO observations(witness,harness,session,turn,kind,topic,skill,version,'
         'independent,excerpt,case_id,details) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -316,6 +327,12 @@ def save_completed_turn(db, harness, session, turn, answer, bindings, tool_event
         for field in ('available', 'native_loaded'):
             if field in summary:
                 summary[field] = [name for name in summary[field] if name in config.get('skills', {})]
+        if 'available' in summary:
+            from scripts import learning_selection_signals
+            from scripts.learning_journal_schema import enabled
+
+            if enabled(config):
+                learning_selection_signals.capture(summary, capture_facts, config, harness)
         if summary:
             write_observation(db, harness, session, turn, 'native-turn-facts-v1', 'turn_facts',
                               topic_for(prompt), f'prompt:{prompt_key(prompt)}', details=summary)
@@ -526,29 +543,36 @@ def _artifact_turn_key(config, harness, session, turn):
 
 def close_artifact_turn(config, harness, session, turn):
     """Retire the known turn while preserving overlap marks on its peers."""
-    from scripts.learning_artifact_windows import close_window, retire_uncertain_window, window_transaction
+    from scripts.learning_artifact_windows import (_checked_database_path, close_window,
+                                                   retire_uncertain_window, window_transaction)
 
     shared = _artifact_config(config)
     if shared is None:
         return True
     key = _artifact_turn_key(config, harness, session, turn)
     try:
-        with window_transaction(shared) as ledger:
-            if ledger is None:
-                return False
-            close_window(ledger, key)
+        # A capture-only journal can retain old inspection rows without a ledger.
+        if shared.get('automation') is not None or _checked_database_path(shared).is_file():
+            with window_transaction(shared) as ledger:
+                if ledger is None:
+                    return False
+                close_window(ledger, key)
         retire_uncertain_window(shared, key)
     except (OSError, sqlite3.Error, ValueError):
         return False  # An unclosed window is safer than accepting ambiguous attribution.
     return True
 
 
-def clear_artifact_inspection(db, harness, session, turn):
+def clear_artifact_inspection(db, harness, session, turn, *, tables=None):
     key = (harness, session, turn)
-    pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? AND status IN ('pending','watching')",
-                         key).rowcount
-    return pending + db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
-                                key).rowcount
+    pending = 0
+    if tables is None or 'task_checks' in tables:
+        pending = db.execute("DELETE FROM task_checks WHERE harness=? AND session=? AND turn=? "
+                             "AND status IN ('pending','watching')", key).rowcount
+    if tables is None or 'artifact_inspection_windows' in tables:
+        pending += db.execute('DELETE FROM artifact_inspection_windows WHERE harness=? AND session=? AND turn=?',
+                              key).rowcount
+    return pending
 
 
 def _approved_inspection_topics(config):

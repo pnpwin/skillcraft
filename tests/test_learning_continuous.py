@@ -704,6 +704,211 @@ class ContinuousTests(unittest.TestCase):
                 wake.assert_called_once_with(case.config, scheduler=True)
                 self.assertEqual([60, 60], [call.args[0] for call in sleep.call_args_list])
 
+    def test_comparison_rechecks_selected_request_before_charging(self):
+        self.check_comparison_inputs('protected')
+
+    def test_comparison_returns_an_unissued_attempt_after_project_withdrawal(self):
+        self.check_comparison_inputs('approval')
+
+    def test_comparison_rechecks_approved_fixtures_for_short_requests(self):
+        self.check_comparison_inputs('fixture')
+
+    def test_comparison_rechecks_the_prepared_outcome(self):
+        self.check_comparison_inputs('outcome')
+
+    def test_comparison_preserves_unrelated_changes_and_more_than_six_fresh_sources(self):
+        self.check_comparison_inputs('unrelated')
+
+    def check_comparison_inputs(self, change):
+        from scripts import learning_observations, learning_semantics
+
+        case = self.fixture(native=True, policy={'auto_apply': False})
+        case.batch()
+        first = 'Summarize overnight incidents'
+        self.send(case, 'one', 0, session='a', prompt=first)
+        self.send(case, 'two', 0, session='b', prompt='List the monthly totals')
+        if change == 'unrelated':
+            for n in range(6):
+                self.send(case, 'more', 0, session=str(n), prompt=f'Count entries for group {n}')
+        entries = [dict(row, id=None) for row in learning_tasks._entries(case.db, case.config)]
+        self.assertEqual(len(entries), 8 if change == 'unrelated' else 2)
+        reached, sent = [], []
+
+        def policy():
+            if change == 'approval' and reached:
+                return {**case.config, 'automation_needs_approval': True}
+            return case.config
+
+        compare = learning_semantics.comparisons(case.config, case.db, policy, learning_batch._scope_hash(case.config),
+                                                  early_witness='sample')
+
+        def send(prompt, *args, **kwargs):
+            if change == 'fixture':
+                (case.project / 'evals/held.json').write_text(first)
+            elif change == 'outcome':
+                action = {'area': 'table', 'operation': 'read', 'status': 'ok'}
+                learning_observations.write_observation(case.db, 'codex', 'a', 'one', 'field-check', 'turn_facts',
+                                                       'summary', 'sample', details={'actions': [action]})
+                case.db.commit()
+            elif change in {'protected', 'unrelated'}:
+                # The JSON field name is not part of the task evidence.
+                text = first if change == 'protected' else 'actions'
+                holdout = dict(id='sample-compare', group='held', prompt=text, protect=True)
+                with learning.connection(case.config) as writer:
+                    learning_observations.save_protected_cases(writer, 'example', 'v1', [holdout])
+            reached.append(change)
+            runtime.require_model_consent()
+            sent.append('comparison')
+            return {'status': 'failed'}
+
+        with patch('scripts.learning_history_repeated.run_model', side_effect=send) as prepared:
+            if change == 'approval':
+                from scripts.learning_scheduler_registry import InspectionStopped
+
+                with self.assertRaises(InspectionStopped):
+                    compare(entries, set())
+            else:
+                self.assertFalse(compare(entries, set()))
+        prepared.assert_called_once()
+        self.assertEqual(reached, [change])
+        self.assertIn(first, prepared.call_args.args[0])
+        self.assertIn('group 5' if change == 'unrelated' else 'monthly totals', prepared.call_args.args[0])
+        self.assertEqual(sent, ['comparison'] if change == 'unrelated' else [])
+        self.assertEqual(learning_after_turn.status(case.db)['attempts_24h'], len(sent))
+        self.assertFalse(case.db.execute("SELECT 1 FROM observations WHERE kind='task'").fetchone())
+
+    def test_denied_procedure_comparison_drops_protected_task_from_local_plan(self):
+        from scripts import learning_observations, learning_semantics
+
+        case = self.fixture(policy={'auto_apply': False})
+        case.batch()
+        first = 'Summarize overnight incidents'
+        self.send(case, 'one', 0, session='a', prompt=first)
+        self.send(case, 'two', 0, session='b', prompt='List the monthly totals')
+        scope = learning_batch._scope_hash(case.config)
+        compare = learning_semantics.comparisons(case.config, case.db, lambda: case.config, scope)
+        sent = []
+
+        def protect(*args, **kwargs):
+            holdout = dict(id='sample-compare', group='held', prompt=first, protect=True)
+            with learning.connection(case.config) as writer:
+                learning_observations.save_protected_cases(writer, 'example', 'v1', [holdout])
+            runtime.require_model_consent()
+            sent.append(True)
+            return {'status': 'failed'}
+
+        with patch('scripts.learning_history_repeated.run_model', side_effect=protect) as prepared:
+            items = learning_tasks.plan(case.db, case.config, scope_hash=scope, semantic=compare)
+        prepared.assert_called_once()
+        self.assertEqual(sent, [])
+        self.assertEqual([r['session'] for item in items for r in item['rows']], ['b'])
+        tasks = case.db.execute("SELECT session FROM observations WHERE kind='task'")
+        self.assertEqual([row[0] for row in tasks], ['b'])
+
+    def test_procedure_admission_rechecks_the_project_after_reading_protected_examples(self):
+        from scripts import learning_reflection, learning_semantics
+
+        case = self.fixture(policy={'auto_apply': False})
+        case.batch()
+        self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+        self.send(case, 'two', 0, session='b', prompt='List the monthly totals')
+        order = []
+        holdouts = learning_reflection._holdout_cases
+
+        def policy():
+            order.append('approval')
+            return case.config
+
+        def read(*args):
+            order.append('holdout')
+            return holdouts(*args)
+
+        def send(*args, **kwargs):
+            order.clear()
+            runtime.require_model_consent()
+            order.append('send')
+            return {'status': 'failed'}
+
+        scope = learning_batch._scope_hash(case.config)
+        compare = learning_semantics.comparisons(case.config, case.db, policy, scope)
+        with (patch.object(learning_reflection, '_holdout_cases', side_effect=read),
+              patch('scripts.learning_history_repeated.run_model', side_effect=send)):
+            learning_tasks.plan(case.db, case.config, scope_hash=scope, semantic=compare)
+        self.assertIn('holdout', order)
+        self.assertEqual(order[-2:], ['approval', 'send'])
+
+    def test_explicit_worker_stops_planning_after_project_withdrawal(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                case = self.fixture(policy={'auto_apply': False})
+                if early:
+                    case.batch()
+                self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+                self.send(case, 'two', 10 if early else 0, session='b', prompt='List the monthly totals')
+                marker = case.config['state'] / 'enabled'
+                held = marker.with_name('withheld')
+                sent = []
+
+                def withdraw(*args, **kwargs):
+                    marker.rename(held)
+                    runtime.require_model_consent()
+                    sent.append(True)
+                    return {'status': 'failed'}
+
+                with patch('scripts.learning_history_repeated.run_model', side_effect=withdraw) as prepared:
+                    report = learning_worker.work(case.config)
+                prepared.assert_called_once()
+                self.assertTrue(held.exists())
+                self.assertFalse(sent)
+                self.assertFalse(case.db.execute("SELECT 1 FROM observations WHERE kind='task'").fetchone())
+                self.assertEqual(learning_after_turn.status(case.db)['attempts_24h'], 0)
+                self.assertEqual(report['status'], 'not_due')
+                if early:
+                    # Preserve the preceding scheduled receipt and the pending turn.
+                    self.assertEqual(learning_after_turn.status(case.db)['pending'], 1)
+                else:
+                    self.assertEqual(report['reason'], 'policy_unavailable_or_disabled')
+
+    def test_explicit_worker_keeps_a_denied_retry_out_of_the_plan_while_the_journal_is_busy(self):
+        from scripts import learning_history_repeated as repeated
+
+        for transaction in ('BEGIN', 'BEGIN IMMEDIATE'):
+            with self.subTest(transaction=transaction):
+                case = self.fixture(policy={'auto_apply': False})
+                case.batch()
+                self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+                self.send(case, 'two', 10, session='b', prompt='List the monthly totals')
+                marker = case.config['state'] / 'enabled'
+                reserve = learning_after_turn.reserve_attempt
+                run = repeated.run_model
+
+                def withdraw(db, witness, *args, **kwargs):
+                    result = reserve(db, witness, *args, **kwargs)
+                    if ':retry:' in witness and result == 'reserved':
+                        marker.rename(marker.with_name('withheld'))
+                        db.execute('PRAGMA busy_timeout=1')
+                        case.db.execute(transaction)
+                        case.db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()
+                    return result
+
+                def compare(*args, **kwargs):
+                    try:
+                        return run(*args, **kwargs)
+                    finally:
+                        case.db.rollback()  # The other connection is busy only during the call.
+
+                with (patch.object(learning_after_turn, 'reserve_attempt', side_effect=withdraw),
+                      patch.object(repeated, 'run_model', side_effect=compare),
+                      patch.object(runtime, '_run_once', return_value={'status': 'rate_limited'}) as send,
+                      patch.object(learning_retries.time, 'sleep')):
+                    report = learning_worker.work(case.config)
+                send.assert_called_once()
+                self.assertFalse(marker.exists())
+                self.assertFalse(case.db.execute("SELECT 1 FROM observations WHERE kind='task'").fetchone())
+                self.assertEqual(report['status'], 'not_due')
+                status = learning_after_turn.status(case.db)
+                self.assertEqual((status['pending'], status['attempts_24h']), (1, 1))
+
     def test_semantic_pair_does_not_consume_a_holdout(self):
         case = self.fixture(native=True)
         self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')

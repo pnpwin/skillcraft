@@ -1,5 +1,73 @@
 # SkillCraft releases
 
+## SkillCraft 0.2.7
+
+This release combines the eleven Phase 3 changes to automatic Learning.
+It keeps your current permissions and adds no settings. Background A/B
+remains off by default.
+
+### What changes
+
+- [Desktop capture](https://github.com/pnpwin/skillcraft/pull/220) associates
+  typed turns with the approved workspace as you switch projects.
+  If a busy journal prevents confirmation at Submit, a verified turn can
+  still [pause competing background work](https://github.com/pnpwin/skillcraft/issues/237).
+  After a restart or timeout, [expired turns](https://github.com/pnpwin/skillcraft/issues/249)
+  stay inactive while older clients continue to read the shared scheduler registry.
+  Learning [rechecks the turn's working directory](https://github.com/pnpwin/skillcraft/issues/250)
+  before looking for completion after a project switch.
+  [Codex Goal and Resume](https://github.com/pnpwin/skillcraft/pull/221)
+  can attach verified checkpoints and the final result to the original task.
+  A continuation by itself does not count as another user request.
+- [Capture-only projects](https://github.com/pnpwin/skillcraft/pull/222)
+  can finish an excluded turn even when optional Learning tables are absent.
+  [Project and Home discovery](https://github.com/pnpwin/skillcraft/pull/223)
+  keeps a known name conflict unresolved when a catalog lookup fails.
+- Before creating a skill, Reflect can [check omitted catalog entries](https://github.com/pnpwin/skillcraft/pull/233)
+  and resume after a budget pause. Under the existing reconsideration policy,
+  it can [revisit a named local skill](https://github.com/pnpwin/skillcraft/pull/226)
+  or [request missing examples](https://github.com/pnpwin/skillcraft/pull/229).
+  These checks can use additional model calls. The [YAML formatter](https://github.com/pnpwin/skillcraft/pull/232)
+  preserves unambiguous descriptions locally.
+- When a busy journal clears, Learning checks whether it can still
+  [save a Goal task](https://github.com/pnpwin/skillcraft/pull/257).
+  It rechecks the selected material before [comparing sessions](https://github.com/pnpwin/skillcraft/pull/266)
+  and [sending a task to Reflect](https://github.com/pnpwin/skillcraft/pull/264).
+  Before a [follow-up request](https://github.com/pnpwin/skillcraft/pull/245),
+  Reflect checks whether an example has since become a protected test case.
+  [Catalog checks](https://github.com/pnpwin/skillcraft/pull/256) withhold
+  complete copies of protected evaluation files.
+- [Experience selection](https://github.com/pnpwin/skillcraft/pull/236)
+  can reconsider a stronger answer to an earlier request while keeping
+  repetitions in the same evidence group.
+- [Local selection diagnostics](https://github.com/pnpwin/skillcraft/pull/239)
+  report possible missed or unnecessary skill loads and gaps in catalog
+  visibility. These signals alone cannot change or publish a skill.
+- For eligible [session checks](https://github.com/pnpwin/skillcraft/pull/241),
+  one fictional direct request and one nearby out-of-scope request replace
+  the glossary question. The original positive remains required. This adds
+  one execution per approved harness. The three probes share one group.
+  The generator supports a limited set of English and Russian operations.
+
+### Evidence and upgrade
+
+The checks used disposable profiles and synthetic tasks. In a separate
+catalog experiment, duplicate drafts fell from 6 of 12 to 0 of 12.
+The additional checks increased calls on that workload. A small model
+pilot scored 8 of 8 with every strategy, including the control without a
+skill. It established no improvement in task quality or resource use.
+
+Let active Reflect work finish before upgrading from 0.2.6 when possible.
+An interrupted response or pending retry can [stop for review](https://github.com/pnpwin/skillcraft/blob/v0.2.7/plugins/skillcraft/skills/skillcraft/references/learning.md#reading-a-blocked-reflect-result)
+if the prompt, schema or runner has changed. Learning retains the original
+evidence. Check the local batch and model history before retrying.
+
+Follow the [installation instructions](https://github.com/pnpwin/skillcraft/blob/v0.2.7/README.md#install-and-configure)
+for your client. Start a fresh session. In Codex, review the five SkillCraft
+hooks after updating. If you use the optional macOS job, [check its active version](https://github.com/pnpwin/skillcraft/blob/v0.2.7/plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login).
+Review the [selection example rules](https://github.com/pnpwin/skillcraft/blob/v0.2.7/plugins/skillcraft/skills/skillcraft/references/learning.md#selection-examples-from-session-checks)
+before enabling comparisons.
+
 ## SkillCraft 0.2.6
 
 This release combines the six phase 2.6 fixes for automatic Learning.

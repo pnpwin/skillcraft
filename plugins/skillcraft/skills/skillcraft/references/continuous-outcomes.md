@@ -70,6 +70,51 @@ a pause in reuse tracking keeps delivery IDs and exclusion checks active.
 A permitted Hermes import can still retract expired receipts. It adds no
 new outcome records until tracking resumes.
 
+## Selection diagnostics
+
+Inspect `turn_capture.selection` in the same journal as the work. For Hermes,
+use the original profile. Imports, mirrored copies and text-only recovery do
+not add opportunities. This read-only report needs session capture and local
+reuse tracking. It makes no model calls and cannot start a comparison, revise
+a skill or affect first-pass credit.
+
+`observed_turns` counts direct, completed turns with inventory evidence,
+excluding unknown clients and turns marked as explicit or uncertain.
+`descriptions` counts enrolled entries on those turns. Codex CLI and Desktop
+can report `shown` or `hidden` when the current root turn contains the native
+developer catalog, the name and path match uniquely, and the snapshot stays
+unchanged. A catalog entry without description text is hidden. Missing,
+ambiguous and earlier catalogs leave visibility `unknown`. OpenCode and
+Hermes inventory and load events cannot by themselves verify exposure
+of a particular description in the model input.
+
+Each row in `signals` identifies the client, skill, observed read version,
+visibility on the original opportunity, basis and count. The version belongs
+to the confirmed read. An unread turn alone cannot identify a version.
+
+| Basis | Observation |
+|---|---|
+| `correction_added_read` | A linked correction introduced one verified read and the corrected answer received confirmation. |
+| `correction_dropped_read` | A confirmed correction followed a read without another observed read of the skill. |
+| `repeat_without_read` | After a confirmed result with one skill, the same complete request appeared again without a read. Confirmation of the new result clears this signal. |
+
+`possible_misses` counts the first and third patterns. `possible_false_triggers`
+counts the second. Both include unknown visibility, which remains explicit in
+the rows. Inspect `visibility_gaps` separately. A hidden description suggests
+checking client settings before editing it. The model may reuse context
+without reading a skill again, or the correction may fix an unrelated error.
+Only a separate, approved evaluation can test a change in natural selection.
+
+The report uses live tasks in one client, scope and profile. Older records
+without a profile marker can match only within one session. Exact repeats
+keep their task identities. Counts are observations, not independent samples.
+Detected explicit selection, unidentified clients, child or incomplete Codex
+turns, ambiguous reads, conflicting versions, incomplete or redacted requests
+and corrections without confirmation cannot qualify. A correction with missing
+profile evidence can invalidate a previous lead but cannot establish a new one.
+Removing a source or revising its verdict changes the next report. No request
+text, paths or profile identifiers appear in the report.
+
 ## Request timing
 
 Run `learning.py status PROJECT` and inspect `request_timing`. The report

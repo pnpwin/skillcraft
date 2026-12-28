@@ -266,6 +266,25 @@ class DispatchTests(TestCase):
         self.assertTrue((self.output / 'sent-1').exists())
         self.assertEqual(1, self.count())
 
+    def test_denial_on_reconnect_preserves_the_first_admission_through_retries(self):
+        def check():
+            if (self.output / 'sent-0').is_file():
+                raise runtime.ModelLaunchDenied('Task no longer eligible')
+
+        def once(*args, **kwargs):
+            self.run_child(harness='hermes', count=2)
+            self.fail('Second admission should be denied')
+
+        with (retries.retry_policy(self.config, self.db, 1, 'task'), runtime.model_consent(check),
+              patch.object(runtime, '_run_once', side_effect=once)):
+            self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
+            with self.assertRaises(runtime.ModelLaunchDenied) as stopped:
+                runtime.run_model('test', self.output, 'shared:demo', mode='optimizer', harness='hermes')
+        self.assertTrue((self.output / 'sent-0').exists())
+        self.assertFalse((self.output / 'sent-1').exists())
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(stopped.exception.previous_attempts, 1)
+
     def test_malformed_signal_cannot_claim_any_budget(self):
         self.assertEqual('reserved', after.reserve_attempt(self.db, 'task', 1))
         with self.assertRaisesRegex(ValueError, 'Malformed'):
@@ -1009,6 +1028,31 @@ class DurableDispatchTests(TestCase):
         self.assertEqual([], self.case.calls)
         self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM learning_lessons').fetchone()[0])
         self.assertEqual(1, after.status(self.db)['attempts_24h'])
+
+    def test_new_denial_before_a_saved_retry_cannot_release_the_admitted_attempt(self):
+        from scripts.utils import digest, write_json
+
+        output = self.interrupt_reflect('admitted')
+        request = json.loads((output / 'request.json').read_text())
+        batch, witness = self.db.execute('SELECT batch_id,witness FROM after_turn_attempts').fetchone()
+        model = self.case.config['automation']['harnesses']['codex']['model']
+        binding = retries._binding((self.db, batch, witness), request['prompt'], model, 'codex')
+        write_json(output / 'run.json', {'status': 'timeout'})
+        write_json(output / 'retry-pending.json', {'index': 0, 'binding': binding,
+                                                 'response': digest(output / 'run.json')})
+
+        changed = []
+
+        def change_before_retry(folder):
+            changed.append(folder)
+            self.db.execute("UPDATE observations SET excerpt='Superseded outcome' WHERE kind='task'")
+
+        result = self.batch(change_before_retry)
+        self.assertEqual(changed, [output])
+        failure = result['items'][0]['result']['candidate']['model_failure']
+        self.assertEqual((failure['category'], failure['dispatch']), ('interrupted', 'unknown'))
+        self.assertEqual(after.status(self.db)['attempts_24h'], 1)
+        self.assertEqual(self.case.calls, [])
 
     def test_unmatched_interrupted_retry_cannot_start_a_new_batch_attempt(self):
         from scripts.utils import write_json

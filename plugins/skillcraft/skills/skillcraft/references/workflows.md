@@ -144,8 +144,15 @@ flowchart TD
     INTAKE -->|Excluded source, including disputed reads| SKIP_EXCLUDED["Discard the pending prompt and block OpenCode replay"]
     INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
-    INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Same approved rollout and completed eligible turn?"}
-    GAP -->|Yes, direct capture first| TEXT_ONLY["Fill missing text once for task planning without crediting tools or feedback"]
+    INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Verified rollout, approved turn workspace and completed request?"}
+    INTAKE -->|Desktop Submit with busy journal or missing receipt| LIVE_SCOPE{"Verified live turn, approved workspace and scheduler registration?"}
+    LIVE_SCOPE -->|Yes| PENDING_TURN["Hold the provider in the private registry using only turn metadata"]
+    LIVE_SCOPE -->|No| WAIT
+    PENDING_TURN -->|Matching Stop, one bounded retry if its scan has no receipt| RELEASE_ONE
+    GAP -->|Moved workspace or voice thread| SCOPED{"Root composer text with matching turn metadata and no conflicting capture receipt?"}
+    SCOPED -->|Yes| TEXT_ONLY
+    SCOPED -->|No| WAIT
+    GAP -->|Same workspace, ordinary source| TEXT_ONLY["Fill missing text once for task planning without crediting tools or feedback"]
     GAP -->|No| WAIT
     INTAKE -->|Completed Hermes chat| H["Record observations and verified feedback in the profile journal"]
     INTAKE -->|Confirmed cancellation| CANCEL["Record abandonment without a completed task"]
@@ -158,6 +165,11 @@ flowchart TD
     ALIGN -->|No| UNALIGNED["Keep native observations without inferring overlap"]
     LIVE_TIMES -.-> REQUEST_STATS["Report local request timing and missing signals in status"]
     ATTEMPT --> VERDICT{"Independent check or explicitly linked feedback?"}
+    ATTEMPT -.-> SELECT_STATUS{"Live inventory and a confirmed change of reads or exact repeat?"}
+    SELECT_STATUS -->|Yes| EXPOSURE{"Description hidden on this opportunity?"}
+    EXPOSURE -->|Yes| INVISIBLE["Report a visibility gap"]
+    EXPOSURE -->|Shown or unknown| HYPOTHESIS["Report a possible selection error with its visibility in status"]
+    SELECT_STATUS -->|No| NO_SIGNAL["Leave selection undecided"]
     VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
     VERDICT -->|No| UNKNOWN["Leave the task outcome unknown"]
     RESULT --> ATTR{"Exactly one known source and version?"}
@@ -230,6 +242,14 @@ flowchart TD
     UD --> JOURNAL
     OBS --> JOURNAL
     JOURNAL --> M["Event-driven Reflect checkpoints each 10 messages, completed turns or completed tool calls"]
+    JOURNAL --> CODEX_GOAL{"Native Goal creation tied to a typed owner request?"}
+    CODEX_GOAL -->|Yes| CODEX_CHECKPOINT{"Pause or completion and matching terminal result?"}
+    CODEX_CHECKPOINT -->|Pending| CODEX_WAIT["Recheck the bound rollout on a later callback or idle tick"]
+    CODEX_WAIT --> CODEX_CHECKPOINT
+    CODEX_CHECKPOINT -->|Yes| CODEX_CURRENT{"Project, Home and rollout still eligible after journal waits?"}
+    CODEX_CURRENT -->|No| CODEX_HOLD["Keep the checkpoint out of the task and follow-up context"]
+    CODEX_CURRENT -->|Yes| CODEX_REVIEW["Make the result eligible on the original request"]
+    CODEX_REVIEW --> WORKER
     JOURNAL --> WORKER{"Background analysis permitted?"}
     WORKER -->|No| WAIT
     WORKER -->|Yes| AUTO{"Scheduled automation configured?"}
@@ -245,6 +265,12 @@ flowchart TD
     JOURNAL --> NATIVE_PROOF{"Approved native artifact check with an attributed write?"}
     NATIVE_PROOF -->|Yes| REPAIRS{"Two matching repair episodes from independent inputs?"}
     REPAIRS -->|Yes| EXPERIENCE["Queue one hypothesis under the ordinary Reflect budget"]
+    REPAIRS -->|No| SINGLE_REPAIR{"One verified repair on an existing skill with improvement approved?"}
+    SINGLE_REPAIR -->|Input to output| CHECK_ONLY["Compare the exact check and record at most a private hypothesis"]
+    SINGLE_REPAIR -->|Fixed expected value| FIXED_NOTE["Record the missing independent check locally without a model"]
+    FIXED_NOTE --> REFLECT_REPORT
+    SINGLE_REPAIR -->|No| WAIT_REPAIR["Wait for independent evidence"]
+    CHECK_ONLY --> REFLECT_REPORT
     EXPERIENCE --> REFLECT
     REFLECT -->|Verified-repair hypothesis| EXPERIENCE_DRAFT{"experience_auto_apply enabled for this topic and skill?"}
     EXPERIENCE_DRAFT -->|No| PREVIEW
@@ -313,8 +339,13 @@ flowchart TD
     RECHECK -->|Other condition unmet| WAIT
     RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
     TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
-    TIMING_SCOPE -->|Match or other client| NATIVE_END{"Verified end for an exact live Codex turn?"}
-    NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold. The source timer retires it without recording an outcome."]
+    TIMING_SCOPE -->|Match or other client| TURN_SCOPE{"Scoped Desktop turn with current approval at its working directory?"}
+    TURN_SCOPE -->|Approved or ordinary turn| NATIVE_END{"Verified end for an exact live Codex turn in the journal or registry?"}
+    TURN_SCOPE -->|Local opt-out or new owner| RELEASE_ONE
+    TURN_SCOPE -->|Temporary policy read error| HOLD
+    TURN_SCOPE -->|Older unbound entry| BOUNDED_HOLD["Keep the hold until Stop, restart or timeout without opening the rollout"]
+    BOUNDED_HOLD --> PROVIDER
+    NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold without recording an outcome"]
     NATIVE_END -->|No| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
     RELEASE_ONE --> PROVIDER
     TICK -.-> SAVE_SCOPE{"Same Hermes selection under the registry lock?"}
@@ -385,10 +416,14 @@ flowchart TD
     EARLY -->|No| WAIT["Keep the evidence and schedule"]
     EARLY -->|Yes| CLAIM{"Approval current after lock waits and before committing the claim?"}
     CLAIM -->|No or unreadable| KEEP_FIRST
-    CLAIM -->|After-turn task| REFLECT
+    CLAIM -->|After-turn task| PAIR_INPUTS
     CLAIM -->|Lesson retry| RETRY
     DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
-    SCAN --> PAIRS["Compare eligible cross-session procedures with grounded quotes"]
+    SCAN --> PAIR_INPUTS{"Cross-session comparison with eligible turns and unchanged summaries after waiting?"}
+    PAIR_INPUTS -->|Yes| PAIRS["Compare procedures with grounded quotes"]
+    PAIR_INPUTS -->|No comparison needed| ANY
+    PAIR_INPUTS -->|Changed input| RECHECK_GROUP["Recheck eligible work before recording local tasks"] --> ANY
+    PAIR_INPUTS -->|Project approval lost| KEEP_FIRST
     QUEUE -.->|Tracking enabled| ENQUEUED["Remember original queue time"]
     SCAN -.->|Tracking enabled| ENQUEUED
     REFLECT -.->|Measured runner launches| BG_TIMES["Associate each dispatch and retry with its job"]
@@ -398,22 +433,46 @@ flowchart TD
     BG_SAVE -.->|Yes| REQUEST_STATS
     BG_SAVE -.->|Lost, unreadable or timed out| BG_SKIP["Roll back unfinished samples and links. Keep results and attempt counts"]
     PAIRS --> ANY{"Any eligible batch items?"}
-    ANY -->|No| EMPTY["Record an empty scan; no model calls"]
+    ANY -->|No| EMPTY["Record an empty scan and keep previously issued attempts"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON
     RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Keep any local charge and hold the unresolved inputs across model changes"]
     REFLECT -->|No approved model before dispatch| REFLECT_WAIT["Recheck eligible work on a later approved schedule"]
+    REFLECT -->|First task request or follow-up| TASK_ADMISSION{"Tasks and prepared inputs still eligible after waiting?"}
+    TASK_ADMISSION -->|No| TASK_WITHHELD["Withhold request and preserve any earlier admission"]
+    TASK_WITHHELD --> REFLECT_REPORT
+    TASK_ADMISSION -->|Yes| SAME_INPUT["Compare distinct outcomes for one input and cite it at most once"]
     REFLECT -->|Exhausted failure or unusable answer| REFLECT_BLOCKED
     REFLECT_BLOCKED --> REFLECT_REPORT["Record the queue outcome and lesson decision separately"]
     REFLECT_WAIT --> REFLECT_REPORT
     RECEIPT_MATCH -->|Approval withdrawn| BG_STOP
-    REFLECT -->|Ordinary lesson| LESSON{"Inspectable work, demonstrated correction, repeated success or persistent owner correction?"}
+    SAME_INPUT --> LESSON{"Inspectable work, checked transformation, demonstrated correction, repeated success or persistent owner correction?"}
     LESSON -->|No; one-off, duplicate, unresolved| PREVIEW
-    LESSON -->|Yes| COVERAGE["Check existing coverage; clarify or create lesson"]
-    COVERAGE -->|Several matches| CHOOSE{"One owner after a focused comparison?"}
+    LESSON -->|Yes| SEARCH_COMPLETE{"Can the catalog rule out a hidden conflict for this name?"}
+    SEARCH_COMPLETE -->|No| PREVIEW
+    SEARCH_COMPLETE -->|Yes| COVERAGE["Check existing coverage and clarify or create a lesson"]
+    COVERAGE -->|Task draft missing all examples| REQUOTE{"Eligible text suggestion, same evidence and approved retry?"}
+    REQUOTE -->|Yes, at most once| RETRY
+    REQUOTE -->|No| PREVIEW
+    COVERAGE -->|Task skipped| NO_TASK_EDIT["Keep the reason for skipping and wait for new evidence"]
+    COVERAGE -->|Several matches with examples| CHOOSE{"One owner after a focused comparison?"}
     CHOOSE -->|Unclear| PREVIEW
     CHOOSE -->|Local| TASK_CHECK
+    COVERAGE -->|One local match with omitted body| CONTEXT{"Examples, approval, budget and unchanged source verified?"}
+    CONTEXT -->|No| PREVIEW
+    CONTEXT -->|Yes| COMPARE_ONE{"One fresh decision with complete instructions and checked version"}
+    COMPARE_ONE -->|Unique exact edit| TASK_CHECK
+    COMPARE_ONE -->|Skip, conflict or incomplete| PREVIEW
+    COVERAGE -->|Unbound task draft, no matches, catalog incomplete| PAGES{"Approved comparison and checked examples?"}
+    PAGES -->|No| PREVIEW
+    PAGES -->|Yes| CHECK_PAGE{"Compare the next page of current local instructions"}
+    CHECK_PAGE -->|Budget full| WAIT_PAGE["Defer and resume with changed and unchecked entries"]
+    WAIT_PAGE --> PAGES
+    CHECK_PAGE -->|No match, more entries| CHECK_PAGE
+    CHECK_PAGE -->|Already covered| NO_TASK_EDIT
+    CHECK_PAGE -->|One eligible edit or all pages clear| TASK_CHECK
+    CHECK_PAGE -->|Protected example, conflict or incomplete check| PREVIEW
     COVERAGE -->|Linked| LINKED["Verify source grant, patch and independent review"]
     LINKED -->|Proposal| PREVIEW
     LINKED -->|Explicit write grant and all checks| RECHECK
@@ -457,11 +516,14 @@ flowchart TD
     HOME_PENDING -->|Next eligible project wake| HOME_GRANTS
     HOME_TASK -.->|Every automatic submission| BG_CHECK
     HOME_TASK --> PREFLIGHT
-    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an independently examined result for SKILL.md only?"}
-    TASK_CHECK -->|No| TASK_PRIVATE["Keep draft private and report missing evidence"]
+    COVERAGE -->|Inferred from ordinary tasks| TASK_CHECK{"Two independent matching checks, or an examined result or recomputed transformation for SKILL.md only?"}
+    TASK_CHECK -->|No| TASK_PRIVATE["Keep the draft private. An insufficient verdict cannot trigger quote repair"]
     TASK_CHECK -->|Yes| DRAFT
-    COVERAGE -->|Other supported change| DRAFT["Stage a private draft or report a review decision"]
-    DRAFT --> PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
+    COVERAGE -->|Other supported change| DRAFT["Prepare a private draft"]
+    DRAFT -->|New skill| NEW_YAML{"Can local formatting preserve the name, description and body?"}
+    NEW_YAML -->|No| PREVIEW
+    NEW_YAML -->|Yes| PREFLIGHT
+    DRAFT -->|Revision| PREFLIGHT{"Standard format, writable in-scope target, no collision, intact snapshot, current source hash?"}
     PREFLIGHT -->|No| PREVIEW["Preview the reason with zero evaluation calls"]
     PREFLIGHT -->|Yes| MODE{"ab_before_apply false?"}
     MODE -->|Yes| QUALIFY{"Lesson evidence, editable scope, and no blocking exception?"}
@@ -530,6 +592,24 @@ flowchart TD
     I -->|Mismatch| F
 ```
 
+The following step applies to scheduled creation and text revision with session
+checks. Owner-supplied datasets keep their approved selection prompts.
+
+```mermaid
+flowchart TD
+    FILE["Confirmed session file check"] --> HINT["Keep local evidence and any recognized operation"]
+    HINT --> POLICY{"Comparison permitted and independent holdout available?"}
+    POLICY -->|No| KEEP["No generated comparison"]
+    POLICY -->|Yes| MATCH{"Eligible held-out operation without supplied negatives?"}
+    MATCH -->|No| USUAL["Keep existing checks"]
+    MATCH -->|Yes| PAIR["Prepare fictional direct and nearby requests in the source group"]
+    PAIR --> QUALITY{"Independent quality checks pass?"}
+    QUALITY -->|No| STOP["No automatic publication"]
+    QUALITY -->|Yes| LOAD["Require both positives to load and the nearby request to stay inactive"]
+    LOAD -->|Failure or incomplete| STOP
+    LOAD -->|Pass| NEXT["Continue ordinary publication checks"]
+```
+
 One reproducible defect can queue a revision. In `selection: all`, discovered
 skills are observational for ordinary per-skill revisions until approved
 datasets, fixtures, complete harness settings, and current approval are present.
@@ -538,8 +618,9 @@ an independent holdout exists. The automatic enrollment preset sets
 `ab_before_apply: false`. Ordinary background Reflect reviews completed
 journal tasks without pre-approved topic train/holdout cases. It checks
 existing coverage, skips one-off observations, duplicates, and unresolved
-lessons with reasons, and clarifies or creates lessons supported by two
-verified successes on different inputs. Explicit corrections retain their
+lessons with reasons, and clarifies or creates lessons supported by independent
+results. A single directly examined result or recomputed transformation
+can support a narrow local SKILL.md change. Explicit corrections retain their
 own publication rules. With the applicable automation and `auto_apply`
 enabled, eligible lessons use the shared apply path without separate topic
 approval. A named `unittest` failure and pass can support a private draft.

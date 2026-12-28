@@ -39,6 +39,8 @@ class ProcedureComparisonRetryTests(TestCase):
                  details=json.dumps({'prompt': request, 'answer': 'verified result'}))
             for idx, request in enumerate(('Check sample Alpha', 'Check sample Beta'), 1)
         ]
+        self.eligible = list(self.rows)
+        self.enterContext(patch('scripts.learning_tasks._entries', return_value=self.eligible))
         self.current = self.config
         self.prompts = []
         self.enterContext(patch('scripts.learning_scheduler.policy', return_value=True))
@@ -50,8 +52,8 @@ class ProcedureComparisonRetryTests(TestCase):
         self.enterContext(patch.object(repeated, 'approved_runner', side_effect=lambda *a, **k: nullcontext()))
         self.enterContext(patch.object(runtime, '_run_once', side_effect=self.send))
 
-    def group(self):
-        with dispatch.automatic(self.config, self.db, background=True):
+    def group(self, *, background=True):
+        with dispatch.automatic(self.config, self.db, background=background):
             return comparisons(self.config, self.db, lambda: self.current, _scope_hash(self.config),
                                early_witness='fixture-turn')(self.rows, set())
 
@@ -121,14 +123,84 @@ class ProcedureComparisonRetryTests(TestCase):
         self.assertEqual(['fixture-turn:procedure-comparison'], self.attempts())
         self.assertTrue((self.attempt / 'retry-pending.json').is_file())
 
+    def test_comparison_rechecks_selected_sources_on_retry_and_keeps_the_issued_attempt(self):
+        def withdraw(_):
+            self.eligible.pop()
+
+        with patch.object(retries.time, 'sleep', side_effect=withdraw) as pause:
+            self.assertIsNone(self.group())
+        pause.assert_called_once()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
+        self.assertTrue((self.attempt / 'retry-pending.json').is_file())
+        self.eligible[:] = self.rows
+        self.assert_resumed_once()
+
+    def test_profile_exit_recheck_keeps_a_completed_comparison_charge(self):
+        self.check_profile_exit(background=True)
+
+    def test_explicit_profile_exit_keeps_a_completed_comparison_charge(self):
+        self.check_profile_exit(background=False)
+
+    def check_profile_exit(self, *, background):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def profile(*args, **kwargs):
+            yield
+            self.eligible.pop()
+            runtime.require_model_consent()
+
+        def run(*args, **kwargs):
+            if background:
+                dispatch.current().grant(lambda: self.prompts.append('comparison'))
+            else:
+                self.prompts.append('comparison')
+            return {'status': 'completed'}
+
+        with (patch.object(repeated, 'approved_runner', profile),
+              patch.object(runtime, '_run_once', run)):
+            self.assertFalse(self.group(background=background))
+        self.assertEqual(self.prompts, ['comparison'])
+        self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
+
+    def test_explicit_worker_keeps_only_issued_attempt_after_reserved_retry_is_declined(self):
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        original = after.reserve_attempt
+        reserved = []
+
+        def reserve(db, witness, *args, **kwargs):
+            result = original(db, witness, *args, **kwargs)
+            if result == 'reserved':
+                reserved.append(witness)
+                if ':retry:' in witness:
+                    self.current = {**self.config, 'automation_needs_approval': True}
+            return result
+
+        def run(*args, **kwargs):
+            self.prompts.append('comparison')
+            return {'status': 'rate_limited'}
+
+        with (patch.object(after, 'reserve_attempt', side_effect=reserve),
+              patch.object(runtime, '_run_once', run), patch.object(retries.time, 'sleep'),
+              self.assertRaises(InspectionStopped), self.db):
+            self.group(background=False)
+        base = 'fixture-turn:procedure-comparison'
+        self.assertEqual(reserved, [base, base + ':retry:procedure-comparison:0'])
+        self.assertEqual(self.prompts, ['comparison'])
+        self.assertEqual(self.attempts(), [base])
+
     def test_approval_is_rechecked_before_retry(self):
+        from scripts.learning_scheduler_registry import InspectionStopped
+
         self.exhaust_budget()
 
         def revoke(_):
             self.current = {**self.config, 'automation_needs_approval': True}
 
-        with patch.object(retries.time, 'sleep', side_effect=revoke) as pause:
-            self.assertEqual(set(), self.group())
+        with patch.object(retries.time, 'sleep', side_effect=revoke) as pause, self.assertRaises(InspectionStopped):
+            self.group()
         pause.assert_called_once()
         self.assertEqual(1, len(self.prompts))
         self.assertEqual(['fixture-turn:procedure-comparison'], self.attempts())

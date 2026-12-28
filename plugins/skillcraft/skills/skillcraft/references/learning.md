@@ -63,6 +63,11 @@ disable Learning across scopes. The preference `ab_before_apply: true`
 requires A/B for the built-in policy. Approved independent cases can be
 configured in an explicit policy as described below.
 
+When a completion identifies an excluded skill, Learning discards the pending
+prompt and feedback for that turn, even in a capture-only project. Replaying
+the completion leaves previously completed responses intact. This cleanup
+does not enable automation.
+
 ```json
 {
   "exclude": ["private-skill"],
@@ -910,8 +915,14 @@ distinct from independently validated outputs. Missing native data stays
 unknown. Hermes also reports skill lifecycle and review signals. Shared and
 profile-local journals retain their separate approval checks.
 
-When grouping work across chats, the worker projects bounded eligible examples
-to the existing repeated-history reviewer. It uses cited matches to choose
+When grouping work across chats, the worker can compare summaries before
+the tasks have journal IDs. Before each send, including after a wait, it
+matches the selected turns to their current sources and rebuilds the
+summaries. A changed Goal, Home exclusion, protected example or changed
+summary can stop this comparison. The worker keeps earlier attempts and
+rechecks the remaining tasks before recording any local groups. It can
+still review unrelated eligible work. Losing approval for the entire
+project stops local grouping too. It uses cited matches to choose
 comparisons. The edit still requires the original validated evidence. The
 worker checks the used skill and current catalog before proposing a new
 procedure. It keeps an unsupported suggestion private.
@@ -1130,6 +1141,22 @@ before `skillcraft enable`. On the shared Python CLI, `--harness hermes`
 selects the profile from `SKILLCRAFT_HERMES_HOME`, `HERMES_HOME` or the default
 Hermes home. Use `$HOME` to enroll the home scope.
 
+For a new skill, Reflect requests a separate name, description and Markdown
+body. SkillCraft quotes the metadata locally and checks that the values and
+body survive parsing. Quotes, line breaks, Unicode and literal `#` signs in
+the description need no extra model call.
+
+An older response can contain a complete `SKILL.md`. Reflect can quote a
+single plain description containing a colon followed by a space when the
+header has just the exact name and description in that order. It retains
+the original response for diagnosis. A duplicate key, a possible inline
+comment in a plain description or a block whose final newline would change
+when stamped stays in review. Supply an explicit quoted description to
+resolve the ambiguity. Replaying a completed item reuses its recorded result.
+Recovery still requires the exact original request. If an upgrade changes
+the request schema before a response is recorded as a lesson, the worker
+reports an interrupted attempt and does not send the request again.
+
 Every staged candidate first passes a common deterministic preflight before
 any evaluation call: standard skill format, an in-scope writable target with no
 name collision, an intact snapshot, and a current source/version hash. If any
@@ -1147,19 +1174,118 @@ OpenCode directories under Home does not establish coverage in Codex.
 It remains reserved against name collisions. Used skills, enrolled sources
 and visible aliases keep their normal coverage checks.
 
+When Project Reflect scans the catalog, it checks Project and Home. An
+unverified skill ID stays reserved against creation. Reflect withholds its
+instructions and keeps other verified names usable. If a root or Hermes
+category cannot be listed, any name could conflict. That scan supplies no
+skill bodies or editable targets and cannot authorize creation. An absent
+optional root is normal. Each scan checks again, even for pinned sources.
+
+The check covers the roots visible to the task at scan time. For Hermes,
+Project Reflect uses the task's active profile or the default Hermes root.
+It can miss a [separately configured Home profile](https://github.com/pnpwin/skillcraft/issues/225)
+or a [conflict introduced after the scan](https://github.com/pnpwin/skillcraft/issues/224).
+Explicit owner corrections to an exact linked source follow the separate
+[linked publication](linked-publication.md) checks.
+
 When multiple skills cover a proposed task revision, Reflect can run one
 additional comparison. It asks which single skill owns the missing procedure.
 A direct revision needs a unique exact passage from an eligible skill.
 Related tools can remain context. A genuine conflict or unresolved choice
 stays under review. An inferred Home rule goes to its owner for assessment.
 
+For an unbound task group, the first comparison may see a name without
+the skill body. If the proposal cites verified examples and names one
+eligible local skill, Reflect can look up that skill once and ask for a
+fresh decision. This uses the approved text-only model and can cost one
+additional request. The model sees the original tasks and the complete
+sanitized instructions. It must decide whether to skip, flag a conflict
+or quote one unique passage for replacement. It never receives the
+unverified edit as an instruction.
+
+Reflect checks the file identity, ownership and current permission before
+including the body. It binds the fresh proposal to the checked version.
+The initial task catalog, focused comparisons and extra pages withhold
+instructions that quote a complete approved holdout fixture, even inside
+a larger example. A missing comparison cannot justify creating a new skill.
+Before sending the first task comparison or a follow-up, including after
+a wait, Reflect rechecks the selected tasks and prepared text against the
+current permissions and protected examples. This includes any appended
+script and reference text and the approved holdout file hashes, even for
+short tasks. Hermes profiles also check the shared protected examples.
+For selected Goal results, Reflect checks the current Home policy and
+the identity and size of each contributing transcript through this step.
+If another writer commits or a file changes during verification, Reflect
+can repeat the local check once. If the inputs remain unstable or are no
+longer eligible, the request stops before dispatch. A request that never
+started uses no attempt. A later denial during a retry or reconnect
+preserves the earlier admission. These checks also apply when choosing
+between skills.
+If the comparison fails, the first suggestion cannot change the skill.
+The lesson can distinguish missing context, an unverified version,
+ambiguous ownership, policy and filesystem restrictions in
+`task_target_issue`. Existing review, application and A/B rules still apply.
+This lookup cannot turn a linked or bundled skill into a local target.
+
 For ordinary tasks the catalog can read a relevant SKILL.md up to 160,000
 bytes. A long file needs a closed metadata header within its first 8,192
-bytes. Complete sanitized bodies share a 192,000-byte JSON budget. Exceeding
-either budget leaves the full instructions unavailable. Independent text
+bytes. Complete sanitized bodies share a 192,000-byte JSON budget per
+comparison. A focused comparison can recover a body omitted from a full
+catalog budget. It cannot raise the file or request limits. Independent text
 review of a long skill can receive the complete source and an exact
 replacement with character offsets, within a 256,000-byte request. The
 review still covers the full change. These limits do not grant edit rights.
+
+#### Checking the rest of the catalog
+
+For an ordinary task with no recorded skill, Reflect prioritizes named
+skills and relevant descriptions. If a proposal with checked examples
+names no match, an incomplete first request cannot justify a new skill.
+With `reconsider_on_new_evidence`, Reflect checks the remaining names and
+omitted local instructions in text-only pages of up to 80 names. Each page
+keeps the same evidence, model permissions and body limits. Reflect splits
+a page before sending if the whole request would exceed 256,000 bytes.
+This does not enroll other skills or grant access to personal or linked
+instructions.
+
+Existing coverage ends the search. An exact edit to one eligible local
+skill follows the ordinary revision checks, even when creation is disabled.
+With creation enabled and improvement disabled, comparison can still
+read an enrolled local skill. It cannot turn that comparison into an edit.
+Creation needs a confirmed absence of matches on every remaining page.
+Each confirmation must preserve the proposed name, rule, condition and
+cited sources. A paraphrase stays open for review.
+Conflicting answers, unavailable local instructions or changed versions
+during comparison leave the draft for review. A quote retry cannot start
+another search.
+
+Each additional page uses a separate model reservation. When the budget
+is full, the batch waits. SQLite stores version fingerprints for the checked
+entries. On resumption Reflect verifies the original request and evidence,
+then compares new, changed and remaining entries. Before a page is sent,
+the runner rechecks the approved inputs, including protected examples.
+The batch reports page usage under `catalog-coverage`.
+
+#### Checking task examples
+
+Learning keeps a separate record of each delivered turn. For ordinary
+conversation, identical answers to one input under one skill version take
+one comparison slot. Different answers can be compared together. The
+`same_input_as` field points to a task ID in that comparison. Cite the
+best supported outcome once. Neither answer length nor arrival order
+establishes success. After a skip, reconsidering a different answer to
+that input requires continuous Learning and `reconsider_on_new_evidence`.
+The original review and its input stay intact.
+
+For a task draft, cite each source ID once and supply exactly one example
+per source. Include a short verbatim input and result. A skip or conflict
+can have an empty examples array. A skip records `nothing_to_save` without
+spending a repair attempt. It can report existing coverage, missing independent
+evidence, an unverified result or a lack of reusable steps. Unknown reasons
+receive a generic message to avoid copying private text. A draft with no examples records
+`needs_review` before staging. An eligible text suggestion may receive
+one fresh comparison under the existing quote retry rules below.
+SkillCraft never fills the missing quotes from the proposed rule.
 
 For directly inspectable work, one example can support a narrow procedure
 in `SKILL.md`. A separate model request sees the task and selected result
@@ -1168,8 +1294,17 @@ including the prior defect and demonstrated repair for a correction. Quotes
 must match the source. A second review checks the exact diff. A table, chart
 labels, slide text or a calculation can supply evidence in any language.
 A link or a claim that a file was checked cannot establish its contents.
+If the independent examiner returns `insufficient`, an existing draft
+stays `staged`. Check `verification_status` and `verification_reason`
+for the missing support. Only an applied version indicates installation.
+For a proposed Home rule, local details or protected examples stop the
+transfer before the vocabulary check. When a term falls outside the owner
+skill's vocabulary, use shared terms only if they preserve the exact scope.
+Keep the rule in the project when generalizing would change its meaning.
 This route does not inspect arbitrary files. A reported result still needs
-two independent examples for a private draft and cannot publish on its own.
+independent corroboration for a private draft and cannot publish on its own.
+Copying the same status report across different requests cannot establish
+repeated success. A claim of recurrence needs independent inputs.
 A retry or continuation counts once. In multi-turn comparisons, Reflect and
 the reviewer see local session numbers without the original session IDs.
 A shared session can contain independent jobs. Different chats can continue
@@ -1200,19 +1335,126 @@ eligible `Stop` callbacks can reconcile missed text pairs in the same live
 session. Only Submit reserves the current turn for direct capture. A late
 or empty Stop and a session restart can recover an already completed turn
 even when the callback names that turn. A matching Stop saves its direct
-evidence first and retries an incomplete Submit scan. Large transcripts
+evidence first and retries an incomplete Submit scan. If the Stop sees Goal
+creation in the current turn, it checks that relationship before offering the
+ordinary answer for review. Large transcripts
 resume in slices on later callbacks. Recovery
 checks the local profile, project, native thread, identifiers, completion
 and enrollment time. It skips ambiguous turns and scopes with exclusions.
-It cannot recover attachments, tool results, skill use or feedback verdicts.
+For a voice-origin Desktop thread or a turn in a moved workspace, the original
+rollout stays with the thread. Recovery requires a root composer turn, matching
+`user.text` metadata and a native working directory for that turn. Each
+workspace needs its own approval before the turn starts. When the start is
+given only to the second, a start in the same second as a new approval may be
+skipped as `timestamps_unverified` in these threads. For example, after
+moving a thread from A to B and back to A, the recovered B turns belong to B.
+Nested directories follow the usual enrollment rules. A repository inside
+another repository can have its own managed approval without a local policy file.
+If a subdirectory inherits its parent's policy, a live Stop can verify that
+turn in the subdirectory. That inheritance alone cannot recover older turns
+in the subdirectory after a missed Stop.
+If an older hook recorded the turn under a different project, a surviving
+capture receipt prevents a second copy. No other journal is searched or
+changed. Resume callbacks or new turns can recover missing pairs in their
+own project.
+
+With capture only or a different background runner, live Desktop hooks can
+check workspace changes in the current session. Ordinary live capture still
+works in an unchanged project. A move, including a return to the opening
+project, requires verified recovery. These checks do not enable text import.
+
+On Submit, a verified foreground request can pause background work for its
+provider before its text is eligible. Only timing and routing metadata are
+needed for that pause. A matching Stop or a verified terminal event releases
+it. The same timing rule covers a native voice start.
+
+For a moved or voice-origin Desktop turn, the SQLite entry binds the
+working directory relative to the project root to that turn's approval.
+Both the owning timer and other workers check the directory's current
+policy before looking for a terminal event in the session file. A local
+opt-out or a new project at that directory releases only the original
+hold. A temporary policy read error defers the check. If an older entry
+lacks the working directory, the hold can still end on Stop, a new boot
+or timeout, without consulting the session file.
+
+When the journal is busy, Desktop Submit can reserve the provider in the
+existing private scheduler registration without waiting for the writer.
+If the scan returns no receipt on Submit or Stop, the hook makes one
+bounded attempt to set or clear just that signal. Both paths check the
+live turn and workspace.
+The entry holds the session and turn IDs, relative workspace, a reference
+to the rollout, approval and timing metadata and a provider digest.
+It contains no prompt or reply and adds no attempt or latency sample.
+Stop clears that turn's entry. If a duplicate Submit took both paths,
+the next check can also see the matching reply receipt in the journal
+without reading message text. A verified end, changed approval, new boot
+or the usual time limit ends its effect even without Stop. A dry run leaves
+the registry unchanged. The timer checks for new or finished turns before
+each admission. It can reuse an empty result from an unchanged journal
+within that pass. Workers always check again before calling a model.
+If the registry stays unavailable, a start or release can still be missed.
+
+In these threads, recovery skips audio and other non-composer input, generated
+requests, and turns whose workspace, attribution or original timestamps cannot
+be verified. The bounded
+capture log reports skip reasons with counts and omits the request content and
+native identifiers. Existing journal rows stay intact.
+
+Recovery cannot restore attachments, tool results, skill use or feedback verdicts.
 Opening a thread alone may deliver no callback. With no trusted callback,
 use explicit recovery. A recovered pair can enter task planning, but does
 not by itself start a worker or count as a new live exchange.
 Recovered links use native turn order for new observations. Recovery does
 not retroactively change already materialized evidence or regrade old lessons.
 
+#### Codex Goals and resumptions
+
+In an enrolled project, Learning can follow a Goal created during an active,
+top-level Codex turn. The native rollout must contain one typed owner request
+and an in-turn Goal creation event for the same objective. The Goal update
+alone cannot grant permission. A Goal set outside the original turn, an agent
+report, and inherited text in a fork cannot establish this link. The owner's
+turn must finish successfully and the saved request must match the objective.
+
+Goal continuations keep the original request's Learning identity. A native
+pause or completion plus a matching terminal result makes the latest result
+eligible for the existing Reflect queue. A Goal can finish in the original
+turn. Its final answer must match the turn ID and the terminal message,
+even when the two records arrive in separate scans.
+
+The idle scheduler can observe the terminal record after Stop without waiting
+for another prompt. It uses only rollouts already associated with the enrolled
+project and profile. An active Goal, an interrupted turn, a clear event or an
+unread change to the rollout holds the result out of review. Reflect still
+checks the result before drawing a lesson. The usual foreground priority,
+model budget, A/B and publication permissions apply. Learning requires full
+task capture for this path. It withholds checkpoints over 65,536 characters.
+
+After waiting for the journal, Learning checks the current project and Home
+rules before reading a saved answer or opening its rollout. It checks the
+selected results again under the journal writer lock before recording a task,
+including any result quoted in a follow-up. If a reader blocks the automatic
+queue claim at commit, the worker rechecks permission on each retry. A denied
+commit leaves the claim pending. The checkpoint and earlier messages remain
+available for a later eligible review.
+
+A checkpoint and a later final answer count as one task. An unchanged result
+uses the same review receipt. A changed answer can receive its own review
+without counting as independent success. Only a new user request can supply
+feedback. When the preceding result remains eligible, a correction can refer
+to that result.
+
+Persistent effort uses the same capture rules. Reloading a linked Goal in the
+same enrolled session preserves its original request and attempt. On upgrade,
+the next trusted callback can replay the approved portion of that rollout
+with the same identity. A standalone interruption or app-update resume with a new
+native turn ID and no link to an owner request supplies no Goal evidence.
+The normal prompt and response path still applies to an explicit new request.
+Historical recovery does not infer a Goal link for older archived turns.
+
 Preview a specific Desktop rollout under the current profile’s `sessions` or
-`archived_sessions` directory. Supply the original project and identifiers.
+`archived_sessions` directory. Supply the project that owned the selected turns
+and their native identifiers, including for a thread that opened elsewhere.
 Repeat `--turn` for up to 128 distinct turns from the same session.
 
 ```sh
@@ -1252,8 +1494,14 @@ write. For a single-input `jq` transformation, compact output (`-c` or
 Supported operations are distinct scalar values from rows matching one exact
 field value, and the complete row with the greatest numeric value in each
 group, with an unambiguous winner. The checker recomputes the expected result
-from the captured input. Its evidence establishes the output property. Advice
-about a particular tool or command needs separate evidence.
+from the captured input. One such verified transformation can support a
+narrow local SKILL.md change after independent review of the exact change.
+It establishes the output property only. The reviewer must reject broader
+triggers, inferred commands and unsupported exceptions. Replacing the result
+file invalidates the proof. A single file check cannot authorize a script,
+reference, linked patch or transfer from a project to Home. An early wake
+dedicated to a pair still requires independent inputs. The ordinary pass
+can consider the single transformation.
 
 Learning recognizes complete English and Russian requests that identify the
 source, operation, and destination. Extra conditions it cannot interpret
@@ -1349,12 +1597,19 @@ supply its original full `lesson_id` from the saved batch report.
 "$SKILLCRAFT_VENV/bin/python" "$SKILLCRAFT/scripts/learning.py" work "$PWD" --retry-lesson ID
 ```
 
-The original lesson must have `needs_review`, a supported rule, task evidence
-and existing targets. Existing candidates, contradictory rules, private test
+The original lesson must have `needs_review`, a rule, a condition and
+current task evidence. An eligible quote retry can request missing
+examples for a single local text edit or, when the catalog was empty,
+the same named creation. The retry must extract the quotes from the
+original tasks and pass all the usual checks. Multiple matches on that
+retry leave the decision unresolved without another model comparison.
+Automatic recovery requires
+`reconsider_on_new_evidence`, the early attempt budget and existing
+approval. Existing candidates, contradictory rules, private test
 diagnostics and changes in approval or source eligibility stop this command.
 The worker checks the same original task group under the current policy.
-It treats the previous suggestion as an unverified hint. Only an existing
-target in that suggestion can receive a text edit. The original decision
+It treats the previous suggestion as an unverified hint. It cannot redirect
+an edit to a different skill or change the proposed name. The original decision
 stays in the journal. A separate result records `retry_of` when Reflect
 extracts a lesson. A completed retry uses the same identity on subsequent
 calls and leaves the regular deadline unchanged.
@@ -1446,8 +1701,38 @@ list of prompts, such as a definition question that previously loaded the
 skill. These prompts are used only for natural selection checks. The selection
 checks reuse the quality evaluation's repeat count when explicit probes are
 provided. Any incorrect load, missed load, or incomplete check blocks automatic
-publication. When no negative prompts are supplied, SkillCraft uses its default
-glossary probe and one repeat.
+publication. Approved datasets without negative prompts retain the one-repeat
+glossary check.
+
+#### Selection examples from session checks
+
+For scheduled creation and text revision using confirmed session checks, SkillCraft
+can build two fictional requests from the first independent holdout. The
+original positive remains required. In place of the glossary question,
+the runner tries a direct request and a nearby request outside the procedure.
+All three run once per approved harness and count as **one** evidence group.
+This adds one execution per harness when a pair is available. The comparison
+budget and permission checks still apply. The original quality checks, input
+files and protected cases stay unchanged.
+
+For example, one request asks for a CSV action list from fictional meeting
+notes. The other asks which item in the same notes was already completed.
+The new requests use only a recognized operation, language, file format and
+invented data. The original approved task and its files are still used by
+the evaluator. The skill author receives neither the held-out task nor its
+variations. A single observed task cannot supply both training and holdout.
+
+The local generator supports simple English and Russian requests for file
+exports, date sorting, duplicate handling, summaries, meeting tables and
+explicit requests for action lists.
+Several checks can describe one output. A file format alone does not establish
+which procedure to use. The generator can abstain on conflicting instructions,
+conditions it cannot represent, incomplete text or ambiguous outputs. It can
+also miss a specific constraint, so the original positive remains essential.
+If there is no pair, the existing selection checks still apply. Explicit
+negative prompts take precedence. Script revisions retain their separate
+text-only comparison. No separate planning model is used. The probes check
+skill selection. They cannot establish a quality gain.
 
 Approve separate train and holdout datasets for the draft's skill name through
 `automation.cases` or the existing per-skill settings, then run `enable` again.
@@ -2028,7 +2313,10 @@ without either clock, the private scheduler remembers when it first saw
 the unresolved sequence. A dry run leaves this clock untouched. An
 unverifiable terminal can delay work for up to six hours. This includes
 older Codex starts without a file reference and a changed or unavailable
-rollout. This expiry protects the queue after a crash.
+rollout. This expiry protects the queue after a crash. Scoped Desktop
+reservations count elapsed time from the verified native start, capped
+at the receipt time. Waiting for a lock or repeating Submit does not
+restart the six hours.
 An exceptionally long turn can outlive the hint. Collection that is disabled
 or unavailable supplies no live receipt. The ordinary idle check still applies.
 
@@ -2144,8 +2432,26 @@ Reflect queue.
 
 ### Discovering hypotheses from verified repairs
 
+For an existing skill with Reflect and improvement enabled, one changed
+artifact can establish that a failed check now passes on the same approved
+input. When the check compares with a fixed expectation (`equals`,
+`json_equals` or `json_multiset_equals`), Learning records a private
+`needs_review` note in the journal. It keeps the evidence IDs, check type,
+contract hash and a `next_check` for an independent input. The note omits
+the expected value. This step uses no model and creates no rule or candidate.
+A file's existence or the presence of a substring alone does not qualify.
+
+When a verified repair fixes a single failed `json_multiset_matches_input`
+check, the input and comparison must be unchanged and the checked output
+must change. With Reflect and improvement enabled on the existing skill,
+Learning can compare the precise check with its instructions. A matching
+proposal records a private hypothesis in the journal with
+`verified_repair_check`, the check type and contract hash. This review
+can spend one Reflect attempt. It creates no candidate and starts no A/B.
+It establishes neither a cause nor a recurring failure.
+
 With Reflect and creation or improvement enabled, Learning can infer a lesson
-without an explicit user correction. It groups two independently checked
+without an explicit user correction. For a recurring procedure it groups independently checked
 repair episodes for the same topic and check contract. Repeating the same
 input in a new session still counts once. A tagged case also needs a confirmed
 native writer for hypothesis discovery. A changed timestamp alone contributes
@@ -2257,7 +2563,7 @@ diagnostic is stored as a category with hashed event references. SkillCraft
 discards raw commands and output for this proof. Unordered, overlapping, and
 ambiguous actions do not qualify. The outcome of the report remains a pass.
 
-The configured Reflect optimizer uses one call to look for one testable
+For repeated repairs the configured Reflect optimizer uses one call to look for one testable
 procedure in the verified failures, repairs and observed actions, and checks
 the procedure against the existing skill. The draft must cite complete evidence
 from at least two independent inputs. For a tool recovery, one source
@@ -2279,8 +2585,9 @@ successful behavior for regressions. Discovery never changes `ab_before_apply`.
 
 When confirming a file result, optionally record a verifiable literal in a
 separate feedback line. Use an output filename and the expected text. SkillCraft
-compiles such literals to file checks on independent cases. Keep confidential
-information out of examples sent to a configured model.
+compiles such literals to file checks on independent cases. A recognized
+operation can also supply [selection examples](#selection-examples-from-session-checks).
+Keep confidential information out of examples sent to a configured model.
 
 ```text
 I verified it works.

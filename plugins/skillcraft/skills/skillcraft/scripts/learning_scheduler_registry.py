@@ -8,6 +8,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path, PosixPath
+import re
 import sqlite3
 import stat
 import tempfile
@@ -15,6 +16,7 @@ import time
 
 # Largest whole Unix timestamp representable as a UTC datetime.
 MAX_TIMESTAMP = 253402300799
+_SCOPED_DIGEST = re.compile('[0-9a-f]{64}')
 
 # Enrollment lookups normally return no grant on any failure. A foreground
 # check must also distinguish a temporary read failure from a withdrawn grant.
@@ -131,6 +133,14 @@ class Inspection:
 class WorkerInspection(Inspection):
     """Keep worker queue reads and claims interruptible during SQLite lock waits."""
 
+    def __init__(self, db, approved):
+        super().__init__(db, approved)
+        self._commit_checks = []
+
+    def require_at_commit(self, approved):
+        """Bind an additional approval to the pending claim only."""
+        self._commit_checks.append(approved)
+
     def execute(self, statement, *args):
         if statement.lstrip()[:6].upper() == 'SELECT':
             return self._checked(lambda: self._db.execute(statement, *args))
@@ -142,9 +152,17 @@ class WorkerInspection(Inspection):
 
     def commit(self):
         if not self.in_transaction:
+            self._commit_checks.clear()
             self.check()
             return
-        self._checked(self._db.commit, committing=True)
+
+        def finish():
+            if not all(check() for check in self._commit_checks):
+                raise InspectionStopped
+            self._db.commit()
+
+        self._checked(finish, committing=True)
+        self._commit_checks.clear()
 
     def _checked(self, operation, *, committing=False):
         # A writer can delay a SELECT and a rollback-journal reader can
@@ -271,6 +289,11 @@ def journal_stat(path):
     return info
 
 
+def scoped_retirement(key, stamp):
+    # SQLite sequence IDs fit in 64 bits. Even an all-decimal digest is distinct.
+    return type(stamp) is int and stamp == 0 and bool(_SCOPED_DIGEST.fullmatch(key))
+
+
 def _valid_record(identity, record):
     if not isinstance(record, dict) or not {'root', 'state', 'profile', 'journal_kind', 'registered_at'} <= record.keys():
         return False
@@ -288,9 +311,15 @@ def _valid_record(identity, record):
             if type(value) not in (float, int) or not 0 <= value <= MAX_TIMESTAMP:
                 return False
     legacy = record.get('legacy_prompts', {})
+    # Early Desktop builds stored retired scoped starts alongside numeric
+    # sequence IDs. Only the exact digest and zero marker can be recovered.
     if not isinstance(legacy, dict) or not all(
-            seq.isascii() and seq.isdecimal() and type(value) in (float, int) and 0 <= value <= MAX_TIMESTAMP
+            (seq.isascii() and seq.isdecimal() and type(value) in (float, int) and 0 <= value <= MAX_TIMESTAMP)
+            or scoped_retirement(seq, value)
             for seq, value in legacy.items()):
+        return False
+    retired = record.get('codex_retired', [])
+    if not isinstance(retired, list) or not all(isinstance(k, str) and _SCOPED_DIGEST.fullmatch(k) for k in retired):
         return False
     return all(type(record.get(field, 0)) is int and record.get(field, 0) >= 0
                for field in ('consecutive_failures', 'last_message_seq', 'root_misses'))
@@ -353,8 +382,8 @@ def _home_retry(data, item, *, restoring):
 
 
 @contextmanager
-def edit(*, create=False, registration=None):
-    with _edit_registry(create=create) as data:
+def edit(*, create=False, registration=None, blocking=True):
+    with _edit_registry(create=create, blocking=blocking) as data:
         if registration:
             _bind(data, Path(registration['root']), Path(registration['state']), registration.get('_project_identity'))
         home = key({'root': str(Path.home().resolve()), 'journal_kind': 'home', 'profile': None})
@@ -364,8 +393,10 @@ def edit(*, create=False, registration=None):
 
 
 @contextmanager
-def _edit_registry(*, create):
-    with lock('registry.lock', create=create, blocking=True):
+def _edit_registry(*, create, blocking=True):
+    with lock('registry.lock', create=create, blocking=blocking) as acquired:
+        if not acquired:
+            raise BlockingIOError('Scheduler registry is busy')
         data = deepcopy(_registry())
         original = json.dumps(data, sort_keys=True)
         yield data

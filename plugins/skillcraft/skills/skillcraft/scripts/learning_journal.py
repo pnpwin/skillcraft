@@ -129,6 +129,12 @@ def opencode_exclusion(db, config, key, receipt, *, remember=False):
         db.execute('INSERT OR IGNORE INTO opencode_exclusions VALUES(?)', (witness,))
     elif not db.execute('SELECT 1 FROM opencode_exclusions WHERE witness=?', (witness,)).fetchone():
         return False
+    elif config.get('automation') is None:
+        # A previous close may have found the artifact ledger busy. On a
+        # restart this receipt can be the only remaining exclusion evidence.
+        from scripts.learning_observations import close_artifact_turn
+
+        close_artifact_turn(config, *key)
     if receipt is not None:
         receipt.update(status='rejected', reason='excluded')
     return True
@@ -431,6 +437,8 @@ def _instruction_count(db, authorized):
 
 def status(db, config):
     """Recompute task-level coverage. Do not assign a joint outcome to each loaded version."""
+    from scripts import learning_selection_signals
+
     if not enabled(config):
         return {'status': 'disabled', 'reason': 'capture_disabled' if 'sessions' not in config.get('sources', ())
                 else 'tracking_disabled'}
@@ -448,13 +456,19 @@ def status(db, config):
                  WHERE a.state='completed' AND EXISTS (
                     SELECT 1 FROM outcome_reads r WHERE r.attempt=a.id AND r.version IS NOT NULL)""")}
     authorized = set(config.get('skills', ())) - set(config.get('excluded_skills', ()))
-    for row in db.execute("""SELECT DISTINCT a.task,r.source_id,r.skill,r.version
+    reads = {}
+    for row in db.execute("""SELECT DISTINCT a.id,a.task,r.source_id,r.skill,r.version
                              FROM outcome_attempts a JOIN outcome_reads r ON a.id=r.attempt
                              WHERE a.state='completed'"""):
+        # A task can span clients. Selection needs the exact attempt, while
+        # outcome attribution still uses the union of reads across the task.
+        receipt = row['source_id'], row['skill'], row['version']
         if not row['version'] or row['skill'] not in authorized:
             missing.add(row['task'])
+            reads[row['id']] = None
         else:
-            versions.setdefault(row['task'], set()).add((row['source_id'], row['skill'], row['version']))
+            versions.setdefault(row['task'], set()).add(receipt)
+            reads[row['id']] = None if row['id'] in reads else receipt
     totals = db.execute("""SELECT COALESCE(SUM(duplicates),0),COALESCE(SUM(skipped),0),
                                   COUNT(DISTINCT CASE WHEN state='completed' AND EXISTS(
                                       SELECT 1 FROM outcome_reads r WHERE r.attempt=a.id) THEN id END)
@@ -489,6 +503,7 @@ def status(db, config):
                             AND NOT EXISTS(SELECT 1 FROM outcome_attempts a WHERE a.answer_seq=m.seq)""").fetchone()[0]
     return {
         'legacy_completed_turns': legacy, 'versions': details,
+        'selection': learning_selection_signals.status(db, config, reads),
         'instructions': {'inferred': _instruction_count(db, authorized), 'confirmed': None},
         'status': 'ok', 'completed_turns': counts.get('completed', 0), 'abandoned_turns': counts.get('abandoned', 0),
         'attempts': sum(counts.values()), 'tasks': len(results), 'loaded_turns': totals[2],

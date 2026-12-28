@@ -1,5 +1,6 @@
 """Short-lived provider demand derived from authorized local prompt receipts."""
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import time
@@ -81,47 +82,101 @@ def observe_route(payload, home):
         return False
 
 
-def _fallback_open(record, estimates, now, dry_run):
+def _fallback_clocks(record):
+    if not record:
+        return {}
+    return {**record.get('legacy_prompts', {}), **dict.fromkeys(record.get('codex_retired', ()), 0)}
+
+
+def _store_clocks(record, clocks):
+    # Older clients prune unfamiliar IDs from legacy_prompts.
+    legacy, retired = {}, []
+    for key, stamp in clocks.items():
+        if registry.scoped_retirement(key, stamp):
+            retired.append(key)
+        else:
+            legacy[key] = stamp
+    record['legacy_prompts'] = legacy
+    if retired:
+        record['codex_retired'] = sorted(retired)
+    else:
+        record.pop('codex_retired', None)
+
+
+def _restore_clocks(records):
+    # One early Desktop registration can prevent older clients from reading
+    # the whole file, even when its project is absent. Only move registry
+    # metadata under the lock. Never open an inactive project's journal.
+    def misplaced(row):
+        return any(registry.scoped_retirement(k, v) for k, v in row.get('legacy_prompts', {}).items())
+
+    if not any('registered_at' in row and misplaced(row) for row in records.values()):
+        return
+    try:
+        with registry.edit() as current:
+            for row in current.values():
+                if misplaced(row):
+                    _store_clocks(row, _fallback_clocks(row))
+    except OSError:
+        pass  # The current reader understands both forms. Retry the repair on the next scan.
+
+
+def _fallback_open(record, previous, estimates, now, dry_run):
     """Keep fallback clocks and retired starts across changes in boot visibility."""
-    previous = record.get('legacy_prompts', {}) if record else {}
     # Use the earliest defensible receipt. A retired start (zero) cannot
     # become live again when another process lacks the boot identifier.
     seen = {key: min(previous.get(key, stamp), stamp) for key, stamp in estimates.items()}
     if record and not dry_run and 'registered_at' not in record:
         # Unregistered scope supplied by the active worker. The scheduler
         # directory might not exist and a live read must not create it.
-        record['legacy_prompts'] = seen
+        _store_clocks(record, seen)
     elif record and not dry_run and seen != previous:
         from scripts import learning_scheduler as scheduler
 
-        with registry.edit() as records:
-            row = records.get(registry.key(record))
-            if row and row['state'] == record['state']:
-                scheduler._check_tick_location(record)
-                observed = row.setdefault('legacy_prompts', {})
-                for key in previous.keys() - seen.keys():
-                    observed.pop(key, None)
-                for key, stamp in seen.items():
-                    observed[key] = min(observed.get(key, stamp), stamp)
-                    seen[key] = observed[key]
+        # Classify our update before merging clocks saved by another writer.
+        scoped_only = all(registry.scoped_retirement(k, v) for k, v in previous.items() ^ seen.items())
+        try:
+            with registry.edit() as records:
+                row = records.get(registry.key(record))
+                if row and row['state'] == record['state']:
+                    scheduler._check_tick_location(record)
+                    observed = _fallback_clocks(row)
+                    for key in previous.keys() - seen.keys():
+                        observed.pop(key, None)
+                    for key, stamp in seen.items():
+                        observed[key] = min(observed.get(key, stamp), stamp)
+                        seen[key] = observed[key]
+                    _store_clocks(row, observed)
+        except OSError:
+            # Failure to persist only scoped endings cannot invalidate the
+            # current observation. Keep the existing rules for numeric clocks.
+            if not scoped_only:
+                raise
     return any(stamp and 0 <= now - stamp < MAX_OPEN_SECONDS for stamp in seen.values())
 
 
 def live(db, *, record=None, dry_run=True, config=None):
     """Read live receipts, including unresolved starts from the previous release."""
-    starts = store.open_starts(db)
-    if starts and config is not None and not config.get('task_profile'):
-        from scripts import learning_codex_terminal
+    from scripts import learning_codex_terminal
 
-        ended = learning_codex_terminal.ended(db, config)
-        starts = [row for row in starts if row[0] not in ended]
-    boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
+    starts = store.open_starts(db) + learning_codex_terminal.scoped_starts(db)
     active = set()
+    ended = set()
+    if config is not None and not config.get('task_profile'):
+        if starts:
+            ended = learning_codex_terminal.ended(db, config)
+        active.update(learning_codex_terminal.pending_providers(db, record, config, dry_run=dry_run))
+    boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     fallback = {}
-    previous = record.get('legacy_prompts', {}) if record else {}
+    previous = _fallback_clocks(record)
     for seq, source_boot, start, provider, observed in starts:
-        key = str(seq)
-        if previous.get(key) == 0:
+        scoped = isinstance(seq, tuple)
+        if seq in ended and not scoped:
+            continue
+        key = sha256(str(seq).encode()).hexdigest() if scoped else str(seq)
+        if previous.get(key) == 0 or seq in ended:
+            # A peer seeing a terminal event cannot delete the SQLite start.
+            # Keep its marker until the owner actually removes that row.
             fallback[key] = 0
             continue
         if source_boot and boot:
@@ -142,7 +197,7 @@ def live(db, *, record=None, dry_run=True, config=None):
             fallback[key] = 0
             continue
         active.add(store._opaque(provider))
-    if _fallback_open(record, fallback, wall, dry_run):
+    if _fallback_open(record, previous, fallback, wall, dry_run):
         active.add(None)
     return active
 
@@ -212,14 +267,19 @@ def _withdrawn(record, local_worker):
         return False
 
 
-def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None, selections=None):
+def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None, selections=None,
+               quiet=None):
     """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
 
     active = set()
+    if records is None:
+        records = registry.read()
+    if not dry_run:
+        _restore_clocks(records)
     # Older callers may pass a cached 'current' configuration. Scans shared
     # by several workers have no such hint. Neither path can reuse a grant.
-    for key, record in (registry.read() if records is None else records).items():
+    for key, record in records.items():
         # A returning project can have an interactive prompt before its first
         # completion re-registers it. Only skip an absent root on this path.
         if record.get('root_probe_at') and scheduler._missing_project(record):
@@ -242,6 +302,14 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                 from scripts.learning_profile import _opening_state
 
                 opening = _opening_state(path, identity)
+            # Only the timer can reuse an empty hint within one tick. Check
+            # enrollment and location first. A pending turn can end without
+            # changing SQLite, so always recheck active and registry holds.
+            if quiet is not None:
+                stamp = (config.get('fingerprint'), path, scheduler._journal_signature(path))
+                if not record.get('codex_pending') and quiet.get(key) == stamp:
+                    continue
+                quiet.pop(key, None)
             # A dry run must not change WAL read marks or create sidecars.
             reader = (scheduler._snapshot(path, read_only=True) if dry_run else
                       closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.01)))
@@ -261,6 +329,8 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                 if hints:
                     db.check()
                     active.update(hints)
+            if quiet is not None and not hints and not record.get('codex_pending'):
+                quiet[key] = stamp
         except registry.InspectionStopped:
             continue
         except scheduler.JournalSnapshotUnavailable:

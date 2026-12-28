@@ -782,6 +782,63 @@ class LearningBatchTests(unittest.TestCase):
         self.assertNotIn("TASK-2", captured[0])
         apply.assert_not_called()
 
+    def test_creation_checks_anonymous_variants_and_the_original_after_quality(self):
+        from scripts.learning_batch import create_candidate
+        from scripts.learning_observations import declared_check
+
+        self.config['automation'].update(ab_before_apply=True, auto_apply=False)
+        settings = {'harnesses': {'codex': {'model': 'stand-in'}}}
+        check = declared_check('[skillcraft-check:{"file":"team.csv","contains":"PrivateColumn"}]')
+        rows = [{'id': i, 'kind': 'success', 'case_id': None, 'independent': f'family-{i}',
+                 'excerpt': 'Confirmed', 'details': json.dumps({
+                     'prompt': f'Create team.csv from the meeting notes: {owner} agreed to call.',
+                     'check': check})} for i, owner in enumerate(('OwnerTrain', 'OwnerHoldout'), 1)]
+
+        def draft(prompt, out, _model, **kwargs):
+            self.assertIn('OwnerTrain', prompt)
+            self.assertNotIn('OwnerHoldout', prompt)
+            self.assertNotIn('The editor will', prompt)
+            out.mkdir()
+            (out / 'response.txt').write_text(json.dumps({
+                'skill_md': '---\nname: team\ndescription: Make meeting action lists.\n---\n# Steps\n'}))
+            return {'status': 'completed'}
+
+        def verify(*, evals, workspace, **kwargs):
+            cases = json.loads(evals.read_text())['evals']
+            self.assertEqual(len(cases), 2)
+            self.assertIn('OwnerHoldout', cases[1]['prompt'])
+            self.assertEqual([check], cases[1]['checks'])
+            workspace.mkdir()
+            (workspace / 'benchmark.json').write_text('{}')
+            quality = {'improved': [{'case_id': 'session-2'}]}
+            return {'trusted_pass': True, 'candidate': {'verification': {'quality_evidence': quality}}}
+
+        def trigger(_skill, evals, workspace, _model, **kwargs):
+            content = evals.read_text()
+            probes = json.loads(content)['evals']
+            self.assertEqual([True, True, False], [row['should_trigger'] for row in probes])
+            self.assertEqual(1, len({row['group'] for row in probes}))
+            self.assertIn('OwnerHoldout', probes[0]['prompt'])
+            self.assertTrue(all('meeting notes' in row['prompt'] for row in probes))
+            self.assertEqual(1, kwargs['repeats'])
+            for marker in ('OwnerTrain', 'OwnerHoldout', 'PrivateColumn', 'team.csv', 'family-', 'glossary'):
+                self.assertNotIn(marker, json.dumps(probes[1:]))
+            workspace.mkdir()
+            (workspace / 'report.html').write_text('checked')
+            return {'summary': dict(controlled=True, errors=0, tp=2, tn=0, fp=1, fn=0, valid=3)}
+
+        matrix = {(f'session-{i}', 'check'): {'with_skill': [True]} for i in (1, 2)}
+        with (patch('scripts.runtime.run_model', side_effect=draft),
+              patch('scripts.learning_candidates.verify_candidate', side_effect=verify),
+              patch('scripts.learning_candidates._check_matrix', return_value=(matrix, None)),
+              patch('scripts.run_eval.run_eval', side_effect=trigger) as evaluate,
+              patch('scripts.learning_batch.publish_creation') as publish):
+            result = create_candidate(self.config, self.db, 'team', settings, rows, 1)
+        evaluate.assert_called_once()
+        publish.assert_not_called()
+        self.assertEqual('failed', result['trigger_validation'])
+        self.assertEqual('blocked', result['status'])
+
     def test_false_trigger_keeps_quality_evidence_and_blocks_publication(self):
         self.check_creation_triggers(lost_node=False)
 

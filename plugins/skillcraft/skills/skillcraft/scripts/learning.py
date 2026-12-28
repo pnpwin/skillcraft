@@ -20,13 +20,13 @@ if __name__ == '__main__':
     require_supported()
 
 from scripts.harness import HARNESSES
+from scripts.learning_defaults import PROJECT_MARKERS
 from scripts.learning_editable import EDITABLE_DEFAULTS_APPROVAL_VERSION, effective_editable
 from scripts.learning_scheduler_registry import ProjectChanged, bind_project, project_identity
 from scripts.utils import EXCLUDED, digest, read_json, safe_id, tree_hash
 
 CONFIG = Path('.skillcraft/learning.json')
 INTERNAL = 'SKILLCRAFT_LEARNING_INTERNAL'
-PROJECT_MARKERS = ('.git', '.hg', '.svn', 'AGENTS.md')
 MESSAGE_INTERVAL = 15
 MODEL_STEP_INTERVAL = 15
 ACTIVITY_INTERVAL = 10
@@ -851,7 +851,7 @@ def require_worker_enrollment(config, *, route_grants=None):
 
 
 @contextmanager
-def connection(config, *, worker=False, route_grants=None):
+def connection(config, *, worker=False, route_grants=None, timeout=10):
     guarded = worker or route_grants is not None
 
     def check():
@@ -875,7 +875,7 @@ def connection(config, *, worker=False, route_grants=None):
     else:
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         # The Home handoff attaches the existing project journal in mode=rw.
-        database = closing(sqlite3.connect(state / 'journal.sqlite', timeout=10, uri=True))
+        database = closing(sqlite3.connect(state / 'journal.sqlite', timeout=timeout, uri=True))
     with database as db:
         # Opening SQLite can wait behind a change in owner or profile policy.
         check()
@@ -1399,12 +1399,20 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                         "DELETE FROM messages WHERE harness=? AND session=? AND turn=? AND role='user'", key
                     ).rowcount
                 db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
-                had_snapshot = db.execute('DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?',
-                                          key).rowcount
+                # Capture-only journals may predate automation or retain its
+                # tables from an earlier enrollment. Never install them here.
                 from scripts.learning_observations import clear_artifact_inspection, close_artifact_turn
 
-                had_inspection = clear_artifact_inspection(db, *key)
-                if had_prompt or had_snapshot or had_inspection:
+                tables = {r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('artifact_turn_snapshots','task_checks','artifact_inspection_windows')")}
+                had_snapshot = 'artifact_turn_snapshots' in tables and db.execute(
+                    'DELETE FROM artifact_turn_snapshots WHERE harness=? AND session=? AND turn=?', key
+                ).rowcount
+                had_inspection = clear_artifact_inspection(db, *key, tables=tables)
+                # With capture only, a busy ledger can be the sole remaining
+                # record on replay. Closing it never creates a new ledger.
+                if not auto or had_prompt or had_snapshot or had_inspection:
                     close_artifact_turn(config, *key)
         return False
     if role == 'abandoned':
@@ -1529,7 +1537,14 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             if retain_task_text:
                 from scripts.learning_dialogue import record_target
 
-                record_target(db, harness, session, turn, target_turn)
+                dialogue_turn = target_turn
+                if harness == 'codex' and not dialogue_turn:
+                    from scripts.learning_codex_continuity import previous
+
+                    # The prior answer was delivered in a different native turn.
+                    # Only task planning can revalidate it as dialogue context.
+                    dialogue_turn = previous(db, session, turn)
+                record_target(db, harness, session, turn, dialogue_turn)
         if inserted and uid and role == 'assistant' and (labels or auto):
             db.execute('INSERT OR IGNORE INTO hermes_replies(session,turn,uid) VALUES (?,?,?)',
                        (session, turn, uid))
@@ -3159,10 +3174,23 @@ def main(argv=None):
                 from scripts.learning_desktop import recover_stop
 
                 if home is None and set(payload) == {'project', 'desktop_stop'}:
-                    recovered = recover_stop(payload['project'], payload['desktop_stop'])
+                    details = {}
+                    recovered = recover_stop(payload['project'], payload['desktop_stop'], details=details)
                     if receipt:
-                        print(json.dumps({'status': 'recovered' if recovered else 'skipped'}))
+                        print(json.dumps({'status': 'recovered' if recovered else 'skipped', **details}))
                 return 0
+            if 'goal_stop' in payload:
+                # Check the owner before the same process offers its answer
+                # to ordinary review. The binding is verified from the rollout.
+                from scripts.learning_desktop import reconcile
+
+                event = payload.pop('goal_stop')
+                if (home is not None or protocol != '2' or payload.get('harness') != 'codex'
+                        or payload.get('role') != 'assistant' or not isinstance(event, dict)
+                        or event.get('hook_event_name') != 'Stop' or event.get('turn_id') != payload.get('turn')
+                        or event.get('session_id') != payload.get('session')):
+                    return 1
+                reconcile(payload['project'], event)
             artifact_snapshot = payload.pop('artifact_snapshot', True) is True
             result = {} if protocol == '2' else None
             from scripts.learning_scheduler_registry import InspectionStopped

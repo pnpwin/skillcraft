@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect SkillCraft evidence from trusted Codex hook events."""
 
+from collections import Counter
 import fcntl
 from datetime import datetime, timezone
 import hashlib
@@ -23,6 +24,7 @@ from scripts import python_runtime
 
 SUBPROCESS_TIMEOUT_SECONDS = 4
 RECONCILE_TIMEOUT_SECONDS = 1.25
+NATIVE_SESSION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 DIAGNOSTIC_BYTES = 128 * 1024
 TRANSCRIPT_BYTES = 8 * 1024 * 1024
 ABORTED = {'turn_aborted', 'turn_failed', 'turn_interrupted'}
@@ -34,6 +36,12 @@ COMMAND_TOOLS = {'command', 'exec', 'exec_command', 'bash', 'shell'}
 RECOVERY_STATUSES = {
     'event_rejected', 'transcript_unavailable', 'policy_inactive', 'transcript_rejected',
     'scan_pending', 'reconciled', 'recovered', 'skipped',
+}
+RECOVERY_SKIP_REASONS = {
+    'already_captured', 'before_approval', 'generated_input', 'non_composer_input',
+    'prompt_provenance_unverified', 'timestamps_unverified', 'turn_identity_unverified',
+    'turn_incomplete', 'workspace_mismatch', 'workspace_unverified',
+    'event_rejected', 'policy_inactive', 'state_unavailable', 'transcript_rejected',
 }
 
 
@@ -440,14 +448,22 @@ def observe(python, script, payload, *, receipt=None):
         if receipt is not None and isinstance(result.get('request_anchor'), dict):
             receipt['request_anchor'] = result['request_anchor']
         if result.get('status') in {'recovered', 'skipped'}:
-            diagnostic(project, stage, result['status'])
+            reason = result.get('reason')
+            diagnostic(project, stage, reason if isinstance(reason, str) and reason in RECOVERY_SKIP_REASONS
+                       else result['status'])
     return result is not None
 
 
-def reconcile(python, script, project, event):
+def recovery_event(event):
+    # Prompt and answer come from the rollout, never from this envelope.
+    return {key: event[key] for key in ('cwd', 'session_id', 'turn_id', 'hook_event_name', 'transcript_path',
+                                        'stop_hook_active', 'agent_id', 'agent_type') if key in event}
+
+
+def reconcile(python, script, project, event, *, desktop_live=False):
     transcript = event.get('transcript_path')
     session = event.get('session_id')
-    if not isinstance(session, str) or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', session):
+    if not isinstance(session, str) or not NATIVE_SESSION.fullmatch(session):
         return None
     if not isinstance(transcript, str):
         diagnostic(project, 'reconcile', 'transcript_unavailable')
@@ -455,18 +471,26 @@ def reconcile(python, script, project, event):
     if not Path(transcript).is_relative_to(codex_profile().resolve() / 'sessions'):
         diagnostic(project, 'reconcile', 'transcript_rejected')
         return None
-    # Send the verified event fields only. Prompt and answer come from the rollout.
-    envelope = {key: event[key] for key in ('cwd', 'session_id', 'turn_id', 'hook_event_name', 'transcript_path',
-                                            'stop_hook_active', 'agent_id', 'agent_type') if key in event}
     result = run_capture(python, script, project, ['observe'], 'reconcile', RECONCILE_TIMEOUT_SECONDS,
-                         payload={'project': project, 'desktop_reconcile': envelope}, receipt=True)
+                         payload={'project': project, 'desktop_reconcile': recovery_event(event)}, receipt=True)
     if not isinstance(result, dict):
+        if desktop_live:
+            # A busy journal or registry can outlast the scan. Retry only
+            # the foreground signal, never the scan or capture of hook text.
+            hint = {**recovery_event(event), 'priority_only': True}
+            run_capture(python, script, project, ['observe'], 'reconcile', RECONCILE_TIMEOUT_SECONDS,
+                        payload={'project': project, 'desktop_reconcile': hint}, receipt=True)
         return {'status': 'scan_pending'}
     status = result.get('status')
     if status in RECOVERY_STATUSES and (status != 'reconciled' or result.get('recovered') or result.get('skipped')):
         counts = {key: result[key] for key in ('recovered', 'skipped', 'attachments')
                   if type(result.get(key)) is int and result[key] >= 0}
         diagnostic(project, 'reconcile', status, **counts)
+    reasons = result.get('skip_reasons')
+    if isinstance(reasons, dict):
+        for reason in sorted(RECOVERY_SKIP_REASONS & reasons.keys()):
+            if type(reasons[reason]) is int and reasons[reason] > 0:
+                diagnostic(project, 'reconcile', reason, skipped=reasons[reason])
     return result
 
 
@@ -520,11 +544,82 @@ def command_skill_path(item, cwd, candidates):
 
 def rollout_header(stream):
     try:
-        first = json.loads(stream.readline(65536))
+        first = json.loads(stream.readline(256 * 1024))
         header = first.get('payload') if first.get('type') == 'session_meta' else None
         return header if isinstance(header, dict) else None
     except (AttributeError, ValueError):
         return None
+
+
+def same_project(project, prior_root):
+    """A child directory may have its own enrollment, including an explicit opt-out."""
+    if not isinstance(prior_root, str) or project == prior_root:
+        return True
+    from scripts.learning_defaults import native_root
+
+    directory = Path(project)
+    prior = Path(prior_root)
+    if not directory.is_relative_to(prior) or '..' in directory.parts:
+        return False
+    try:
+        if directory.resolve(strict=True) != directory:
+            return False
+        # Match enrollment precedence. An authored policy wins. Without one,
+        # a nested repository can have its own managed approval.
+        home = Path.home().resolve()
+        for root in (directory, *directory.parents):
+            if root == home:
+                break
+            try:
+                (root / '.skillcraft/learning.json').lstat()
+            except FileNotFoundError:
+                if root == prior:
+                    break
+                continue
+            return root == prior
+        return native_root(directory) == prior
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def capture_route(path, session, project, prior_root, same):
+    """Distinguish a verified Desktop callback from CLI or unrecognized sources."""
+    if not isinstance(path, str) or not NATIVE_SESSION.fullmatch(session):
+        return None
+    try:
+        rollout = Path(path)
+        directory = codex_profile().resolve() / 'sessions'
+        if not rollout.is_absolute() or not rollout.is_relative_to(directory):
+            return None
+        if (not rollout.name.startswith('rollout-') or not rollout.name.endswith(f'-{session}.jsonl')
+                or rollout.resolve(strict=True) != rollout):
+            return 'scoped'
+        with os.fdopen(os.open(rollout, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return 'scoped'
+            header = rollout_header(stream)
+        if not header or header.get('id') != session:
+            return 'scoped'
+        client = turn_client(header)
+        if client == 'codex_desktop':
+            if (not same or header.get('thread_source') != 'user' or header.get('parent_thread_id')
+                    or not header.get('cwd') or header.get('cwd') not in (project, prior_root)):
+                return 'scoped'
+            return 'desktop'
+        if client == 'codex_cli':
+            return 'cli'
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError, ValueError):
+        return 'scoped'
+
+
+def requires_typed(route, result):
+    if not isinstance(result, dict):
+        return route == 'desktop'
+    return (result.get('require_typed') is True or
+            (route == 'desktop' and result.get('status') in {'event_rejected', 'scan_pending', 'transcript_rejected'}))
 
 
 def rollout_tail(path):
@@ -1137,7 +1232,123 @@ def native_boundary_ms(row, seconds):
     return coarse, coarse, False
 
 
-def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None):
+def catalog_visibility(text, versions):
+    opening = '<skills_instructions>\n## Skills\n'
+    closing = '\n</skills_instructions>'
+    if not text.startswith(opening) or not text.endswith(closing):
+        return []
+    intro, roots_heading, listing = text[len(opening):-len(closing)].partition('\n### Skill roots\n')
+    roots_text, skills_heading, skills_text = listing.partition('\n### Available skills\n')
+    if not roots_heading or not skills_heading or not intro.strip().startswith('A skill is a set of local instructions'):
+        return []
+    roots = {}
+    for line in roots_text.strip().splitlines():
+        entry = re.fullmatch(r'- `(r[0-9]+)` = `(/[^`]*)`', line)
+        if not entry:
+            return []
+        alias, root = entry.groups()
+        if alias in roots or any(part in ('', '.', '..') for part in root[1:].split('/')):
+            return []
+        roots[alias] = root
+    entries = []
+    for line in skills_text.strip().splitlines():
+        label, marker, filename = line.rpartition(' (file: ')
+        entry = re.fullmatch(r'- ([^:\s]+(?::[^:\s]+)*):(?: (.*))?', label)
+        if not marker or not entry or not filename.endswith('/SKILL.md)'):
+            return []
+        name, description = entry.groups()
+        alias, _, relative = filename[:-1].partition('/')
+        if alias not in roots or any(part in ('', '.', '..') for part in relative.split('/')):
+            return []
+        # Compare lexical paths. Rollout strings never authorize looking up a file.
+        entries.append((name, f'{roots[alias]}/{relative}', 'shown' if description and description.strip() else 'hidden'))
+    names = Counter(name for name, _, _ in entries)
+    paths = Counter(path for _, path, _ in entries)
+    states = {path: state for name, path, state in entries
+              if names[name] == paths[path] == 1 and name == Path(path).parent.name}
+    candidates = [version for version in versions if isinstance(version, dict) and isinstance(version.get('path'), str)]
+    version_paths = Counter(version['path'] for version in candidates)
+    return [{'path': path, 'snapshot_hash': digest, 'state': states[path]}
+            for version in candidates if (path := version['path']) in states and version_paths[path] == 1
+            and isinstance(digest := version.get('snapshot_hash'), str) and re.fullmatch(r'[0-9a-f]{64}', digest)]
+
+
+class TurnSelection:
+    """Collect only the native selection evidence inside a single root turn."""
+
+    def __init__(self, session, turn, versions):
+        self.session = session
+        self.turn = turn
+        self.versions = versions
+        self.started = self.active = self.conflict = self.input_seen = False
+        self.catalog = None
+        self.explicit = False
+
+    def scoped(self, fields):
+        return (fields.get('turn_id', self.turn) == self.turn
+                and fields.get('root_turn_id', self.turn) == self.turn
+                and fields.get('thread_id', self.session) == self.session)
+
+    def record(self, row_type, payload, root):
+        kind = payload.get('type')
+        if row_type == 'event_msg' and kind == 'task_started':
+            self.conflict |= self.active or (root and self.started)
+            self.active = root
+            self.started |= root
+        elif self.active and row_type == 'event_msg' and kind in TURN_OUTCOMES:
+            self.conflict |= not root or kind != 'task_complete'
+            self.active = False
+        elif self.active and row_type == 'session_meta':
+            self.conflict = True
+        elif self.active and row_type == 'turn_context':
+            self.conflict |= not root
+            self.input_seen |= root
+        elif self.active and row_type == 'event_msg' and kind == 'user_message':
+            self.input_seen |= self.scoped(payload)
+        elif self.active and row_type == 'response_item' and kind == 'message':
+            self.message(payload)
+
+    def message(self, payload):
+        role = payload.get('role')
+        before_input = not self.input_seen
+        metadata = payload.get('internal_chat_message_metadata_passthrough')
+        scoped = self.scoped(payload) and (metadata is None or isinstance(metadata, dict) and self.scoped(metadata))
+        self.input_seen |= role == 'user' and scoped
+        if not isinstance(metadata, dict) or not isinstance(kinds := metadata.get('content_item_kinds'), list):
+            return
+        current = scoped and metadata.get('turn_id') == self.turn
+        injected = ('agents_md.instructions', 'environments.environment_context', 'skills.selected_skill_instructions')
+        if (role == 'user' and current and not self.conflict and 'skills.selected_skill_instructions' in kinds
+                and all(kind in injected for kind in kinds)):
+            self.explicit = True
+        if role != 'developer' or not before_input or 'host_skills.instructions' not in kinds:
+            return
+        if self.catalog is not None:
+            self.catalog = []
+            return
+        self.catalog = []
+        content = payload.get('content')
+        entries = metadata.get('content_item_metadata')
+        if (not current or kinds.count('host_skills.instructions') != 1 or not isinstance(content, list)
+                or not isinstance(entries, list) or len(content) != len(entries) or len(content) != len(kinds)):
+            return
+        index = kinds.index('host_skills.instructions')
+        entry, item = entries[index], content[index]
+        if (isinstance(entry, dict) and isinstance(origin := entry.get('provenance'), dict)
+                and origin.get('type') == 'skills' and isinstance(item, dict) and item.get('type') == 'input_text'
+                and isinstance(text := item.get('text'), str)):
+            self.catalog = catalog_visibility(text, self.versions)
+
+    def facts(self):
+        facts = {'explicit_selection': True} if self.explicit else {}
+        if self.conflict or not self.started or not self.input_seen:
+            facts['selection_uncertain'] = True
+        elif self.catalog:
+            facts['description_visibility'] = self.catalog
+        return facts
+
+
+def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None, versions=None):
     header, lines = rollout_tail(path)
     matches = header is not None and header.get('id') == session
     journal = {'client': turn_client(header if matches else None)}
@@ -1159,23 +1370,39 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
     usage, counters = [], []
     terminal = ABORTED if abandoned else {'task_complete'}
     counter_events = ('task_started', 'token_count', *TURN_OUTCOMES)
+    active = False
+    selection = (TurnSelection(session, turn, versions) if live and not abandoned and versions is not None
+                 and journal['client'] in {'codex_cli', 'codex_desktop'} and not header.get('parent_thread_id') else None)
     for line in lines:
         try:
             row = json.loads(line)
+            row_type = row.get('type')
             payload = row.get('payload')
             if not isinstance(payload, dict):
+                if selection and selection.active and row_type in ('event_msg', 'response_item', 'turn_context'):
+                    selection.conflict = True
                 continue
-            row_type = row.get('type')
+            root = (payload.get('turn_id') == turn and payload.get('thread_id', session) == session
+                    and payload.get('root_turn_id', turn) == turn)
+            if selection:
+                selection.record(row_type, payload, root)
             if row_type == 'session_meta':
                 # Resumed rollouts can have another record for the same session.
                 provider = payload.get('model_provider')
                 if payload.get('id') == session and provider is not None:
                     identities['provider'].add(provider if isinstance(provider, str) else None)
                 continue
+            if not abandoned and row_type == 'event_msg':
+                native = payload.get('type')
+                if native == 'task_started':
+                    active = root
+                elif native in TURN_OUTCOMES:
+                    active = False
+                elif native == 'thread_goal_updated' and active and payload.get('threadId') == session:
+                    journal['goal_update_seen'] = True
             if model_steps and row_type == 'event_msg' and payload.get('type') in counter_events:
                 counters.append(payload)
-            if (payload.get('turn_id') != turn or payload.get('thread_id', session) != session
-                    or payload.get('root_turn_id', turn) != turn):
+            if not root:
                 continue
             if row_type == 'turn_context':
                 bound_turn = True
@@ -1233,6 +1460,8 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
             if isinstance(task_id, str) and 0 < len(task_id) <= 256 and task_id != turn:
                 task_ids.add(task_id)
         except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            if selection and selection.active:
+                selection.conflict = True
             continue
     if len(starts) == 1:
         journal['started_at_ms'] = starts.pop()
@@ -1277,6 +1506,9 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
         journal['usage'] = usage.pop()
     elif not terminal_conflict and not usage and (measured := turn_usage(counters, session, turn, model_steps)):
         journal['usage'] = measured
+    if selection:
+        selection.conflict |= terminal_conflict
+        journal['selection'] = selection.facts()
     return journal
 
 
@@ -1394,9 +1626,17 @@ def capture(event):
     state_path = data_dir / 'learning-capture' / f'{session_key}.json' if data_dir else None
     state = read_state(state_path, project) if state_path else {}
     child = bool(event.get('agent_id') or event.get('agent_type'))
+    automatic = installed_user_plugin(plugin_root) and not child
+    prior_root = state.get('learning_root')
+    same = not automatic or same_project(project, prior_root)
+    route = capture_route(event.get('transcript_path'), session, project, prior_root, same) if automatic else None
+    unresolved_move = (route is None and not same
+                       and (NATIVE_SESSION.fullmatch(session) or state.get('pending_turn') != turn
+                            or event_name in {'SessionStart', 'UserPromptSubmit'}))
+    scoped_desktop = route == 'scoped' or unresolved_move
     anchor = None
     closing = event_name == 'Stop' and state.get('pending_turn') == turn
-    if not child and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
+    if not child and not scoped_desktop and (closing or event_name == 'SessionStart') and 'request_anchor' in state:
         # A rejected Stop or resumed session cannot supply a fresh clock.
         anchor = state.pop('request_anchor')
         try:
@@ -1408,12 +1648,15 @@ def capture(event):
     if not script.is_file():
         diagnostic(project, 'hook', 'script_unavailable')
         return 0
-    automatic = installed_user_plugin(plugin_root) and not child
-    if automatic and isinstance(state.get('learning_root'), str):
-        project = state['learning_root']
+    # Desktop needs the actual callback directory even when the approved
+    # journal is at an ancestor. Native inventory resolves the owner below.
+    if automatic and not scoped_desktop and route != 'desktop' and isinstance(prior_root, str):
+        project = prior_root
     stage = {'SessionStart': 'reconcile', 'UserPromptSubmit': 'prompt', 'Stop': 'stop',
              'PostToolUse': 'tool', 'PostModelRequest': 'hook'}.get(event_name)
     if not stage or (event_name == 'SessionStart' and not automatic):
+        return 0
+    if scoped_desktop and event_name in {'PostToolUse', 'PostModelRequest'}:
         return 0
     if event_name in {'PostToolUse', 'PostModelRequest'} and (
             child or not state_path or state.get('pending_turn') != turn):
@@ -1463,20 +1706,31 @@ def capture(event):
         start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
     if automatic and not state_path:
         return 0
+    if scoped_desktop:
+        recovered = reconcile(python, script, project, event, desktop_live=prompt or event_name == 'Stop')
+        if event_name == 'Stop' and (not recovered or recovered.get('latest') != turn):
+            observe(python, script, {'project': project, 'desktop_stop': event})
+        return 0
     if event_name == 'SessionStart':
         reconcile(python, script, project, event)
         return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         # The journal process verifies the current policy and native source before recovery.
-        recovered = reconcile(python, script, project, event)
-        if recovered and recovered.get('latest') == turn:
+        recovered = reconcile(python, script, project, event, desktop_live=route == 'desktop')
+        if recovered and (recovered.get('latest') == turn or recovered.get('goal_continuation') is True):
             return 0
-        if (project == state.get('learning_root') and turn not in (state.get('prompt_turns') or ())
+        returned = isinstance(recovered, dict) and recovered.get('require_typed') is True
+        if ((project == state.get('learning_root') or returned) and turn not in (state.get('prompt_turns') or ())
                 and state.get('last_assistant_turn') != turn):
+            if returned:
+                event = {**event, 'require_typed': True}
             observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
 
-    backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
+    backfill = (reconcile(python, script, project, event, desktop_live=route == 'desktop')
+                if automatic and prompt else None)
+    if prompt and requires_typed(route, backfill):
+        return 0
     path = event.get('transcript_path')
     live = state_path is not None and not (event.get('agent_id') or event.get('agent_type'))
     if (event_name == 'Stop' and state.get('pending_turn') == turn
@@ -1563,7 +1817,9 @@ def capture(event):
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
-        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor)
+        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor, versions=unchanged)
+        goal_update_seen = journal.pop('goal_update_seen', False)
+        selection = journal.pop('selection', {'selection_uncertain': True})
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])
         seen = set()
         loaded = [entry for entry in confirmed_reads(path, session, turn, state.get('versions', []),
@@ -1584,12 +1840,13 @@ def capture(event):
             'session': session,
             'turn': turn,
             'role': 'assistant',
+            **({'goal_stop': recovery_event(event)} if automatic and goal_update_seen else {}),
             'text': text,
             'loaded': loaded,
             'tool_events': tool_events,
             'capture_facts': {'available': [Path(version['path']).parent.name for version in unchanged[:128]
                                             if isinstance(version, dict) and isinstance(version.get('path'), str)],
-                              'journal': journal},
+                              'journal': journal, **selection},
             'diagnostic': missing_read if not loaded else None,
             **({'model_steps': model_steps} if model_steps is not None else {}),
         })

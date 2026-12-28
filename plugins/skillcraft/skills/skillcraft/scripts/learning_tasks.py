@@ -6,16 +6,17 @@ import json
 import re
 import sqlite3
 
+from scripts import learning_experience
 from scripts.harness import HARNESSES
 from scripts.learning import CASE_TAG, prompt_key
 from scripts.learning_defaults import candidate_limit
-from scripts.learning_experience import holdout_resource_guard
 from scripts.learning_observations import (LEGACY_EXCERPT_LIMIT, OUTCOMES, STOP,
                                            WORD, topic_for, write_observation)
 from scripts.learning_reflection import (MAX_TURNS, SCHEMA, _holdout_cases, _holdout_relation_turns,
                                          _holdout_text_matches, _relation_holdout_turn, _without_holdout)
 
 EVENT = 'completed-task-v1'
+CONTINUATION_EVENT = EVENT + '-continuation-'
 _COMMON = STOP | set(
     'about after also before been being have here into more must same some then these they '
     'those through using what when where which will would your task result done ready '
@@ -41,8 +42,8 @@ def _protected_copy(protected, text):
     return False
 
 
-def _holdout_text_files(config):
-    """Also recognize literal fixture copies surrounded by prose in extended messages."""
+def _holdout_text_files(config, *, include_datasets=False):
+    """Recognize complete approved text files even when surrounded by prose."""
     from scripts.learning import local_path
     from scripts.learning_history import _excerpt
     from scripts.learning_observations import _read_inspection_input
@@ -51,19 +52,26 @@ def _holdout_text_files(config):
     for splits in (config.get('automation_inputs') or {}).get('cases', {}).values():
         if snapshot := splits.get('holdout'):
             fixtures.update(snapshot.get('fixtures', {}))
+            if include_datasets:
+                fixtures[snapshot['path']] = snapshot['sha256']
     for approval in (config.get('approval') or {}).values():
         fixtures.update((f['path'], f['sha256']) for f in approval.get('fixtures', []) if f['split'] == 'holdout')
+        if include_datasets and (snapshot := approval.get('datasets', {}).get('holdout')):
+            fixtures[snapshot['path']] = snapshot['sha256']
     for name, digest in fixtures.items():
         root = config['root']
         data = _read_inspection_input(root, local_path(root, name), digest, max_bytes=None)
         try:
-            body = data.decode('utf-8-sig').strip()
+            raw = data.decode('utf-8-sig')
         except UnicodeDecodeError:
             continue
-        if body:
+        # A catalog quotation preserves the first line's indentation.
+        # Stripping it alone could change the structure of a YAML example.
+        body = raw.strip('\r\n') if include_datasets else raw.strip()
+        if body.strip():
             yield body
             clean = _excerpt(body, limit=None)
-            if clean and clean != body and clean != '[redacted]':
+            if clean and clean != body.strip() and clean != '[redacted]':
                 yield clean
 
 
@@ -74,8 +82,59 @@ def _contains_fixture(text, body):
     return not body.isalnum() or any(m[0] == body for m in re.finditer(r'\w+', text))
 
 
+def _catalog_fixture(text, body):
+    """A multiline example can have prose before it or a common Markdown prefix."""
+    def inside_word(position):
+        return position > 0 and re.match(r'\w\w', text[position - 1:position + 1])
+
+    first, newline, _ = body.partition('\n')
+    head = first + newline
+    breaks = body.count('\n')
+    start = 0
+    while (at := text.find(head, start)) >= 0:
+        # A partial word can overlap the next complete example.
+        start = at + 1
+        if inside_word(at):
+            continue
+        prefix = text[text.rfind('\n', 0, at) + 1:at] if newline else ''
+        # A substring starting partway through a line's indentation can
+        # change YAML structure. Require the same prefix on every line.
+        if prefix.strip(' \t>'):
+            prefix = ''
+        end = at + len(body) + len(prefix) * breaks
+        if end > len(text) or inside_word(end):
+            continue
+        if text.startswith(body.replace('\n', '\n' + prefix) if prefix else body, at):
+            return True
+    return False
+
+
+def catalog_guard(config):
+    """Check embedded examples as well as the complete instruction file."""
+    protected = learning_experience.holdout_resource_guard(config)
+    fixtures = tuple(body.replace('\r\n', '\n').replace('\r', '\n')
+                     for body in _holdout_text_files(config, include_datasets=True))
+    if not fixtures:
+        return protected
+
+    def check(path, data):
+        if protected(path, data):
+            return True
+        if not data or path is None or path.name != 'SKILL.md':
+            return False
+        text = data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+        return _protected_copy(protected, text) or any(_catalog_fixture(text, body) for body in fixtures)
+
+    return check
+
+
 def _turn_key(row):
     return tuple(row[field] for field in _TURN_FIELDS)
+
+
+def _input_scope(entry):
+    return (entry['independent'], entry['skill'], entry['version'],
+            tuple(sorted((entry.get('multiple') or {}).items())))
 
 
 def _blocked_turns(db, tables, successes):
@@ -106,7 +165,7 @@ def _blocked_turns(db, tables, successes):
     return blocked
 
 
-def _entries(db, config, *, original=None):
+def _entries(db, config, *, original=None, for_dispatch=False):
     if 'sources' in config and 'sessions' not in config['sources']:
         return []
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -167,24 +226,40 @@ def _entries(db, config, *, original=None):
         {joins}
         WHERE {order} ORDER BY u.seq
     """)
+    from scripts.learning_codex_continuity import digest, sources
+
+    continuations, unread = sources(db, config, tables)
+    # A worker can arrive after a direct correction but before the timer
+    # has seen its terminal record or an intervening Goal withdrawal.
+    waiting = set()
+    if unread and 'dialogue_targets' in tables:
+        waiting = {(s, t) for s, t, prior in db.execute(
+            "SELECT session,turn,target FROM dialogue_targets WHERE harness='codex'") if (s, prior) in unread}
     entries = []
-    protected = holdout_resource_guard(config)
+    protected = learning_experience.holdout_resource_guard(config)
     holdout = _holdout_cases(config, db)
     matches_holdout, _ = _holdout_text_matches(holdout, task_text=True)
-    holdout_text = None
+    # Even short turns can be sent with a catalog checked against these
+    # fixtures. Reopen them by approved hash before dispatch, once per pass.
+    holdout_text = tuple(_holdout_text_files(config)) if for_dispatch else None
     excluded = set(config.get('excluded_skills', ()))
     skills = config.get('skills', {})
     for row in rows:
         prompt, answer = row['prompt'], row['answer']
-        proof = successes.get(_turn_key(row))
-        diagnostic = diagnostics.get(_turn_key(row)) if not proof else None
+        link = (row['session'], row['turn'])
+        continued = row['harness'] == 'codex' and link in continuations
+        if (continued and not continuations[link]) or (row['harness'] == 'codex' and link in waiting):
+            continue
+        proof = successes.get(_turn_key(row)) if not continued else None
+        diagnostic = diagnostics.get(_turn_key(row)) if not (proof or continued) else None
         evidence = proof or diagnostic
         # Redacting a required parameter would change the meaning of the check.
         if evidence and any(_excerpt(fact, limit=None) != fact or '[redacted]' in fact
                             for fact in evidence.get('checks', ())):
             continue
-        if not proof and _turn_key(row) in checked:
-            # Loss or revocation of a verified input is not a new inference.
+        if _turn_key(row) in checked and _turn_key(row) not in successes:
+            # A valid owner check does not attest a later answer. Withdrawing
+            # it still invalidates the source instead of creating an inference.
             continue
         if (row['harness'] not in HARNESSES or not prompt.strip() or not answer.strip()
                 or prompt != row['user_excerpt'] or answer != row['assistant_excerpt']):
@@ -198,7 +273,8 @@ def _entries(db, config, *, original=None):
         if partial_answer and not evidence:
             continue
         prompt = row['full_prompt'] or prompt
-        answer = row['full_answer'] or answer
+        original_answer = row['full_answer'] or answer
+        answer = continuations[link] if continued else original_answer
         if not prompt.strip() or not answer.strip():
             continue
         case_key = row['case_key']
@@ -224,7 +300,7 @@ def _entries(db, config, *, original=None):
             continue
         # A checked condition may replace the request or suppress the answer.
         # Exclude reserved examples before either source field is narrowed.
-        if holdout and (matches_holdout(prompt) or matches_holdout(answer)):
+        if holdout and any(matches_holdout(text) for text in (prompt, original_answer, answer)):
             continue
         details = {'prompt': prompt, 'answer': answer}
         # A checked file proves the extracted condition, not any extra
@@ -238,16 +314,19 @@ def _entries(db, config, *, original=None):
             # No inferred method from a truncated or untrusted answer.
             details['answer'] = ''
             details['result_only'] = True
-        if row['full_prompt'] or row['full_answer']:
+        if row['full_prompt'] or row['full_answer'] or continued:
             if holdout_text is None:
                 holdout_text = tuple(_holdout_text_files(config))
-            if any(_contains_fixture(text, body) for body in holdout_text for text in (prompt, answer)):
+            if any(_contains_fixture(text, body) for body in holdout_text for text in (prompt, original_answer, answer)):
                 continue
         if any(_protected_copy(protected, text) for text in
-               {row['prompt'], row['answer'], prompt, answer, details['prompt'], details['answer']}):
+               {row['prompt'], row['answer'], prompt, original_answer, answer, details['prompt'], details['answer']}):
             continue
         independent = f'prompt:{key}'
         event = EVENT
+        if continued:
+            details['continuation'] = True
+            event = CONTINUATION_EVENT + digest(answer)
         if proof:
             prior = inferred.get(_turn_key(row))
             if prior is not None:
@@ -268,6 +347,8 @@ def _entries(db, config, *, original=None):
             'case_id': case[1] if case else None,
             'details': json.dumps(details, ensure_ascii=False),
         })
+        if continued:
+            entries[-1]['goal_sources'] = {row['turn']: answer}
     if not entries:
         return []
     relations = _holdout_relation_turns(db, config)
@@ -294,12 +375,33 @@ def _entries(db, config, *, original=None):
                 aliases[renamed] = literal
     distinct = {}
     for row in eligible:
-        distinct.setdefault(representative(row['independent']), row)
+        # A delivery has its own immutable witness. Keep different answers
+        # for comparison without granting another independent input.
+        key = representative(row['independent'])
+        if key.startswith('prompt:'):
+            key = _input_scope(row), json.loads(row['details'])['answer']
+        distinct.setdefault(key, row)
     return list(distinct.values())
+
+
+def current_candidates(db, config, rows):
+    """Keep the original order and planning metadata of still-eligible turns."""
+    eligible = {entry['witness']: entry for entry in _entries(db, config, for_dispatch=True)}
+    fields = (*_ROW_FIELDS, 'details', 'multiple', 'goal_sources')
+    return [row for row in rows if (entry := eligible.get(row['witness'])) is not None
+            and all(row.get(k) == entry.get(k) for k in fields)]
 
 
 def _details(db, entry):
     details = json.loads(entry['details'])
+    if entry['independent'].startswith('prompt:'):
+        # A multi-skill turn has no single skill/version column. Preserve
+        # its version set without attributing use to any particular skill.
+        outcome = [details['answer'], entry.get('multiple')]
+        details['outcome_key'] = sha256(json.dumps(outcome, sort_keys=True).encode()).hexdigest()
+    if details.get('continuation'):
+        # Tool evidence from the owner turn cannot certify a later result.
+        return details | {'tools': {}}
     counts = Counter()
     for row in db.execute("SELECT details FROM observations WHERE harness=? AND session=? AND turn=? AND kind='tool'",
                           _turn_key(entry)):
@@ -334,6 +436,8 @@ def _match_strength(first, other):
         return 0
     if anchor.get('family') or candidate.get('family'):
         return 4 if anchor.get('family') == candidate.get('family') and anchor['topic'] == candidate['topic'] else 0
+    if anchor.get('independent') and anchor['independent'] == candidate.get('independent'):
+        return 6
     if topic and topic == other_topic:
         return 3
     overlap = lead & other_lead
@@ -349,13 +453,22 @@ def _match_strength(first, other):
     return 0
 
 
-def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic_pairs=None):
+def checked_transform(details):
+    """Only the live file checker recomputes the requested operation on the input."""
+    proof = details.get('native_result') or {}
+    return (proof.get('source') == 'task_file' and details.get('result_only') is True
+            and bool(proof.get('events') and proof.get('requirement'))
+            and proof.get('checks') == [proof['requirement']])
+
+
+def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic_pairs=None, pair_only=False):
     candidates = []
     for entry in entries:
         details = json.loads(entry['details'])
         prompt = details['prompt']
         lead = re.split(r'[:\n]', prompt, maxsplit=1)[0]
         entry['family'] = details.get('native_result', {}).get('family')
+        entry['transformation'] = checked_transform(details)
         entry['draft_only'] = bool(details.get('test_diagnostic'))
         candidates.append((entry, topic_for(prompt), _words(lead), _words(prompt), _words(details['answer'])))
 
@@ -376,11 +489,12 @@ def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic
                 scores.append((-5, other[0]['id'] in reviewed, other_index))
             elif strength := _match_strength(anchor, other):
                 scores.append((-strength, other[0]['id'] in reviewed, other_index))
-        if not scores and anchor[0].get('family'):
+        if not scores and anchor[0].get('family') and (pair_only or not anchor[0]['transformation']):
             # Reserve this checked outcome for comparison when a second input arrives.
             awaiting_pair += 1
             continue
-        if not scores and recent_first is not None and anchor[0]['skill'] and not anchor[0]['draft_only']:
+        if (not scores and recent_first is not None and anchor[0]['skill']
+                and not anchor[0]['family'] and not anchor[0]['draft_only']):
             # Give the reviewer two differently worded examples on the same skill
             # version so it can decide if a shared procedure exists.
             for other_index, other in enumerate(candidates):
@@ -401,6 +515,9 @@ def _groups(entries, reviewed, limit, *, recent_first=None, focus=None, semantic
 def _same_source(db, row, entry):
     current = _details(db, entry)
     saved = json.loads(row['details'])
+    # Existing task lessons must still use the original source keys on resume.
+    if 'outcome_key' not in saved:
+        current.pop('outcome_key', None)
     if 'turn_facts' not in saved and len(current.get('turn_facts', {}).get('skills', {}).get('loaded', {})) < 2:
         current.pop('turn_facts', None)
     return all(entry[key] == row[key] for key in _ROW_FIELDS) and current == saved
@@ -461,7 +578,8 @@ def _attempted(db, scope_hash, defer_since):
 
 
 def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
-         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None):
+         queue_view=False, scope_hash=None, defer_since=None, focus=None, semantic=None, checkpoint=None,
+         on_commit=None):
     """Plan ordinary comparisons, or count them without materializing task evidence."""
     empty = {'ready_groups': 0, 'ready_tasks': 0, 'waiting_for_pair': 0,
              'deferred_tasks': 0} if queue_view else []
@@ -470,6 +588,10 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     except (OSError, KeyError, TypeError, ValueError):
         return {**dict.fromkeys(empty), 'status': 'unavailable'} if queue_view else []
     if not entries:
+        return empty
+    if checkpoint and not any(_turn_key(row) == focus and
+                              json.loads(row['witness'])[3].startswith(CONTINUATION_EVENT + checkpoint)
+                              for row in entries):
         return empty
     if not queue_view:
         db.execute(SCHEMA)
@@ -511,11 +633,17 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     from scripts.learning_activity import ACK
 
     eligible = []
+    seen_inputs, reserved = set(), set()
     for entry in entries:
         if reserve_topic is not None and entry['topic'] != reserve_topic:
             continue
         current = saved.get(entry['witness'])
         entry['id'] = current['id'] if current is not None else None
+        if current is not None and entry['independent'].startswith('prompt:'):
+            if entry['id'] in reviewed:
+                seen_inputs.add(_input_scope(entry))
+            if entry['id'] in used or entry['id'] in deferred:
+                reserved.add(_input_scope(entry))
         details = json.loads(entry['details'])
         result = details.get('native_result')
         # An acknowledgement by itself has no procedure to compare. Keep
@@ -529,7 +657,7 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
             if result['id'] in used:
                 continue
             # Reserve even a lone result before the legacy feedback and creation
-            # queues run. Wait for a second input without spending a model call.
+            # queues run. The group decides if another input is necessary.
             if current is None and not queue_view:
                 entry['id'] = materialize(entry)['id']
         if pair_only and not result:
@@ -547,39 +675,64 @@ def plan(db, config, *, reserve_topic=None, recent_first=None, pair_only=False,
     # The checked-pair pass always prioritizes independently established procedures.
     if recent_first is None:
         eligible.sort(key=lambda row: not row['independent'].startswith('native:'))
-    available = [entry for entry in eligible if entry['id'] not in deferred]
-    pairs = semantic(available, reviewed) if semantic and not queue_view else None
+    available = []
+    for entry in eligible:
+        if entry['id'] in deferred:
+            continue
+        if entry['independent'].startswith('prompt:') and entry['id'] not in reviewed:
+            key = _input_scope(entry)
+            if key in reserved or (key in seen_inputs and not reconsider):
+                continue
+            entry['reopened'] = key in seen_inputs
+        available.append(entry)
+    pairs = None
+    if semantic and not queue_view:
+        pairs = semantic(available, reviewed)
+        if pairs is None:
+            # A denied comparison invalidates the old candidate list. Keep
+            # unrelated work without requesting another comparison.
+            try:
+                available = current_candidates(db, config, available)
+            except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+                return []
     groups, awaiting_pair = _groups(available, reviewed, limit, recent_first=recent_first,
-                                   focus=focus, semantic_pairs=pairs)
+                                   focus=focus, semantic_pairs=pairs, pair_only=pair_only)
     if queue_view:
         return {'ready_groups': len(groups), 'waiting_for_pair': awaiting_pair,
                 'ready_tasks': sum(entry['id'] not in reviewed for group in groups for entry in group),
                 'deferred_tasks': sum(entry['id'] in deferred and entry['id'] not in reviewed for entry in eligible)}
+    from scripts.learning_codex_continuity import checkpoints_current
+
     for group in groups:
+        if not checkpoints_current(db, config, group, on_commit=on_commit):
+            continue
         rows = [materialize(entry) for entry in group]
         ids = sorted(row['id'] for row in rows)
         slot = sha256(json.dumps(ids).encode()).hexdigest()[:24]
         # A resumed batch must not bypass the consent used to select this group.
         semantic_match = pairs and any(
             frozenset((group[0]['witness'], other['witness'])) in pairs for other in group[1:])
-        depends_on_continuous = bool(semantic_match or reconsidered.intersection(ids))
+        depends_on_continuous = bool(semantic_match or reconsidered.intersection(ids)
+                                     or any(entry.get('reopened') for entry in group))
         items.append({'operation': 'reflect', 'name': f'task-{slot}', 'topic': rows[0]['topic'],
                       'requires_continuous': depends_on_continuous,
                       'source_table': 'observations', 'rows': rows})
     return items
 
 
-def validate(db, config, rows, *, original=None):
-    """Validate the materialized rows against live journal data and protection rules."""
+def validate(db, config, rows, *, original=None, for_dispatch=False):
+    """Check materialized rows and return their matching live entries."""
     try:
         if (not 0 < len(rows) <= MAX_TURNS or len({row['id'] for row in rows}) != len(rows)
                 or len({(row['skill'], row['version']) for row in rows}) != 1):
             raise ValueError('Ordinary reflection sources must form one bounded group')
-        eligible = {entry['witness']: entry for entry in _entries(db, config, original=original)}
+        entries = _entries(db, config, original=original, for_dispatch=for_dispatch)
+        eligible = {entry['witness']: entry for entry in entries}
         for row in rows:
             source = db.execute('SELECT * FROM observations WHERE id=?', (row['id'],)).fetchone()
             entry = eligible.get(row['witness'])
             if source is None or dict(source) != dict(row) or entry is None or not _same_source(db, row, entry):
                 raise ValueError('An ordinary reflection source is no longer eligible')
+        return [eligible[row['witness']] for row in rows]
     except (OSError, KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as error:
         raise ValueError('Unable to verify ordinary reflection sources') from error

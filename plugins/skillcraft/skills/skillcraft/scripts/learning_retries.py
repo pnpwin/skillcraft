@@ -205,11 +205,11 @@ def transient(result):
 
 
 @contextmanager
-def retry_policy(config, db, batch_id, witness=None):
+def retry_policy(config, db, batch_id, witness=None, *, on_declined_retry=None):
     settings = options(config['automation'], 'scheduler')
     active = (config.get('continuous_v1') and settings['retry_transient_errors']
               and config['automation'].get('reflect'))
-    token = _current.set((db, batch_id, witness) if active else None)
+    token = _current.set((db, batch_id, witness, on_declined_retry) if active else None)
     try:
         yield
     finally:
@@ -226,12 +226,12 @@ def reserve_quote_retry(config):
     context = _current.get()
     if not context or not options(config['automation'], 'continuous_learning')['reconsider_on_new_evidence']:
         return False
-    db, batch, witness = context
+    db, batch, witness = context[:3]
     return not witness or reserve_attempt(db, f'{witness}:retry:request-quote', batch) == 'reserved'
 
 
 def _binding(context, prompt, model, harness):
-    _, batch, witness = context
+    _, batch, witness = context[:3]
     fields = [batch, witness, prompt, model, harness]
     return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
@@ -281,7 +281,7 @@ def retry_number():
     return _retry_number.get()
 
 
-def run(once, prompt, output, model, **kwargs):
+def run(once, prompt, output, model, *, retry_transient=True, **kwargs):
     context = _current.get()
     if kwargs.get('mode') not in {'optimizer', 'judge'}:
         return once(prompt, output, model, **kwargs)
@@ -293,7 +293,7 @@ def run(once, prompt, output, model, **kwargs):
     from scripts.runtime import ModelLaunchDenied, require_model_consent
     from scripts.learning_after_turn import release_attempt, reserve_attempt
 
-    db, batch, witness = context
+    db, batch, witness, on_declined_retry = context
     output = Path(output)
     retry_witness = None
     harness = kwargs.get('harness', 'opencode')
@@ -311,14 +311,19 @@ def run(once, prompt, output, model, **kwargs):
                 finally:
                     _retry_number.reset(number)
         except ModelLaunchDenied as error:
-            if retry_witness:
-                release_attempt(db, retry_witness, batch)
-            error.previous_attempts = index
+            # A native reconnect can be denied after this attempt's first
+            # admission. Retain its charge as well as earlier attempts.
+            if retry_witness and not error.previous_attempts:
+                if on_declined_retry is None:
+                    release_attempt(db, retry_witness, batch)
+                else:
+                    on_declined_retry(retry_witness)
+            error.previous_attempts += index
             raise
         if retry_witness and preflight_wait(result):
             release_attempt(db, retry_witness, batch)
             return result
-        if not transient(result) or index == len(DELAYS):
+        if not retry_transient or not transient(result) or index == len(DELAYS):
             return result
         if dispatch.current() and (output / 'run.json').is_file():
             write_json(output / 'retry-pending.json', {

@@ -151,6 +151,17 @@ in `request_timing`. A task may have several attempts. A read without a
 verified snapshot cannot establish which version helped. Missing timing
 or token samples leave the corresponding measurement unknown.
 
+[`turn_capture.selection`](continuous-outcomes.md#selection-diagnostics)
+groups local hypotheses by `client`, `skill`, `version`, `visibility` and
+`basis`. The counters for possible misses, possible false triggers and
+visibility gaps are disjoint. They do not enter measured outcome rates.
+
+A checked session observation can store an optional `selection_hypothesis`
+in its local details. It contains only `operation`, `format` and `language`.
+It grants no permission. In a permitted [session selection check](learning.md#selection-examples-from-session-checks),
+the original positive and both variants have distinct evaluation IDs and a
+single opaque `group`. They add no quality cases or observations.
+
 `learning.py import-history PROJECT --json` returns one object with
 `contract` set to `skillcraft.import-history.v1`. Validate it against the
 [JSON Schema](history-import.schema.json) and follow the

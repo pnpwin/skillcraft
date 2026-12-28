@@ -126,6 +126,10 @@ still requires the applicable automation flags, evidence and publication checks.
 A source list without `selection` remains closed. To discover other skills
 alongside pinned sources, set `selection: all` and enable the policy again.
 
+A `source` pin selects a path within one scope. Project Reflect also checks
+Home for a conflicting name. If that check is incomplete, the pin alone
+cannot authorize a revision or a new skill with that name.
+
 Project discovery checks `.agents/skills`, `.codex/skills`, `.hermes/skills`,
 `.opencode/skills`, and `opencode/skills` relative to the project. Home discovery
 checks the equivalents under `HOME`, including `~/.codex/skills` and the default
@@ -185,7 +189,7 @@ Set these fields inside `automation`.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `create` | `false` | Prepare a new skill from qualifying topic evidence. Requires `selection: all`. |
+| `create` | `false` | Prepare a new skill from qualifying topic evidence. Reflect formats the name and description locally. Ambiguous metadata stays in review. Requires `selection: all`. |
 | `reflect` | `false` in authored policies. The automatic preset sets `true`. | Review a newly confirmed lesson after its completed turn and accumulated lessons in the due batch. Requires `create` or `improve`. |
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
@@ -269,6 +273,8 @@ add sources, skills, providers, cases or editable paths. An explicit source
 list, exclusions, pins and linked-target consent still apply. Enabling
 comparison alone never authorizes retaining more task content. A separate
 owner-directed `verify-now` still has its own approval checks.
+With comparison off, a confirmed file check can retain a local hypothesis
+without generating or running [selection examples](learning.md#selection-examples-from-session-checks).
 Use `status PATH` to see the source of the policy, requested flags, effective
 scope limits, task retention and reasons for restrictions. Eligibility can
 be narrower for individual targets and Hermes profile journals.
@@ -464,11 +470,30 @@ inherits periodic Improve when `periodic_review` is omitted.
 - `semantic_grouping` compares at most 12 eligible task summaries from different
   sessions using one approved, text-only comparison when local topics differ.
   Each comparison uses a single matching skill version or unbound tasks,
-  with the applicable project and profile model permissions. A comparison
-  on the early path also consumes an early reservation. Reflect rechecks
-  the original observations. `reconsider_on_new_evidence` also permits one
+  with the applicable project and profile model permissions. Before dispatch,
+  including after a wait, the worker rechecks the selected turns, their
+  summaries and the current protected examples. An early comparison costs
+  an attempt when issued. Withholding it preserves earlier attempts.
+  Reflect rechecks the original observations. `reconsider_on_new_evidence` also permits one
   focused retry of a recoverable task suggestion and new comparisons with
-  fresh evidence. Early model reservations have a shared rolling limit of 100.
+  fresh evidence. A distinct answer after a skipped request can reopen
+  the comparison under this permission. Replays of the same answer do not
+  count as new evidence. A task draft that cites sources but omits all examples
+  can use the existing quote retry for one editable local skill or a named
+  creation with an empty, fully scanned catalog. The original task group,
+  permissions, target and retry budget still apply. No examples are inferred
+  locally. An independent verdict of insufficient evidence cannot start
+  this retry. For an ordinary task draft naming one eligible local
+  skill whose body was omitted, this setting also permits one fresh
+  text-only decision using that skill's full instructions. The early path
+  reserves a separate model attempt for this decision. A transient failure
+  ends this additional comparison without another attempt.
+  For an unbound task proposing a new skill with no matches, the same
+  setting permits [checking the rest of the catalog](learning.md#checking-the-rest-of-the-catalog)
+  before staging. Each additional page reserves one attempt from the shared
+  rolling limit of 100 in 24 hours. An exhausted budget defers the page.
+  Disabling `reconsider_on_new_evidence` prevents both kinds of extra request.
+  A proposal with incomplete coverage then stays open for review.
   Independent checks and procedure comparison add usage to the batch report.
 - With session capture and an approved automation policy,
   `learning.py status PROJECT` reports [turn coverage](continuous-outcomes.md#turn-capture)
@@ -477,6 +502,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   in the owner preferences pauses new outcome records. Turning off background
   work leaves permitted local capture active. No comparison permission is
   implied by a recorded result.
+  The same controls govern [selection diagnostics](continuous-outcomes.md#selection-diagnostics).
+  They run locally when you request status, even with A/B disabled. No model or
+  additional configuration is needed.
 - The same capture and reuse controls govern [request timing](continuous-outcomes.md#request-timing).
   Read `request_timing` in the status report to compare interactive and
   background observations. The worker rechecks consent while saving background
@@ -625,9 +653,16 @@ shared approval alone keeps the profile's import setting. See
 mutually exclusive.
 
 Inferred task lessons use current enrollment and `ab_before_apply: false`.
-SkillCraft rechecks native results on two distinct inputs, skill versions and
-tool events at publication. Approved training checks and supported checks of
-the final JSON can both establish task outcomes. See [scheduled Learning](learning.md#scheduled-learning)
+SkillCraft rechecks native results, skill versions and tool events at publication.
+A supported JSON transformation recomputed on the original input can support
+one narrowly scoped local SKILL.md change after independent diff review.
+Claims of repeated success, ordinary script and reference changes, and
+native-result transfers to Home still require independent inputs.
+An isolated repair of a verified input-to-output check can also produce a
+[private hypothesis](learning.md#discovering-hypotheses-from-verified-repairs).
+For a fixed expected value, Learning records the missing independent check
+locally without a model call or candidate.
+See [scheduled Learning](learning.md#scheduled-learning)
 for the supported operations and draft-only evidence. Explicit teaching keeps
 its own publication rules.
 
@@ -813,6 +848,7 @@ for the full current option list.
 | `learning.py apply` | Project path and candidate ID | Explicit owner publication. Undo with `rollback PROJECT --candidate ID`. |
 | `learning.py rollback` | Project path and either a numeric revision ID or `--candidate ID` | Revert a Learning revision or undo an applied staged candidate, including removal of a newly published skill if its snapshot still matches. |
 | `learning.py import-hermes` | Project path and `--from-profile` | Imports verified feedback from the specified Hermes profile into shared Learning. |
+| `learning.py recover-codex` | Approved Desktop project, `--transcript`, `--session` and 1–128 distinct `--turn` values | Preview missing text pairs or add `--save` for a fully eligible selection. Use the project that owned the selected turns. For moved or voice-origin threads, only verified typed composer requests qualify. See [Desktop recovery](learning.md#automatic-enrollment-and-curation). |
 | `learning.py import-history` | Exact enrolled scope and one or more `--session` IDs | Select local Codex, OpenCode V2 or Hermes history with `--source` and `--profile`. Repeat `--turn` to select completed turns. `--preview` counts locally, `--run` processes the selected queue and `--reflect-repeated` compares 2–12 selected turns. See [source profiles and privacy](learning.md#historical-dialogues) and the [unattended JSON contract](learning.md#unattended-history-import) for `--json` and exit codes. Saved excerpts can expose undetected secrets to the configured LLM provider. |
 | `learning.py ingest` | Evaluation workspace | `--project` selects the Learning scope. `--feedback` imports reviewed feedback. `--selection` selects the grading attempt and requires `--feedback`. |
 | `learning.py status` or `preview` | Project path | Inspect version-bound evidence, eligibility, and the next action. `status` also shows revision history and suggests recovery for an approved Home with a missing scheduler registration. |

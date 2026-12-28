@@ -3,8 +3,10 @@ from contextlib import redirect_stdout
 import io
 import json
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from scripts import learning, learning_deliverables, learning_replay
+from scripts import learning, learning_deliverables, learning_reflection, learning_replay, learning_worker
 from scripts.utils import tree_hash, write_json
 from tests import test_learning_task_review as fixtures
 
@@ -64,6 +66,8 @@ class DeliverableTests(unittest.TestCase):
                 self.rotate_source = False
                 path = self.skill / 'SKILL.md'
                 path.write_text(path.read_text().replace(self.old, self.current_instruction))
+        elif 'matches' in properties:
+            proposal['matches'] = []
         output.mkdir(parents=True)
         write_json(output / 'response.txt', proposal)
         return {'status': 'completed'}
@@ -108,6 +112,145 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(candidate['basic_checks']['binding'], learning_deliverables.BINDING)
         self.assertIn('both counts', (self.skill / 'SKILL.md').read_text())
         self.assertEqual(self.batch(3)['items'], [])
+
+    def incomplete(self, *, existing=True, twice=False, duplicate=False, **fields):
+        self.current_instruction = self.old
+        self.enable(existing=existing, native=False)
+        self.capture()
+
+        def propose(prompt, output, model, **kwargs):
+            run = self.propose(prompt, output, model, **kwargs)
+            path = output / 'response.txt'
+            data = json.loads(path.read_text())
+            if duplicate:
+                data['source_ids'] *= 2
+                write_json(path, data)
+            elif twice or self.calls.count('reflect') == 1:
+                data.update(fields or {'examples': []})
+                write_json(path, data)
+            return run
+
+        self.enterContext(patch('scripts.runtime.run_model', side_effect=propose))
+        self.enterContext(patch.object(learning_worker, 'wake'))
+        self.batch()
+        self.assertEqual(self.calls, ['reflect'])
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        return self.lesson()
+
+    def test_empty_examples_get_one_fresh_decision_and_both_reviews(self):
+        first = self.incomplete()
+        self.assertEqual(first['status'], 'needs_review')
+        self.assertIn('examples', first['reason'])
+        self.assertNotIn('task_evidence', first)
+        self.assertEqual(first['lesson_id'], learning_replay.automatic_lesson(self.config, self.db))
+        learning_worker.work(self.config)
+        latest, original = learning_reflection.lesson_view(self.config, self.db)
+        self.assertEqual(original, first)
+        self.assertEqual(latest['retry_of'], first['lesson_id'])
+        self.assertEqual(latest['source_ids'], first['source_ids'])
+        self.assertEqual(latest['task_evidence'][0]['result'], self.answer)
+        self.assertEqual(latest['candidate_status'], 'applied_checked')
+        self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review', 'catalog'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_empty_examples_twice_leave_no_candidate_or_third_attempt(self):
+        self.incomplete(existing=False, twice=True)
+        learning_worker.work(self.config)
+        self.assertEqual(self.calls, ['reflect', 'reflect'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        self.assertFalse(self.skill.exists())
+
+    def test_ambiguous_quote_retry_cannot_start_another_comparison(self):
+        related = self.project.parent / '.agents/skills/search-ledger'
+        related.mkdir(parents=True)
+        (related / 'SKILL.md').write_text(
+            '---\nname: search-ledger\ndescription: Search account ledgers.\n---\nFind matching rows.\n')
+        self.incomplete()
+
+        def ambiguous(prompt, output, model, **kwargs):
+            if output.name == 'reflector-target':
+                self.calls.append('focus')
+                return {'status': 'failed'}
+            self.assertIn('search-ledger', prompt)
+            run = self.propose(prompt, output, model, **kwargs)
+            path = output / 'response.txt'
+            data = json.loads(path.read_text())
+            data['matches'].append('search-ledger')
+            write_json(path, data)
+            return run
+
+        with patch('scripts.runtime.run_model', side_effect=ambiguous):
+            learning_worker.work(self.config)
+        self.assertEqual(self.calls, ['reflect', 'reflect'])
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_empty_examples_do_not_override_opt_out(self):
+        self.policy['automation']['continuous_learning'] = {'reconsider_on_new_evidence': False}
+        self.incomplete()
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_empty_examples_do_not_retry_an_instruction_outside_editable_scope(self):
+        self.policy.update(selection='explicit', skills={self.skill.name: {
+            'source': str(self.skill.relative_to(self.project)), 'editable': ['references/*.md']}})
+        self.policy['automation']['create'] = False
+        self.incomplete()
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_missing_condition_is_not_a_quote_repair(self):
+        first = self.incomplete(applies_when='')
+        self.assertIn('applies_when', first['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_duplicate_source_ids_do_not_collapse_to_a_valid_example(self):
+        lesson = self.incomplete(duplicate=True)
+        self.assertIn('source_ids', lesson['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_insufficient_verdict_keeps_draft_private_without_quote_retry(self):
+        self.enable(native=False)
+        self.supported = False
+        self.capture()
+        self.batch()
+        lesson, = learning_reflection.lesson_view(self.config, self.db)
+        self.assertEqual(lesson['candidate_status'], 'staged')
+        self.assertEqual(lesson['verification_status'], 'needs_review')
+        self.assertIn('insufficient', lesson['verification_reason'])
+        self.assertIn('staged', lesson['verification_reason'])
+        self.assertNotIn(self.answer, lesson['verification_reason'])
+        self.assertNotIn('applied_version', lesson)
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+        self.assertEqual(self.calls, ['reflect', 'outcome'])
+        self.assertFalse(self.skill.exists())
+
+    def test_explicit_skip_does_not_need_examples_or_trigger_recovery(self):
+        lesson = self.incomplete(decision='skip', source_ids=[], examples=[], reason=self.answer)
+        self.assertEqual(lesson['status'], 'nothing_to_save')
+        self.assertNotIn(self.answer, lesson['reason'])
+        self.assertIn('verifiable', lesson['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_covered_procedure_skip_is_not_reported_as_missing_proof(self):
+        lesson = self.incomplete(decision='skip', source_ids=[], examples=[], reason='already_covered')
+        self.assertEqual(lesson['status'], 'nothing_to_save')
+        self.assertIn('already covered', lesson['reason'])
+        self.assertNotIn('independent success', lesson['reason'])
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_existing_skip_responses_keep_their_distinct_reasons(self):
+        for reason, expected in (('Already covered.', 'already covered'),
+                                 ('No reusable change', 'No reusable step'),
+                                 ('Already covered. ' + self.answer, 'without a recognized reason')):
+            with self.subTest(reason=reason):
+                case = DeliverableTests()
+                case.setUp()
+                try:
+                    lesson = case.incomplete(decision='skip', source_ids=[], examples=[], reason=reason)
+                finally:
+                    case.doCleanups()
+                self.assertIn(expected, lesson['reason'])
+                self.assertNotIn(self.answer, lesson['reason'])
 
     def stage_original_rebase(self):
         self.enable(existing=True, native=False)
@@ -254,15 +397,34 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(self.calls, ['reflect', 'outcome', 'review'])
         self.assertFalse(self.skill.exists())
 
+    def test_unknown_home_names_cannot_authorize_creation(self):
+        self.enable(native=False)
+        personal = Path.home() / '.hermes/skills/report-owners'
+        personal.mkdir(parents=True)
+        (personal / 'SKILL.md').write_text(self.document('Personal guidance.'))
+        self.capture()
+        iterdir = Path.iterdir
+
+        def unavailable(path):
+            if path == personal.parent:
+                raise OSError('temporary catalog error')
+            return iterdir(path)
+
+        with patch.object(Path, 'iterdir', unavailable):
+            self.batch()
+        self.assertFalse(self.skill.exists())
+        self.assertFalse(learning.staged_candidates(self.config['state']))
+        self.assertEqual(self.lesson()['status'], 'needs_review')
+        self.assertNotIn('catalog', self.calls)
+
     def test_other_runtimes_personal_names_are_reserved_without_claiming_codex_coverage(self):
-        from pathlib import Path
         from scripts.learning_reflection import _catalog
         self.enable(native=False)
         personal = Path.home() / '.hermes/skills/writing/report-owners'
         personal.mkdir(parents=True)
         (personal / 'SKILL.md').write_text(self.document('Personal guidance.'))
         reserved = set()
-        catalog, _, _ = _catalog(self.config, {}, [], tasks=True, codex_reserved=reserved)
+        catalog, _, _ = _catalog(self.config, {}, [], tasks=True, codex_only=True, reserved_names=reserved)
         self.assertNotIn('report-owners', catalog)
         self.assertIn('report-owners', reserved)
         self.assertIn('report-owners', _catalog(self.config, {}, [], tasks=True)[0])
@@ -273,7 +435,7 @@ class DeliverableTests(unittest.TestCase):
         alias = Path.home() / '.agents/skills/report-owners'
         alias.parent.mkdir(parents=True, exist_ok=True)
         alias.symlink_to(personal)
-        self.assertIn('report-owners', _catalog(self.config, {}, [], tasks=True, codex_reserved=set())[0])
+        self.assertIn('report-owners', _catalog(self.config, {}, [], tasks=True, codex_only=True)[0])
 
     def test_no_publication_without_auto_apply(self):
         self.policy['automation']['auto_apply'] = False
