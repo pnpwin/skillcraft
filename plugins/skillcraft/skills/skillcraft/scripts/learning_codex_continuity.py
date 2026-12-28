@@ -204,6 +204,10 @@ def _sources(db, config, profile, stamp, *, owners=None):
     # even on denial so a provisional response cannot replace a held result.
     db.execute('SAVEPOINT goal_sources')
     try:
+        if owners:
+            # A savepoint alone does not acquire a snapshot. Let a pending
+            # writer finish before checking Home, without selecting answers.
+            db.execute('SELECT 1 FROM codex_continuations LIMIT 1').fetchone()
         keys = owners or db.execute('SELECT session,owner FROM codex_continuations')
         result = dict.fromkeys(map(tuple, keys))
         if not result or stamp is None or _current_stamp(config, profile) != stamp:

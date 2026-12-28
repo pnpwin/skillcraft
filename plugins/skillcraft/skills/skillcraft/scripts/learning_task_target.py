@@ -137,6 +137,19 @@ class PageTooLarge(ValueError):
     """Split this catalog page before reserving a model attempt."""
 
 
+def _input_version(config, db):
+    """Detect input changes across a check, in addition to verifying approved bytes."""
+    from scripts.learning import local_path
+    from scripts.learning_experience import protected_file_paths
+
+    files = {}
+    for path in protected_file_paths(config):
+        root = config['root']
+        info = local_path(root, path.relative_to(root).as_posix()).lstat()
+        files[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return db.execute('PRAGMA data_version').fetchone()[0], files
+
+
 @contextmanager
 def comparison_inputs(config, db, rows, material, *, current=None):
     """Recheck only this comparison's inputs at admission, including after a wait."""
@@ -147,13 +160,17 @@ def comparison_inputs(config, db, rows, material, *, current=None):
 
     def recheck(_):
         try:
-            selected = learning_tasks.validate(db, config, rows, for_dispatch=True)
-            withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
-            # Checking the catalog and protected examples can itself wait.
-            # Finish with just the selected checkpoints, without taking a writer.
-            if (not _contains_holdout_text(material, withheld) and (current is None or current())
-                    and checkpoints_current(db, config, selected, read_only=True)):
-                return
+            # A journal commit or file replacement while checking other
+            # inputs can be unrelated. Allow one fresh pass before deferring.
+            for _pass in range(2):
+                before = _input_version(config, db)
+                selected = learning_tasks.validate(db, config, rows, for_dispatch=True)
+                withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
+                if (_contains_holdout_text(material, withheld) or (current is not None and not current())
+                        or not checkpoints_current(db, config, selected, read_only=True)):
+                    break
+                if before == _input_version(config, db):
+                    return
         except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
             raise ModelLaunchDenied('Cannot verify task catalog inputs') from error
         raise ModelLaunchDenied('Task catalog inputs changed before dispatch')

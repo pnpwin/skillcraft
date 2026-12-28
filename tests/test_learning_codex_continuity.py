@@ -106,6 +106,21 @@ class CodexGoalFixture(unittest.TestCase):
 
 
 class CodexContinuityTests(CodexGoalFixture):
+    def test_selected_checkpoint_opens_a_metadata_snapshot_before_reading_the_answer(self):
+        self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL))
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        profile = continuity._profile(self.config)
+        stamp = continuity._current_stamp(self.config, profile)
+        statements = []
+        with learning.connection(self.config) as db:
+            db.set_trace_callback(statements.append)
+            result, _ = continuity._sources(db, self.config, profile, stamp, owners=[(SESSION, OWNER)])
+            db.set_trace_callback(None)
+            self.assertFalse(db.in_transaction)
+        self.assertEqual(result, {(SESSION, OWNER): ANSWER})
+        reads = [sql.lower() for sql in statements if 'from codex_continuations' in sql.lower()]
+        self.assertNotIn('answer', reads[0])
+
     def test_only_one_owner_task_is_eligible_at_pause_or_completion(self):
         self.write(self.root() + self.goal() + self.end(GOAL, 'An unchecked intermediate report.'))
         self.assertEqual(self.reconcile()['recovered'], 1)

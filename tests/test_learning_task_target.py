@@ -222,6 +222,52 @@ class MissingContextTests(unittest.TestCase):
     def test_initial_comparison_rechecks_holdout_files_for_short_tasks(self):
         self.check_late_protection()
 
+    def check_refreshed_inputs(self, *, journal=False, unstable=False):
+        from scripts import learning_tasks
+
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.enable(existing=True)
+        f.capture('west')
+        f.capture('east')
+        task, = learning_tasks.plan(f.db, f.config)
+        f.db.commit()
+        checks = []
+
+        def current():
+            checks.append(True)
+            if unstable or len(checks) == 1:
+                if journal:
+                    with learning.connection(f.config) as writer:
+                        case = dict(id='other', group='other', prompt='Summarize an unrelated forecast.', protect=True)
+                        learning_observations.save_protected_cases(writer, f.skill.name, 'v1', [case])
+                else:
+                    # A new file identity with identical approved bytes is still eligible.
+                    path = f.project / 'evals/held.json'
+                    updated = path.with_suffix('.tmp')
+                    updated.write_bytes(path.read_bytes())
+                    updated.replace(path)
+            return True
+
+        with learning_task_target.comparison_inputs(f.config, f.db, task['rows'], {}, current=current):
+            if unstable:
+                with self.assertRaises(runtime.ModelLaunchDenied):
+                    runtime.require_model_consent()
+            else:
+                runtime.require_model_consent()
+        self.assertEqual(len(checks), 2)
+        self.assertFalse(f.db.in_transaction)
+
+    def test_comparison_rechecks_an_unrelated_journal_commit_without_losing_the_call(self):
+        self.check_refreshed_inputs(journal=True)
+
+    def test_comparison_rechecks_a_replaced_fixture_without_losing_the_call(self):
+        self.check_refreshed_inputs()
+
+    def test_comparison_defers_repeated_changes_without_looping(self):
+        self.check_refreshed_inputs(unstable=True)
+
     def test_newly_protected_instruction_cannot_reach_the_second_request(self):
         instruction = 'Arrange the dated items into the approved monthly summary.'
         for stage in ('reflector', 'reflector-target', 'unrelated'):
