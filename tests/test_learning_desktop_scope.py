@@ -259,6 +259,40 @@ class DesktopScopeTests(TestCase):
             self.assertFalse(priority.foreground())
             self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
 
+    def test_expired_signal_is_not_renewed_by_a_late_submit_or_used_after_a_wait(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        entry = self.event(b, turn=turn, name='UserPromptSubmit')
+        now = int(self.stamp.timestamp())
+        with (mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64),
+              mock.patch.object(terminal.clock, 'now_ms', return_value=1000) as tick,
+              mock.patch.object(terminal.time, 'time', return_value=now) as wall):
+            self.hook(entry, missing_receipt=True)
+            self.assertTrue(priority.foreground())
+            execute = registry.Inspection.execute
+
+            def expire_during_receipt(db, sql, *args):
+                cursor = execute(db, sql, *args)
+                if "SELECT 1 FROM messages WHERE harness='codex'" in sql:
+                    tick.return_value += priority.MAX_OPEN_SECONDS * 1000
+                    wall.return_value += priority.MAX_OPEN_SECONDS
+                return cursor
+
+            with (self.subTest(stage='wait'), mock.patch.object(registry.Inspection, 'execute', expire_during_receipt),
+                  mock.patch.object(terminal, '_probe', side_effect=AssertionError('expired during receipt lookup'))):
+                self.assertFalse(priority.foreground())
+            self.assertFalse(priority.foreground())
+            with self.subTest(stage='redelivery'):
+                self.hook(entry, missing_receipt=True)
+                self.assertFalse(priority.foreground())
+                self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+                self.hook(entry)
+                self.assertFalse(priority.foreground())
+
     def test_pending_signal_checks_the_inherited_workspace_before_reading_the_terminal(self):
         from scripts import learning_scheduler
 

@@ -86,9 +86,12 @@ def reference(config, session, turn, meta, *, scoped=False):
                                and attribution.get('turn_id', turn) == turn
                                and attribution.get('root_turn_id', turn) == turn)
                     if started and scoped:
-                        _, reason = desktop._start_details(row, data, desktop._approval_stamp(config),
-                                                           session, turn, strict=True, priority_only=True)
-                        if reason:
+                        from scripts.learning_priority import MAX_OPEN_SECONDS
+
+                        began, reason = desktop._start_details(row, data, desktop._approval_stamp(config),
+                                                               session, turn, strict=True, priority_only=True)
+                        # A redelivered Submit must not reopen an expired turn.
+                        if reason or int(time.time() * 1000) - began >= MAX_OPEN_SECONDS * 1000:
                             return
                     context = False
                 elif (started and row['type'] == 'event_msg' and data.get('type') in desktop.ABORTED | {'task_complete'}
@@ -182,24 +185,24 @@ def scoped_activity(db, config, event, provider):
     return True
 
 
-def _pending(record):
+def _fresh(item):
     from scripts.learning_priority import MAX_OPEN_SECONDS
 
+    if not isinstance(item, dict):
+        return False
+    boot = clock.boot_id()
+    if boot and item.get('boot'):
+        start = clock.number(item.get('start'))
+        return item['boot'] == boot and start is not None and 0 <= clock.now_ms() - start < MAX_OPEN_SECONDS * 1000
+    wall = clock.number(item.get('wall'))
+    return wall is not None and 0 <= int(time.time()) - wall < MAX_OPEN_SECONDS
+
+
+def _pending(record):
     pending = record.get('codex_pending') if record else None
     if not isinstance(pending, dict):
         return {}
-    now, boot, tick = int(time.time()), clock.boot_id(), clock.now_ms()
-
-    def fresh(item):
-        if not isinstance(item, dict):
-            return False
-        if boot and item.get('boot'):
-            start = clock.number(item.get('start'))
-            return item['boot'] == boot and start is not None and 0 <= tick - start < MAX_OPEN_SECONDS * 1000
-        wall = clock.number(item.get('wall'))
-        return wall is not None and 0 <= now - wall < MAX_OPEN_SECONDS
-
-    return {k: v for k, v in pending.items() if fresh(v)}
+    return {k: v for k, v in pending.items() if _fresh(v)}
 
 
 def pending_activity(config, event, provider):
@@ -291,7 +294,7 @@ def pending_providers(db, record, config, *, dry_run):
         # the indexed receipt for this exact turn, never the message text.
         closed = db.execute("""SELECT 1 FROM messages WHERE harness='codex' AND session=? AND turn=?
                                AND role IN ('assistant','abandoned')""", (session, turn)).fetchone()
-        if closed or not _peer_approved(selected, item['ref']):
+        if closed or not _peer_approved(selected, item['ref']) or not _fresh(item):
             del pending[identity]
             continue
         try:
@@ -303,7 +306,7 @@ def pending_providers(db, record, config, *, dry_run):
                 pending[identity] = {**item, 'ref': [stamp, result[0], grant, result[1]]}
         except _INVALID:
             pass  # An unavailable rollout cannot prove the request ended.
-        if not _peer_approved(selected, item['ref']):
+        if not _peer_approved(selected, item['ref']) or not _fresh(item):
             del pending[identity]
             continue
         active.add(timing._opaque(item.get('provider')))
