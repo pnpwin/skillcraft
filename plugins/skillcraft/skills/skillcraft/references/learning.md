@@ -1204,8 +1204,10 @@ instructions that quote a complete approved holdout fixture, even inside
 a larger example. A missing comparison cannot justify creating a new skill.
 Before sending the first task comparison or a follow-up, including after
 a wait, Reflect rechecks the selected tasks and prepared text against the
-current permissions and protected examples. A withdrawn Goal or a newly
-protected input stops the request before dispatch. A denied request that
+current permissions and protected examples. This includes any appended
+script and reference text and the approved holdout file hashes, even for
+short tasks. A withdrawn Goal or a newly protected input stops the
+request before dispatch. A denied request that
 never started uses no attempt. A later denial during a retry or reconnect
 preserves the earlier admission. These checks also apply when choosing
 between skills.

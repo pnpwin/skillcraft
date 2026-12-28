@@ -145,7 +145,7 @@ def comparison_inputs(config, db, rows, material, *, current=None):
 
     def recheck(_):
         try:
-            learning_tasks.validate(db, config, rows)
+            learning_tasks.validate(db, config, rows, for_dispatch=True)
             withheld, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
             if not _contains_holdout_text(material, withheld) and (current is None or current()):
                 return

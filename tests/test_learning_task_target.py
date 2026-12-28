@@ -175,6 +175,53 @@ class MissingContextTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertFalse(learning.staged_candidates(f.config['state']))
 
+    def check_late_protection(self, *, path=None, text=None):
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        if path:
+            before = f.prepare_native_resource(path)
+        else:
+            f.enable(existing=True)
+            before = tree_hash(f.skill)
+            # No native file proof or extended message that would independently
+            # require reading the holdout fixture during task validation.
+            f.native = False
+            f.capture('west')
+            f.capture('east')
+        prepared, sent = [], []
+
+        def send(prompt, output, model, **kwargs):
+            payload = prompt[prompt.index('{"turns":'):]
+            _, end = json.JSONDecoder().raw_decode(payload)
+            if path:
+                encoded = json.dumps(text)[1:-1]
+                self.assertNotIn(encoded, payload[:end])
+                self.assertIn(encoded, payload[end:])
+                protect(f, text)
+            else:
+                self.assertIn(f.old, payload[:end])
+                (f.project / 'evals/held.json').write_text(f.old)
+            prepared.append(output.name)
+            runtime.require_model_consent()
+            sent.append(output.name)
+            return {'status': 'failed'}
+
+        with patch.object(runtime, 'run_model', side_effect=send):
+            f.batch()
+        self.assertEqual(prepared, ['reflector'])
+        self.assertEqual(sent, [])
+        self.assertEqual(tree_hash(f.skill), before)
+
+    def test_initial_comparison_rechecks_an_appended_script(self):
+        self.check_late_protection(path='scripts/owners.py', text='VALUE = "initial"')
+
+    def test_initial_comparison_rechecks_an_appended_reference(self):
+        self.check_late_protection(path='references/owners.md', text='Inspect transfers.')
+
+    def test_initial_comparison_rechecks_holdout_files_for_short_tasks(self):
+        self.check_late_protection()
+
     def test_newly_protected_instruction_cannot_reach_the_second_request(self):
         instruction = 'Arrange the dated items into the approved monthly summary.'
         for stage in ('reflector', 'reflector-target', 'unrelated'):

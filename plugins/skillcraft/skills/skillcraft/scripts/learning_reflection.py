@@ -2458,7 +2458,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             try:
                 # The first request can wait just like a focused comparison.
                 # Limit its input guard to this call, including native retries.
-                with comparison_inputs(config, db, rows, material) if tasks else nullcontext():
+                inputs = (material, script_files, reference_files)
+                with comparison_inputs(config, db, rows, inputs) if tasks else nullcontext():
                     run = run_model(prompt, attempt, optimizer_model, **run_options)
             except ModelLaunchDenied as error:
                 # Input checks may stop a saved retry before the retry loop
