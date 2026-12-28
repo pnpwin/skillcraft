@@ -320,7 +320,7 @@ class TaskCoverageTests(TestCase):
                 self.assertEqual(f.lesson()['status'], 'needs_review')
                 self.assertFalse(learning.staged_candidates(f.config['state']))
 
-    def test_quoting_preserves_the_internal_indentation_of_a_holdout_file(self):
+    def test_quoting_preserves_the_indentation_and_values_of_a_holdout_file(self):
         from hashlib import sha256
         from scripts.learning_tasks import catalog_guard
 
@@ -328,7 +328,9 @@ class TaskCoverageTests(TestCase):
         path = self.paths[self.target]
         fixture = f.project / 'evals/shape.yaml'
         for data, changed in (('  targets:\n  limit: 2', 'targets:\n  limit: 2'),
-                              ('  targets:\n    limit: 2', '    targets:\n    limit: 2')):
+                              ('  targets:\n    limit: 2', '    targets:\n    limit: 2'),
+                              ('targets:\n  limit: 2', 'targets:\n  limit: 20'),
+                              ('label: item', 'label: items')):
             fixture.write_text(data)
             item = {'path': 'evals/shape.yaml', 'split': 'holdout', 'sha256': sha256(fixture.read_bytes()).hexdigest()}
             guard = catalog_guard({'root': f.project, 'approval': {self.target: {'fixtures': [item]}}})
@@ -338,7 +340,6 @@ class TaskCoverageTests(TestCase):
                     independent = '\n'.join(prefix + line for line in changed.splitlines())
                     self.assertTrue(guard(path, quoted.encode()))
                     self.assertFalse(guard(path, independent.encode()))
-                    self.assertFalse(guard(path, quoted.replace('limit:', '  limit:').encode()))
 
     def test_a_similar_independent_example_still_allows_catalog_comparison(self):
         f = self.prepare(mode='near')

@@ -84,20 +84,26 @@ def _contains_fixture(text, body):
 
 def _catalog_fixture(text, body):
     """A multiline example can have prose before it or a common Markdown prefix."""
+    def inside_word(position):
+        return position > 0 and re.match(r'\w\w', text[position - 1:position + 1])
+
     first, newline, _ = body.partition('\n')
-    if not newline:
-        return _contains_fixture(text, body)
+    head = first + newline
+    breaks = body.count('\n')
     start = 0
-    while (at := text.find(first + newline, start)) >= 0:
-        start = at + len(first) + 1
-        prefix = text[text.rfind('\n', 0, at) + 1:at]
+    while (at := text.find(head, start)) >= 0:
+        start = at + len(head)
+        if inside_word(at):
+            continue
+        prefix = text[text.rfind('\n', 0, at) + 1:at] if newline else ''
         # A substring starting partway through a line's indentation can
         # change YAML structure. Require the same prefix on every line.
-        if not prefix or prefix.strip(' \t>'):
-            if text.startswith(body, at):
-                return True
-        elif (len(body) + len(prefix) * body.count('\n') <= len(text) - at
-              and text.startswith(body.replace('\n', '\n' + prefix), at)):
+        if prefix.strip(' \t>'):
+            prefix = ''
+        end = at + len(body) + len(prefix) * breaks
+        if end > len(text) or inside_word(end):
+            continue
+        if text.startswith(body.replace('\n', '\n' + prefix) if prefix else body, at):
             return True
     return False
 
