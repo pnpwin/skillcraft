@@ -2278,9 +2278,10 @@ without either clock, the private scheduler remembers when it first saw
 the unresolved sequence. A dry run leaves this clock untouched. An
 unverifiable terminal can delay work for up to six hours. This includes
 older Codex starts without a file reference and a changed or unavailable
-rollout. This expiry protects the queue after a crash. A repeated Desktop
-Submit cannot recreate a scoped reservation for a turn whose verified
-start is already six hours old.
+rollout. This expiry protects the queue after a crash. Scoped Desktop
+reservations count elapsed time from the verified native start, capped
+at the receipt time. Waiting for a lock or repeating Submit does not
+restart the six hours.
 An exceptionally long turn can outlive the hint. Collection that is disabled
 or unavailable supplies no live receipt. The ordinary idle check still applies.
 

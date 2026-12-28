@@ -293,6 +293,33 @@ class DesktopScopeTests(TestCase):
                 self.hook(entry)
                 self.assertFalse(priority.foreground())
 
+    def test_duplicate_waiting_for_registry_cannot_restart_the_lifetime(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        entry = self.event(b, turn=turn, name='UserPromptSubmit')
+        edit = registry.edit
+        with (mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64),
+              mock.patch.object(terminal.clock, 'now_ms', return_value=2000) as tick,
+              mock.patch.object(terminal.time, 'time', return_value=int(self.stamp.timestamp())) as wall):
+            self.hook(entry, missing_receipt=True)
+            wall.return_value += priority.MAX_OPEN_SECONDS - 1
+            tick.return_value += (priority.MAX_OPEN_SECONDS - 1) * 1000
+            self.assertTrue(priority.foreground())
+
+            def wait_for_registry(*args, **kwargs):
+                wall.return_value += 1
+                tick.return_value += 1000
+                return edit(*args, **kwargs)
+
+            with mock.patch.object(registry, 'edit', side_effect=wait_for_registry):
+                self.hook(entry, missing_receipt=True)
+            self.assertFalse(priority.foreground())
+            self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+
     def test_pending_signal_checks_the_inherited_workspace_before_reading_the_terminal(self):
         from scripts import learning_scheduler
 

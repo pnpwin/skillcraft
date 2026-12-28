@@ -50,7 +50,7 @@ def _source(event, session, root, profile, scoped):
 
 
 def reference(config, session, turn, meta, *, scoped=False):
-    """Pin a live, top-level request. Never discover transcripts by directory scan."""
+    """Pin a live, top-level request. Scoped references also carry the native start clock."""
     try:
         if (not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn)
                 or not isinstance(meta.get('timing'), dict) or meta['timing'].get('live') is not True):
@@ -71,6 +71,7 @@ def reference(config, session, turn, meta, *, scoped=False):
                 stream.seek(size - _TAIL)
                 stream.readline(_TAIL)
             started = context = False
+            began = None
             while stream.tell() < size:
                 line = stream.readline(size - stream.tell())
                 if not line.endswith(b'\n'):
@@ -86,12 +87,9 @@ def reference(config, session, turn, meta, *, scoped=False):
                                and attribution.get('turn_id', turn) == turn
                                and attribution.get('root_turn_id', turn) == turn)
                     if started and scoped:
-                        from scripts.learning_priority import MAX_OPEN_SECONDS
-
                         began, reason = desktop._start_details(row, data, desktop._approval_stamp(config),
                                                                session, turn, strict=True, priority_only=True)
-                        # A redelivered Submit must not reopen an expired turn.
-                        if reason or int(time.time() * 1000) - began >= MAX_OPEN_SECONDS * 1000:
+                        if reason:
                             return
                     context = False
                 elif (started and row['type'] == 'event_msg' and data.get('type') in desktop.ABORTED | {'task_complete'}
@@ -102,7 +100,16 @@ def reference(config, session, turn, meta, *, scoped=False):
                     if not context:
                         return
             if started and context:
-                return stamp, size, grant, _token(stream, source, grant, turn, size)
+                ref = stamp, size, grant, _token(stream, source, grant, turn, size)
+                if not scoped:
+                    return ref
+                # Waiting for a lock or receiving the same Submit again must
+                # not give the verified turn another full lifetime.
+                now = int(time.time() * 1000)
+                age = max(0, now - began)
+                tick = clock.now_ms() - age
+                return ref, dict(boot=clock.boot_id() if tick >= 0 else None, start=max(0, tick),
+                                 wall=min(now, began) // 1000)
     except _INVALID:
         return None
 
@@ -175,13 +182,17 @@ def scoped_activity(db, config, event, provider):
         return
     if event['hook_event_name'] != 'UserPromptSubmit' or not timing.active(db) or not approved(config, None):
         return
-    ref = reference(config, session, turn, {'timing': {'live': True}, 'rollout': event['transcript_path']}, scoped=True)
-    if not ref or not approved(config, ref) or not _scoped(db, create=True):
+    meta = {'timing': {'live': True}, 'rollout': event['transcript_path']}
+    start = reference(config, session, turn, meta, scoped=True)
+    if not start:
+        return
+    ref, anchor = start
+    if not approved(config, ref) or not _fresh(anchor) or not _scoped(db, create=True):
         return
     now = int(time.time())
     db.execute('DELETE FROM codex_scoped_starts WHERE observed_at<=?', (now - MAX_OPEN_SECONDS,))
     db.execute('INSERT OR IGNORE INTO codex_scoped_starts VALUES(?,?,?,?,?,?,?,?,?,?)',
-               (session, turn, *ref, clock.boot_id(), clock.now_ms(), timing._tag('provider', provider), now))
+               (session, turn, *ref, anchor['boot'], anchor['start'], timing._tag('provider', provider), anchor['wall']))
     return True
 
 
@@ -224,9 +235,10 @@ def pending_activity(config, event, provider):
         if not approved(config, None):
             return
         meta = {'timing': {'live': True}, 'rollout': event['transcript_path']}
-        ref = reference(config, session, turn, meta, scoped=True)
-        if not ref:
+        start = reference(config, session, turn, meta, scoped=True)
+        if not start:
             return
+        ref, anchor = start
     # A matching Stop is authoritative even when no terminal line follows.
     # Wait for the registry writer within the callback's existing deadline.
     with registry.edit() as records:
@@ -236,11 +248,10 @@ def pending_activity(config, event, provider):
         pending = _pending(record)
         if stop:
             pending.pop(identity, None)
-        elif approved(config, ref):
+        elif approved(config, ref) and _fresh(anchor):
             workspace = str(Path(event['cwd']).relative_to(config['root']))
-            pending.setdefault(identity, dict(ref=list(ref), boot=clock.boot_id(), start=clock.now_ms(),
-                                              provider=timing._tag('provider', provider),
-                                              workspace=workspace, wall=int(time.time())))
+            pending.setdefault(identity, dict(ref=list(ref), **anchor, provider=timing._tag('provider', provider),
+                                              workspace=workspace))
         if pending:
             record['codex_pending'] = pending
         else:
