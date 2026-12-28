@@ -478,7 +478,7 @@ def _independent_creation_inputs(db, splits, rows, payload):
 
     matches, _ = _holdout_text_matches(
         splits['holdout'], author_limits=(_PROMPT_EXCERPT, _CONFIRMATION_EXCERPT))
-    return (not _contains_holdout_text(payload, matches, include_keys=True)
+    return (not _contains_holdout_text(payload, matches, json_fields=True)
             and _splits_are_independent(db, splits, rows))
 
 

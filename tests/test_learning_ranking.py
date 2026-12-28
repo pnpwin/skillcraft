@@ -186,6 +186,7 @@ class LearningRankingTests(unittest.TestCase):
             (long_task, long_task[:700]),
             (long_task, long_task[:500]),
             ("+++", None),
+            ("984153068421", {"fixture": 984153068421}),
         ), 1):
             with self.subTest(batch=batch):
                 self.assert_disjoint_check_required(config, row, held, excerpt or held, batch)
@@ -195,8 +196,8 @@ class LearningRankingTests(unittest.TestCase):
         for split, task in (("train", "Create the ordinary action list."), ("holdout", held)):
             case = {"id": split, "prompt": task}
             if split == "train":
-                case["checks"] = [{"type": "json_equals", "file": "output.json",
-                                   "value": [{f"Quoted request: {quote} (expected)": "Ada"}]}]
+                value = quote if isinstance(quote, dict) else {f"Quoted request: {quote} (expected)": "Ada"}
+                case["checks"] = [{"type": "json_equals", "file": "output.json", "value": [value]}]
             path = self.root / f"{split}.json"
             path.write_text(json.dumps({"evals": [case]}), encoding="utf-8")
             snapshots[split] = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}

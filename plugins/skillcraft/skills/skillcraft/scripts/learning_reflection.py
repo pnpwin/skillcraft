@@ -517,15 +517,16 @@ def _holdout_text_matches(holdout, *, task_text=False, author_limits=()):
     return matches, prompts
 
 
-def _contains_holdout_text(value, matches, *, include_keys=False):
+def _contains_holdout_text(value, matches, *, json_fields=False):
     if isinstance(value, str):
         return matches(value)
     if isinstance(value, dict):
         # A JSON check can use user-provided strings as property names.
-        value = value.items() if include_keys else value.values()
+        value = value.items() if json_fields else value.values()
     elif not isinstance(value, (list, tuple)):
-        return False
-    return any(_contains_holdout_text(item, matches, include_keys=include_keys) for item in value)
+        # The author also receives scalar values in their JSON spelling.
+        return json_fields and matches(json.dumps(value))
+    return any(_contains_holdout_text(item, matches, json_fields=json_fields) for item in value)
 
 
 def _holdout_relation_turns(db, config):
