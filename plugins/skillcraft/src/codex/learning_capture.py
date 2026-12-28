@@ -460,7 +460,7 @@ def recovery_event(event):
                                         'stop_hook_active', 'agent_id', 'agent_type') if key in event}
 
 
-def reconcile(python, script, project, event):
+def reconcile(python, script, project, event, *, desktop_submit=False):
     transcript = event.get('transcript_path')
     session = event.get('session_id')
     if not isinstance(session, str) or not NATIVE_SESSION.fullmatch(session):
@@ -474,6 +474,12 @@ def reconcile(python, script, project, event):
     result = run_capture(python, script, project, ['observe'], 'reconcile', RECONCILE_TIMEOUT_SECONDS,
                          payload={'project': project, 'desktop_reconcile': recovery_event(event)}, receipt=True)
     if not isinstance(result, dict):
+        if desktop_submit:
+            # A busy journal can outlast the scan. Retry only the foreground
+            # signal, never the scan or direct capture of the hook's prompt.
+            hint = {**recovery_event(event), 'priority_only': True}
+            run_capture(python, script, project, ['observe'], 'reconcile', RECONCILE_TIMEOUT_SECONDS,
+                        payload={'project': project, 'desktop_reconcile': hint}, receipt=True)
         return {'status': 'scan_pending'}
     status = result.get('status')
     if status in RECOVERY_STATUSES and (status != 'reconciled' or result.get('recovered') or result.get('skipped')):
@@ -1701,7 +1707,7 @@ def capture(event):
     if automatic and not state_path:
         return 0
     if scoped_desktop:
-        recovered = reconcile(python, script, project, event)
+        recovered = reconcile(python, script, project, event, desktop_submit=prompt)
         if event_name == 'Stop' and (not recovered or recovered.get('latest') != turn):
             observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
@@ -1721,7 +1727,8 @@ def capture(event):
             observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
 
-    backfill = reconcile(python, script, project, event) if automatic and event_name == 'UserPromptSubmit' else None
+    backfill = (reconcile(python, script, project, event, desktop_submit=route == 'desktop')
+                if automatic and prompt else None)
     if prompt and requires_typed(route, backfill):
         return 0
     path = event.get('transcript_path')

@@ -108,7 +108,7 @@ def approved(config, ref):
     from scripts import learning
 
     try:
-        current = learning.config_for(config['root'], _clock_only=True)
+        current = learning.config_for(config.get('desktop_workspace', config['root']), _clock_only=True)
         return bool(current and timing.enabled(current) and current['state'] == config['state']
                     and _approval(current) == ref[2])
     except _INVALID:
@@ -174,6 +174,77 @@ def scoped_activity(db, config, event, provider):
     db.execute('DELETE FROM codex_scoped_starts WHERE observed_at<=?', (now - MAX_OPEN_SECONDS,))
     db.execute('INSERT OR IGNORE INTO codex_scoped_starts VALUES(?,?,?,?,?,?,?,?,?,?)',
                (session, turn, *ref, clock.boot_id(), clock.now_ms(), timing._tag('provider', provider), now))
+
+
+def _pending(record):
+    from scripts.learning_priority import MAX_OPEN_SECONDS
+
+    pending = record.get('codex_pending') if record else None
+    if not isinstance(pending, dict):
+        return {}
+    now = int(time.time())
+    return {k: v for k, v in pending.items() if isinstance(v, list) and len(v) == 8
+            and type(v[-1]) is int and 0 <= now - v[-1] < MAX_OPEN_SECONDS}
+
+
+def pending_activity(config, event, provider):
+    """Cover a lost Submit receipt in the existing private scheduler registration."""
+    from scripts import learning_scheduler as scheduler, learning_scheduler_registry as registry
+
+    session, turn = event['session_id'], event.get('turn_id')
+    if not isinstance(turn, str) or not desktop.UUID.fullmatch(turn) or not scheduler.policy(config):
+        return
+    scope = registry.scope(config)
+    key = registry.key(scope)
+    identity = f'{session}:{turn}'
+    stop = event['hook_event_name'] == 'Stop'
+    record = registry.read().get(key)
+    if not record or (stop and identity not in _pending(record)):
+        return
+    if not stop:
+        meta = {'timing': {'live': True}, 'rollout': event['transcript_path']}
+        ref = reference(config, session, turn, meta, scoped=True)
+        if not ref:
+            return
+    with registry.edit() as records:
+        record = records.get(key)
+        if not record or record['state'] != scope['state']:
+            return
+        pending = _pending(record)
+        if stop:
+            pending.pop(identity, None)
+        elif approved(config, ref):
+            pending.setdefault(identity, [*ref, clock.boot_id(), clock.now_ms(),
+                                          timing._tag('provider', provider), int(time.time())])
+        if pending:
+            record['codex_pending'] = pending
+        else:
+            record.pop('codex_pending', None)
+
+
+def pending_starts(db, record, config):
+    """Discount a matching terminal on a peer scan without editing the registration."""
+    pending = _pending(record)
+    if not pending or not timing._supported(db):
+        return []
+    starts = []
+    for identity, values in pending.items():
+        try:
+            db.check()
+            session, turn = identity.split(':')
+            stamp, position, grant, token, boot, tick, provider, wall = values
+            if (grant != _approval(config) or not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn)
+                    or not _DATE.fullmatch(stamp) or not timing._opaque(token) or clock.number(position) is None):
+                continue
+        except _INVALID:
+            continue
+        try:
+            if _probe(config, grant, session, turn, stamp, position, token, False, scoped=True) is True:
+                continue
+        except _INVALID:
+            pass  # An unavailable rollout cannot prove the request ended.
+        starts.append(((session, turn), boot, tick, provider, wall))
+    return starts
 
 
 def scoped_starts(db):

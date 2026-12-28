@@ -1350,6 +1350,16 @@ provider before its text is eligible. Only timing and routing metadata are
 needed for that pause. A matching Stop or a verified terminal event releases
 it. The same timing rule covers a native voice start.
 
+If the Desktop Submit scan returns no receipt, the hook makes one bounded
+attempt to protect the live request without writing to the busy journal.
+It verifies the turn and workspace again. An existing scheduler registration
+can hold the session and turn IDs, a reference to the rollout, approval and
+timing metadata and a provider digest. This fallback does not save text,
+create a timing sample or repeat the scan. Stop clears that turn's entry.
+Without Stop, a verified end, a changed approval or the usual time limit
+ends its effect. An unavailable registry or an unverifiable start can still
+leave the scheduler without a signal.
+
 In these threads, recovery skips audio and other non-composer input, generated
 requests, and turns whose workspace, attribution or original timestamps cannot
 be verified. The bounded

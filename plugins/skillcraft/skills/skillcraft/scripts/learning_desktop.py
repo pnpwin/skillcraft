@@ -12,8 +12,8 @@ from time import monotonic, time
 from scripts import learning, learning_codex_continuity as continuity, learning_home
 
 
-def _policy(project, profile, *, live=False, denial=None, recheck=False):
-    config = learning.config_for(project, trusted_internal=recheck)
+def _policy(project, profile, *, live=False, denial=None, recheck=False, priority_only=False):
+    config = learning.config_for(project, trusted_internal=recheck, _clock_only=priority_only)
     if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
     runner = (config.get('automation') or {}).get('harnesses', {}).get('codex')
@@ -31,7 +31,7 @@ def _policy(project, profile, *, live=False, denial=None, recheck=False):
                 or directory.resolve() != directory):
             return None
         config = {**config, 'desktop_workspace': project}
-    if not runner or config.get('automation_needs_approval'):
+    if priority_only or not runner or config.get('automation_needs_approval'):
         return {**config, 'context_only': True} if live else None
     # Without the original inventory we cannot rule out a read of an excluded skill.
     home = learning_home.home_configuration(config)
@@ -674,9 +674,10 @@ def reconcile(project, event):
 
 def _reconcile(project, event, session, profile, *, expected_source=None, now=None):
     denial = {'status': 'policy_inactive'}
+    priority_only = event.get('priority_only') is True
     config = _policy(project, profile, live=expected_source is None and
                      event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
-                     denial=denial)
+                     denial=denial, priority_only=priority_only)
     if not config:
         return denial
     try:
@@ -686,7 +687,15 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
     try:
         route = {'owner': str(config['root'])}
         with _desktop_rollout(event, session, project, profile, route=route, allow_cli=True) as (stream, size, native, strict):
-            from scripts.learning_codex_terminal import scoped_activity
+            from scripts.learning_codex_terminal import pending_activity, scoped_activity
+
+            live_desktop = expected_source is None and not route.get('cli')
+            if priority_only:
+                if live_desktop and event['hook_event_name'] == 'UserPromptSubmit':
+                    pending_activity(config, event, route['provider'])
+                return {'status': 'scan_pending', 'require_typed': True}
+            if live_desktop and event['hook_event_name'] == 'Stop':
+                pending_activity(config, event, route['provider'])
 
             context_only = bool(config.get('context_only') or config.get('desktop_workspace'))
             source = continuity.source_key(config, stamp, native, strict=strict, context_only=context_only)
@@ -718,8 +727,7 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
                 stale = bool(saved and saved['position'] > offset)
-                if (expected_source is None and not route.get('cli')
-                        and (require_typed or stale or event['hook_event_name'] == 'Stop')):
+                if live_desktop and (require_typed or stale or event['hook_event_name'] == 'Stop'):
                     scoped_activity(db, config, event, route['provider'])
                 if stale:
                     return {'status': 'scan_pending', 'require_typed': True}

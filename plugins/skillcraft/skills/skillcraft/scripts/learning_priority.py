@@ -113,9 +113,11 @@ def live(db, *, record=None, dry_run=True, config=None):
     from scripts import learning_codex_terminal
 
     starts = store.open_starts(db) + learning_codex_terminal.scoped_starts(db)
-    if starts and config is not None and not config.get('task_profile'):
-        ended = learning_codex_terminal.ended(db, config)
-        starts = [row for row in starts if row[0] not in ended]
+    if config is not None and not config.get('task_profile'):
+        if starts:
+            ended = learning_codex_terminal.ended(db, config)
+            starts = [row for row in starts if row[0] not in ended]
+        starts.extend(learning_codex_terminal.pending_starts(db, record, config))
     boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     active = set()
     fallback = {}

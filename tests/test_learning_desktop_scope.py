@@ -80,8 +80,13 @@ class DesktopScopeTests(TestCase):
                 'turn_id': turn, 'transcript_path': str(self.path), 'stop_hook_active': False,
                 'last_assistant_message': 'Plan checked.'}
 
-    def hook(self, event):
+    def hook(self, event, *, missing_receipt=False):
         def run(python, script, project, args, stage, timeout, *, payload, receipt):
+            nonlocal missing_receipt
+            if missing_receipt:
+                self.assertEqual(stage, 'reconcile')
+                missing_receipt = False
+                return None
             with mock.patch.object(learning.sys, 'stdin', io.StringIO(json.dumps(payload))):
                 with mock.patch.object(learning.sys, 'stdout', io.StringIO()) as output, \
                         mock.patch.dict(os.environ, {'SKILLCRAFT_CAPTURE_RECEIPT': '2'}):
@@ -90,6 +95,7 @@ class DesktopScopeTests(TestCase):
 
         with mock.patch.object(capture, 'run_capture', side_effect=run):
             self.assertEqual(capture.capture(event), 0)
+        self.assertFalse(missing_receipt)
 
     def collected(self):
         collected = []
@@ -97,6 +103,103 @@ class DesktopScopeTests(TestCase):
             with learning.connection(config) as db:
                 collected.append([row[0] for row in db.execute('SELECT turn FROM observed_turns ORDER BY turn')])
         return collected
+
+    def test_missing_submit_receipt_holds_the_matching_provider_until_stop(self):
+        from scripts import learning_dispatch, learning_scheduler
+
+        a, b = self.projects
+        x, y = self.turns[:2]
+        for config in self.configs:
+            learning_scheduler.register(config)
+        self.add_header('voice')
+        self.add_turn(b, y)
+        event = {**self.event(b, turn=y, name='UserPromptSubmit'), 'prompt': 'Private hook text.'}
+        provider = timing._tag('provider', 'fixture')
+        with learning.connection(self.configs[0]) as worker_db, learning.connection(self.configs[1]) as busy:
+            worker = learning_dispatch.Worker(self.configs[0], worker_db)
+            busy.execute('BEGIN IMMEDIATE')
+            self.hook(event, missing_receipt=True)
+            self.assertEqual(worker.demand(provider), 'foreground_active')
+            self.assertIsNone(worker.demand(timing._tag('provider', 'independent')))
+            self.assertFalse(priority.live(worker_db))
+            self.assertFalse(priority.live(busy))
+            busy.rollback()
+            self.assertEqual(worker.demand(provider), 'foreground_active')
+        self.assertEqual(self.collected(), [[], []])
+        self.assertNotIn('Private hook text.', json.dumps(registry.read()))
+        self.hook(self.event(b, turn=x, name='Stop'))
+        self.assertEqual(priority.foreground(dry_run=True), {provider})
+        self.hook(self.event(b, turn=y, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [y]])
+
+    def test_missing_submit_receipt_expires_on_terminal_without_stop(self):
+        from scripts import learning_scheduler
+
+        a, b = self.projects
+        x, y = self.turns[:2]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, x)
+        event = self.event(b, turn=x, name='UserPromptSubmit')
+        self.hook(event, missing_receipt=True)
+        self.hook(event, missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.finish(x)
+        before = registry.read()
+        self.assertFalse(priority.foreground(dry_run=True))
+        self.assertEqual(registry.read(), before)
+        self.hook(event, missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.add_turn(a, y)
+        self.hook(self.event(b, turn=y, name='UserPromptSubmit'), missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_pending_voice_signal_obeys_scope_expiry_and_approval(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[0]
+        self.add_header('voice')
+        self.add_turn(b, turn, trigger='voice')
+        event = self.event(b, turn=turn, name='UserPromptSubmit')
+        config = self.configs[1]
+        learning_scheduler.register(config)
+        with mock.patch.object(learning, 'selected_skills', side_effect=AssertionError('unexpected inventory')):
+            self.hook(event, missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.assertEqual(self.collected(), [[], []])
+        record = registry.read()[registry.key(registry.scope(config))]
+        self.assertNotIn(turn, json.dumps(learning_scheduler._public(record)))
+        self.assertNotIn('fixture', json.dumps(record['codex_pending']))
+        with mock.patch.object(terminal.time, 'time', return_value=terminal.time.time() + priority.MAX_OPEN_SECONDS), \
+                mock.patch.object(terminal, '_probe', side_effect=AssertionError('expired hint')):
+            self.assertFalse(priority.foreground())
+        marker = config['state'] / 'enabled'
+        renewed = marker.stat().st_mtime + 10
+        os.utime(marker, (renewed, renewed))
+        with mock.patch.object(terminal, '_probe', side_effect=AssertionError('old grant')):
+            self.assertFalse(priority.foreground())
+        self.hook(event, missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_missing_receipt_on_desktop_return_cannot_record_the_hook_prompt(self):
+        from scripts import learning_scheduler
+
+        a, b = self.projects
+        x, y = self.turns[:2]
+        learning_scheduler.register(self.configs[0])
+        self.add_turn(b, x)
+        self.finish(x)
+        self.add_turn(a, y, metadata=False)
+        event = self.event(a, turn=y, name='UserPromptSubmit')
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.hook({**event, 'prompt': 'Unverified hook.'}, missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.hook(self.event(a, turn=y, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
 
     def test_scoped_submit_protects_only_its_provider_without_recording_text(self):
         a, b = self.projects
