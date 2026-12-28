@@ -108,8 +108,10 @@ def reference(config, session, turn, meta, *, scoped=False):
                 now = int(time.time() * 1000)
                 age = max(0, now - began)
                 tick = clock.now_ms() - age
-                return ref, dict(boot=clock.boot_id() if tick >= 0 else None, start=max(0, tick),
-                                 wall=min(now, began) // 1000)
+                boot = clock.boot_id()
+                if boot and tick < 0:
+                    return  # A redelivered start predates this boot.
+                return ref, dict(boot=boot, start=max(0, tick), wall=min(now, began) // 1000)
     except _INVALID:
         return None
 

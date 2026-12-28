@@ -255,6 +255,13 @@ class DesktopScopeTests(TestCase):
             self.assertTrue(priority.foreground())
             boot.return_value = '2' * 64
             self.assertFalse(priority.foreground())
+            # The old callback arrives 30 minutes after its start, one
+            # minute into this boot. It cannot become a wall-only hold.
+            with (mock.patch.object(terminal.clock, 'now_ms', return_value=60_000),
+                  mock.patch.object(terminal.time, 'time', return_value=self.stamp.timestamp() + 1800)):
+                for missing in (True, False):
+                    self.hook(self.event(b, turn=y, name='UserPromptSubmit'), missing_receipt=missing)
+                    self.assertFalse(priority.foreground())
             boot.return_value = None
             self.assertFalse(priority.foreground())
             self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
