@@ -161,6 +161,8 @@ class SelectionExamplesTests(unittest.TestCase):
                              ('Sort by date, keeping the specialHandling field.', 'by date'),
                              ('Сортируй по дате, сохраняя столбец категории.', 'по дате'),
                              ('Упорядочь счета по дате и верни таблицу.', 'по дате'),
+                             ('Order by date. Save the table to meetings-Cordelia.csv.', 'by date'),
+                             ('Сортируй по дате и сохрани список в meetings-Cordelia.csv.', 'по дате'),
                              ('Export the records and order them by date.', 'by date'),
                              ('Sort by date: 2026-03-11,Zoe, 2025-02-01,Ada.', 'by date'),
                              ('Sort dates: 2026-03-02, 2025-02-01.', 'by date'),

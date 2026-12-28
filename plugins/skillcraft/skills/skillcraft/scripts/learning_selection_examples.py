@@ -78,7 +78,8 @@ def _date_sort(request, tail):
                         r'сумм[уы]|владельц(?:а|ев)|метк[уи]|валют[уы]|приоритеты?)(?: [\w-]+)?)(?: в)?', part):
             continue
         if re.fullmatch(r'(?:(?:export|return|write|верни|запиши|выгрузи)(?: (?:the )?[\w-]+)?|'
-                        r'(?:save|сохрани)(?: (?:the )?(?:file|result|output|файл|результат|csv|tsv|txt|md|json))?)'
+                        r'(?:save|сохрани)(?: (?:the )?(?:file|result|output|list|table|файл|результат|список|'
+                        r'таблицу|csv|tsv|txt|md|markdown|json))?)'
                         r'(?: (?:as|in|to|в))?', part):
             continue
         sorts.append(part)
