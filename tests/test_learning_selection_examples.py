@@ -108,6 +108,32 @@ class SelectionExamplesTests(unittest.TestCase):
         self.assertIn('вместе с повторами', pair['trigger_negatives'][0])
         self.assertEqual(pair['prompt'].split('. ', 1)[1], pair['trigger_negatives'][0].split('. ')[-1])
 
+    def test_require_an_unambiguous_date_sort_before_adding_a_positive(self):
+        source = self.held[0]
+        for request in ('Sort rows by owner and keep the date column.',
+                        'Отсортируй строки по имени, сохрани поле даты.',
+                        'Sort dates by owner.', 'Упорядочь даты по имени.',
+                        'Sort rows by date and owner.', 'Сортируй по дате, затем по имени.',
+                        'Sort the rows with dates.', 'Отсортируй строки по датчику.',
+                        'Sort rows by updated date.', 'Упорядочь записи по дате создания.'):
+            with self.subTest(request=request):
+                held = dict(source, prompt=request)
+                self.assertIsNone(session_pair(self.config, self.train, [held]))
+                self.assertEqual(held['prompt'], request)
+                self.assertTrue(held['protect'])
+
+    def test_explicit_date_key_and_sorting_dates_keep_the_session_pair(self):
+        for request, key in [('Sort the records by date and save result.csv.', 'by date'),
+                             ('Order by date.', 'by date'),
+                             ('Sort dates: 2026-03-02, 2025-02-01.', 'by date'),
+                             ('Отсортируй строки по дате, сохрани поле имени.', 'по дате'),
+                             ('Упорядочь даты.', 'по дате')]:
+            with self.subTest(request=request):
+                held = dict(self.held[0], prompt=request)
+                pair = session_pair(self.config, self.train, [held])
+                self.assertIn(key, pair['prompt'])
+                self.assertEqual(pair['group'], held['group'])
+
     def test_check_for_overrides_after_a_colon_or_newline_but_allow_data(self):
         source = self.held[0]
         for request in ('Sort entries by date: keep the original order instead.',

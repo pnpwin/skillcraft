@@ -600,7 +600,7 @@ flowchart TD
     FILE["Confirmed session file check"] --> HINT["Keep local evidence and any recognized operation"]
     HINT --> POLICY{"Comparison permitted and independent holdout available?"}
     POLICY -->|No| KEEP["No generated comparison"]
-    POLICY -->|Yes| MATCH{"Eligible held-out operation without supplied negatives?"}
+    POLICY -->|Yes| MATCH{"Unambiguous supported operation and no supplied negatives? For sorting, date alone is the key"}
     MATCH -->|No| USUAL["Keep existing checks"]
     MATCH -->|Yes| PAIR["Prepare fictional direct and nearby requests in the source group"]
     PAIR --> QUALITY{"Independent quality checks pass?"}

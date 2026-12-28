@@ -1724,7 +1724,9 @@ variations. A single observed task cannot supply both training and holdout.
 
 The local generator supports simple English and Russian requests for file
 exports, date sorting, duplicate handling, summaries, meeting tables and
-explicit requests for action lists.
+explicit requests for action lists. For sorting, the request must clearly
+ask to sort dates or use date as the sole key. Sorting by name while
+retaining a date column keeps the original check without a fictional date sort.
 Several checks can describe one output. A file format alone does not establish
 which procedure to use. The generator can abstain on conflicting instructions,
 conditions it cannot represent, incomplete text or ambiguous outputs. It can

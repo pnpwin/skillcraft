@@ -45,6 +45,21 @@ _RU = {
 }
 
 
+def _date_sort(request):
+    """The fictional sort uses one date key. A retained column is not a key."""
+    clause, *rest = re.split(
+        r'(?:,? (?:and |и )?)(?=(?:save|return|write|export|keep|preserve|сохрани|запиши|верни|выгрузи)\b)',
+        ' '.join(request.split()).rstrip('.!'))
+    if any(re.search(r'\b(?:by|по|sort|(?:от)?сортируй|упорядочь)\b', part) for part in rest):
+        return False
+    return re.fullmatch(
+        r'(?:(?:please|пожалуйста),? )?'
+        r'(?:(?:sort|order) (?:(?:the )?dates|(?:(?:the )?(?:rows|entries|records|items|list|table|data) )?'
+        r'by (?:the )?date(?: column| field)?)|'
+        r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:(?:строки|записи|данные|список|таблицу) )?по дате))',
+        clause) is not None
+
+
 def hypothesis(prompt, checks):
     """Retain a local hypothesis even when comparison is off. No generated prompts here."""
     from scripts.learning import CASE_TAG, SECRET
@@ -106,7 +121,7 @@ def hypothesis(prompt, checks):
     if len(intents) != 1:
         return None
     action = intents[0]
-    if action == 'sort' and not re.search(r'\b(?:dates?|дат\w*)\b', request):
+    if action == 'sort' and not _date_sort(request):
         return None
     if action == 'unique' and any(check['type'] == 'json_multiset_matches_input' for check in checks):
         return None
