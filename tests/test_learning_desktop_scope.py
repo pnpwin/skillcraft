@@ -80,8 +80,13 @@ class DesktopScopeTests(TestCase):
                 'turn_id': turn, 'transcript_path': str(self.path), 'stop_hook_active': False,
                 'last_assistant_message': 'Plan checked.'}
 
-    def hook(self, event):
+    def hook(self, event, *, missing_receipt=False):
         def run(python, script, project, args, stage, timeout, *, payload, receipt):
+            nonlocal missing_receipt
+            if missing_receipt:
+                self.assertEqual(stage, 'reconcile')
+                missing_receipt = False
+                return None
             with mock.patch.object(learning.sys, 'stdin', io.StringIO(json.dumps(payload))):
                 with mock.patch.object(learning.sys, 'stdout', io.StringIO()) as output, \
                         mock.patch.dict(os.environ, {'SKILLCRAFT_CAPTURE_RECEIPT': '2'}):
@@ -90,6 +95,7 @@ class DesktopScopeTests(TestCase):
 
         with mock.patch.object(capture, 'run_capture', side_effect=run):
             self.assertEqual(capture.capture(event), 0)
+        self.assertFalse(missing_receipt)
 
     def collected(self):
         collected = []
@@ -97,6 +103,437 @@ class DesktopScopeTests(TestCase):
             with learning.connection(config) as db:
                 collected.append([row[0] for row in db.execute('SELECT turn FROM observed_turns ORDER BY turn')])
         return collected
+
+    def test_missing_submit_receipt_holds_the_matching_provider_until_stop(self):
+        from scripts import learning_dispatch, learning_scheduler
+
+        a, b = self.projects
+        x, y = self.turns[:2]
+        for config in self.configs:
+            learning_scheduler.register(config)
+        self.add_header('voice')
+        self.add_turn(b, y)
+        event = {**self.event(b, turn=y, name='UserPromptSubmit'), 'prompt': 'Private hook text.'}
+        provider = timing._tag('provider', 'fixture')
+        with learning.connection(self.configs[0]) as worker_db, learning.connection(self.configs[1]) as busy:
+            worker = learning_dispatch.Worker(self.configs[0], worker_db)
+            busy.execute('BEGIN IMMEDIATE')
+            self.hook(event, missing_receipt=True)
+            # Background Learning sets INTERNAL after opening the worker.
+            with mock.patch.dict(os.environ, {learning.INTERNAL: '1'}):
+                self.assertEqual(worker.demand(provider), 'foreground_active')
+                self.assertIsNone(worker.demand(timing._tag('provider', 'independent')))
+                send = mock.Mock()
+                with self.assertRaises(BrokenPipeError):
+                    worker.grant(send, route=provider, alive=lambda: False)
+                send.assert_not_called()
+            self.assertFalse(priority.live(worker_db))
+            self.assertFalse(priority.live(busy))
+            busy.rollback()
+            self.assertEqual(worker.demand(provider), 'foreground_active')
+        self.assertEqual(self.collected(), [[], []])
+        self.assertNotIn('Private hook text.', json.dumps(registry.read()))
+        self.hook(self.event(b, turn=x, name='Stop'))
+        self.assertEqual(priority.foreground(dry_run=True), {provider})
+        self.hook(self.event(b, turn=y, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [y]])
+
+    def test_missing_submit_receipt_expires_on_terminal_without_stop(self):
+        from scripts import learning_scheduler
+
+        a, b = self.projects
+        x, y = self.turns[:2]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, x)
+        event = self.event(b, turn=x, name='UserPromptSubmit')
+        self.hook(event, missing_receipt=True)
+        self.hook(event, missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.finish(x)
+        before = registry.read()
+        self.assertFalse(priority.foreground(dry_run=True))
+        self.assertEqual(registry.read(), before)
+        self.hook(event, missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.add_turn(a, y)
+        self.hook(self.event(b, turn=y, name='UserPromptSubmit'), missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_pending_voice_signal_obeys_scope_expiry_and_approval(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[0]
+        self.add_header('voice')
+        self.add_turn(b, turn, trigger='voice')
+        event = self.event(b, turn=turn, name='UserPromptSubmit')
+        config = self.configs[1]
+        learning_scheduler.register(config)
+        with mock.patch.object(learning, 'selected_skills', side_effect=AssertionError('unexpected inventory')):
+            self.hook(event, missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.assertEqual(self.collected(), [[], []])
+        record = registry.read()[registry.key(registry.scope(config))]
+        self.assertNotIn(turn, json.dumps(learning_scheduler._public(record)))
+        self.assertNotIn('fixture', json.dumps(record['codex_pending']))
+        with mock.patch.object(terminal.clock, 'boot_id', return_value=None), \
+                mock.patch.object(terminal.time, 'time', return_value=terminal.time.time() + priority.MAX_OPEN_SECONDS), \
+                mock.patch.object(terminal, '_probe', side_effect=AssertionError('expired hint')):
+            self.assertFalse(priority.foreground())
+        marker = config['state'] / 'enabled'
+        renewed = marker.stat().st_mtime + 10
+        os.utime(marker, (renewed, renewed))
+        with mock.patch.object(terminal, '_probe', side_effect=AssertionError('old grant')):
+            self.assertFalse(priority.foreground())
+        self.hook(event, missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_missing_receipt_on_desktop_return_cannot_record_the_hook_prompt(self):
+        from scripts import learning_scheduler
+
+        a, b = self.projects
+        x, y = self.turns[:2]
+        learning_scheduler.register(self.configs[0])
+        self.add_turn(b, x)
+        self.finish(x)
+        self.add_turn(a, y, metadata=False)
+        event = self.event(a, turn=y, name='UserPromptSubmit')
+        with mock.patch.object(capture, 'inventory', side_effect=AssertionError('unexpected direct capture')):
+            self.hook({**event, 'prompt': 'Unverified hook.'}, missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.hook(self.event(a, turn=y, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_busy_submit_reserves_without_waiting_for_the_sqlite_writer(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        config = self.configs[1]
+        learning_scheduler.register(config)
+        # An initialized cursor allows reads while a writer holds the journal.
+        desktop.reconcile(str(b), self.event(b))
+        self.add_turn(b, turn)
+        with learning.connection(config) as busy:
+            busy.execute('BEGIN IMMEDIATE')
+            # Bound a regression without relying on process startup timings.
+            original = learning.sqlite3.connect
+
+            def connect(path, **kwargs):
+                self.assertEqual(kwargs.get('timeout'), 0)
+                return original(path, **kwargs)
+
+            with mock.patch.object(learning.sqlite3, 'connect', side_effect=connect), \
+                    mock.patch.object(desktop, '_scan', side_effect=AssertionError('busy writer before scan')):
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'))
+            self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.assertEqual(self.collected(), [[], []])
+        self.hook(self.event(b, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [turn]])
+
+    def test_pending_signal_cannot_return_after_a_verified_end_or_reboot(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        x, y = self.turns[:2]
+        learning_scheduler.register(self.configs[1])
+        with mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64) as boot:
+            self.add_turn(b, x)
+            self.hook(self.event(b, turn=x, name='UserPromptSubmit'), missing_receipt=True)
+            self.finish(x)
+            self.assertFalse(priority.foreground())
+            self.add('response_item', text='.' * 4096)
+            with mock.patch.object(terminal, '_TAIL', 2048):
+                self.assertFalse(priority.foreground())
+            self.add_turn(b, y)
+            self.hook(self.event(b, turn=y, name='UserPromptSubmit'), missing_receipt=True)
+            self.assertTrue(priority.foreground())
+            boot.return_value = '2' * 64
+            self.assertFalse(priority.foreground())
+            # The old callback arrives 30 minutes after its start, one
+            # minute into this boot. It cannot become a wall-only hold.
+            with (mock.patch.object(terminal.clock, 'now_ms', return_value=60_000),
+                  mock.patch.object(terminal.time, 'time', return_value=self.stamp.timestamp() + 1800)):
+                for missing in (True, False):
+                    self.hook(self.event(b, turn=y, name='UserPromptSubmit'), missing_receipt=missing)
+                    self.assertFalse(priority.foreground())
+            boot.return_value = None
+            self.assertFalse(priority.foreground())
+            self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+
+    def test_expired_signal_is_not_renewed_by_a_late_submit_or_used_after_a_wait(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        entry = self.event(b, turn=turn, name='UserPromptSubmit')
+        now = int(self.stamp.timestamp())
+        with (mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64),
+              mock.patch.object(terminal.clock, 'now_ms', return_value=1000) as tick,
+              mock.patch.object(terminal.time, 'time', return_value=now) as wall):
+            self.hook(entry, missing_receipt=True)
+            self.assertTrue(priority.foreground())
+            execute = registry.Inspection.execute
+
+            def expire_during_receipt(db, sql, *args):
+                cursor = execute(db, sql, *args)
+                if "SELECT 1 FROM messages WHERE harness='codex'" in sql:
+                    tick.return_value += priority.MAX_OPEN_SECONDS * 1000
+                    wall.return_value += priority.MAX_OPEN_SECONDS
+                return cursor
+
+            with (self.subTest(stage='wait'), mock.patch.object(registry.Inspection, 'execute', expire_during_receipt),
+                  mock.patch.object(terminal, '_probe', side_effect=AssertionError('expired during receipt lookup'))):
+                self.assertFalse(priority.foreground())
+            self.assertFalse(priority.foreground())
+            with self.subTest(stage='redelivery'):
+                self.hook(entry, missing_receipt=True)
+                self.assertFalse(priority.foreground())
+                self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+                self.hook(entry)
+                self.assertFalse(priority.foreground())
+
+    def test_duplicate_waiting_for_registry_cannot_restart_the_lifetime(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        entry = self.event(b, turn=turn, name='UserPromptSubmit')
+        edit = registry.edit
+        with (mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64),
+              mock.patch.object(terminal.clock, 'now_ms', return_value=2000) as tick,
+              mock.patch.object(terminal.time, 'time', return_value=int(self.stamp.timestamp())) as wall):
+            self.hook(entry, missing_receipt=True)
+            wall.return_value += priority.MAX_OPEN_SECONDS - 1
+            tick.return_value += (priority.MAX_OPEN_SECONDS - 1) * 1000
+            self.assertTrue(priority.foreground())
+
+            def wait_for_registry(*args, **kwargs):
+                wall.return_value += 1
+                tick.return_value += 1000
+                return edit(*args, **kwargs)
+
+            with mock.patch.object(registry, 'edit', side_effect=wait_for_registry):
+                self.hook(entry, missing_receipt=True)
+            self.assertFalse(priority.foreground())
+            self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+
+    def test_pending_signal_checks_the_inherited_workspace_before_reading_the_terminal(self):
+        from scripts import learning_scheduler
+
+        nested = self.projects[1] / 'nested'
+        nested.mkdir()
+        turn = self.turns[0]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(nested, turn)
+        self.hook(self.event(nested, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        self.assertTrue(priority.foreground())
+        original = learning.read_learning_config
+
+        def temporary(path):
+            if path == nested:
+                raise PermissionError('workspace temporarily unavailable')
+            return original(path)
+
+        with mock.patch.object(learning, 'read_learning_config', side_effect=temporary):
+            self.assertIn(priority.UNAVAILABLE, priority.foreground())
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        (nested / '.skillcraft').mkdir()
+        (nested / learning.CONFIG).write_text(json.dumps({'schema_version': 1, 'enabled': False}))
+        with mock.patch.object(terminal, '_probe', side_effect=AssertionError('workspace opted out')):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertFalse(priority.foreground())
+
+    def test_pending_signal_rechecks_after_waits_and_never_grants_new_capture(self):
+        from scripts import learning_scheduler
+
+        nested = self.projects[1] / 'nested'
+        nested.mkdir()
+        turn = self.turns[0]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(nested, turn)
+        entry = self.event(nested, turn=turn, name='UserPromptSubmit')
+        config = desktop._policy(str(nested), self.profile, live=True)
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        opt_out = json.dumps({'schema_version': 1, 'enabled': False})
+        policy.write_text(opt_out)
+        with mock.patch.object(terminal, 'reference', side_effect=AssertionError('stale callback')):
+            terminal.pending_activity(config, entry, 'fixture')
+            with learning.connection(config) as db:
+                terminal.scoped_activity(db, config, entry, 'fixture')
+        policy.unlink()
+        self.hook(entry, missing_receipt=True)
+        self.assertTrue(priority.foreground())
+
+        execute = registry.Inspection.execute
+
+        def finish_receipt_check(db, sql, *args):
+            cursor = execute(db, sql, *args)
+            if "SELECT 1 FROM messages WHERE harness='codex'" in sql:
+                policy.write_text(opt_out)
+            return cursor
+
+        with (mock.patch.object(registry.Inspection, 'execute', finish_receipt_check),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('withdrawn during receipt lookup'))):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertTrue(policy.exists())
+        policy.unlink()
+
+        def change_during_probe(*args, **kwargs):
+            policy.write_text(opt_out)
+            return None
+
+        with mock.patch.object(terminal, '_probe', side_effect=change_during_probe):
+            self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], []])
+
+    def test_tick_reads_pending_holds_at_admission_and_cleanup_is_optional(self):
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        for config in self.configs:
+            scheduler.register(config)
+        earlier = registry.read()
+        self.add_turn(b, turn)
+        self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        demands = []
+
+        def inspect(*args, active, **kwargs):
+            demands.append(active()[0])
+            return {'reason': 'idle'}
+
+        with mock.patch.object(scheduler, '_tick_scope', side_effect=inspect):
+            scheduler._tick(earlier, dry_run=True)
+        self.assertIn({timing._tag('provider', 'fixture')}, demands)
+        self.finish(turn)
+        with mock.patch.object(registry, 'edit', side_effect=PermissionError('read only')):
+            self.assertEqual(priority.foreground(), set())
+        self.assertFalse(priority.foreground())
+        self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+
+    def test_scoped_turn_is_visible_to_a_peer_during_the_scan(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        config = self.configs[1]
+        learning_scheduler.register(config)
+        self.add_turn(b, turn)
+        scan = desktop._scan
+        with learning.connection(config) as writer:
+            def capture_while_busy(*args, **kwargs):
+                writer.execute('BEGIN IMMEDIATE')
+                self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+                return scan(*args, **kwargs)
+
+            with mock.patch.object(desktop, '_scan', side_effect=capture_while_busy):
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'))
+            writer.rollback()
+        self.hook(self.event(b, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [turn]])
+
+    def test_tick_notices_a_submit_and_terminal_between_ready_scopes(self):
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        for config in [*self.configs, self.enroll(self.home / 'project-c')]:
+            scheduler.register(config)
+
+        def inspect(*args, active, **kwargs):
+            demands.append(active()[0])
+            if len(demands) == 1:
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=missing)
+            elif len(demands) == 2:
+                self.finish(turn)
+            return {'reason': 'idle'}
+
+        for turn, missing in zip(self.turns[:2], (False, True)):
+            self.add_turn(b, turn)
+            demands = []
+            with (self.subTest(missing=missing), mock.patch.object(scheduler, '_tick_scope', side_effect=inspect),
+                  mock.patch.object(priority, 'live', wraps=priority.live) as live,
+                  mock.patch.object(scheduler, '_demand', wraps=scheduler._demand) as readings):
+                scheduler._tick(registry.read(), dry_run=True)
+                self.assertEqual(demands, [set(), {timing._tag('provider', 'fixture')}, set()])
+                self.assertEqual(readings.call_count, 1)
+                states = [call.kwargs['record']['state'] for call in live.call_args_list]
+                self.assertEqual(states.count(str(self.configs[0]['state'])), 1)
+                self.assertEqual(states.count(str(self.configs[1]['state'])), 3)
+
+    def test_direct_stop_releases_a_duplicate_busy_submit_in_either_order(self):
+        from scripts import learning_scheduler as scheduler
+
+        a, _ = self.projects
+        config = self.configs[0]
+        scheduler.register(config)
+        inventory = {'root': str(a), 'versions': [], 'automation': True}
+        for turn, busy_first in zip(self.turns[:2], (False, True)):
+            self.add_turn(a, turn)
+            event = {**self.event(a, turn=turn, name='UserPromptSubmit'), 'prompt': 'Check the plan.'}
+            with (self.subTest(busy_first=busy_first), mock.patch.object(capture, 'inventory', return_value=inventory),
+                  mock.patch.object(learning, 'wake'), mock.patch.object(scheduler, 'arm')):
+                if not busy_first:
+                    self.hook(event)
+                with learning.connection(config) as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    self.hook(event)
+                    db.rollback()
+                if busy_first:
+                    self.hook(event)
+                self.assertTrue(any(row.get('codex_pending') for row in registry.read().values()))
+                self.assertTrue(priority.foreground())
+                self.hook(self.event(a, turn=turn, name='Stop'))
+                self.assertFalse(priority.foreground())
+                self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+        self.assertEqual(self.collected(), [self.turns[:2], []])
+
+    def test_lost_stop_receipt_retires_the_hold_without_a_terminal(self):
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.hook(self.event(b, turn=turn, name='Stop'), missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [turn]])
+
+    def test_stop_waits_for_a_transient_registry_write_without_needing_a_terminal(self):
+        from contextlib import contextmanager
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        original = registry.lock
+
+        @contextmanager
+        def contended(name, *, create=False, blocking=False):
+            if name == 'registry.lock' and not blocking:
+                yield False
+                return
+            with original(name, create=create, blocking=blocking) as acquired:
+                yield acquired
+
+        with mock.patch.object(registry, 'lock', contended):
+            self.hook(self.event(b, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
 
     def test_scoped_submit_protects_only_its_provider_without_recording_text(self):
         a, b = self.projects

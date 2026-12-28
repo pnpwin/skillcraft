@@ -113,11 +113,13 @@ def live(db, *, record=None, dry_run=True, config=None):
     from scripts import learning_codex_terminal
 
     starts = store.open_starts(db) + learning_codex_terminal.scoped_starts(db)
-    if starts and config is not None and not config.get('task_profile'):
-        ended = learning_codex_terminal.ended(db, config)
-        starts = [row for row in starts if row[0] not in ended]
-    boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     active = set()
+    if config is not None and not config.get('task_profile'):
+        if starts:
+            ended = learning_codex_terminal.ended(db, config)
+            starts = [row for row in starts if row[0] not in ended]
+        active.update(learning_codex_terminal.pending_providers(db, record, config, dry_run=dry_run))
+    boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     fallback = {}
     previous = record.get('legacy_prompts', {}) if record else {}
     for seq, source_boot, start, provider, observed in starts:
@@ -213,7 +215,8 @@ def _withdrawn(record, local_worker):
         return False
 
 
-def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None, selections=None):
+def foreground(*, records=None, dry_run=False, current=None, signals=None, local_worker=None, selections=None,
+               quiet=None):
     """Only collect demand and optional timing inputs from currently approved scopes."""
     from scripts import learning_scheduler as scheduler
 
@@ -243,6 +246,14 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                 from scripts.learning_profile import _opening_state
 
                 opening = _opening_state(path, identity)
+            # Only the timer can reuse an empty hint within one tick. Check
+            # enrollment and location first. A pending turn can end without
+            # changing SQLite, so always recheck active and registry holds.
+            if quiet is not None:
+                stamp = (config.get('fingerprint'), path, scheduler._journal_signature(path))
+                if not record.get('codex_pending') and quiet.get(key) == stamp:
+                    continue
+                quiet.pop(key, None)
             # A dry run must not change WAL read marks or create sidecars.
             reader = (scheduler._snapshot(path, read_only=True) if dry_run else
                       closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.01)))
@@ -262,6 +273,8 @@ def foreground(*, records=None, dry_run=False, current=None, signals=None, local
                 if hints:
                     db.check()
                     active.update(hints)
+            if quiet is not None and not hints and not record.get('codex_pending'):
+                quiet[key] = stamp
         except registry.InspectionStopped:
             continue
         except scheduler.JournalSnapshotUnavailable:

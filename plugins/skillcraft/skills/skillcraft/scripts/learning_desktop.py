@@ -6,14 +6,15 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 from time import monotonic, time
 
 from scripts import learning, learning_codex_continuity as continuity, learning_home
 
 
-def _policy(project, profile, *, live=False, denial=None, recheck=False):
-    config = learning.config_for(project, trusted_internal=recheck)
+def _policy(project, profile, *, live=False, denial=None, recheck=False, priority_only=False):
+    config = learning.config_for(project, trusted_internal=recheck, _clock_only=priority_only)
     if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
     runner = (config.get('automation') or {}).get('harnesses', {}).get('codex')
@@ -31,7 +32,7 @@ def _policy(project, profile, *, live=False, denial=None, recheck=False):
                 or directory.resolve() != directory):
             return None
         config = {**config, 'desktop_workspace': project}
-    if not runner or config.get('automation_needs_approval'):
+    if priority_only or not runner or config.get('automation_needs_approval'):
         return {**config, 'context_only': True} if live else None
     # Without the original inventory we cannot rule out a read of an excluded skill.
     home = learning_home.home_configuration(config)
@@ -674,25 +675,47 @@ def reconcile(project, event):
 
 def _reconcile(project, event, session, profile, *, expected_source=None, now=None):
     denial = {'status': 'policy_inactive'}
+    priority_only = event.get('priority_only') is True
     config = _policy(project, profile, live=expected_source is None and
                      event['hook_event_name'] in {'UserPromptSubmit', 'Stop'},
-                     denial=denial)
+                     denial=denial, priority_only=priority_only)
     if not config:
         return denial
     try:
         stamp = _approval_stamp(config)
     except (OSError, ValueError):
         return {'status': 'policy_inactive'}
+    live_submit = priority_recorded = False
     try:
         route = {'owner': str(config['root'])}
         with _desktop_rollout(event, session, project, profile, route=route, allow_cli=True) as (stream, size, native, strict):
-            from scripts.learning_codex_terminal import scoped_activity
+            from scripts.learning_codex_terminal import pending_activity, scoped_activity
+
+            live_desktop = expected_source is None and not route.get('cli')
+            live_submit = live_desktop and event['hook_event_name'] == 'UserPromptSubmit'
+            if priority_only:
+                if live_desktop and event['hook_event_name'] in {'UserPromptSubmit', 'Stop'}:
+                    pending_activity(config, event, route['provider'])
+                return {'status': 'scan_pending', 'require_typed': True}
+            if live_desktop and event['hook_event_name'] == 'Stop':
+                try:
+                    pending_activity(config, event, route['provider'])
+                except OSError:
+                    pass  # A later terminal check can still retire the hold.
 
             context_only = bool(config.get('context_only') or config.get('desktop_workspace'))
             source = continuity.source_key(config, stamp, native, strict=strict, context_only=context_only)
             if expected_source is not None and expected_source != source:
                 return {'status': 'transcript_rejected'}
-            with learning.connection(config) as db:
+            # Never spend the interactive hook deadline waiting for a writer.
+            with learning.connection(config, **({'timeout': 0} if live_submit else {})) as db:
+                if live_submit:
+                    # Check the writer before scanning. A moved or voice-origin
+                    # turn is already known to need a metadata-only reservation.
+                    db.execute('BEGIN IMMEDIATE')
+                    recorded = strict and scoped_activity(db, config, event, route['provider'])
+                    db.commit()
+                    priority_recorded = recorded
                 db.execute(CURSOR)
                 cursor = db.execute('SELECT position,latest,progress FROM codex_recovery_cursor WHERE source=?',
                                     (source,)).fetchone()
@@ -718,8 +741,7 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
                 stale = bool(saved and saved['position'] > offset)
-                if (expected_source is None and not route.get('cli')
-                        and (require_typed or stale or event['hook_event_name'] == 'Stop')):
+                if live_desktop and not priority_recorded and (require_typed or stale or event['hook_event_name'] == 'Stop'):
                     scoped_activity(db, config, event, route['provider'])
                 if stale:
                     return {'status': 'scan_pending', 'require_typed': True}
@@ -744,6 +766,13 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                     continuity.unwatch(db, source)
                 db.execute('INSERT OR REPLACE INTO codex_recovery_cursor VALUES (?,?,?,?)',
                            (source, offset, latest, json.dumps(progress)))
+    except sqlite3.OperationalError as error:
+        if not live_submit or (getattr(error, 'sqlite_errorcode', 0) & 255) not in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        if not priority_recorded:
+            pending_activity(config, event, route['provider'])
+        return {'status': 'scan_pending', 'require_typed': True}
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return {'status': 'transcript_rejected'}
     if context_only:

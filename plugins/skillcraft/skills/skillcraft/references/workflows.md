@@ -145,6 +145,10 @@ flowchart TD
     INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
     INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Verified rollout, approved turn workspace and completed request?"}
+    INTAKE -->|Desktop Submit with busy journal or missing receipt| LIVE_SCOPE{"Verified live turn, approved workspace and scheduler registration?"}
+    LIVE_SCOPE -->|Yes| PENDING_TURN["Hold the provider in the private registry using only turn metadata"]
+    LIVE_SCOPE -->|No| WAIT
+    PENDING_TURN -->|Matching Stop, one bounded retry if its scan has no receipt| RELEASE_ONE
     GAP -->|Moved workspace or voice thread| SCOPED{"Root composer text with matching turn metadata and no conflicting capture receipt?"}
     SCOPED -->|Yes| TEXT_ONLY
     SCOPED -->|No| WAIT
@@ -333,8 +337,8 @@ flowchart TD
     RECHECK -->|Other condition unmet| WAIT
     RECHECK -->|Yes| TIMING_SCOPE{"Hermes directories and journal still match before foreground timing?"}
     TIMING_SCOPE -->|Changed| SKIP_DECISION["Skip the stale decision and preserve the registration"]
-    TIMING_SCOPE -->|Match or other client| NATIVE_END{"Verified end for an exact live Codex turn?"}
-    NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold. The source timer retires it without recording an outcome."]
+    TIMING_SCOPE -->|Match or other client| NATIVE_END{"Verified end for an exact live Codex turn in the journal or registry?"}
+    NATIVE_END -->|Yes| RELEASE_ONE["Ignore only that hold without recording an outcome"]
     NATIVE_END -->|No| PROVIDER{"Clear of live turns, throttling and recent provider failures?"}
     RELEASE_ONE --> PROVIDER
     TICK -.-> SAVE_SCOPE{"Same Hermes selection under the registry lock?"}

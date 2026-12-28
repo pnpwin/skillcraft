@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 from scripts import learning_desktop as desktop, learning_timing as clock, learning_timing_store as timing
@@ -49,7 +50,7 @@ def _source(event, session, root, profile, scoped):
 
 
 def reference(config, session, turn, meta, *, scoped=False):
-    """Pin a live, top-level request. Never discover transcripts by directory scan."""
+    """Pin a live, top-level request. Scoped references also carry the native start clock."""
     try:
         if (not desktop.UUID.fullmatch(session) or not desktop.UUID.fullmatch(turn)
                 or not isinstance(meta.get('timing'), dict) or meta['timing'].get('live') is not True):
@@ -70,6 +71,7 @@ def reference(config, session, turn, meta, *, scoped=False):
                 stream.seek(size - _TAIL)
                 stream.readline(_TAIL)
             started = context = False
+            began = None
             while stream.tell() < size:
                 line = stream.readline(size - stream.tell())
                 if not line.endswith(b'\n'):
@@ -85,8 +87,8 @@ def reference(config, session, turn, meta, *, scoped=False):
                                and attribution.get('turn_id', turn) == turn
                                and attribution.get('root_turn_id', turn) == turn)
                     if started and scoped:
-                        _, reason = desktop._start_details(row, data, desktop._approval_stamp(config),
-                                                           session, turn, strict=True, priority_only=True)
+                        began, reason = desktop._start_details(row, data, desktop._approval_stamp(config),
+                                                               session, turn, strict=True, priority_only=True)
                         if reason:
                             return
                     context = False
@@ -98,19 +100,34 @@ def reference(config, session, turn, meta, *, scoped=False):
                     if not context:
                         return
             if started and context:
-                return stamp, size, grant, _token(stream, source, grant, turn, size)
+                ref = stamp, size, grant, _token(stream, source, grant, turn, size)
+                if not scoped:
+                    return ref
+                # Waiting for a lock or receiving the same Submit again must
+                # not give the verified turn another full lifetime.
+                now = int(time.time() * 1000)
+                age = max(0, now - began)
+                tick = clock.now_ms() - age
+                boot = clock.boot_id()
+                if boot and tick < 0:
+                    return  # A redelivered start predates this boot.
+                return ref, dict(boot=boot, start=max(0, tick), wall=min(now, began) // 1000)
     except _INVALID:
         return None
 
 
-def approved(config, ref):
-    """Check under the writer lock without rediscovering skills."""
-    from scripts import learning
+def approved(config, ref, *, peer=False):
+    """Recheck the live workspace. Only a scheduler reader can run inside a worker."""
+    from scripts import learning, learning_scheduler_registry as registry
 
     try:
-        current = learning.config_for(config['root'], _clock_only=True)
+        current = learning.config_for(config.get('desktop_workspace', config['root']),
+                                      trusted_internal=peer, _clock_only=True)
         return bool(current and timing.enabled(current) and current['state'] == config['state']
-                    and _approval(current) == ref[2])
+                    and _approval(current) == (ref[2] if ref else _approval(config)))
+    except OSError as error:
+        registry.enrollment_error(error)
+        return False
     except _INVALID:
         return False
 
@@ -165,15 +182,160 @@ def scoped_activity(db, config, event, provider):
         if _scoped(db):
             db.execute('DELETE FROM codex_scoped_starts WHERE session=? AND turn=?', (session, turn))
         return
-    if event['hook_event_name'] != 'UserPromptSubmit' or not timing.active(db):
+    if event['hook_event_name'] != 'UserPromptSubmit' or not timing.active(db) or not approved(config, None):
         return
-    ref = reference(config, session, turn, {'timing': {'live': True}, 'rollout': event['transcript_path']}, scoped=True)
-    if not ref or not approved(config, ref) or not _scoped(db, create=True):
+    meta = {'timing': {'live': True}, 'rollout': event['transcript_path']}
+    start = reference(config, session, turn, meta, scoped=True)
+    if not start:
+        return
+    ref, anchor = start
+    if not approved(config, ref) or not _fresh(anchor) or not _scoped(db, create=True):
         return
     now = int(time.time())
     db.execute('DELETE FROM codex_scoped_starts WHERE observed_at<=?', (now - MAX_OPEN_SECONDS,))
     db.execute('INSERT OR IGNORE INTO codex_scoped_starts VALUES(?,?,?,?,?,?,?,?,?,?)',
-               (session, turn, *ref, clock.boot_id(), clock.now_ms(), timing._tag('provider', provider), now))
+               (session, turn, *ref, anchor['boot'], anchor['start'], timing._tag('provider', provider), anchor['wall']))
+    return True
+
+
+def _fresh(item):
+    from scripts.learning_priority import MAX_OPEN_SECONDS
+
+    if not isinstance(item, dict):
+        return False
+    boot = clock.boot_id()
+    if boot and item.get('boot'):
+        start = clock.number(item.get('start'))
+        return item['boot'] == boot and start is not None and 0 <= clock.now_ms() - start < MAX_OPEN_SECONDS * 1000
+    wall = clock.number(item.get('wall'))
+    return wall is not None and 0 <= int(time.time()) - wall < MAX_OPEN_SECONDS
+
+
+def _pending(record):
+    pending = record.get('codex_pending') if record else None
+    if not isinstance(pending, dict):
+        return {}
+    return {k: v for k, v in pending.items() if _fresh(v)}
+
+
+def pending_activity(config, event, provider):
+    """Cover a lost Submit receipt in the existing private scheduler registration."""
+    from scripts import learning_scheduler as scheduler, learning_scheduler_registry as registry
+
+    session, turn = event['session_id'], event.get('turn_id')
+    if (not isinstance(turn, str) or not desktop.UUID.fullmatch(turn)
+            or not scheduler.policy(config) or not timing.enabled(config)):
+        return
+    scope = registry.scope(config)
+    key = registry.key(scope)
+    identity = f'{session}:{turn}'
+    stop = event['hook_event_name'] == 'Stop'
+    record = registry.read().get(key)
+    if not record or (stop and identity not in _pending(record)):
+        return
+    if not stop:
+        if not approved(config, None):
+            return
+        meta = {'timing': {'live': True}, 'rollout': event['transcript_path']}
+        start = reference(config, session, turn, meta, scoped=True)
+        if not start:
+            return
+        ref, anchor = start
+    # A matching Stop is authoritative even when no terminal line follows.
+    # Wait for the registry writer within the callback's existing deadline.
+    with registry.edit() as records:
+        record = records.get(key)
+        if not record or record['state'] != scope['state']:
+            return
+        pending = _pending(record)
+        if stop:
+            pending.pop(identity, None)
+        elif approved(config, ref) and _fresh(anchor):
+            workspace = str(Path(event['cwd']).relative_to(config['root']))
+            pending.setdefault(identity, dict(ref=list(ref), **anchor, provider=timing._tag('provider', provider),
+                                              workspace=workspace))
+        if pending:
+            record['codex_pending'] = pending
+        else:
+            record.pop('codex_pending', None)
+
+
+def _peer_approved(config, ref):
+    """Recheck the exact workspace after each wait, including a receipt lookup."""
+    from scripts import learning_scheduler_registry as registry
+
+    workspace = config['desktop_workspace']
+    try:
+        if workspace.resolve(strict=True) != workspace or not stat.S_ISDIR(workspace.lstat().st_mode):
+            return False
+    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError):
+        return False
+    with registry.checking_enrollment():
+        return approved(config, ref, peer=True)
+
+
+def pending_providers(db, record, config, *, dry_run):
+    """Only retire matching references in the scheduler. Never edit another project's journal."""
+    from scripts import learning_scheduler_registry as registry
+
+    original = record.get('codex_pending') if record else None
+    if not original or not isinstance(original, dict) or not timing._supported(db):
+        return set()
+    active = set()
+    pending = _pending(record)
+    for identity, item in list(pending.items()):
+        db.check()
+        try:
+            session, turn = identity.split(':')
+            stamp, position, grant, token = item['ref']
+            relative = Path(item['workspace'])
+            workspace = config['root'] / relative
+            if (relative.is_absolute() or '..' in relative.parts or not desktop.UUID.fullmatch(session)
+                    or not desktop.UUID.fullmatch(turn) or not _DATE.fullmatch(stamp) or not timing._opaque(token)
+                    or not clock.number(position)):
+                del pending[identity]
+                continue
+            selected = {**config, 'desktop_workspace': workspace}
+        except _INVALID:
+            del pending[identity]
+            continue
+        if not _peer_approved(selected, item['ref']):
+            del pending[identity]
+            continue
+        # A duplicate Submit can take both paths. A direct Stop may have
+        # committed before its rollout gets a terminal line. Check just
+        # the indexed receipt for this exact turn, never the message text.
+        closed = db.execute("""SELECT 1 FROM messages WHERE harness='codex' AND session=? AND turn=?
+                               AND role IN ('assistant','abandoned')""", (session, turn)).fetchone()
+        if closed or not _peer_approved(selected, item['ref']) or not _fresh(item):
+            del pending[identity]
+            continue
+        try:
+            result = _probe(config, grant, session, turn, stamp, position, token, not dry_run, scoped=True)
+            if result is True:
+                del pending[identity]
+                continue
+            if result:
+                pending[identity] = {**item, 'ref': [stamp, result[0], grant, result[1]]}
+        except _INVALID:
+            pass  # An unavailable rollout cannot prove the request ended.
+        if not _peer_approved(selected, item['ref']) or not _fresh(item):
+            del pending[identity]
+            continue
+        active.add(timing._opaque(item.get('provider')))
+    if not dry_run and pending != original:
+        db.check()
+        try:
+            with registry.edit(blocking=False) as records:
+                current = records.get(registry.key(record))
+                if current and current['state'] == record['state'] and current.get('codex_pending') == original:
+                    if pending:
+                        current['codex_pending'] = pending
+                    else:
+                        current.pop('codex_pending', None)
+        except OSError:
+            pass  # Deferring cleanup cannot change the observed demand.
+    return active
 
 
 def scoped_starts(db):

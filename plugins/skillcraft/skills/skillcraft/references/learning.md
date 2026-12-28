@@ -1350,6 +1350,23 @@ provider before its text is eligible. Only timing and routing metadata are
 needed for that pause. A matching Stop or a verified terminal event releases
 it. The same timing rule covers a native voice start.
 
+When the journal is busy, Desktop Submit can reserve the provider in the
+existing private scheduler registration without waiting for the writer.
+If the scan returns no receipt on Submit or Stop, the hook makes one
+bounded attempt to set or clear just that signal. Both paths check the
+live turn and workspace.
+The entry holds the session and turn IDs, relative workspace, a reference
+to the rollout, approval and timing metadata and a provider digest.
+It contains no prompt or reply and adds no attempt or latency sample.
+Stop clears that turn's entry. If a duplicate Submit took both paths,
+the next check can also see the matching reply receipt in the journal
+without reading message text. A verified end, changed approval, new boot
+or the usual time limit ends its effect even without Stop. A dry run leaves
+the registry unchanged. The timer checks for new or finished turns before
+each admission. It can reuse an empty result from an unchanged journal
+within that pass. Workers always check again before calling a model.
+If the registry stays unavailable, a start or release can still be missed.
+
 In these threads, recovery skips audio and other non-composer input, generated
 requests, and turns whose workspace, attribution or original timestamps cannot
 be verified. The bounded
@@ -2261,7 +2278,10 @@ without either clock, the private scheduler remembers when it first saw
 the unresolved sequence. A dry run leaves this clock untouched. An
 unverifiable terminal can delay work for up to six hours. This includes
 older Codex starts without a file reference and a changed or unavailable
-rollout. This expiry protects the queue after a crash.
+rollout. This expiry protects the queue after a crash. Scoped Desktop
+reservations count elapsed time from the verified native start, capped
+at the receipt time. Waiting for a lock or repeating Submit does not
+restart the six hours.
 An exceptionally long turn can outlive the hint. Collection that is disabled
 or unavailable supplies no live receipt. The ordinary idle check still applies.
 

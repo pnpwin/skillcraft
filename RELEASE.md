@@ -10,6 +10,8 @@ remains off by default.
 
 - [Desktop capture](https://github.com/pnpwin/skillcraft/pull/220) associates
   typed turns with the approved workspace as you switch projects.
+  If a busy journal prevents confirmation at Submit, a verified turn can
+  still [pause competing background work](https://github.com/pnpwin/skillcraft/issues/237).
   [Codex Goal and Resume](https://github.com/pnpwin/skillcraft/pull/221)
   can attach verified checkpoints and the final result to the original task.
   A continuation by itself does not count as another user request.
