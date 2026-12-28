@@ -14,7 +14,9 @@ from scripts import learning, learning_codex_continuity as continuity, learning_
 
 
 def _policy(project, profile, *, live=False, denial=None, recheck=False, priority_only=False):
-    config = learning.config_for(project, trusted_internal=recheck, _clock_only=priority_only)
+    # A Goal recheck can run under the journal writer lock. Selection and
+    # exclusions come from the approved rules, without reopening skill trees.
+    config = learning.config_for(project, trusted_internal=recheck, _clock_only=priority_only or recheck)
     if not config or config['scope'] != 'project' or 'sessions' not in config['sources']:
         return None
     runner = (config.get('automation') or {}).get('harnesses', {}).get('codex')
@@ -35,7 +37,7 @@ def _policy(project, profile, *, live=False, denial=None, recheck=False, priorit
     if priority_only or not runner or config.get('automation_needs_approval'):
         return {**config, 'context_only': True} if live else None
     # Without the original inventory we cannot rule out a read of an excluded skill.
-    home = learning_home.home_configuration(config)
+    home = learning_home.home_configuration(config, clock_only=recheck)
     if any(c and (c.get('excluded_skills') or c.get('excluded_sources') or c.get('selection') != 'all')
            for c in (config, home)):
         return {**config, 'context_only': True} if live else None

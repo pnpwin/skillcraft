@@ -1418,8 +1418,10 @@ task capture for this path. It withholds checkpoints over 65,536 characters.
 After waiting for the journal, Learning checks the current project and Home
 rules before reading a saved answer or opening its rollout. It checks the
 selected results again under the journal writer lock before recording a task,
-including any result quoted in a follow-up. If permission changed, it leaves
-the checkpoint and earlier messages in place for a later eligible review.
+including any result quoted in a follow-up. If a reader blocks the automatic
+queue claim at commit, the worker rechecks permission on each retry. A denied
+commit leaves the claim pending. The checkpoint and earlier messages remain
+available for a later eligible review.
 
 A checkpoint and a later final answer count as one task. An unchanged result
 uses the same review receipt. A changed answer can receive its own review

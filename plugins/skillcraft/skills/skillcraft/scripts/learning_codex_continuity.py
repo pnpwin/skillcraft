@@ -186,36 +186,43 @@ def _current_stamp(config, profile):
         return None
 
 
-def sources(db, config, tables, *, owners=None):
+def sources(db, config, tables):
     """Use the original owner identity and expose only a current safe checkpoint."""
     if 'codex_continuations' not in tables:
         return {}, set()
+    profile = _profile(config)
+    return _sources(db, config, profile, _current_stamp(config, profile))
+
+
+def _sources(db, config, profile, stamp, *, owners=None):
     from scripts import learning_desktop as desktop
 
-    profile = _profile(config)
-    stamp = _current_stamp(config, profile)
-    if stamp is not None:
-        query = ('SELECT c.session, c.owner, c.source, CASE WHEN c.grant=? THEN c.answer END AS answer, '
-                 'w.path, k.position FROM codex_continuations c '
+    # Acquire the read snapshot with owner keys only. SQLite can evaluate an
+    # answer inside execute(), before Python sees the first row. Keep the keys
+    # even on denial so a provisional response cannot replace a held result.
+    db.execute('SAVEPOINT goal_sources')
+    try:
+        keys = owners or db.execute('SELECT session,owner FROM codex_continuations')
+        result = dict.fromkeys(map(tuple, keys))
+        if not result or stamp is None or _current_stamp(config, profile) != stamp:
+            return result, set()
+        query = ('SELECT c.session, c.owner, c.source, c.answer, w.path, k.position FROM codex_continuations c '
                  'LEFT JOIN codex_continuation_rollouts w ON w.source=c.source '
-                 'LEFT JOIN codex_recovery_cursor k ON k.source=c.source')
+                 'LEFT JOIN codex_recovery_cursor k ON k.source=c.source '
+                 'WHERE c.grant=? AND c.answer IS NOT NULL AND w.path IS NOT NULL')
         params = [approval(config, stamp)]
         if owners:
-            query += ' WHERE (c.session,c.owner) IN (' + ','.join('(?,?)' for _ in owners) + ')'
+            query += ' AND (c.session,c.owner) IN (' + ','.join('(?,?)' for _ in owners) + ')'
             params.extend(value for key in owners for value in key)
-        rows = db.execute(query, params)
-    # SQLite can wait for another writer. Recheck before fetching any answer
-    # or opening a rollout. Keep owner keys to suppress the provisional reply.
-    if stamp is None or _current_stamp(config, profile) != stamp:
-        keys = owners or db.execute('SELECT session,owner FROM codex_continuations')
-        return dict.fromkeys(map(tuple, keys)), set()
-    result = {}
+        rows = db.execute(query, params).fetchall()
+    finally:
+        db.execute('RELEASE goal_sources')
+
     unread = set()
     for row in rows:
+        if _current_stamp(config, profile) != stamp:
+            return dict.fromkeys(result), set()
         key = row['session'], row['owner']
-        result[key] = None
-        if not (row['answer'] and row['path']):
-            continue
         try:
             with desktop._desktop_rollout({'transcript_path': row['path']}, row['session'], str(config['root']),
                                           profile, allow_cli=True) as (_, size, native, strict):
@@ -226,6 +233,8 @@ def sources(db, config, tables, *, owners=None):
                         unread.add(key)
         except (OSError, KeyError, TypeError, ValueError):
             continue
+    if rows and _current_stamp(config, profile) != stamp:
+        return dict.fromkeys(result), set()
     return result, unread
 
 
@@ -235,15 +244,24 @@ def checkpoints_current(db, config, group):
                 for turn, answer in entry.get('goal_sources', {}).items()}
     if not expected:
         return True
-    if not db.in_transaction:
-        from scripts.learning_scheduler_registry import WorkerInspection
+    from scripts.learning_scheduler_registry import WorkerInspection
 
+    if not db.in_transaction:
         if isinstance(db, WorkerInspection):
             db.begin_immediate()
         else:
             db.execute('BEGIN IMMEDIATE')
-    current, _ = sources(db, config, {'codex_continuations'}, owners=expected)
-    return current == expected
+    profile = _profile(config)
+    stamp = _current_stamp(config, profile)
+    if stamp is None:
+        return False
+    current, _ = _sources(db, config, profile, stamp, owners=expected)
+    if current != expected:
+        return False
+    if isinstance(db, WorkerInspection):
+        # A separate reader can still delay the automatic queue commit.
+        db.require_at_commit(lambda: _current_stamp(config, profile) == stamp)
+    return True
 
 
 def watch(db, source, session, transcript, now):

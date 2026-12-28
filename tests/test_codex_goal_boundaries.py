@@ -237,24 +237,68 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         home = {'selection': 'all'}
         loaded = []
         with learning.connection(self.config) as db:
-            factory = db.row_factory
-
-            def observe(cursor, row):
-                if ANSWER in row:
-                    loaded.append(True)
-                return factory(cursor, row)
+            # SQLite evaluates the first row during execute, before row_factory.
+            db.create_function('read_body', 1, lambda text: loaded.append(True) or text)
+            db.execute('CREATE TEMP VIEW codex_continuations AS SELECT session,owner,grant,source,native_turn,'
+                       'read_body(answer) AS answer FROM main.codex_continuations')
 
             def exclude(statement):
                 if 'from codex_continuations' in statement.lower():
                     home['excluded_skills'] = ['local-only']
 
-            db.row_factory = observe
             db.set_trace_callback(exclude)
             with (patch.object(learning_home, 'home_configuration', return_value=home),
                   patch.object(learning_desktop, '_desktop_rollout', wraps=learning_desktop._desktop_rollout) as opened):
                 entries = learning_tasks._entries(db, self.config)
             self.assertTrue(home.get('excluded_skills'))
             self.assertEqual((opened.call_count, loaded, entries), (0, [], []))
+        self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
+
+    def test_goal_rechecks_do_not_rediscover_skills_under_the_journal_lock(self):
+        from scripts import learning_home
+
+        policy = self.enable_improvement()
+        self.finish(self.root())
+        policy.update(scope='home')
+        (self.home / learning.CONFIG).parent.mkdir(parents=True, exist_ok=True)
+        (self.home / learning.CONFIG).write_text(json.dumps(policy))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(learning.main(['enable', str(self.home)]), 0)
+        self.assertIsNotNone(learning_home.home_configuration(self.config))
+        with learning.connection(self.config) as db:
+            inventories = []
+            select = learning.selected_skills
+
+            def track(*args, **kwargs):
+                if db.in_transaction:
+                    inventories.append(args[2])
+                return select(*args, **kwargs)
+
+            with patch.object(learning, 'selected_skills', track):
+                item, = learning_tasks.plan(db, self.config, focus=('codex', SESSION, OWNER))
+            self.assertEqual(json.loads(item['rows'][0]['details'])['answer'], ANSWER)
+            self.assertEqual(inventories, [])
+
+    def test_home_changes_while_checking_rollout_under_writer_lock(self):
+        from contextlib import contextmanager
+        from scripts import learning_desktop, learning_home
+
+        self.finish(self.root())
+        home = {'selection': 'all'}
+        original = learning_desktop._desktop_rollout
+        with learning.connection(self.config) as db:
+            @contextmanager
+            def open_rollout(*args, **kwargs):
+                with original(*args, **kwargs) as result:
+                    if db.in_transaction:
+                        home['excluded_skills'] = ['local-only']
+                    yield result
+
+            with (patch.object(learning_home, 'home_configuration', return_value=home),
+                  patch.object(learning_desktop, '_desktop_rollout', open_rollout)):
+                self.assertEqual(learning_tasks.plan(db, self.config, focus=('codex', SESSION, OWNER)), [])
+            self.assertTrue(home.get('excluded_skills'))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='task'").fetchone()[0], 0)
         self.assertEqual([x['answer'] for x in self.linked()], [ANSWER])
 
     def test_goal_write_rechecks_home_after_wait_including_a_correction_with_goal_context(self):
@@ -291,6 +335,42 @@ class NativeGoalBoundaryTests(fixture.CodexGoalFixture):
         with learning.connection(self.config) as db:
             item, = learning_tasks.plan(db, self.config, focus=('codex', SESSION, FINAL))
             self.assertEqual(json.loads(item['rows'][0]['details'])['previous_dialogue']['answer'], ANSWER)
+
+    def test_goal_queue_rechecks_home_when_a_reader_delays_commit(self):
+        from contextlib import closing
+        import sqlite3
+        from scripts import learning_home
+        from scripts.learning_scheduler_registry import InspectionStopped, WorkerInspection
+
+        self.finish(self.root())
+        pending, = self.queue()
+        home = {'selection': 'all'}
+        with (closing(sqlite3.connect(self.config['state'] / 'journal.sqlite')) as other,
+              patch.object(learning_home, 'home_configuration', return_value=home),
+              self.assertRaises(InspectionStopped), learning.connection(self.config) as db):
+            reader = WorkerInspection(db, lambda: True)
+            item, = learning_activity.plan(self.config, db, pending, 'fixture', None, reader=reader)
+            self.assertEqual(json.loads(item['rows'][0]['details'])['answer'], ANSWER)
+            other.execute('BEGIN')
+            other.execute('SELECT COUNT(*) FROM observations').fetchone()
+
+            def withdraw(_):
+                home['excluded_skills'] = ['local-only']
+                other.rollback()
+
+            with patch('scripts.learning_scheduler_registry.time.sleep', side_effect=withdraw) as waiting:
+                reader.commit()
+        waiting.assert_called_once()
+        self.assertEqual(self.queue(), [pending])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='task'").fetchone()[0], 0)
+            reader = WorkerInspection(db, lambda: True)
+            self.assertEqual(len(learning_activity.plan(self.config, db, pending, 'fixture', None, reader=reader)), 1)
+            reader.commit()
+            # A later unrelated commit has no dependency on that Goal.
+            with patch.object(learning_home, 'home_configuration', return_value=home):
+                db.execute('BEGIN')
+                reader.commit()
 
     def pause(self, text=ANSWER):
         self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL, text))

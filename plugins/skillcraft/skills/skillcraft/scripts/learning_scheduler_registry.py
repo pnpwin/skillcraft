@@ -133,6 +133,14 @@ class Inspection:
 class WorkerInspection(Inspection):
     """Keep worker queue reads and claims interruptible during SQLite lock waits."""
 
+    def __init__(self, db, approved):
+        super().__init__(db, approved)
+        self._commit_checks = []
+
+    def require_at_commit(self, approved):
+        """Bind an additional approval to the pending claim only."""
+        self._commit_checks.append(approved)
+
     def execute(self, statement, *args):
         if statement.lstrip()[:6].upper() == 'SELECT':
             return self._checked(lambda: self._db.execute(statement, *args))
@@ -144,9 +152,17 @@ class WorkerInspection(Inspection):
 
     def commit(self):
         if not self.in_transaction:
+            self._commit_checks.clear()
             self.check()
             return
-        self._checked(self._db.commit, committing=True)
+
+        def finish():
+            if not all(check() for check in self._commit_checks):
+                raise InspectionStopped
+            self._db.commit()
+
+        self._checked(finish, committing=True)
+        self._commit_checks.clear()
 
     def _checked(self, operation, *, committing=False):
         # A writer can delay a SELECT and a rollback-journal reader can
