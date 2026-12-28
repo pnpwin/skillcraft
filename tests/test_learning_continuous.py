@@ -869,6 +869,46 @@ class ContinuousTests(unittest.TestCase):
                 else:
                     self.assertEqual(report['reason'], 'policy_unavailable_or_disabled')
 
+    def test_explicit_worker_keeps_a_denied_retry_out_of_the_plan_while_the_journal_is_busy(self):
+        from scripts import learning_history_repeated as repeated
+
+        for transaction in ('BEGIN', 'BEGIN IMMEDIATE'):
+            with self.subTest(transaction=transaction):
+                case = self.fixture(policy={'auto_apply': False})
+                case.batch()
+                self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+                self.send(case, 'two', 10, session='b', prompt='List the monthly totals')
+                marker = case.config['state'] / 'enabled'
+                reserve = learning_after_turn.reserve_attempt
+                run = repeated.run_model
+
+                def withdraw(db, witness, *args, **kwargs):
+                    result = reserve(db, witness, *args, **kwargs)
+                    if ':retry:' in witness and result == 'reserved':
+                        marker.rename(marker.with_name('withheld'))
+                        db.execute('PRAGMA busy_timeout=1')
+                        case.db.execute(transaction)
+                        case.db.execute('SELECT COUNT(*) FROM after_turn_attempts').fetchone()
+                    return result
+
+                def compare(*args, **kwargs):
+                    try:
+                        return run(*args, **kwargs)
+                    finally:
+                        case.db.rollback()  # The other connection is busy only during the call.
+
+                with (patch.object(learning_after_turn, 'reserve_attempt', side_effect=withdraw),
+                      patch.object(repeated, 'run_model', side_effect=compare),
+                      patch.object(runtime, '_run_once', return_value={'status': 'rate_limited'}) as send,
+                      patch.object(learning_retries.time, 'sleep')):
+                    report = learning_worker.work(case.config)
+                send.assert_called_once()
+                self.assertFalse(marker.exists())
+                self.assertFalse(case.db.execute("SELECT 1 FROM observations WHERE kind='task'").fetchone())
+                self.assertEqual(report['status'], 'not_due')
+                status = learning_after_turn.status(case.db)
+                self.assertEqual((status['pending'], status['attempts_24h']), (1, 1))
+
     def test_semantic_pair_does_not_consume_a_holdout(self):
         case = self.fixture(native=True)
         self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')

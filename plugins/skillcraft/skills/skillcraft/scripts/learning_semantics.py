@@ -120,6 +120,8 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         attempt = config['state'] / 'batches' / str(batch_id) / 'procedure-comparison'
 
         reserved = False
+        refunds = []
+        explicit = learning_dispatch.current() is None
 
         def reserve_initial():
             nonlocal reserved
@@ -138,19 +140,22 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
             # Check values, without treating JSON keys as example text.
             material = [(row['request'], json.loads(row['outcome'])) for row in records]
             with (model_consent(current, after_inputs=current), prepared_inputs(config, reader, material, reselect),
-                  retry_policy(config, db, batch_id, witness),
+                  retry_policy(config, db, batch_id, witness, on_declined_retry=refunds.append if explicit else None),
                   timing_job(db, config, 'comparison', 'observation', selected[0]['id'],
                              early_witness=early_witness, rows=selected, origin='observations', reader=reader,
                              reload_config=lambda: timing_policy(config))):
                 lessons = review_repeated(approved, records, attempt, skill_name=name,
                                           reserve_initial=reserve_initial)
         except ModelLaunchDenied as error:
-            # Automatic dispatch owns the hand-off and clears its staged
-            # reservation. Only an explicit worker prepaid this attempt.
-            if reserved and not error.previous_attempts and learning_dispatch.current() is None:
+            # Settle explicit prepayments outside the model error handler.
+            # A busy journal must never turn a denial into ordinary grouping.
+            if explicit and reserved and not error.previous_attempts:
+                refunds.append(witness)
+            if refunds:
                 from scripts.learning_after_turn import release_attempt
 
-                release_attempt(db, witness, batch_id)
+                for key in refunds:
+                    release_attempt(db, key, batch_id)
                 db.commit()
             if isinstance(error, _ProjectDenied):
                 raise InspectionStopped from error
