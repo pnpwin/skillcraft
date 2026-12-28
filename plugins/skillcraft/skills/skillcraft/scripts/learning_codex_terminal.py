@@ -128,6 +128,10 @@ def approved(config, ref, *, peer=False):
     except OSError as error:
         registry.enrollment_error(error)
         return False
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        if peer:
+            raise registry.EnrollmentUnavailable from error
+        return False
     except _INVALID:
         return False
 
@@ -443,15 +447,19 @@ def ended(db, config, *, retire=False):
         if selected is None:
             continue  # Keep the bounded hold until Stop or expiry. Do not consult the rollout.
         db.check()
+        try:
+            if _approval(config) != grant:
+                return set()
+        except _INVALID:
+            continue
         if scoped:
+            # The parent lookup can wait. Check the actual working directory last.
             ref = stamp, position, grant, token
             bindings[seq] = selected, ref, approval
             if not _peer_approved(selected, ref):
                 closed[seq] = token
                 continue
         try:
-            if _approval(config) != grant:
-                return set()
             result = _probe(selected, grant, session, turn, stamp, position, token, retire, scoped=scoped)
         except _INVALID:
             continue

@@ -610,6 +610,42 @@ class DesktopScopeTests(TestCase):
             self.assertFalse(priority.foreground())
             self._retire_scoped()
 
+    def test_incomplete_nested_policy_cannot_revoke_an_active_hold(self):
+        nested, _ = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        before = registry.read()
+        for contents in (b'{"schema_version":', b'\xf0\x9f'):
+            policy.write_bytes(contents)
+            with self.subTest(contents=contents), mock.patch.object(
+                    terminal, '_probe', side_effect=AssertionError('policy update incomplete')):
+                self.assertIn(priority.UNAVAILABLE, priority.foreground())
+                self.assertEqual(registry.read(), before)
+                with self.assertRaises(registry.EnrollmentUnavailable):
+                    self._retire_scoped()
+            policy.unlink()
+            self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+
+    def test_nested_policy_is_checked_after_the_parent_approval_wait(self):
+        nested, turn = self._nested_start()
+        (nested / '.skillcraft').mkdir()
+        policy = nested / learning.CONFIG
+        config = self.configs[1]
+        approval = terminal._approval
+        parents = []
+
+        def withdraw(current):
+            if current is config:
+                parents.append(True)
+                if len(parents) == 2:
+                    policy.write_text('{"schema_version":1,"enabled":false}')
+            return approval(current)
+
+        with (learning.connection(config) as db, mock.patch.object(terminal, '_approval', side_effect=withdraw),
+              mock.patch.object(terminal, '_probe', side_effect=AssertionError('stale after parent lookup'))):
+            self.assertEqual(terminal.ended(registry.Inspection(db, lambda: True), config), {(self.session, turn)})
+            self.assertTrue(policy.exists())
+
     def test_pending_signal_checks_the_inherited_workspace_before_reading_the_terminal(self):
         from scripts import learning_scheduler
 
