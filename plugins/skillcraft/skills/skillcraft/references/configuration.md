@@ -551,7 +551,13 @@ cannot guarantee a provider charge or token cap. Inspect
 `current_assessment.judge` for measured usage and missing data.
 Reservations remain active through admission waits. The rolling charge
 starts at completion or when a later worker recovers an interrupted job.
-Proven unissued preflights release it. A timeout or transient failure can retry on a later
+Proven unissued preflights release the reservation.
+
+If a prompt exceeds the entire byte limit, the worker records
+`over_input_limit` without a charge and continues with shorter jobs.
+An approved increase can make that prompt eligible. Temporary exhaustion
+of either rolling allowance pauses the queue with `budget_exhausted`.
+A timeout or transient failure can retry on a later
 scheduled pass within budget when `scheduler.retry_transient_errors` allows it.
 
 The worker requires continuous Learning, session and full task capture,

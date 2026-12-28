@@ -9,7 +9,7 @@ from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_resources import resource_totals
 from scripts.runtime import ModelLaunchDenied
 
-_RETRY = ('transient', 'timeout', 'deferred', 'withdrawn', 'budget_exhausted')
+_RETRY = ('transient', 'timeout', 'deferred', 'withdrawn', 'budget_exhausted', 'over_input_limit')
 
 
 def _exists(db):
@@ -66,10 +66,13 @@ def claim(db, item, budget, *, retry):
         calls, size = _spent(db, now)
         length = len(item['prompt'].encode())
         if calls >= budget['max_calls_24h'] or size + length > budget['max_input_bytes_24h']:
-            if not row or row[0] != 'budget_exhausted':
-                db.execute("""INSERT INTO benefit_jobs(job,attempt,created,status)
-                              VALUES(?,?,?,'budget_exhausted')""", (item['job'], item['attempt'], now))
-            return 'budget_exhausted', None
+            # Only temporary exhaustion should stop the queue. An item larger
+            # than a whole window must not prevent later, smaller jobs.
+            reason = 'over_input_limit' if length > budget['max_input_bytes_24h'] else 'budget_exhausted'
+            if not row or row[0] != reason:
+                db.execute("INSERT INTO benefit_jobs(job,attempt,created,status) VALUES(?,?,?,?)",
+                           (item['job'], item['attempt'], now, reason))
+            return reason, None
         seq = db.execute("""INSERT INTO benefit_jobs(job,attempt,source_id,version,created,input_bytes,status)
             VALUES(?,?,?,?,?,?,'reserved')""", (item['job'], item['attempt'], item['source_id'],
                                                 item['version'], now, length)).lastrowid

@@ -186,7 +186,7 @@ class AssessmentTests(unittest.TestCase):
             self.opt_in(size=5)
             self.turn('one')
             self.turn('two')
-            self.assertEqual(self.pending()['results'], {'budget_exhausted': 1})
+            self.assertEqual(self.pending()['results'], {'over_input_limit': 2})
             model.assert_not_called()
             self.opt_in(calls=1)
             self.assertEqual(self.pending()['results'], {'judged': 1, 'budget_exhausted': 1})
@@ -662,3 +662,30 @@ class AssessmentTests(unittest.TestCase):
                 request = adapter.call_args.args[1]
                 self.assertIs(request.get('isolated_judge', False), isolated)
                 self.assertTrue(request['text_only'])
+
+    def test_oversized_prompt_does_not_block_smaller_jobs_or_spend_quota(self):
+        from scripts.learning_benefit_judge import _items
+
+        self.install('ledger', 'пример ' * 5000)
+        self.opt_in(calls=2, size=64000)
+        self.turn('large')
+        self.inventory = self.inventory[1:]
+        self.turn('small')
+        with learning.connection(self.config) as db:
+            large, small = [len(item['prompt'].encode()) for item in _items(self.config, db)]
+        self.assertGreater(large, 64000)
+        self.assertLess(small, 64000)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            for expected in ({'over_input_limit': 1, 'judged': 1}, {'over_input_limit': 1}):
+                self.assertEqual(self.pending()['results'], expected)
+                model.assert_called_once()
+                usage = self.summary()['judge']
+                self.assertEqual(usage['input_bytes_24h'], small)
+                self.assertEqual(usage['states'], {'over_input_limit': 1, 'judged': 1})
+            self.opt_in(calls=2, size=large + small - 1)
+            self.assertEqual(self.pending()['results'], {'budget_exhausted': 1})
+            model.assert_called_once()
+            self.opt_in(calls=2, size=large + small)
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(self.summary()['judge']['input_bytes_24h'], large + small)
