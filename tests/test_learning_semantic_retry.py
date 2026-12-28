@@ -39,6 +39,8 @@ class ProcedureComparisonRetryTests(TestCase):
                  details=json.dumps({'prompt': request, 'answer': 'verified result'}))
             for idx, request in enumerate(('Check sample Alpha', 'Check sample Beta'), 1)
         ]
+        self.eligible = list(self.rows)
+        self.enterContext(patch('scripts.learning_tasks._entries', return_value=self.eligible))
         self.current = self.config
         self.prompts = []
         self.enterContext(patch('scripts.learning_scheduler.policy', return_value=True))
@@ -120,6 +122,19 @@ class ProcedureComparisonRetryTests(TestCase):
         self.assertEqual(1, len(self.prompts))
         self.assertEqual(['fixture-turn:procedure-comparison'], self.attempts())
         self.assertTrue((self.attempt / 'retry-pending.json').is_file())
+
+    def test_comparison_rechecks_selected_sources_on_retry_and_keeps_the_issued_attempt(self):
+        def withdraw(_):
+            self.eligible.pop()
+
+        with patch.object(retries.time, 'sleep', side_effect=withdraw) as pause:
+            self.assertEqual(self.group(), set())
+        pause.assert_called_once()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
+        self.assertTrue((self.attempt / 'retry-pending.json').is_file())
+        self.eligible[:] = self.rows
+        self.assert_resumed_once()
 
     def test_approval_is_rechecked_before_retry(self):
         self.exhaust_budget()

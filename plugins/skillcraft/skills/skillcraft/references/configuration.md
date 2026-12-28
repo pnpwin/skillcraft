@@ -470,9 +470,11 @@ inherits periodic Improve when `periodic_review` is omitted.
 - `semantic_grouping` compares at most 12 eligible task summaries from different
   sessions using one approved, text-only comparison when local topics differ.
   Each comparison uses a single matching skill version or unbound tasks,
-  with the applicable project and profile model permissions. A comparison
-  on the early path also consumes an early reservation. Reflect rechecks
-  the original observations. `reconsider_on_new_evidence` also permits one
+  with the applicable project and profile model permissions. Before dispatch,
+  including after a wait, the worker rechecks the selected turns, their
+  summaries and the current protected examples. An early comparison costs
+  an attempt when issued. Withholding it preserves earlier attempts.
+  Reflect rechecks the original observations. `reconsider_on_new_evidence` also permits one
   focused retry of a recoverable task suggestion and new comparisons with
   fresh evidence. A distinct answer after a skipped request can reopen
   the comparison under this permission. Replays of the same answer do not

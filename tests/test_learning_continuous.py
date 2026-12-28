@@ -704,6 +704,63 @@ class ContinuousTests(unittest.TestCase):
                 wake.assert_called_once_with(case.config, scheduler=True)
                 self.assertEqual([60, 60], [call.args[0] for call in sleep.call_args_list])
 
+    def test_comparison_rechecks_selected_request_before_charging(self):
+        self.check_comparison_inputs('protected')
+
+    def test_comparison_rechecks_approved_fixtures_for_short_requests(self):
+        self.check_comparison_inputs('fixture')
+
+    def test_comparison_rechecks_the_prepared_outcome(self):
+        self.check_comparison_inputs('outcome')
+
+    def test_comparison_preserves_unrelated_changes_and_more_than_six_fresh_sources(self):
+        self.check_comparison_inputs('unrelated')
+
+    def check_comparison_inputs(self, change):
+        from scripts import learning_observations, learning_semantics
+
+        case = self.fixture(native=True, policy={'auto_apply': False})
+        case.batch()
+        first = 'Summarize overnight incidents'
+        self.send(case, 'one', 0, session='a', prompt=first)
+        self.send(case, 'two', 0, session='b', prompt='List the monthly totals')
+        if change == 'unrelated':
+            for n in range(6):
+                self.send(case, 'more', 0, session=str(n), prompt=f'Count entries for group {n}')
+        entries = [dict(row, id=None) for row in learning_tasks._entries(case.db, case.config)]
+        self.assertEqual(len(entries), 8 if change == 'unrelated' else 2)
+        compare = learning_semantics.comparisons(case.config, case.db, lambda: case.config,
+                                                  learning_batch._scope_hash(case.config), early_witness='sample')
+        reached, sent = [], []
+
+        def send(prompt, *args, **kwargs):
+            if change == 'fixture':
+                (case.project / 'evals/held.json').write_text(first)
+            elif change == 'outcome':
+                action = {'area': 'table', 'operation': 'read', 'status': 'ok'}
+                learning_observations.write_observation(case.db, 'codex', 'a', 'one', 'field-check', 'turn_facts',
+                                                       'summary', 'sample', details={'actions': [action]})
+                case.db.commit()
+            else:
+                text = first if change == 'protected' else 'Review the latest store inventory'
+                holdout = dict(id='sample-compare', group='held', prompt=text, protect=True)
+                with learning.connection(case.config) as writer:
+                    learning_observations.save_protected_cases(writer, 'example', 'v1', [holdout])
+            reached.append(change)
+            runtime.require_model_consent()
+            sent.append('comparison')
+            return {'status': 'failed'}
+
+        with patch('scripts.learning_history_repeated.run_model', side_effect=send) as prepared:
+            self.assertEqual(compare(entries, set()), set())
+        prepared.assert_called_once()
+        self.assertEqual(reached, [change])
+        self.assertIn(first, prepared.call_args.args[0])
+        self.assertIn('group 5' if change == 'unrelated' else 'monthly totals', prepared.call_args.args[0])
+        self.assertEqual(sent, ['comparison'] if change == 'unrelated' else [])
+        self.assertEqual(learning_after_turn.status(case.db)['attempts_24h'], len(sent))
+        self.assertFalse(case.db.execute("SELECT 1 FROM observations WHERE kind='task'").fetchone())
+
     def test_semantic_pair_does_not_consume_a_holdout(self):
         case = self.fixture(native=True)
         self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')

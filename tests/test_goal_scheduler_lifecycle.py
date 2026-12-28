@@ -185,6 +185,54 @@ class GoalSchedulerLifecycleTests(unittest.TestCase):
             self.tick('admit')
         self.assertEqual(self.calls, [[PAUSE]])
 
+    def test_scheduled_procedure_comparison_rechecks_home_before_admission(self):
+        self.check_procedure_admission(scheduled=True)
+
+    def test_queued_procedure_comparison_rechecks_the_selected_goal_before_admission(self):
+        self.check_procedure_admission(scheduled=False)
+
+    def check_procedure_admission(self, *, scheduled):
+        from scripts import learning_home
+
+        probe = self.probe
+        other = 'The sample contains three distinct labels.'
+        with patch.object(learning, 'wake'):
+            learning.observe(probe.project, 'codex', 'other', 'first', 'user', 'List the unique labels.', [])
+            learning.observe(probe.project, 'codex', 'other', 'first', 'assistant', other, [])
+        probe.write(probe.root() + probe.goal() + [probe.status('paused')] + probe.end(goal.GOAL, PAUSE))
+        self.assertEqual(probe.reconcile()['recovered'], 1)
+        if scheduled:
+            self.regular_review_due()
+        else:
+            with learning.connection(probe.config) as db:
+                learning_batch.due(db, probe.config['automation'])
+                future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+                db.execute('UPDATE learning_automation_schedule SET next_due_at=?,last_started_at=NULL WHERE id=1',
+                           (future,))
+        sent = []
+
+        def compare(prompt, *args, **kwargs):
+            if scheduled:
+                home = {'selection': 'all', 'excluded_skills': ['local-only']}
+                self.enterContext(patch.object(learning_home, 'home_configuration', return_value=home))
+            else:
+                probe.write([goal.event('thread_goal_cleared', threadId=goal.SESSION)])
+            worker = learning_dispatch.current()
+            with patch.object(worker, 'demand', return_value=None):
+                worker.grant(lambda: sent.append('comparison'))
+            return {'status': 'failed'}
+
+        with patch('scripts.learning_history_repeated.run_model', side_effect=compare) as prepared:
+            self.tick('select-goal')
+            self.tick('compare')
+        prepared.assert_called_once()
+        self.assertIn(PAUSE, prepared.call_args.args[0])
+        self.assertIn(other, prepared.call_args.args[0])
+        self.assertEqual(sent, [])
+        self.assertEqual(self.calls, [[other]] if scheduled else [])
+        with learning.connection(probe.config) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM after_turn_attempts').fetchone()[0], 0)
+
     def test_first_queued_review_rechecks_a_goal_cleared_while_waiting(self):
         self.check_first_admission(scheduled=False)
 

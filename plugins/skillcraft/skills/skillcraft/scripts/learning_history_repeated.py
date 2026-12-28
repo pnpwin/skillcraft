@@ -255,10 +255,12 @@ def review_repeated(config, evidence, attempt, *, skill_name=None, reserve_initi
     except Exception as error:
         from scripts.learning_dispatch import Deferred
         from scripts.learning_scheduler_registry import InspectionStopped
+        from scripts.runtime import ModelLaunchDenied
 
         # A stopped worker cannot fall back to ordinary grouping just
         # because the same approval becomes readable during cleanup.
-        if isinstance(error, (Deferred, InspectionStopped)):
+        if (isinstance(error, (Deferred, InspectionStopped))
+                or (reserve_initial is not None and isinstance(error, ModelLaunchDenied))):
             raise
         raise ValueError('approved optimizer request failed') from error
     if not isinstance(run, dict) or run.get('status') != 'completed':
@@ -277,7 +279,7 @@ def save_repeated_lessons(db, review_id, evidence, lessons, *, digest, excerpt_l
     from scripts.learning import prompt_key
     from scripts.learning_history import _history_event, _prior_observation
     from scripts.learning_observations import topic_for, write_observation
-    from scripts.learning_reflection import POLICY, SCHEMA, ReviewConflict, _key, _persist, historical_rule
+    from scripts.learning_reflection import SCHEMA, _key, _persist, historical_rule
     from scripts.learning_after_turn import ensure_schema
 
     ensure_schema(db)

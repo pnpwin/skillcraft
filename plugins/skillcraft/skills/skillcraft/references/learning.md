@@ -915,8 +915,12 @@ distinct from independently validated outputs. Missing native data stays
 unknown. Hermes also reports skill lifecycle and review signals. Shared and
 profile-local journals retain their separate approval checks.
 
-When grouping work across chats, the worker projects bounded eligible examples
-to the existing repeated-history reviewer. It uses cited matches to choose
+When grouping work across chats, the worker can compare summaries before
+the tasks have journal IDs. Before each send, including after a wait, it
+matches the selected turns to their current sources and rebuilds the
+summaries. A changed Goal, Home exclusion, protected example or changed
+summary can stop this comparison. The worker keeps earlier attempts and
+can still review unrelated eligible work. It uses cited matches to choose
 comparisons. The edit still requires the original validated evidence. The
 worker checks the used skill and current catalog before proposing a new
 procedure. It keeps an unsupported suggestion private.
