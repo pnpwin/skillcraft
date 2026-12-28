@@ -29,6 +29,14 @@ remains off by default.
   or [request missing examples](https://github.com/pnpwin/skillcraft/pull/229).
   These checks can use additional model calls. The [YAML formatter](https://github.com/pnpwin/skillcraft/pull/232)
   preserves unambiguous descriptions locally.
+- When a busy journal clears, Learning checks whether it can still
+  [save a Goal task](https://github.com/pnpwin/skillcraft/pull/257).
+  It rechecks the selected material before [comparing sessions](https://github.com/pnpwin/skillcraft/pull/266)
+  and [sending a task to Reflect](https://github.com/pnpwin/skillcraft/pull/264).
+  Before a [follow-up request](https://github.com/pnpwin/skillcraft/pull/245),
+  Reflect checks whether an example has since become a protected test case.
+  [Catalog checks](https://github.com/pnpwin/skillcraft/pull/256) withhold
+  complete copies of protected evaluation files.
 - [Experience selection](https://github.com/pnpwin/skillcraft/pull/236)
   can reconsider a stronger answer to an earlier request while keeping
   repetitions in the same evidence group.
@@ -48,6 +56,11 @@ catalog experiment, duplicate drafts fell from 6 of 12 to 0 of 12.
 The additional checks increased calls on that workload. A small model
 pilot scored 8 of 8 with every strategy, including the control without a
 skill. It established no improvement in task quality or resource use.
+
+Let active Reflect work finish before upgrading from 0.2.6 when possible.
+An interrupted response or pending retry can [stop for review](https://github.com/pnpwin/skillcraft/blob/v0.2.7/plugins/skillcraft/skills/skillcraft/references/learning.md#reading-a-blocked-reflect-result)
+if the prompt, schema or runner has changed. Learning retains the original
+evidence. Check the local batch and model history before retrying.
 
 Follow the [installation instructions](https://github.com/pnpwin/skillcraft/blob/v0.2.7/README.md#install-and-configure)
 for your client. Start a fresh session. In Codex, review the five SkillCraft
