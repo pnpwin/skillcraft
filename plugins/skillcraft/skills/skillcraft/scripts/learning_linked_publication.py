@@ -86,14 +86,14 @@ def _owner_inputs(owner):
 
 
 def owner_guard(config, name, source):
-    from scripts.learning_experience import holdout_resource_guard
     from scripts.learning_reflection import _holdout_text_matches
+    from scripts.learning_tasks import catalog_guard
     from scripts.runtime import guard_model_input
 
     owner = _source_owner(config, name, source)
     snapshot = _owner_inputs(owner)
     matches, _ = _holdout_text_matches(snapshot[1], task_text=True)
-    protected = holdout_resource_guard(owner) if owner else lambda path, data: False
+    protected = catalog_guard(owner) if owner else lambda path, data: False
 
     def check(prompt):
         # A new owner policy or a changed holdout invalidates the prepared input.

@@ -282,6 +282,69 @@ class TaskCoverageTests(TestCase):
         self.assertEqual(len(learning.staged_candidates(f.config['state'])), 1)
         self.assertEqual(f.db.execute('SELECT COUNT(*) FROM learning_catalog_progress').fetchone()[0], 0)
 
+    def test_a_quoted_holdout_file_cannot_clear_a_draft_through_the_catalog(self):
+        for mode, padding in (('related', ''), ('near', ''), ('near', 'x' * 52_000)):
+            with self.subTest(mode=mode, size=len(padding)):
+                f = self.prepare(mode=mode, padding=padding)
+                path = self.paths[self.target]
+                example = (f.project / 'evals/held.json').read_text().strip()
+                path.write_text(path.read_text() + f'\nExample: {example}\nEnd of example.')
+                f.batch()
+                self.assertEqual(self.pages, [[]])
+                self.assertEqual(f.lesson()['status'], 'needs_review')
+                self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_check_decoded_descriptions_and_quoted_examples_before_showing_them(self):
+        for style in ('description', 'blockquote', 'indented'):
+            with self.subTest(style=style):
+                f = self.prepare(mode='near')
+                path = self.paths[self.target]
+                sample = (f.project / 'evals/held.json').read_text().splitlines()
+                text = path.read_text()
+                if style == 'description':
+                    block = '|\n' + '\n'.join('  ' + line for line in sample)
+                    text = text.replace('Translate ledger terms.', block)
+                else:
+                    prefix = '> ' if style == 'blockquote' else '    '
+                    text += '\n'.join(prefix + line for line in sample)
+                path.write_text(text)
+                seen = []
+
+                def record(prompt, *args, **kwargs):
+                    seen.append('held-last' in prompt)
+                    return self.propose(prompt, *args, **kwargs)
+
+                with patch('scripts.runtime.run_model', side_effect=record):
+                    f.batch()
+                self.assertEqual(seen, [False])
+                self.assertEqual(f.lesson()['status'], 'needs_review')
+                self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_quoting_preserves_the_internal_indentation_of_a_holdout_file(self):
+        from hashlib import sha256
+        from scripts.learning_tasks import catalog_guard
+
+        f = self.prepare(mode='near')
+        path = self.paths[self.target]
+        data = 'targets:\n  alpha: 1\nlimit: 2'
+        fixture = f.project / 'evals/shape.yaml'
+        fixture.write_text(data)
+        item = {'path': 'evals/shape.yaml', 'split': 'holdout', 'sha256': sha256(fixture.read_bytes()).hexdigest()}
+        guard = catalog_guard({'root': f.project, 'approval': {self.target: {'fixtures': [item]}}})
+        for prefix in ('', '    ', '> ', '> > '):
+            with self.subTest(prefix=prefix):
+                quoted = '\n'.join(prefix + line for line in data.splitlines())
+                self.assertTrue(guard(path, quoted.encode()))
+                self.assertFalse(guard(path, quoted.replace('limit:', '  limit:').encode()))
+
+    def test_a_similar_independent_example_still_allows_catalog_comparison(self):
+        f = self.prepare(mode='near')
+        path = self.paths[self.target]
+        example = (f.project / 'evals/held.json').read_text().replace('held-last', 'different')
+        path.write_text(path.read_text() + f'\n```json\n{example}```\n')
+        self.assertEqual(self.finish(f, [('report-owners', 'new')])['status'], 'awaiting_checks')
+        self.assertEqual(self.pages, [[], [self.target]])
+
     def test_an_existing_or_newly_protected_example_stops_catalog_comparison(self):
         for late in (False, True):
             with self.subTest(late=late):
