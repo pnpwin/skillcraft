@@ -301,6 +301,8 @@ class DesktopScopeTests(TestCase):
         policy.write_text(opt_out)
         with mock.patch.object(terminal, 'reference', side_effect=AssertionError('stale callback')):
             terminal.pending_activity(config, entry, 'fixture')
+            with learning.connection(config) as db:
+                terminal.scoped_activity(db, config, entry, 'fixture')
         policy.unlink()
         self.hook(entry, missing_receipt=True)
         self.assertTrue(priority.foreground())
@@ -359,6 +361,49 @@ class DesktopScopeTests(TestCase):
         self.hook(self.event(b, turn=turn, name='Stop'))
         self.assertFalse(priority.foreground())
         self.assertEqual(self.collected(), [[], [turn]])
+
+    def test_tick_notices_a_registration_change_between_ready_scopes(self):
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        for config in self.configs:
+            scheduler.register(config)
+        self.add_turn(b, turn)
+        demands = []
+
+        def inspect(*args, active, **kwargs):
+            demands.append(active()[0])
+            if len(demands) == 1:
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+            return {'reason': 'idle'}
+
+        with mock.patch.object(scheduler, '_tick_scope', side_effect=inspect):
+            scheduler._tick(registry.read(), dry_run=True)
+        self.assertEqual(demands, [set(), {timing._tag('provider', 'fixture')}])
+
+    def test_stop_waits_for_a_transient_registry_write_without_needing_a_terminal(self):
+        from contextlib import contextmanager
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        original = registry.lock
+
+        @contextmanager
+        def contended(name, *, create=False, blocking=False):
+            if name == 'registry.lock' and not blocking:
+                yield False
+                return
+            with original(name, create=create, blocking=blocking) as acquired:
+                yield acquired
+
+        with mock.patch.object(registry, 'lock', contended):
+            self.hook(self.event(b, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
 
     def test_scoped_submit_protects_only_its_provider_without_recording_text(self):
         a, b = self.projects

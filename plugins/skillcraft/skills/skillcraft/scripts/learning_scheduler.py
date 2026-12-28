@@ -1866,22 +1866,25 @@ def _tick(records, *, dry_run, retry_only=False):
     now = time.time()
     # Inspect other journals only if there is due work. Reuse this hint for
     # the tick. Each child independently rechecks it before starting.
-    snapshot = None
+    snapshot = pending = None
     selections = {}
     waiting = []
 
     def active():
-        nonlocal snapshot
-        if snapshot is None:
+        nonlocal snapshot, pending
+        # Reuse the expensive journal scan while the set of registry
+        # reservations is unchanged between admissions in this tick.
+        latest = registry.read()
+        observed = {key: row['codex_pending'] for key, row in latest.items() if row.get('codex_pending')}
+        if snapshot is None or observed != pending:
             # A running worker can outlive the absence of its project.
             # Count it before admitting other work, even before the next probe.
             while waiting:
                 row = waiting.pop()
                 if not _missing_project(row):
                     count_worker(row)
-            # A Desktop Submit can register a hold after the initial queue
-            # snapshot. Read it alongside live journal demand at admission.
-            snapshot = _demand(dry_run=dry_run, selections=selections)
+            snapshot = _demand(records=latest, dry_run=dry_run, selections=selections)
+            pending = observed
         return snapshot
 
     occupied = []

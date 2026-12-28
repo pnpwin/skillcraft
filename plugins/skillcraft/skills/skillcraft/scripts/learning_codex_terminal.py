@@ -169,7 +169,7 @@ def scoped_activity(db, config, event, provider):
         if _scoped(db):
             db.execute('DELETE FROM codex_scoped_starts WHERE session=? AND turn=?', (session, turn))
         return
-    if event['hook_event_name'] != 'UserPromptSubmit' or not timing.active(db):
+    if event['hook_event_name'] != 'UserPromptSubmit' or not timing.active(db) or not approved(config, None):
         return
     ref = reference(config, session, turn, {'timing': {'live': True}, 'rollout': event['transcript_path']}, scoped=True)
     if not ref or not approved(config, ref) or not _scoped(db, create=True):
@@ -223,7 +223,9 @@ def pending_activity(config, event, provider):
         ref = reference(config, session, turn, meta, scoped=True)
         if not ref:
             return
-    with registry.edit(blocking=not stop) as records:
+    # A matching Stop is authoritative even when no terminal line follows.
+    # Wait for the registry writer within the callback's existing deadline.
+    with registry.edit() as records:
         record = records.get(key)
         if not record or record['state'] != scope['state']:
             return
