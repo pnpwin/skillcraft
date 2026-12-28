@@ -685,7 +685,7 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
         stamp = _approval_stamp(config)
     except (OSError, ValueError):
         return {'status': 'policy_inactive'}
-    live_submit = False
+    live_submit = priority_recorded = False
     try:
         route = {'owner': str(config['root'])}
         with _desktop_rollout(event, session, project, profile, route=route, allow_cli=True) as (stream, size, native, strict):
@@ -698,7 +698,10 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                     pending_activity(config, event, route['provider'])
                 return {'status': 'scan_pending', 'require_typed': True}
             if live_desktop and event['hook_event_name'] == 'Stop':
-                pending_activity(config, event, route['provider'])
+                try:
+                    pending_activity(config, event, route['provider'])
+                except OSError:
+                    pass  # A later terminal check can still retire the hold.
 
             context_only = bool(config.get('context_only') or config.get('desktop_workspace'))
             source = continuity.source_key(config, stamp, native, strict=strict, context_only=context_only)
@@ -707,10 +710,12 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
             # Never spend the interactive hook deadline waiting for a writer.
             with learning.connection(config, **({'timeout': 0} if live_submit else {})) as db:
                 if live_submit:
-                    # A fully provisioned journal can be read under a competing
-                    # writer. Detect that conflict before scanning the transcript.
+                    # Check the writer before scanning. A moved or voice-origin
+                    # turn is already known to need a metadata-only reservation.
                     db.execute('BEGIN IMMEDIATE')
-                    db.rollback()
+                    recorded = strict and scoped_activity(db, config, event, route['provider'])
+                    db.commit()
+                    priority_recorded = recorded
                 db.execute(CURSOR)
                 cursor = db.execute('SELECT position,latest,progress FROM codex_recovery_cursor WHERE source=?',
                                     (source,)).fetchone()
@@ -736,7 +741,7 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                 # Another callback may have advanced the same cursor while this one scanned.
                 saved = db.execute('SELECT position FROM codex_recovery_cursor WHERE source=?', (source,)).fetchone()
                 stale = bool(saved and saved['position'] > offset)
-                if live_desktop and (require_typed or stale or event['hook_event_name'] == 'Stop'):
+                if live_desktop and not priority_recorded and (require_typed or stale or event['hook_event_name'] == 'Stop'):
                     scoped_activity(db, config, event, route['provider'])
                 if stale:
                     return {'status': 'scan_pending', 'require_typed': True}
@@ -765,7 +770,8 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
         if not live_submit or (getattr(error, 'sqlite_errorcode', 0) & 255) not in (
                 sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise
-        pending_activity(config, event, route['provider'])
+        if not priority_recorded:
+            pending_activity(config, event, route['provider'])
         return {'status': 'scan_pending', 'require_typed': True}
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return {'status': 'transcript_rejected'}

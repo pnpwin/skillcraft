@@ -178,6 +178,7 @@ def scoped_activity(db, config, event, provider):
     db.execute('DELETE FROM codex_scoped_starts WHERE observed_at<=?', (now - MAX_OPEN_SECONDS,))
     db.execute('INSERT OR IGNORE INTO codex_scoped_starts VALUES(?,?,?,?,?,?,?,?,?,?)',
                (session, turn, *ref, clock.boot_id(), clock.now_ms(), timing._tag('provider', provider), now))
+    return True
 
 
 def _pending(record):
@@ -222,7 +223,7 @@ def pending_activity(config, event, provider):
         ref = reference(config, session, turn, meta, scoped=True)
         if not ref:
             return
-    with registry.edit() as records:
+    with registry.edit(blocking=not stop) as records:
         record = records.get(key)
         if not record or record['state'] != scope['state']:
             return
@@ -291,13 +292,16 @@ def pending_providers(db, record, config, *, dry_run):
         active.add(timing._opaque(item.get('provider')))
     if not dry_run and pending != original:
         db.check()
-        with registry.edit() as records:
-            current = records.get(registry.key(record))
-            if current and current['state'] == record['state'] and current.get('codex_pending') == original:
-                if pending:
-                    current['codex_pending'] = pending
-                else:
-                    current.pop('codex_pending', None)
+        try:
+            with registry.edit(blocking=False) as records:
+                current = records.get(registry.key(record))
+                if current and current['state'] == record['state'] and current.get('codex_pending') == original:
+                    if pending:
+                        current['codex_pending'] = pending
+                    else:
+                        current.pop('codex_pending', None)
+        except OSError:
+            pass  # Deferring cleanup cannot change the observed demand.
     return active
 
 

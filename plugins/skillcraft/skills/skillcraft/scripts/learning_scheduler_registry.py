@@ -353,8 +353,8 @@ def _home_retry(data, item, *, restoring):
 
 
 @contextmanager
-def edit(*, create=False, registration=None):
-    with _edit_registry(create=create) as data:
+def edit(*, create=False, registration=None, blocking=True):
+    with _edit_registry(create=create, blocking=blocking) as data:
         if registration:
             _bind(data, Path(registration['root']), Path(registration['state']), registration.get('_project_identity'))
         home = key({'root': str(Path.home().resolve()), 'journal_kind': 'home', 'profile': None})
@@ -364,8 +364,10 @@ def edit(*, create=False, registration=None):
 
 
 @contextmanager
-def _edit_registry(*, create):
-    with lock('registry.lock', create=create, blocking=True):
+def _edit_registry(*, create, blocking=True):
+    with lock('registry.lock', create=create, blocking=blocking) as acquired:
+        if not acquired:
+            raise BlockingIOError('Scheduler registry is busy')
         data = deepcopy(_registry())
         original = json.dumps(data, sort_keys=True)
         yield data

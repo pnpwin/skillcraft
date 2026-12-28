@@ -313,6 +313,53 @@ class DesktopScopeTests(TestCase):
             self.assertFalse(priority.foreground())
         self.assertEqual(self.collected(), [[], []])
 
+    def test_tick_reads_pending_holds_at_admission_and_cleanup_is_optional(self):
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        for config in self.configs:
+            scheduler.register(config)
+        earlier = registry.read()
+        self.add_turn(b, turn)
+        self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        demands = []
+
+        def inspect(*args, active, **kwargs):
+            demands.append(active()[0])
+            return {'reason': 'idle'}
+
+        with mock.patch.object(scheduler, '_tick_scope', side_effect=inspect):
+            scheduler._tick(earlier, dry_run=True)
+        self.assertIn({timing._tag('provider', 'fixture')}, demands)
+        self.finish(turn)
+        with mock.patch.object(registry, 'edit', side_effect=PermissionError('read only')):
+            self.assertEqual(priority.foreground(), set())
+        self.assertFalse(priority.foreground())
+        self.assertFalse(any(row.get('codex_pending') for row in registry.read().values()))
+
+    def test_scoped_turn_is_visible_to_a_peer_during_the_scan(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        config = self.configs[1]
+        learning_scheduler.register(config)
+        self.add_turn(b, turn)
+        scan = desktop._scan
+        with learning.connection(config) as writer:
+            def capture_while_busy(*args, **kwargs):
+                writer.execute('BEGIN IMMEDIATE')
+                self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+                return scan(*args, **kwargs)
+
+            with mock.patch.object(desktop, '_scan', side_effect=capture_while_busy):
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'))
+            writer.rollback()
+        self.hook(self.event(b, turn=turn, name='Stop'))
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [turn]])
+
     def test_scoped_submit_protects_only_its_provider_without_recording_text(self):
         a, b = self.projects
         x, y = self.turns[:2]

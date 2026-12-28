@@ -1879,7 +1879,9 @@ def _tick(records, *, dry_run, retry_only=False):
                 row = waiting.pop()
                 if not _missing_project(row):
                     count_worker(row)
-            snapshot = _demand(records=records, dry_run=dry_run, selections=selections)
+            # A Desktop Submit can register a hold after the initial queue
+            # snapshot. Read it alongside live journal demand at admission.
+            snapshot = _demand(dry_run=dry_run, selections=selections)
         return snapshot
 
     occupied = []
