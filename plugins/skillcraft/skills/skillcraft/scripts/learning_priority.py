@@ -110,11 +110,15 @@ def _restore_clocks(records):
     def misplaced(row):
         return any(registry.scoped_retirement(k, v) for k, v in row.get('legacy_prompts', {}).items())
 
-    if any('registered_at' in row and misplaced(row) for row in records.values()):
+    if not any('registered_at' in row and misplaced(row) for row in records.values()):
+        return
+    try:
         with registry.edit() as current:
             for row in current.values():
                 if misplaced(row):
                     _store_clocks(row, _fallback_clocks(row))
+    except OSError:
+        pass  # The current reader understands both forms. Retry the repair on the next scan.
 
 
 def _fallback_open(record, previous, estimates, now, dry_run):
@@ -129,17 +133,23 @@ def _fallback_open(record, previous, estimates, now, dry_run):
     elif record and not dry_run and seen != previous:
         from scripts import learning_scheduler as scheduler
 
-        with registry.edit() as records:
-            row = records.get(registry.key(record))
-            if row and row['state'] == record['state']:
-                scheduler._check_tick_location(record)
-                observed = _fallback_clocks(row)
-                for key in previous.keys() - seen.keys():
-                    observed.pop(key, None)
-                for key, stamp in seen.items():
-                    observed[key] = min(observed.get(key, stamp), stamp)
-                    seen[key] = observed[key]
-                _store_clocks(row, observed)
+        try:
+            with registry.edit() as records:
+                row = records.get(registry.key(record))
+                if row and row['state'] == record['state']:
+                    scheduler._check_tick_location(record)
+                    observed = _fallback_clocks(row)
+                    for key in previous.keys() - seen.keys():
+                        observed.pop(key, None)
+                    for key, stamp in seen.items():
+                        observed[key] = min(observed.get(key, stamp), stamp)
+                        seen[key] = observed[key]
+                    _store_clocks(row, observed)
+        except OSError:
+            # Failure to persist only scoped endings cannot invalidate the
+            # current observation. Keep the existing rules for numeric clocks.
+            if not all(registry.scoped_retirement(k, v) for k, v in previous.items() ^ seen.items()):
+                raise
     return any(stamp and 0 <= now - stamp < MAX_OPEN_SECONDS for stamp in seen.values())
 
 

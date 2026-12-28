@@ -328,6 +328,18 @@ class DesktopScopeTests(TestCase):
             boot.return_value = None
             self.assertFalse(priority.foreground())
 
+    def test_scoped_marker_write_failure_does_not_change_observed_demand(self):
+        _, b = self.projects
+        x = self.turns[0]
+        self.add_turn(b, x, submit=True)
+        self.assertTrue(priority.foreground())
+        self.finish(x)
+        with mock.patch.object(registry, 'edit', side_effect=PermissionError('read only')):
+            self.assertFalse(priority.foreground())
+        self.assertFalse(priority.foreground())
+        self.path.rename(self.path.with_suffix('.archived'))
+        self.assertFalse(priority.foreground())
+
     def test_inactive_project_cannot_keep_the_shared_registry_unreadable_for_older_clients(self):
         _, b = self.projects
         (b / learning.CONFIG).write_text('{"schema_version":1,"enabled":false}')
@@ -338,6 +350,9 @@ class DesktopScopeTests(TestCase):
         before = path.read_bytes()
         self.assertFalse(priority.foreground(dry_run=True))
         self.assertEqual(path.read_bytes(), before)
+        with mock.patch.object(registry, 'edit', side_effect=PermissionError('read only')):
+            self.assertFalse(priority.foreground())
+            self.assertEqual(path.read_bytes(), before)
         self.assertFalse(priority.foreground())
         restored = registry.read()[key]
         self.assertEqual(restored['legacy_prompts'], {'9': 0})
