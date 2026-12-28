@@ -921,7 +921,8 @@ matches the selected turns to their current sources and rebuilds the
 summaries. A changed Goal, Home exclusion, protected example or changed
 summary can stop this comparison. The worker keeps earlier attempts and
 rechecks the remaining tasks before recording any local groups. It can
-still review unrelated eligible work. It uses cited matches to choose
+still review unrelated eligible work. Losing approval for the entire
+project stops local grouping too. It uses cited matches to choose
 comparisons. The edit still requires the original validated evidence. The
 worker checks the used skill and current catalog before proposing a new
 procedure. It keeps an unsupported suggestion private.

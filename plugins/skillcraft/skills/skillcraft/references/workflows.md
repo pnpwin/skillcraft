@@ -422,7 +422,8 @@ flowchart TD
     SCAN --> PAIR_INPUTS{"Cross-session comparison with eligible turns and unchanged summaries after waiting?"}
     PAIR_INPUTS -->|Yes| PAIRS["Compare procedures with grounded quotes"]
     PAIR_INPUTS -->|No comparison needed| ANY
-    PAIR_INPUTS -->|Denied| RECHECK_GROUP["Recheck eligible work before recording local tasks"] --> ANY
+    PAIR_INPUTS -->|Changed input| RECHECK_GROUP["Recheck eligible work before recording local tasks"] --> ANY
+    PAIR_INPUTS -->|Project approval lost| KEEP_FIRST
     QUEUE -.->|Tracking enabled| ENQUEUED["Remember original queue time"]
     SCAN -.->|Tracking enabled| ENQUEUED
     REFLECT -.->|Measured runner launches| BG_TIMES["Associate each dispatch and retry with its job"]

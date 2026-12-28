@@ -3,6 +3,11 @@ from itertools import combinations
 import json
 
 from scripts.learning_automation import options
+from scripts.runtime import ModelLaunchDenied, model_consent
+
+
+class _ProjectDenied(ModelLaunchDenied):
+    """Losing the project stops planning, including local fallback."""
 
 
 def _records(config, reader, selected):
@@ -33,7 +38,6 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
     from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
     from scripts.learning_task_target import prepared_inputs
     from scripts.learning_tasks import current_candidates, _turn_key
-    from scripts.runtime import ModelLaunchDenied, model_consent
 
     if (not reload_config or not config.get('activity_v1') or not config.get('continuous_v1')
             or not options(config['automation'], 'continuous_learning')['semantic_grouping']):
@@ -52,9 +56,7 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
         except (OSError, ValueError, EnrollmentUnavailable) as error:
             # A denied automatic claim must not become an ordinary failed
             # comparison, even if the same policy is immediately restored.
-            if claim_reader is not None or (not early_witness and learning_dispatch.current() is not None):
-                raise InspectionStopped from error
-            raise ModelLaunchDenied('Learning approval changed before comparison') from error
+            raise _ProjectDenied('Learning approval changed before comparison') from error
 
     def group(available, reviewed):
         pool = []
@@ -143,10 +145,20 @@ def comparisons(config, db, reload_config, scope_hash, *, focus=None, early_witn
                 lessons = review_repeated(approved, records, attempt, skill_name=name,
                                           reserve_initial=reserve_initial)
         except ModelLaunchDenied as error:
-            if reserved and not error.previous_attempts:
+            # Automatic dispatch owns the hand-off and clears its staged
+            # reservation. Only an explicit worker prepaid this attempt.
+            if reserved and not error.previous_attempts and learning_dispatch.current() is None:
                 from scripts.learning_after_turn import release_attempt
 
                 release_attempt(db, witness, batch_id)
+                db.commit()
+            if isinstance(error, _ProjectDenied):
+                raise InspectionStopped from error
+            # A rejected input can end the check before its final policy read.
+            try:
+                current()
+            except _ProjectDenied as stopped:
+                raise InspectionStopped from stopped
             return None  # The planner must refresh the local fallback as well.
         except (ValueError, OSError):
             # A failed comparison has no authority over the ordinary planner.

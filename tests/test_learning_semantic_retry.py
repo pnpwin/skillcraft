@@ -52,8 +52,8 @@ class ProcedureComparisonRetryTests(TestCase):
         self.enterContext(patch.object(repeated, 'approved_runner', side_effect=lambda *a, **k: nullcontext()))
         self.enterContext(patch.object(runtime, '_run_once', side_effect=self.send))
 
-    def group(self):
-        with dispatch.automatic(self.config, self.db, background=True):
+    def group(self, *, background=True):
+        with dispatch.automatic(self.config, self.db, background=background):
             return comparisons(self.config, self.db, lambda: self.current, _scope_hash(self.config),
                                early_witness='fixture-turn')(self.rows, set())
 
@@ -137,6 +137,12 @@ class ProcedureComparisonRetryTests(TestCase):
         self.assert_resumed_once()
 
     def test_profile_exit_recheck_keeps_a_completed_comparison_charge(self):
+        self.check_profile_exit(background=True)
+
+    def test_explicit_profile_exit_keeps_a_completed_comparison_charge(self):
+        self.check_profile_exit(background=False)
+
+    def check_profile_exit(self, *, background):
         from contextlib import contextmanager
 
         @contextmanager
@@ -146,23 +152,28 @@ class ProcedureComparisonRetryTests(TestCase):
             runtime.require_model_consent()
 
         def run(*args, **kwargs):
-            dispatch.current().grant(lambda: self.prompts.append('comparison'))
+            if background:
+                dispatch.current().grant(lambda: self.prompts.append('comparison'))
+            else:
+                self.prompts.append('comparison')
             return {'status': 'completed'}
 
         with (patch.object(repeated, 'approved_runner', profile),
               patch.object(runtime, '_run_once', run)):
-            self.assertFalse(self.group())
+            self.assertFalse(self.group(background=background))
         self.assertEqual(self.prompts, ['comparison'])
         self.assertEqual(self.attempts(), ['fixture-turn:procedure-comparison'])
 
     def test_approval_is_rechecked_before_retry(self):
+        from scripts.learning_scheduler_registry import InspectionStopped
+
         self.exhaust_budget()
 
         def revoke(_):
             self.current = {**self.config, 'automation_needs_approval': True}
 
-        with patch.object(retries.time, 'sleep', side_effect=revoke) as pause:
-            self.assertIsNone(self.group())
+        with patch.object(retries.time, 'sleep', side_effect=revoke) as pause, self.assertRaises(InspectionStopped):
+            self.group()
         pause.assert_called_once()
         self.assertEqual(1, len(self.prompts))
         self.assertEqual(['fixture-turn:procedure-comparison'], self.attempts())

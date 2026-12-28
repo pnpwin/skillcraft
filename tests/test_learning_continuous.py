@@ -762,7 +762,13 @@ class ContinuousTests(unittest.TestCase):
             return {'status': 'failed'}
 
         with patch('scripts.learning_history_repeated.run_model', side_effect=send) as prepared:
-            self.assertFalse(compare(entries, set()))
+            if change == 'approval':
+                from scripts.learning_scheduler_registry import InspectionStopped
+
+                with self.assertRaises(InspectionStopped):
+                    compare(entries, set())
+            else:
+                self.assertFalse(compare(entries, set()))
         prepared.assert_called_once()
         self.assertEqual(reached, [change])
         self.assertIn(first, prepared.call_args.args[0])
@@ -830,6 +836,38 @@ class ContinuousTests(unittest.TestCase):
             learning_tasks.plan(case.db, case.config, scope_hash=scope, semantic=compare)
         self.assertIn('holdout', order)
         self.assertEqual(order[-2:], ['approval', 'send'])
+
+    def test_explicit_worker_stops_planning_after_project_withdrawal(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                case = self.fixture(policy={'auto_apply': False})
+                if early:
+                    case.batch()
+                self.send(case, 'one', 0, session='a', prompt='Summarize overnight incidents')
+                self.send(case, 'two', 10 if early else 0, session='b', prompt='List the monthly totals')
+                marker = case.config['state'] / 'enabled'
+                held = marker.with_name('withheld')
+                sent = []
+
+                def withdraw(*args, **kwargs):
+                    marker.rename(held)
+                    runtime.require_model_consent()
+                    sent.append(True)
+                    return {'status': 'failed'}
+
+                with patch('scripts.learning_history_repeated.run_model', side_effect=withdraw) as prepared:
+                    report = learning_worker.work(case.config)
+                prepared.assert_called_once()
+                self.assertTrue(held.exists())
+                self.assertFalse(sent)
+                self.assertFalse(case.db.execute("SELECT 1 FROM observations WHERE kind='task'").fetchone())
+                self.assertEqual(learning_after_turn.status(case.db)['attempts_24h'], 0)
+                self.assertEqual(report['status'], 'not_due')
+                if early:
+                    # Preserve the preceding scheduled receipt and the pending turn.
+                    self.assertEqual(learning_after_turn.status(case.db)['pending'], 1)
+                else:
+                    self.assertEqual(report['reason'], 'policy_unavailable_or_disabled')
 
     def test_semantic_pair_does_not_consume_a_holdout(self):
         case = self.fixture(native=True)
