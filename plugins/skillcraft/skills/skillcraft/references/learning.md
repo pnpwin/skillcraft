@@ -1350,6 +1350,15 @@ provider before its text is eligible. Only timing and routing metadata are
 needed for that pause. A matching Stop or a verified terminal event releases
 it. The same timing rule covers a native voice start.
 
+For a moved or voice-origin Desktop turn, the SQLite entry binds the
+working directory relative to the project root to that turn's approval.
+Both the owning timer and other workers check the directory's current
+policy before looking for a terminal event in the session file. A local
+opt-out or a new project at that directory releases only the original
+hold. A temporary policy read error defers the check. If an older entry
+lacks the working directory, the hold can still end on Stop, a new boot
+or timeout, without consulting the session file.
+
 When the journal is busy, Desktop Submit can reserve the provider in the
 existing private scheduler registration without waiting for the writer.
 If the scan returns no receipt on Submit or Stop, the hook makes one
