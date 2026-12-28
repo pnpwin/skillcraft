@@ -443,6 +443,13 @@ def create_candidate(config, db, name, settings, observations, batch_id, *, stag
                 'Review the saved draft and results before publication.'}
 
 
+def _creation_training_rows(observations, train):
+    """Only observations mapped to a training case can inform the author."""
+    groups = {case["group"] for case in train if case.get("group")}
+    ids = {case["id"] for case in train}
+    return [row for row in observations if row["independent"] in groups or row["case_id"] in ids]
+
+
 def _create_candidate(config, db, name, settings, observations, batch_id, attempt, candidate_id, staged_id):
     """Draft and verify a new skill from training-only, approved evidence.
 
@@ -617,7 +624,6 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
         case["protect"] = True
         case.setdefault("group", f"holdout:{case['id']}")
     all_cases = splits["train"] + splits["holdout"]
-    train_groups = {row.get("group") for row in splits["train"] if row.get("group")}
     if staged_id:
         from scripts.learning_reflection import independent_checks
         reason = independent_checks(db, existing_candidate, observations, splits)
@@ -663,11 +669,8 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
             if row.get('session_fixture_hashes') and set(row['session_fixture_hashes']) != {
                     item['destination'] for item in frozen_files}:
                 return {"status": "blocked", "reason": "Protected case fixture is missing"}
-    train_ids = {row["id"] for row in splits["train"]}
     evidence = []
-    for row in observations:
-        if row["independent"] not in train_groups and row["case_id"] not in train_ids:
-            continue
+    for row in _creation_training_rows(observations, splits["train"]):
         try:
             detail = json.loads(row["details"] or "{}")
         except (ValueError, TypeError):
@@ -1102,7 +1105,7 @@ def _splits_are_independent(db, splits, evidence_rows, *, candidate=None):
     return True
 
 
-def _has_independent_pair(config, db, name, rows, *, candidate=None):
+def _has_independent_pair(config, db, name, rows, *, candidate=None, fresh_creation=False):
     """Check that the exact approved train/holdout pair can be used without a model call."""
     from scripts.learning_observations import derived_cases
     from scripts.learning_reflection import approved_cases
@@ -1127,6 +1130,12 @@ def _has_independent_pair(config, db, name, rows, *, candidate=None):
                 return False
         elif candidate is None or candidate.get('kind') == 'new':
             splits = dict(zip(('train', 'holdout'), derived_cases(rows)))
+            if fresh_creation and candidate is None:
+                # The split was just made from these rows. Compare the held-out
+                # task with the author's evidence, never with itself.
+                rows = _creation_training_rows(rows, splits['train'])
+                if not rows:
+                    return False
         else:
             return False
         return bool(splits['train'] and splits['holdout']
@@ -1233,7 +1242,7 @@ def _ranking_priority(config, db, item):
             return 2
         return 4 if ready else 5
     name = _rank_skill(item)
-    if not _has_independent_pair(config, db, name, rows):
+    if not _has_independent_pair(config, db, name, rows, fresh_creation=operation == 'create'):
         return 5
     if operation == 'create' and any(creation_evidence(row) for row in rows):
         return 4
