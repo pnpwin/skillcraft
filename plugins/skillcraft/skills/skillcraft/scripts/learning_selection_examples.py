@@ -13,7 +13,7 @@ _INTENTS = (
                r'(?:удали|убери) (?:дубл\w*|повтор\w*))\b'),
     ('preserve', r'\b(?:(?:keep|preserve|include) (?:all |the )?(?:duplicates?|repetitions?)|'
                  r'с повторами|сохрани (?:все )?(?:повтор\w*|дубл\w*))\b'),
-    ('sort', r'^(?:please,? )?order\b|\b(?:sort|order by|(?:от)?сортируй|упорядочь)\b'),
+    ('sort', r'\b(?:sort|order by|(?:от)?сортируй|упорядочь)\b'),
     ('summary', r'\b(?:summari[sz]e|summary|recap|резюме|сводк\w*|кратк\w* итог\w*|обобщи)\b'),
     ('actions', r'\b(?:action items?|action list|поручени\w*)\b'),
 )
@@ -48,7 +48,6 @@ _RU = {
 def _date_sort(request, tail):
     """The fictional sort uses one date key. A retained column is not a key."""
     text = re.sub(r'^(?:please|пожалуйста),? ', '', ' '.join(request.split()))
-    text = re.sub(r'^order ', 'sort ', text)
     # A colon can introduce a different key. Only accept simple dated data
     # (including an optional label), never interpret prose here as input.
     date = r'\d{1,4}[-./]\d{1,2}(?:[-./]\d{1,4})?'
@@ -138,6 +137,9 @@ def hypothesis(prompt, checks):
             r"latest|newest|oldest|последн\w*|"
             r"первы\w*|ascending|descending|возрастан\w*|убыван\w*)\b", text)):
         return None
+    # Normalize the verb before classifying a request such as "order records
+    # by date". Leave the noun in "keep the original order" intact.
+    request = re.sub(r'(^|[,.;!]\s*|\band\s+)(?:please,? )?order\b', r'\1sort', request)
     intents = [key for key, pattern in _INTENTS if re.search(pattern, request)]
     # Meeting notes are source material. A table made from them is not
     # necessarily an action list or a summary.

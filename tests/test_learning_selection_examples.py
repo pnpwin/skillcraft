@@ -112,6 +112,7 @@ class SelectionExamplesTests(unittest.TestCase):
         source = self.held[0]
         for request in ('Sort rows by owner and keep the date column.',
                         'Order records by owner, keeping the date column.',
+                        'Export the records and order them by owner, keeping the date column.',
                         'Отсортируй строки по имени, сохрани поле даты.',
                         'Sort dates by owner.', 'Упорядочь даты по имени.',
                         'Sort rows by date and owner.', 'Сортируй по дате, затем по имени.',
@@ -147,6 +148,7 @@ class SelectionExamplesTests(unittest.TestCase):
         for request, key in [('Sort the records by date and save meetings-Cordelia.csv.', 'by date'),
                              ('Order by date.', 'by date'),
                              ('Order records by date.', 'by date'),
+                             ('Export the records and order them by date.', 'by date'),
                              ('Sort by date: 2026-03-11,Zoe, 2025-02-01,Ada.', 'by date'),
                              ('Sort dates: 2026-03-02, 2025-02-01.', 'by date'),
                              ('Sort invoices by date, keeping totals: Alpha 11/09, Beta 06/02.', 'by date'),
