@@ -52,15 +52,14 @@ def _date_sort(request, tail):
     # (including an optional label), never interpret prose here as input.
     date = r'\d{1,4}[-./]\d{1,2}(?:[-./]\d{1,4})?'
     if tail.strip():
-        cells = re.split(r'[,;]\s*', tail.strip().rstrip('.!'))
-        if (not re.search(date, tail) or any(
-                not re.fullmatch(rf'(?:[\w-]+\s+)?{date}(?:\s+[\w-]+)?|[\w-]+', cell.strip())
-                for cell in cells)):
+        cells = re.split(r'[,;\n]\s*', tail.strip().rstrip('.!'))
+        if any(not re.fullmatch(rf'(?:[\w-]+ +)?{date}(?: +[\w-]+)?', cell.strip()) for cell in cells):
             return False
     # Ordering and grouping modifiers cannot be treated as retained fields.
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:within|inside|ties|order(?! by\b)|sorted|grouped|alphabet\w*|[az]-[az]|'
-                         r'внутри|поряд\w*|алфавит\w*|отдельн\w*|(?:от)?сортирован\w*|сгруппирован\w*)\b', text)):
+            or re.search(r'\b(?:within|inside|ties|order(?! by\b)|sorted|grouped|alphabet\w*|a-z|z-a|revers\w*|'
+                         r'внутри|поряд\w*|алфавит\w*|отдельн\w*|наоборот|обратн\w*|(?:от)?сортирован\w*|'
+                         r'сгруппирован\w*)\b', text + ' ' + tail)):
         return False
     # Accept a short field name or an explicit field marker. Two arbitrary
     # words could be an ordering constraint, e.g. "keep names alphabetical".
@@ -147,7 +146,7 @@ def hypothesis(prompt, checks):
     if len(intents) != 1:
         return None
     action = intents[0]
-    if action == 'sort' and not _date_sort(request, tail):
+    if action == 'sort' and not _date_sort(request, '\n'.join(rest)):
         return None
     if action == 'unique' and any(check['type'] == 'json_multiset_matches_input' for check in checks):
         return None
