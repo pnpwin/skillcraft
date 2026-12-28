@@ -341,6 +341,12 @@ class TaskCoverageTests(TestCase):
                     self.assertTrue(guard(path, quoted.encode()))
                     self.assertFalse(guard(path, independent.encode()))
 
+    def test_a_partial_word_match_does_not_hide_the_next_complete_example(self):
+        from scripts.learning_tasks import _catalog_fixture
+
+        self.assertTrue(_catalog_fixture('cargo go go', 'go go'))
+        self.assertFalse(_catalog_fixture('cargo go gone', 'go go'))
+
     def test_a_similar_independent_example_still_allows_catalog_comparison(self):
         f = self.prepare(mode='near')
         path = self.paths[self.target]

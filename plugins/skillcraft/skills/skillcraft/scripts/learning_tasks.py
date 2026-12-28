@@ -92,7 +92,8 @@ def _catalog_fixture(text, body):
     breaks = body.count('\n')
     start = 0
     while (at := text.find(head, start)) >= 0:
-        start = at + len(head)
+        # A partial word can overlap the next complete example.
+        start = at + 1
         if inside_word(at):
             continue
         prefix = text[text.rfind('\n', 0, at) + 1:at] if newline else ''
