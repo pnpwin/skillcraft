@@ -340,6 +340,19 @@ class DesktopScopeTests(TestCase):
         self.path.rename(self.path.with_suffix('.archived'))
         self.assertFalse(priority.foreground())
 
+    def test_concurrent_numeric_retirement_does_not_change_a_scoped_write_into_a_clock_update(self):
+        key = registry.key(registry.scope(self.configs[1]))
+        with registry.edit() as records:
+            records[key]['legacy_prompts'] = {'9': 0}
+        row = registry.read()[key]
+        # This reader observed the numeric start before another writer retired it.
+        previous = {'9': 1}
+        with mock.patch.object(registry.tempfile, 'mkstemp', side_effect=PermissionError('read only')):
+            self.assertFalse(priority._fallback_open(row, previous, {'9': 1, 'a' * 64: 0}, 2, False))
+            with self.assertRaises(PermissionError):
+                priority._fallback_open(row, previous, {'9': 1, '10': 2}, 2, False)
+        self.assertEqual(registry.read()[key]['legacy_prompts'], {'9': 0})
+
     def test_inactive_project_cannot_keep_the_shared_registry_unreadable_for_older_clients(self):
         _, b = self.projects
         (b / learning.CONFIG).write_text('{"schema_version":1,"enabled":false}')

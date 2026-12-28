@@ -133,6 +133,8 @@ def _fallback_open(record, previous, estimates, now, dry_run):
     elif record and not dry_run and seen != previous:
         from scripts import learning_scheduler as scheduler
 
+        # Classify our update before merging clocks saved by another writer.
+        scoped_only = all(registry.scoped_retirement(k, v) for k, v in previous.items() ^ seen.items())
         try:
             with registry.edit() as records:
                 row = records.get(registry.key(record))
@@ -148,7 +150,7 @@ def _fallback_open(record, previous, estimates, now, dry_run):
         except OSError:
             # Failure to persist only scoped endings cannot invalidate the
             # current observation. Keep the existing rules for numeric clocks.
-            if not all(registry.scoped_retirement(k, v) for k, v in previous.items() ^ seen.items()):
+            if not scoped_only:
                 raise
     return any(stamp and 0 <= now - stamp < MAX_OPEN_SECONDS for stamp in seen.values())
 
