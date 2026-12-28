@@ -45,19 +45,33 @@ _RU = {
 }
 
 
-def _date_sort(request):
+def _date_sort(request, tail):
     """The fictional sort uses one date key. A retained column is not a key."""
-    clause, *rest = re.split(
-        r'(?:,? (?:and |и )?)(?=(?:save|return|write|export|keep|preserve|сохрани|запиши|верни|выгрузи)\b)',
-        ' '.join(request.split()).rstrip('.!'))
-    if any(re.search(r'\b(?:by|по|sort|(?:от)?сортируй|упорядочь)\b', part) for part in rest):
+    text = re.sub(r'^(?:please|пожалуйста),? ', '', ' '.join(request.split()))
+    if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
+            or re.search(r'\b(?:by|по|then|затем|order|поряд\w*)\b', tail)
+            or re.search(r'\b(?:ties|поряд\w*)\b', text)):
         return False
+    # Keep object names local. Accept a separate output or field instruction,
+    # but never discard an arbitrary continuation such as "keep ties in ...".
+    sorts = []
+    for part in re.split(r'\s*(?:[,.;!]|\b(?:and|и)\b)\s*', text):
+        if not part:
+            continue
+        if re.fullmatch(r'(?:keep|keeping|preserve|preserving) (?:the )?[\w-]+ (?:column|field)(?: in)?|'
+                        r'(?:сохрани|сохранив|сохраняя) (?:поле|столбец|колонку) [\w-]+(?: в)?', part):
+            continue
+        if re.fullmatch(r'(?:save|export|return|write|сохрани|верни|запиши|выгрузи)'
+                        r'(?: (?:the )?[\w-]+)?(?: (?:as|in|to|в))?', part):
+            continue
+        sorts.append(part)
+    if len(sorts) != 1:
+        return False
+    # The checked filename has already been removed, sometimes leaving "in".
     return re.fullmatch(
-        r'(?:(?:please|пожалуйста),? )?'
-        r'(?:(?:sort|order) (?:(?:the )?dates|(?:(?:the )?(?:rows|entries|records|items|list|table|data) )?'
-        r'by (?:the )?date(?: column| field)?)|'
-        r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:(?:строки|записи|данные|список|таблицу) )?по дате))',
-        clause) is not None
+        r'(?:(?:sort|order) (?:(?:the )?dates|(?:[\w-]+ )*by (?:the )?date(?: column| field)?)|'
+        r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:[\w-]+ )*по (?:дате|датам)))'
+        r'(?: (?:in|into|to|в))?', sorts[0]) is not None
 
 
 def hypothesis(prompt, checks):
@@ -121,7 +135,7 @@ def hypothesis(prompt, checks):
     if len(intents) != 1:
         return None
     action = intents[0]
-    if action == 'sort' and not _date_sort(request):
+    if action == 'sort' and not _date_sort(request, tail):
         return None
     if action == 'unique' and any(check['type'] == 'json_multiset_matches_input' for check in checks):
         return None

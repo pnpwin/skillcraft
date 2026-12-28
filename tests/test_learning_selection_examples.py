@@ -115,7 +115,13 @@ class SelectionExamplesTests(unittest.TestCase):
                         'Sort dates by owner.', 'Упорядочь даты по имени.',
                         'Sort rows by date and owner.', 'Сортируй по дате, затем по имени.',
                         'Sort the rows with dates.', 'Отсортируй строки по датчику.',
-                        'Sort rows by updated date.', 'Упорядочь записи по дате создания.'):
+                        'Sort rows by updated date.', 'Упорядочь записи по дате создания.',
+                        'Sort rows by date and keep ties in alphabetical order.',
+                        'Sort rows by date and keep the original order.',
+                        'Отсортируй по дате, сохрани исходный порядок.',
+                        'Sort requests by name then by date.',
+                        'Упорядочь список по дате и сохрани порядок.',
+                        'Sort by date: then by owner.', 'Сортируй по дате:\nзатем по сумме.'):
             with self.subTest(request=request):
                 held = dict(source, prompt=request)
                 self.assertIsNone(session_pair(self.config, self.train, [held]))
@@ -123,14 +129,21 @@ class SelectionExamplesTests(unittest.TestCase):
                 self.assertTrue(held['protect'])
 
     def test_explicit_date_key_and_sorting_dates_keep_the_session_pair(self):
-        for request, key in [('Sort the records by date and save result.csv.', 'by date'),
+        for request, key in [('Sort the records by date and save meetings-Cordelia.csv.', 'by date'),
                              ('Order by date.', 'by date'),
                              ('Sort dates: 2026-03-02, 2025-02-01.', 'by date'),
                              ('Отсортируй строки по дате, сохрани поле имени.', 'по дате'),
-                             ('Упорядочь даты.', 'по дате')]:
+                             ('Упорядочь даты.', 'по дате'),
+                             ('Sort invoices by date. Return CSV.', 'by date'),
+                             ('Отсортируй обращения по дате в meetings-Cordelia.csv.', 'по дате'),
+                             ('Export the tasks and sort them by date.', 'by date'),
+                             ('Сохрани результат, отсортируй его по дате.', 'по дате'),
+                             ('Sort invoices by date, keeping the total column.', 'by date'),
+                             ('Упорядочь платежи по дате, сохранив столбец суммы.', 'по дате')]:
             with self.subTest(request=request):
                 held = dict(self.held[0], prompt=request)
                 pair = session_pair(self.config, self.train, [held])
+                self.assertIsNotNone(pair)
                 self.assertIn(key, pair['prompt'])
                 self.assertEqual(pair['group'], held['group'])
 
