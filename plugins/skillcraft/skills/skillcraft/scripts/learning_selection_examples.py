@@ -13,7 +13,7 @@ _INTENTS = (
                r'(?:удали|убери) (?:дубл\w*|повтор\w*))\b'),
     ('preserve', r'\b(?:(?:keep|preserve|include) (?:all |the )?(?:duplicates?|repetitions?)|'
                  r'с повторами|сохрани (?:все )?(?:повтор\w*|дубл\w*))\b'),
-    ('sort', r'\b(?:sort|order by|(?:от)?сортируй|упорядочь)\b'),
+    ('sort', r'^(?:please,? )?order\b|\b(?:sort|order by|(?:от)?сортируй|упорядочь)\b'),
     ('summary', r'\b(?:summari[sz]e|summary|recap|резюме|сводк\w*|кратк\w* итог\w*|обобщи)\b'),
     ('actions', r'\b(?:action items?|action list|поручени\w*)\b'),
 )
@@ -48,16 +48,19 @@ _RU = {
 def _date_sort(request, tail):
     """The fictional sort uses one date key. A retained column is not a key."""
     text = re.sub(r'^(?:please|пожалуйста),? ', '', ' '.join(request.split()))
+    text = re.sub(r'^order ', 'sort ', text)
     # A colon can introduce a different key. Only accept simple dated data
     # (including an optional label), never interpret prose here as input.
     date = r'\d{1,4}[-./]\d{1,2}(?:[-./]\d{1,4})?'
-    if tail.strip():
-        cells = re.split(r'[,;\n]\s*', tail.strip().rstrip('.!'))
-        if any(not re.fullmatch(rf'(?:[\w-]+ +)?{date}(?: +[\w-]+)?', cell.strip()) for cell in cells):
+    for line in tail.strip().splitlines():
+        cells = re.split(r'[,;]', line.strip().rstrip('.!'))
+        if not re.search(date, line) or any(
+                not re.fullmatch(rf'(?:[\w-]+ +)?{date}(?: +[\w-]+)?|[\w-]+', cell.strip())
+                for cell in cells):
             return False
     # Ordering and grouping modifiers cannot be treated as retained fields.
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:within|inside|ties|order(?! by\b)|sorted|grouped|alphabet\w*|a-z|z-a|revers\w*|'
+            or re.search(r'\b(?:within|inside|ties|order|sorted|grouped|alphabet\w*|a-z|z-a|revers\w*|'
                          r'внутри|поряд\w*|алфавит\w*|отдельн\w*|наоборот|обратн\w*|(?:от)?сортирован\w*|'
                          r'сгруппирован\w*)\b', text + ' ' + tail)):
         return False
@@ -80,7 +83,7 @@ def _date_sort(request, tail):
         return False
     # The checked filename has already been removed, sometimes leaving "in".
     return re.fullmatch(
-        r'(?:(?:sort|order) (?:(?:the )?dates|(?:the )?(?:[\w-]+ ){0,2}by (?:the )?date(?: column| field)?)|'
+        r'(?:sort (?:(?:the )?dates|(?:the )?(?:[\w-]+ ){0,2}by (?:the )?date(?: column| field)?)|'
         r'(?:(?:от)?сортируй|упорядочь) (?:даты|(?:[\w-]+ ){0,2}по (?:дате|датам)))'
         r'(?: (?:in|into|to|в))?', sorts[0]) is not None
 
