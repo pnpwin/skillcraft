@@ -1206,7 +1206,9 @@ Before sending the first task comparison or a follow-up, including after
 a wait, Reflect rechecks the selected tasks and prepared text against the
 current permissions and protected examples. This includes any appended
 script and reference text and the approved holdout file hashes, even for
-short tasks. Reflect verifies the selected Goal results after these reads.
+short tasks. Hermes profiles also check the shared protected examples.
+For selected Goal results, Reflect checks the current Home policy and
+the identity and size of each contributing transcript through this step.
 If another writer commits or a file changes during verification, Reflect
 can repeat the local check once. If the inputs remain unstable or are no
 longer eligible, the request stops before dispatch. A request that never

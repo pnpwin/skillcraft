@@ -121,6 +121,24 @@ class CodexContinuityTests(CodexGoalFixture):
         reads = [sql.lower() for sql in statements if 'from codex_continuations' in sql.lower()]
         self.assertNotIn('answer', reads[0])
 
+    def test_selected_goal_tracks_its_own_rollout_and_home_during_input_verification(self):
+        from scripts import learning_home
+
+        self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL))
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        entries = self.entries()
+        with learning.connection(self.config) as db:
+            current = continuity.checkpoint_guard(db, self.config, entries)
+            self.assertTrue(current())
+            self.assertFalse(db.in_transaction)
+            home = {'selection': 'all', 'excluded_skills': ['local-only']}
+            with patch.object(learning_home, 'home_configuration', return_value=home):
+                self.assertFalse(current())
+            self.assertTrue(current())
+            self.write([self.status('active')])
+            self.assertFalse(current())
+            self.assertFalse(db.in_transaction)
+
     def test_only_one_owner_task_is_eligible_at_pause_or_completion(self):
         self.write(self.root() + self.goal() + self.end(GOAL, 'An unchecked intermediate report.'))
         self.assertEqual(self.reconcile()['recovered'], 1)

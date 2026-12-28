@@ -259,6 +259,26 @@ class MissingContextTests(unittest.TestCase):
         self.assertEqual(len(checks), 2)
         self.assertFalse(f.db.in_transaction)
 
+    def test_comparison_tracks_protected_examples_in_the_shared_hermes_journal(self):
+        import sqlite3
+
+        f = test_learning_task_review.TaskReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.enable(existing=True)
+        profile = f.project.parent / 'hermes'
+        state = learning.learning_state(f.project, profile)
+        state.mkdir(mode=0o700, parents=True)
+        config = {**f.config, 'task_profile': profile, 'state': state}
+        db = sqlite3.connect(state / 'journal.sqlite')
+        self.addCleanup(db.close)
+        version = db.execute('PRAGMA data_version').fetchone()[0]
+        before = learning_task_target._input_version(config, db)
+        protect(f, 'Summarize a fictional forecast.')
+        f.db.commit()
+        self.assertEqual(db.execute('PRAGMA data_version').fetchone()[0], version)
+        self.assertNotEqual(before, learning_task_target._input_version(config, db))
+
     def test_comparison_rechecks_an_unrelated_journal_commit_without_losing_the_call(self):
         self.check_refreshed_inputs(journal=True)
 
