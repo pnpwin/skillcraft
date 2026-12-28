@@ -57,8 +57,11 @@ def _date_sort(request, tail):
                 not re.fullmatch(rf'(?:[\w-]+\s+)?{date}(?:\s+[\w-]+)?|[\w-]+', cell.strip())
                 for cell in cells)):
             return False
+    # Ordering and grouping modifiers cannot be treated as retained fields.
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:within|inside|ties|order(?! by\b)|внутри|поряд\w*)\b', text)):
+            or re.search(r'\b(?:within|inside|ties|first|last|order(?! by\b)|ordered|sorted|grouped|together|separate\w*|'
+                         r'alphabet\w*|revers\w*|внутри|поряд\w*|(?:от)?сортирован\w*|алфавит\w*|'
+                         r'сгруппирован\w*|вместе|отдельн\w*|раздельн\w*|обратн\w*)\b', text)):
         return False
     # Keep object names local. Accept a separate output or field instruction,
     # but never discard an arbitrary continuation such as "keep ties in ...".
