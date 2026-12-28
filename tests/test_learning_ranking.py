@@ -54,7 +54,7 @@ class LearningRankingTests(unittest.TestCase):
             "source_table": source, "rows": rows or [],
         }
 
-    def confirmed_topics(self, tasks, *, comparison=True, permissions=None):
+    def confirmed_topics(self, tasks, *, comparison=True, permissions=None, first_check=None):
         raw = {"selection": "all", "automation": dict(
             self.config["automation"], max_candidates_per_batch=1, ab_before_apply=comparison)}
         if permissions is not None:
@@ -64,7 +64,13 @@ class LearningRankingTests(unittest.TestCase):
         for i, (topic, owner) in enumerate(tasks):
             session = f"session-{i}"
             prompt = f"Create an action list in {topic}.csv from the meeting notes: {owner} owns this action."
-            feedback = ('I verified it works.\n[skillcraft-check:{"file":"' + topic + '.csv","contains":"Owner"}]')
+            check = {"file": topic + ".csv", "contains": "Owner"}
+            feedback = "I verified it works.\n"
+            if first_check and i == 0:
+                # The structured check survives even when it is beyond the retained excerpt.
+                feedback += "More context. " * 60 + "\n"
+                check["contains"] = first_check
+            feedback += "[skillcraft-check:" + json.dumps(check) + "]"
             self.db.execute("INSERT INTO messages(harness,session,turn,role,bindings) "
                             "VALUES('codex',?,'task','assistant','{}')", (session,))
             self.db.execute("INSERT INTO observed_turns VALUES('codex',?,'task',?,'saved')", (session, prompt))
@@ -112,6 +118,15 @@ class LearningRankingTests(unittest.TestCase):
         self.assertFalse(config["learning_permissions"]["comparison"])
         first, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
         self.assertEqual(("create", "solo"), (first["operation"], first["name"]))
+
+    def test_check_value_containing_held_out_prompt_is_not_independent(self):
+        held = "Create an action list in team.csv from the meeting notes: Jo owns this action."
+        config = self.confirmed_topics([("team", "Ada"), ("team", "Jo")], first_check=held)
+        item, = _plan(config, self.db, config["automation"], "scope", schedule_pass=2)
+        train, holdout = derived_cases(item["rows"])
+        self.assertNotIn(held, item["rows"][0]["excerpt"])
+        self.assertEqual(holdout[0]["prompt"], train[0]["checks"][0]["value"])
+        self.assertEqual(5, _ranking_priority(config, self.db, item))
 
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",
@@ -175,7 +190,7 @@ class LearningRankingTests(unittest.TestCase):
         self.config["automation_inputs"] = {"cases": {"draft": snapshots}}
         self.assertTrue(_has_independent_pair(self.config, self.db, "draft", []))
         source = {"case_id": holdout[0]["id"], "details": "{}", "independent": "different"}
-        self.assertFalse(_has_independent_pair(self.config, self.db, "draft", [source], fresh_creation=True))
+        self.assertFalse(_has_independent_pair(self.config, self.db, "draft", [source], creation_topic="draft"))
 
         holdout_path = self.root / "holdout.json"
         holdout_path.write_text(json.dumps({"evals": train}), encoding="utf-8")
