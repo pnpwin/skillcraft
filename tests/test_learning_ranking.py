@@ -191,30 +191,51 @@ class LearningRankingTests(unittest.TestCase):
             with self.subTest(batch=batch):
                 self.assert_disjoint_check_required(config, row, held, excerpt or held, batch)
 
-    def assert_disjoint_check_required(self, config, row, held, quote, batch):
+    def approve_team_tasks(self, config, train, held):
         snapshots = {}
-        for split, task in (("train", "Create the ordinary action list."), ("holdout", held)):
-            case = {"id": split, "prompt": task}
-            if split == "train":
-                value = quote if isinstance(quote, dict) else {f"Quoted request: {quote} (expected)": "Ada"}
-                case["checks"] = [{"type": "json_equals", "file": "output.json", "value": [value]}]
+        for split, task in (("train", train), ("holdout", {"prompt": held})):
             path = self.root / f"{split}.json"
-            path.write_text(json.dumps({"evals": [case]}), encoding="utf-8")
+            path.write_text(json.dumps({"evals": [{"id": split, **task}]}), encoding="utf-8")
             snapshots[split] = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
+        config["automation_inputs"] = {"cases": {"team": snapshots}}
+        return snapshots
+
+    def assert_disjoint_check_required(self, config, row, held, quote, batch):
+        value = quote if isinstance(quote, dict) else {f"Quoted request: {quote} (expected)": "Ada"}
+        check = {"type": "json_equals", "file": "output.json", "value": [value]}
+        train = {"prompt": "Create the ordinary action list.", "checks": [check]}
+        snapshots = self.approve_team_tasks(config, train, held)
         with patch("scripts.runtime.run_model", side_effect=AssertionError("unexpected author call")):
             result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, [row], batch)
         self.assertEqual("awaiting_checks", result["status"])
         self.assertNotIn(held, json.dumps(result))
-        config["automation_inputs"] = {"cases": {"team": snapshots}}
         self.assertFalse(_has_independent_pair(config, self.db, "team", [row], creation_topic="team"))
 
         # A disjoint check with the same observations remains ready.
-        path = self.root / "train.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["evals"][0]["checks"][0]["value"] = [{"owner": "Ada"}]
-        path.write_text(json.dumps(data), encoding="utf-8")
-        snapshots["train"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+        check["value"] = [{"owner": "Ada"}]
+        self.approve_team_tasks(config, train, held)
         self.assertTrue(_has_independent_pair(config, self.db, "team", [row], creation_topic="team"))
+
+    def test_explicit_creation_needs_the_same_confirmation_link_as_the_author(self):
+        config = self.confirmed_topics([("team", "Ada")])
+        row = dict(self.db.execute("SELECT * FROM observations").fetchone())
+        prompt = json.loads(row["details"])["prompt"]
+        for batch, (case_id, group, ready) in enumerate((
+            (None, None, False), ("other", None, False),
+            ("train", None, True), (None, row["independent"], True),
+        ), 1):
+            with self.subTest(batch=batch):
+                train = {"prompt": prompt}
+                if group:
+                    train["group"] = group
+                snapshots = self.approve_team_tasks(config, train, "Write a distinct receipt.")
+                source = [dict(row, case_id=case_id)]
+                self.assertEqual(ready, _has_independent_pair(config, self.db, "team", source, creation_topic="team"))
+                with patch("scripts.runtime.run_model", return_value={"status": "stopped"}) as author:
+                    result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, source, batch)
+                self.assertEqual(int(ready), author.call_count)
+                if not ready:
+                    self.assertEqual("awaiting_checks", result["status"])
 
     def test_strongest_item_wins_once_per_skill_before_the_batch_limit(self):
         bound_row = {"id": 1, "skill": "demo", "harness": "codex",
