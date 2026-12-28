@@ -159,6 +159,22 @@ class MissingContextTests(unittest.TestCase):
                 self.assertEqual(f.lesson()['task_target_issue'], issue)
                 self.assertFalse(f.calls)
 
+    def test_initial_comparison_rechecks_the_prepared_catalog_before_spending_an_attempt(self):
+        description = 'Process ledger transfers for the weekly summary.'
+        reached = []
+
+        def before_send(f, name):
+            reached.append(name)
+            protect(f, description)
+
+        f, calls, before, after = self.run_unbound(
+            before_send=before_send, apply=False, early_limit=2, description=description)
+        self.assertEqual(reached, ['reflector'])
+        self.assertEqual(calls, [])
+        self.assertEqual(learning_after_turn.status(f.db)['attempts_24h'], 0)
+        self.assertEqual(before, after)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
+
     def test_newly_protected_instruction_cannot_reach_the_second_request(self):
         instruction = 'Arrange the dated items into the approved monthly summary.'
         for stage in ('reflector', 'reflector-target', 'unrelated'):

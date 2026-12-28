@@ -311,9 +311,11 @@ def run(once, prompt, output, model, *, retry_transient=True, **kwargs):
                 finally:
                     _retry_number.reset(number)
         except ModelLaunchDenied as error:
-            if retry_witness:
+            # A native reconnect can be denied after this attempt's first
+            # admission. Retain its charge as well as earlier attempts.
+            if retry_witness and not error.previous_attempts:
                 release_attempt(db, retry_witness, batch)
-            error.previous_attempts = index
+            error.previous_attempts += index
             raise
         if retry_witness and preflight_wait(result):
             release_attempt(db, retry_witness, batch)
