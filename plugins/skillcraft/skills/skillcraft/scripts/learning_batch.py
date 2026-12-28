@@ -472,7 +472,7 @@ def _independent_creation_inputs(db, splits, rows, payload):
     """Check both source identities and the structured material actually sent to the author."""
     from scripts.learning_reflection import _contains_holdout_text, _holdout_text_matches
 
-    matches, _ = _holdout_text_matches(splits['holdout'])
+    matches, _ = _holdout_text_matches(splits['holdout'], raw_checks=True)
     return (not _contains_holdout_text(payload, matches, include_keys=True)
             and _splits_are_independent(db, splits, rows))
 

@@ -175,7 +175,17 @@ class LearningRankingTests(unittest.TestCase):
     def test_explicit_datasets_cannot_put_a_held_out_request_in_a_training_check(self):
         config = self.confirmed_topics([("team", "Ada")])
         row = dict(self.db.execute("SELECT * FROM observations").fetchone(), case_id="train")
-        held = "Build the private action list for the Friday meeting."
+        for batch, held in enumerate((
+            "Build the private action list for the Friday meeting.",
+            "[skillcraft-topic:team] Build the agenda.",
+            "Build the private action list with fixture token: demo-fixture-value only.",
+            "Create " + "a" * 1200,
+            "+++",
+        ), 1):
+            with self.subTest(batch=batch):
+                self.assert_disjoint_check_required(config, row, held, batch)
+
+    def assert_disjoint_check_required(self, config, row, held, batch):
         snapshots = {}
         for split, task in (("train", "Create the ordinary action list."), ("holdout", held)):
             case = {"id": split, "prompt": task}
@@ -185,7 +195,7 @@ class LearningRankingTests(unittest.TestCase):
             path.write_text(json.dumps({"evals": [case]}), encoding="utf-8")
             snapshots[split] = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
         with patch("scripts.runtime.run_model", side_effect=AssertionError("unexpected author call")):
-            result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, [row], 1)
+            result = create_candidate(config, self.db, "team", {"automation_inputs": snapshots}, [row], batch)
         self.assertEqual("awaiting_checks", result["status"])
         self.assertNotIn(held, json.dumps(result))
 
