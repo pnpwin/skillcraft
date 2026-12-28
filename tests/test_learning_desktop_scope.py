@@ -236,6 +236,80 @@ class DesktopScopeTests(TestCase):
         self.assertFalse(priority.foreground())
         self.assertEqual(self.collected(), [[], [turn]])
 
+    def _scoped_retirement(self, reason):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        x, y = self.turns[:2]
+        for config in self.configs:
+            learning_scheduler.register(config)
+        path = registry.directory() / 'registry.json'
+        with (mock.patch.object(terminal.clock, 'boot_id', return_value='1' * 64) as boot,
+              mock.patch.object(terminal.clock, 'now_ms', return_value=1000) as tick,
+              mock.patch.object(terminal.time, 'time', return_value=int(self.stamp.timestamp()))):
+            self.add_turn(b, x, submit=True)
+            self.assertTrue(priority.foreground())
+            before = path.read_bytes()
+            if reason == 'reboot':
+                boot.return_value = '2' * 64
+            else:
+                tick.return_value += priority.MAX_OPEN_SECONDS * 1000
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(priority.foreground())
+            records = registry.read()
+            self.assertEqual(len(records), 2)
+            self.assertTrue(all(k.isdecimal() for row in records.values() for k in row.get('legacy_prompts', {})))
+            boot.return_value = None
+            self.assertFalse(priority.foreground())
+            self.add_turn(b, y, submit=True)
+            self.assertTrue(priority.foreground())
+            self.hook(self.event(b, turn=y, name='Stop'))
+            self.assertFalse(priority.foreground())
+            self.hook(self.event(b, turn=x, name='Stop'))
+            self.assertFalse(priority.foreground())
+            self.assertFalse(any(row.get('codex_retired') for row in registry.read().values()))
+
+    def test_scoped_reboot_keeps_the_registry_readable(self):
+        self._scoped_retirement('reboot')
+
+    def test_scoped_expiry_keeps_the_registry_readable(self):
+        self._scoped_retirement('expiry')
+
+    def test_previous_scoped_digest_is_recovered_only_on_a_real_check(self):
+        from scripts import learning_scheduler
+
+        _, b = self.projects
+        x = self.turns[0]
+        learning_scheduler.register(self.configs[1])
+        self.add_turn(b, x, submit=True)
+        self.assertTrue(priority.foreground())
+        digest = capture.hashlib.sha256(str((self.session, x)).encode()).hexdigest()
+        key = registry.key(registry.scope(self.configs[1]))
+        with registry.edit() as records:
+            records[key]['legacy_prompts'] = {digest: 0}
+        path = registry.directory() / 'registry.json'
+        before = path.read_bytes()
+        with mock.patch.object(terminal.clock, 'boot_id', return_value=None):
+            self.assertFalse(priority.foreground(dry_run=True))
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(priority.foreground())
+        restored = registry.read()[key]
+        self.assertEqual(restored.get('legacy_prompts', {}), {})
+        self.assertEqual(restored['codex_retired'], [digest])
+
+    def test_scoped_retirement_does_not_allow_arbitrary_legacy_keys_or_values(self):
+        from scripts import learning_scheduler
+
+        learning_scheduler.register(self.configs[1])
+        key = registry.key(registry.scope(self.configs[1]))
+        row = registry.read()[key]
+        for entry in ({'legacy_prompts': {'a' * 64: 1}}, {'legacy_prompts': {'a' * 64: False}},
+                      {'legacy_prompts': {'g' * 64: 0}}, {'legacy_prompts': {'a' * 63: 0}},
+                      {'codex_retired': 'a' * 64}, {'codex_retired': [None]}, {'codex_retired': ['g' * 64]}):
+            with self.subTest(entry=entry):
+                self.assertFalse(registry._valid_record(key, {**row, **entry}))
+
     def test_pending_signal_cannot_return_after_a_verified_end_or_reboot(self):
         from scripts import learning_scheduler
 

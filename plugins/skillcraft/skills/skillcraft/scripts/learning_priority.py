@@ -82,29 +82,51 @@ def observe_route(payload, home):
         return False
 
 
-def _fallback_open(record, estimates, now, dry_run):
+def _fallback_clocks(record):
+    if not record:
+        return {}
+    return {**record.get('legacy_prompts', {}), **dict.fromkeys(record.get('codex_retired', ()), 0)}
+
+
+def _store_clocks(record, clocks):
+    # Older clients prune unfamiliar IDs from legacy_prompts.
+    legacy, retired = {}, []
+    for key, stamp in clocks.items():
+        if registry.scoped_retirement(key, stamp):
+            retired.append(key)
+        else:
+            legacy[key] = stamp
+    record['legacy_prompts'] = legacy
+    if retired:
+        record['codex_retired'] = sorted(retired)
+    else:
+        record.pop('codex_retired', None)
+
+
+def _fallback_open(record, previous, estimates, now, dry_run):
     """Keep fallback clocks and retired starts across changes in boot visibility."""
-    previous = record.get('legacy_prompts', {}) if record else {}
     # Use the earliest defensible receipt. A retired start (zero) cannot
     # become live again when another process lacks the boot identifier.
     seen = {key: min(previous.get(key, stamp), stamp) for key, stamp in estimates.items()}
     if record and not dry_run and 'registered_at' not in record:
         # Unregistered scope supplied by the active worker. The scheduler
         # directory might not exist and a live read must not create it.
-        record['legacy_prompts'] = seen
-    elif record and not dry_run and seen != previous:
+        _store_clocks(record, seen)
+    elif record and not dry_run and (seen != previous or any(
+            registry.scoped_retirement(k, v) for k, v in record.get('legacy_prompts', {}).items())):
         from scripts import learning_scheduler as scheduler
 
         with registry.edit() as records:
             row = records.get(registry.key(record))
             if row and row['state'] == record['state']:
                 scheduler._check_tick_location(record)
-                observed = row.setdefault('legacy_prompts', {})
+                observed = _fallback_clocks(row)
                 for key in previous.keys() - seen.keys():
                     observed.pop(key, None)
                 for key, stamp in seen.items():
                     observed[key] = min(observed.get(key, stamp), stamp)
                     seen[key] = observed[key]
+                _store_clocks(row, observed)
     return any(stamp and 0 <= now - stamp < MAX_OPEN_SECONDS for stamp in seen.values())
 
 
@@ -121,7 +143,7 @@ def live(db, *, record=None, dry_run=True, config=None):
         active.update(learning_codex_terminal.pending_providers(db, record, config, dry_run=dry_run))
     boot, tick, wall = clock.boot_id(), clock.now_ms(), time.time()
     fallback = {}
-    previous = record.get('legacy_prompts', {}) if record else {}
+    previous = _fallback_clocks(record)
     for seq, source_boot, start, provider, observed in starts:
         key = sha256(str(seq).encode()).hexdigest() if isinstance(seq, tuple) else str(seq)
         if previous.get(key) == 0:
@@ -145,7 +167,7 @@ def live(db, *, record=None, dry_run=True, config=None):
             fallback[key] = 0
             continue
         active.add(store._opaque(provider))
-    if _fallback_open(record, fallback, wall, dry_run):
+    if _fallback_open(record, previous, fallback, wall, dry_run):
         active.add(None)
     return active
 
