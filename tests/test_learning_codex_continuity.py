@@ -1,14 +1,17 @@
-"""Exercise the Goal records emitted by Codex Desktop 0.180.0-alpha.5.1."""
-from contextlib import redirect_stdout
+"""Exercise Codex CLI and Desktop turn attribution, review and publication."""
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
+from itertools import product
 import json
 from pathlib import Path
 from time import time
 import unittest
 from unittest.mock import patch
 
-from scripts import learning, learning_codex_continuity as continuity, learning_desktop, learning_tasks
+from scripts import learning, learning_batch, learning_codex_continuity as continuity, learning_desktop
+from scripts import learning_publications, learning_tasks, learning_worker
+from scripts.utils import tree_hash
 from tests import isolated_home
 
 
@@ -34,6 +37,8 @@ def user_item(turn, kind, provenance, text):
 
 
 class CodexGoalFixture(unittest.TestCase):
+    effort = 'persistent'
+
     def setUp(self):
         self.home = self.enterContext(isolated_home())
         self.project = self.home / 'project'
@@ -62,7 +67,7 @@ class CodexGoalFixture(unittest.TestCase):
         return [event('task_started', turn_id=turn, root_turn_id=turn, started_at=int(self.now.timestamp()),
                       turn_attribution={'turn_id': turn, 'root_turn_id': turn, 'turn_trigger': trigger,
                                         'parent_turn_id': parent}),
-                ('turn_context', {'turn_id': turn, 'cwd': str(self.project), 'effort': 'persistent'})]
+                ('turn_context', {'turn_id': turn, 'cwd': str(self.project), 'effort': self.effort})]
 
     def end(self, turn, answer=ANSWER):
         return [('response_item', dict(type='message', role='assistant', phase='final_answer',
@@ -257,50 +262,195 @@ class CodexContinuityTests(CodexGoalFixture):
 
 
 class CodexContinuationPublicationTests(unittest.TestCase):
+    """Use recorded event shapes, controlled reviews and a disposable catalog double."""
+
     def test_existing_outcome_and_diff_reviews_apply_creation_and_revision_once(self):
+        for client, mode, effort, existing in product(
+                ('cli', 'desktop'), ('ordinary', 'goal', 'restored'), ('medium', 'persistent'), (False, True)):
+            with self.subTest(client=client, mode=mode, effort=effort, revision=existing):
+                with self.delivery(client, effort, existing) as (delivery, probe):
+                    self.record_result(delivery, probe, client, mode, existing)
+                    self.check_publication(delivery, probe, existing, early=mode != 'ordinary')
+
+    def test_scheduled_pass_can_still_take_a_completed_goal_before_early_review(self):
+        for existing in (False, True):
+            with self.subTest(revision=existing), self.delivery('desktop', 'persistent', existing) as fixture:
+                delivery, probe = fixture
+                self.record_result(delivery, probe, 'desktop', 'goal', existing)
+                self.check_publication(delivery, probe, existing, early=False)
+
+    @contextmanager
+    def delivery(self, client, effort, existing, *, publish=True):
         from tests.test_learning_deliverables import DeliverableTests
 
-        for existing in (False, True):
-            with self.subTest(revision=existing), isolated_home():
-                delivery = DeliverableTests()
-                delivery.setUp()
-                try:
-                    self.check_publication(delivery, existing)
-                finally:
-                    delivery.doCleanups()
-
-    def check_publication(self, delivery, existing):
-        probe = CodexGoalFixture()
-        probe.project = delivery.project
-        probe.profile = Path.home() / '.codex'
-        probe.transcript = probe.profile / 'sessions/2026/12/27' / f'rollout-2026-12-27T00-00-00-{SESSION}.jsonl'
-        probe.transcript.parent.mkdir(parents=True)
-        delivery.policy['automation']['harnesses']['codex']['codex_home'] = str(probe.profile)
-        delivery.current_instruction = delivery.old
-        with patch.dict('os.environ', CODEX_HOME=str(probe.profile), PLUGIN_DATA=str(probe.profile / 'plugin')):
+        with isolated_home(), ExitStack() as stack:
+            delivery = DeliverableTests()
+            stack.callback(delivery.doCleanups)
+            delivery.setUp()
+            delivery.request = ('Report on the supplied ledger of account owners. '
+                                'Include both counts and the percentage for 9 accepted out of 12.')
+            delivery.old = 'For the supplied account ledger, calculate the percentage of accepted owners.'
+            delivery.current_instruction = delivery.old
+            probe = CodexGoalFixture()
+            probe.effort = effort
+            probe.project = delivery.project
+            probe.profile = Path.home() / '.codex'
+            probe.transcript = probe.profile / 'sessions/2026/12/27' / f'rollout-2026-12-27T00-00-00-{SESSION}.jsonl'
+            probe.transcript.parent.mkdir(parents=True)
+            stack.enter_context(patch.dict('os.environ', CODEX_HOME=str(probe.profile),
+                                           PLUGIN_DATA=str(probe.profile / 'plugin')))
+            delivery.policy['automation']['harnesses']['codex']['codex_home'] = str(probe.profile)
+            delivery.policy['automation']['auto_apply'] = publish
+            delivery.policy['automation']['after_turn'] = {'enabled': True}
             delivery.enable(native=False, existing=existing)
             probe.config = delivery.config
             probe.now = datetime.now(timezone.utc)
-            start = [('session_meta', dict(id=SESSION, source='vscode', originator='Codex Desktop',
-                                          thread_source='user', cwd=str(probe.project)))]
-            probe.hook = dict(hook_event_name='Stop', cwd=str(probe.project), session_id=SESSION, turn_id=GOAL,
+            origin, source = ('codex_exec', 'exec') if client == 'cli' else ('Codex Desktop', 'vscode')
+            probe.start = [('session_meta', dict(id=SESSION, source=source, originator=origin,
+                                                thread_source='user', cwd=str(probe.project)))]
+            probe.hook = dict(hook_event_name='Stop', cwd=str(probe.project), session_id=SESSION, turn_id=OWNER,
                               transcript_path=str(probe.transcript), stop_hook_active=False)
-            initial = 'I started checking the counts.'
-            if existing:
-                learning.observe(probe.project, 'codex', SESSION, OWNER, 'user', delivery.request, [])
-                learning.observe(probe.project, 'codex', SESSION, OWNER, 'assistant', initial,
-                                 learning.source_inventory(delivery.config))
-            probe.write(start + probe.begin(OWNER, 'composer') +
-                        [user_item(OWNER, 'user.text', 'user', delivery.request),
-                         probe.status('active', objective=delivery.request)] + probe.end(OWNER, initial) +
-                        probe.goal() + [probe.status('complete', objective=delivery.request)] +
-                        probe.end(GOAL, delivery.answer))
-            self.assertEqual(probe.reconcile()['recovered'], int(not existing))
-            report = delivery.batch()
-            self.assertEqual(delivery.calls, ['reflect', 'outcome', 'review', 'catalog'], report['items'])
-            self.assertEqual(delivery.lesson()['verification_status'], 'applied_checked')
-            self.assertIn('both counts', (delivery.skill / 'SKILL.md').read_text())
-            self.assertEqual(probe.reconcile()['recovered'], 0)
-            self.assertEqual(delivery.batch(3)['items'], [])
-            self.assertEqual(delivery.db.execute('SELECT count(*) FROM outcome_attempts').fetchone()[0], 1)
-            self.assertEqual(delivery.db.execute('SELECT count(*) FROM learning_lessons').fetchone()[0], 1)
+            yield delivery, probe
+
+    def record_result(self, delivery, probe, client, mode, existing):
+        # A CLI exec records an ordinary pair directly. Autonomous Goal turns
+        # continue a composer request and do not submit a second user prompt.
+        ordinary = mode == 'ordinary'
+        if not ordinary:
+            # Finish the initial scheduled pass before the first Goal wake.
+            self.assertEqual(delivery.batch()['items'], [])
+        trigger = 'exec' if ordinary and client == 'cli' else 'composer'
+        initial = delivery.answer if ordinary else 'I started checking the counts.'
+        rows = probe.start + probe.begin(OWNER, trigger)
+        rows.append(user_item(OWNER, 'user.text', 'user', delivery.request))
+        if not ordinary:
+            rows.append(probe.status('active', objective=delivery.request))
+        probe.write(rows + probe.end(OWNER, initial))
+        if ordinary or existing:
+            learning.observe(probe.project, 'codex', SESSION, OWNER, 'user', delivery.request, [])
+            learning.observe(probe.project, 'codex', SESSION, OWNER, 'assistant', initial,
+                             learning.source_inventory(delivery.config) if existing else [],
+                             capture_facts={'journal': {'client': f'codex_{client}'}})
+        self.assertEqual(probe.reconcile()['recovered'], int(not ordinary and not existing))
+        if not ordinary:
+            self.assertEqual(probe.entries(), [])
+            if mode == 'restored':
+                probe.write(probe.goal() + [probe.status('paused', objective=delivery.request)]
+                            + probe.end(GOAL, 'I am checking the numerator.'))
+                probe.reconcile()
+                self.assertEqual([row['turn'] for row in probe.entries()], [OWNER])
+                probe.hook.update(hook_event_name='SessionStart', turn_id=GOAL)
+                probe.reconcile()
+                probe.write([probe.status('active', objective=delivery.request)])
+            # Stop can run before the terminal arrives. The registered reader
+            # must finish attribution without an extra owner turn.
+            probe.hook.update(hook_event_name='Stop', turn_id=FINAL)
+            terminal = probe.end(FINAL, delivery.answer)
+            probe.write(probe.goal(FINAL) + [probe.status('complete', objective=delivery.request)] + terminal[:1])
+            probe.reconcile()
+            self.assertEqual(probe.entries(), [])
+            probe.write(terminal[1:])
+            probe.poll()
+
+        entry, = probe.entries()
+        self.assertEqual((entry['session'], entry['turn']), (SESSION, OWNER))
+        details = json.loads(entry['details'])
+        self.assertEqual((details['prompt'], details['answer']), (delivery.request, delivery.answer))
+        self.assertEqual(bool(details.get('continuation')), not ordinary)
+
+    def review_queue(self, delivery):
+        # A resumed Goal replaces its unclaimed checkpoint. Consume the final
+        # answer through that exact wake, before the next scheduled batch.
+        queued, = delivery.db.execute('SELECT * FROM after_turn_queue').fetchall()
+        self.assertEqual((queued['source_harness'], queued['source_session'], queued['source_turn']),
+                         ('codex', SESSION, OWNER))
+        self.assertEqual(queued['status'], 'pending')
+        self.assertTrue(queued['witness'].endswith(':' + continuity.digest(delivery.answer)))
+
+        def consume():
+            return learning_batch.run_batch(delivery.config, delivery.db, update=self.fail, after_turn_id=queued['id'])
+
+        report = consume()
+        self.assertEqual(report.get('trigger'), {'kind': 'after_turn', 'queue_id': queued['id'],
+                                                 'queue_status': 'done', 'after_turn_attempts': 1})
+        self.assertEqual(consume()['status'], 'no_evidence')
+        return report
+
+    def check_publication(self, delivery, probe, existing, *, early):
+        before = tree_hash(delivery.skill) if existing else None
+        report = self.review_queue(delivery) if early else delivery.batch(2)
+        calls = ['reflect', 'outcome', 'review', 'catalog']
+        self.assertEqual(delivery.calls, calls, report['items'])
+        outcome, review = learning_worker.run_model.call_args_list
+        task, = json.loads(outcome.args[0].splitlines()[-1])
+        self.assertEqual((task['id'], task['request'], task['answer']),
+                         (delivery.task_id, delivery.request, delivery.answer))
+        notes = json.loads(review.args[0].split('\n', 1)[1])['task_evidence']
+        self.assertIn(f'Task {delivery.task_id} answer: {delivery.answer}', notes)
+        lesson = delivery.lesson()
+        self.assertEqual(lesson['verification_status'], 'applied_checked')
+        self.assertEqual(lesson['source_ids'], [delivery.task_id])
+        candidate, = learning.staged_candidates(delivery.config['state'])
+        self.assertEqual(candidate['kind'], 'revision' if existing else 'new')
+        self.assertEqual(tree_hash(delivery.skill), candidate['candidate_hash'])
+        text = (delivery.skill / 'SKILL.md').read_text()
+        self.assertEqual(text.count('Show both counts alongside the percentage.'), 1)
+        if existing:
+            self.assertIn(delivery.old, text)
+            self.assertIn('<!-- keep -->', text)
+        self.assertEqual(probe.reconcile()['recovered'], 0)
+        probe.poll()
+        self.assertEqual(delivery.batch(9)['items'], [])
+        self.assertEqual(delivery.calls, calls)
+        self.assertEqual(tree_hash(delivery.skill), candidate['candidate_hash'])
+        publications = learning_publications.list_pending_publications(delivery.config['state'])
+        published, = [event for group in publications for event in group['events']]
+        self.assertEqual((published['before_hash'], published['after_hash']), (before, candidate['candidate_hash']))
+        for table in ('outcome_attempts', 'learning_lessons'):
+            self.assertEqual(delivery.db.execute(f'SELECT count(*) FROM {table}').fetchone()[0], 1)
+
+    def test_restoring_a_goal_cannot_grant_publication(self):
+        for client, existing in product(('cli', 'desktop'), (False, True)):
+            with self.subTest(client=client, revision=existing), \
+                    self.delivery(client, 'persistent', existing, publish=False) as (delivery, probe):
+                before = tree_hash(delivery.skill) if existing else None
+                self.record_result(delivery, probe, client, 'restored', existing)
+                self.review_queue(delivery)
+                draft, = learning.staged_candidates(delivery.config['state'])
+                self.assertEqual(draft['status'], 'staged')
+                self.assertNotIn('catalog', delivery.calls)
+                self.assertEqual(tree_hash(delivery.skill) if delivery.skill.exists() else None, before)
+                self.assertEqual(learning_publications.list_pending_publications(delivery.config['state']), [])
+
+    def test_cancelled_cleared_or_unlinked_continuations_cannot_publish(self):
+        for client, mode in product(('cli', 'desktop'),
+                                    ('cancelled', 'cleared', 'resume_interrupted_task', 'app_update_resume')):
+            with self.subTest(client=client, mode=mode), self.delivery(client, 'persistent', False) as fixture:
+                delivery, probe = fixture
+                owner = probe.start + probe.begin(OWNER, 'composer')
+                owner.append(user_item(OWNER, 'user.text', 'user', delivery.request))
+                if mode in ('cancelled', 'cleared'):
+                    owner.append(probe.status('active', objective=delivery.request))
+                    probe.write(owner + probe.end(OWNER, 'I started checking the counts.') + probe.goal())
+                    if mode == 'cancelled':
+                        probe.write([event('turn_aborted', turn_id=GOAL, root_turn_id=GOAL, reason='interrupted'),
+                                     probe.status('paused', objective=delivery.request)])
+                    else:
+                        probe.write([probe.status('complete', objective=delivery.request)]
+                                    + probe.end(GOAL, delivery.answer))
+                        probe.reconcile()
+                        self.assertEqual(len(probe.entries()), 1)
+                        probe.write([user_item('auto-compact-1', 'user.goal', 'harness',
+                                               '<codex_internal_context source="user_goal">\n'
+                                               'User cleared the goal.\n</codex_internal_context>')])
+                else:
+                    aborted = event('turn_aborted', turn_id=OWNER, root_turn_id=OWNER, reason='interrupted')
+                    probe.write(owner + [aborted] + probe.begin(GOAL, mode) + probe.end(GOAL, delivery.answer))
+                probe.hook.update(turn_id=GOAL)
+                self.assertEqual(probe.reconcile()['status'], 'reconciled')
+                probe.poll()
+                self.assertEqual(probe.entries(), [])
+                self.assertEqual(delivery.batch()['items'], [])
+                self.assertEqual(delivery.calls, [])
+                self.assertFalse(delivery.skill.exists())
+                self.assertEqual(learning_publications.list_pending_publications(delivery.config['state']), [])
