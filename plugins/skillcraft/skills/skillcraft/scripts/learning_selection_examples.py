@@ -59,20 +59,19 @@ def _date_sort(request, tail):
             return False
     # Ordering and grouping modifiers cannot be treated as retained fields.
     if (len(re.findall(r'\b(?:by|по)\b', text)) > 1
-            or re.search(r'\b(?:within|inside|ties|first|last|order(?! by\b)|ordered|sorted|grouped|together|separate\w*|'
-                         r'alphabet\w*|revers\w*|внутри|поряд\w*|(?:от)?сортирован\w*|алфавит\w*|'
-                         r'сгруппирован\w*|вместе|отдельн\w*|раздельн\w*|обратн\w*)\b', text)):
+            or re.search(r'\b(?:within|inside|ties|order(?! by\b)|sorted|grouped|alphabet\w*|[az]-[az]|'
+                         r'внутри|поряд\w*|алфавит\w*|отдельн\w*|(?:от)?сортирован\w*|сгруппирован\w*)\b', text)):
         return False
-    # Keep object names local. Accept a separate output or field instruction,
-    # but never discard an arbitrary continuation such as "keep ties in ...".
+    # Accept a short field name or an explicit field marker. Two arbitrary
+    # words could be an ordering constraint, e.g. "keep names alphabetical".
     sorts = []
     for part in re.split(r'\s*(?:[,.;!]|\b(?:and|и)\b)\s*', text):
         if not part:
             continue
         if re.fullmatch(r'(?:keep|keeping|retain|retaining|preserve|preserving) (?:the )?'
-                        r'[\w-]+(?: [\w-]+)?(?: column| field)?(?: in)?|'
+                        r'[\w-]+(?: (?:ids?|numbers?|names?|codes?|values?|amounts?))?(?: column| field)?(?: in)?|'
                         r'(?:сохрани|сохранив|сохраняя|с сохранением) (?:(?:поле|столбец|колонку) )?'
-                        r'[\w-]+(?: [\w-]+)?(?: в)?', part):
+                        r'(?:(?:номера?|коды?|имя|имена|значени[ея]|сумм[уы]) )?[\w-]+(?: в)?', part):
             continue
         if re.fullmatch(r'(?:save|export|return|write|сохрани|верни|запиши|выгрузи)'
                         r'(?: (?:the )?[\w-]+)?(?: (?:as|in|to|в))?', part):

@@ -121,6 +121,8 @@ class SelectionExamplesTests(unittest.TestCase):
                         'Sort rows by date and keep names sorted.',
                         'Sort rows by date and keep names alphabetical.',
                         'Sort rows by date and keep batches separate.',
+                        'Sort rows by date and keep names A-Z.',
+                        'Сортируй по дате, сохраняя границы групп.',
                         'Сортируй строки по дате и сохрани имена отсортированными.',
                         'Сортируй по дате, сохраняя группы отдельно.',
                         'Отсортируй по дате, сохрани исходный порядок.',
