@@ -362,25 +362,46 @@ class DesktopScopeTests(TestCase):
         self.assertFalse(priority.foreground())
         self.assertEqual(self.collected(), [[], [turn]])
 
-    def test_tick_notices_a_registration_change_between_ready_scopes(self):
+    def test_tick_notices_a_submit_and_terminal_between_ready_scopes(self):
         from scripts import learning_scheduler as scheduler
 
         _, b = self.projects
-        turn = self.turns[1]
-        for config in self.configs:
+        for config in [*self.configs, self.enroll(self.home / 'project-c')]:
             scheduler.register(config)
-        self.add_turn(b, turn)
-        demands = []
 
         def inspect(*args, active, **kwargs):
             demands.append(active()[0])
             if len(demands) == 1:
-                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+                self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=missing)
+            elif len(demands) == 2:
+                self.finish(turn)
             return {'reason': 'idle'}
 
-        with mock.patch.object(scheduler, '_tick_scope', side_effect=inspect):
-            scheduler._tick(registry.read(), dry_run=True)
-        self.assertEqual(demands, [set(), {timing._tag('provider', 'fixture')}])
+        for turn, missing in zip(self.turns[:2], (False, True)):
+            self.add_turn(b, turn)
+            demands = []
+            with (self.subTest(missing=missing), mock.patch.object(scheduler, '_tick_scope', side_effect=inspect),
+                  mock.patch.object(priority, 'live', wraps=priority.live) as live,
+                  mock.patch.object(scheduler, '_demand', wraps=scheduler._demand) as readings):
+                scheduler._tick(registry.read(), dry_run=True)
+                self.assertEqual(demands, [set(), {timing._tag('provider', 'fixture')}, set()])
+                self.assertEqual(readings.call_count, 1)
+                states = [call.kwargs['record']['state'] for call in live.call_args_list]
+                self.assertEqual(states.count(str(self.configs[0]['state'])), 1)
+                self.assertEqual(states.count(str(self.configs[1]['state'])), 3)
+
+    def test_lost_stop_receipt_retires_the_hold_without_a_terminal(self):
+        from scripts import learning_scheduler as scheduler
+
+        _, b = self.projects
+        turn = self.turns[1]
+        scheduler.register(self.configs[1])
+        self.add_turn(b, turn)
+        self.hook(self.event(b, turn=turn, name='UserPromptSubmit'), missing_receipt=True)
+        self.assertEqual(priority.foreground(), {timing._tag('provider', 'fixture')})
+        self.hook(self.event(b, turn=turn, name='Stop'), missing_receipt=True)
+        self.assertFalse(priority.foreground())
+        self.assertEqual(self.collected(), [[], [turn]])
 
     def test_stop_waits_for_a_transient_registry_write_without_needing_a_terminal(self):
         from contextlib import contextmanager

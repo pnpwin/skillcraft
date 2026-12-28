@@ -1352,15 +1352,18 @@ it. The same timing rule covers a native voice start.
 
 When the journal is busy, Desktop Submit can reserve the provider in the
 existing private scheduler registration without waiting for the writer.
-If the scan returns no receipt, the hook makes one bounded attempt to
-record that signal separately. Both paths verify the live turn and workspace.
+If the scan returns no receipt on Submit or Stop, the hook makes one
+bounded attempt to set or clear just that signal. Both paths check the
+live turn and workspace.
 The entry holds the session and turn IDs, relative workspace, a reference
 to the rollout, approval and timing metadata and a provider digest.
 It contains no prompt or reply and adds no attempt or latency sample.
 Stop clears that turn's entry. A verified end, changed approval, new boot
 or the usual time limit ends its effect even without Stop. A dry run leaves
-the registry unchanged. An unavailable registry or an unverifiable start
-can still leave the scheduler without a signal.
+the registry unchanged. The timer checks for new or finished turns before
+each admission. It can reuse an empty result from an unchanged journal
+within that pass. Workers always check again before calling a model.
+If the registry stays unavailable, a start or release can still be missed.
 
 In these threads, recovery skips audio and other non-composer input, generated
 requests, and turns whose workspace, attribution or original timestamps cannot

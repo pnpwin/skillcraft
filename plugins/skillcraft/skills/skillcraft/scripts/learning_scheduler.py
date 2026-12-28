@@ -1287,10 +1287,7 @@ def _recover_revoked_publication(record, *, dry_run, config=None):
         return {'reason': 'publication_recovery_blocked', 'individual_review': True}
 
 
-@contextmanager
-def _snapshot(path, *, read_only=False, approved=None, config=None):
-    """Use immutable input even if SQLite switches to WAL during a preview."""
-
+def _journal_signature(path):
     def signature(candidate):
         try:
             info = candidate.lstat()
@@ -1298,10 +1295,13 @@ def _snapshot(path, *, read_only=False, approved=None, config=None):
             return None
         return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    def state():
-        return tuple(signature(path.with_name(path.name + suffix)) for suffix in ('', '-wal', '-journal'))
+    return tuple(signature(path.with_name(path.name + suffix)) for suffix in ('', '-wal', '-journal'))
 
-    before = state()
+
+@contextmanager
+def _snapshot(path, *, read_only=False, approved=None, config=None):
+    """Use immutable input even if SQLite switches to WAL during a preview."""
+    before = _journal_signature(path)
     if before[1] and before[1][1] > 32:
         # Immutable readers can miss committed frames. Ordinary read-only
         # connections can change SHM, even if the file started in rollback mode.
@@ -1311,7 +1311,7 @@ def _snapshot(path, *, read_only=False, approved=None, config=None):
         raise JournalSnapshotUnavailable
 
     def check():
-        after = state()
+        after = _journal_signature(path)
         if before != after:
             if before[1] or after[1]:
                 raise WalSnapshotUnavailable
@@ -1864,28 +1864,26 @@ def recheck_delay(report):
 def _tick(records, *, dry_run, retry_only=False):
     reports = []
     now = time.time()
-    # Inspect other journals only if there is due work. Reuse this hint for
-    # the tick. Each child independently rechecks it before starting.
-    snapshot = pending = None
+    # Sample capacity once per tick, only for due work. A prompt or
+    # terminal can arrive between two admissions, even without Stop.
+    readings = None
+    quiet = {}
     selections = {}
     waiting = []
 
     def active():
-        nonlocal snapshot, pending
-        # Reuse the expensive journal scan while the set of registry
-        # reservations is unchanged between admissions in this tick.
-        latest = registry.read()
-        observed = {key: row['codex_pending'] for key, row in latest.items() if row.get('codex_pending')}
-        if snapshot is None or observed != pending:
-            # A running worker can outlive the absence of its project.
-            # Count it before admitting other work, even before the next probe.
-            while waiting:
-                row = waiting.pop()
-                if not _missing_project(row):
-                    count_worker(row)
-            snapshot = _demand(records=latest, dry_run=dry_run, selections=selections)
-            pending = observed
-        return snapshot
+        nonlocal readings
+        if readings is not None:
+            return priority.foreground(dry_run=dry_run, selections=selections, quiet=quiet), readings
+        # A running worker can outlive the absence of its project.
+        # Count it before admitting other work, even before the next probe.
+        while waiting:
+            row = waiting.pop()
+            if not _missing_project(row):
+                count_worker(row)
+        quiet.clear()
+        held, readings = _demand(dry_run=dry_run, selections=selections, quiet=quiet)
+        return held, readings
 
     occupied = []
     unavailable = set()
@@ -1945,7 +1943,7 @@ def _tick(records, *, dry_run, retry_only=False):
                 if dry_run:
                     _check_tick_location(record)
         except _TickLocationChanged:
-            snapshot = None
+            readings = None
             reports.append(_public({**record, 'reason': 'scope_or_journal_invalid'}))
             continue
         except _PartialRollback:
@@ -1981,7 +1979,7 @@ def _tick(records, *, dry_run, retry_only=False):
             if saved is False:
                 # Discard this selection's contribution to the shared scan.
                 # A worker started before the lock wait still occupies capacity.
-                snapshot = None
+                readings = None
                 if update['reason'] != 'started':
                     update = {'reason': 'scope_or_journal_invalid'}
         reports.append(_public({**record, **update}))

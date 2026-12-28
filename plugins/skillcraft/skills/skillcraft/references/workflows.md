@@ -148,6 +148,7 @@ flowchart TD
     INTAKE -->|Desktop Submit with busy journal or missing receipt| LIVE_SCOPE{"Verified live turn, approved workspace and scheduler registration?"}
     LIVE_SCOPE -->|Yes| PENDING_TURN["Hold the provider in the private registry using only turn metadata"]
     LIVE_SCOPE -->|No| WAIT
+    PENDING_TURN -->|Matching Stop, one bounded retry if its scan has no receipt| RELEASE_ONE
     GAP -->|Moved workspace or voice thread| SCOPED{"Root composer text with matching turn metadata and no conflicting capture receipt?"}
     SCOPED -->|Yes| TEXT_ONLY
     SCOPED -->|No| WAIT

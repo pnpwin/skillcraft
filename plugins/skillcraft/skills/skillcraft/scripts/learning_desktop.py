@@ -694,7 +694,7 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
             live_desktop = expected_source is None and not route.get('cli')
             live_submit = live_desktop and event['hook_event_name'] == 'UserPromptSubmit'
             if priority_only:
-                if live_submit:
+                if live_desktop and event['hook_event_name'] in {'UserPromptSubmit', 'Stop'}:
                     pending_activity(config, event, route['provider'])
                 return {'status': 'scan_pending', 'require_typed': True}
             if live_desktop and event['hook_event_name'] == 'Stop':
