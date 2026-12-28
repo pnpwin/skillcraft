@@ -273,11 +273,14 @@ class MissingContextTests(unittest.TestCase):
         db = sqlite3.connect(state / 'journal.sqlite')
         self.addCleanup(db.close)
         version = db.execute('PRAGMA data_version').fetchone()[0]
-        before = learning_task_target._input_version(config, db)
-        protect(f, 'Summarize a fictional forecast.')
-        f.db.commit()
-        self.assertEqual(db.execute('PRAGMA data_version').fetchone()[0], version)
-        self.assertNotEqual(before, learning_task_target._input_version(config, db))
+        # A second group can exclude a task even when the prompt and ID match.
+        for group in ('first', 'second'):
+            before = learning_task_target._input_version(config, db)
+            case = dict(id='forecast', group=group, prompt='Summarize a fictional forecast.', protect=True)
+            learning_observations.save_protected_cases(f.db, f.skill.name, 'v1', [case])
+            f.db.commit()
+            self.assertEqual(db.execute('PRAGMA data_version').fetchone()[0], version)
+            self.assertNotEqual(before, learning_task_target._input_version(config, db), group)
 
     def test_comparison_rechecks_an_unrelated_journal_commit_without_losing_the_call(self):
         self.check_refreshed_inputs(journal=True)

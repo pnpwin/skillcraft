@@ -151,9 +151,9 @@ def _input_version(config, db):
     if config.get('task_profile') is not None:
         # A profile's data_version cannot see changes to the shared journal.
         from scripts.learning_profile import shared_holdouts
-        from scripts.learning_reflection import holdout_identities
 
-        shared = holdout_identities(shared_holdouts(config))
+        # Compare full exclusions in memory. Groups also affect task eligibility.
+        shared = shared_holdouts(config)
     return db.execute('PRAGMA data_version').fetchone()[0], files, shared
 
 
