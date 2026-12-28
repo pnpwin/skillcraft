@@ -117,6 +117,7 @@ def _task(group, receipt, client, reviews):
         ids.extend(facts)
         conflict |= disagreement
         family = family or key
+        observed = outcome
         if ambiguous:
             outcome = 'unknown'
         else:
@@ -131,6 +132,21 @@ def _task(group, receipt, client, reviews):
             methods.add(review['method'])
             applied |= review['applied']
             inferred = review['task_outcome']
+            if ambiguous and inferred != 'unknown':
+                # A joint result cannot grant individual credit, but a
+                # contradictory check of that same delivery still counts.
+                for other in a['reads']:
+                    peer = reviews.get((a['id'], *other))
+                    if (peer and peer['task_outcome'] != 'unknown'
+                            and (peer['task_outcome'] == 'failure') != (inferred == 'failure')):
+                        ids.append(peer['id'])
+                        disagreement = True
+                if observed != 'unknown' and (observed == 'failure') != (inferred == 'failure'):
+                    disagreement = True
+                if disagreement:
+                    conflict = True
+                    methods.update(basis)
+                    inferred = 'unknown'
             if pending and (inferred in ('success', 'corrected') or review['instruction_effect'] == 'helped'):
                 conflict = True
             if inferred != 'unknown' and not pending:

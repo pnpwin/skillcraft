@@ -566,8 +566,10 @@ budgets. The shared journal never dispatches on a mirrored turn.
 
 Only a scheduled background worker with a native dispatch channel can
 start a judgment. Running `work` manually skips this step even when a batch
-is due. The worker rechecks enrollment after collecting evidence, before
-native submission and before saving a decision.
+is due. An empty scheduled Hermes scan can assess a completed task even
+when there is no draft. An early wake for a pair of tasks cannot. The
+worker rechecks enrollment after collecting evidence, before native
+submission and before saving a decision.
 
 The judge can receive the redacted request, the delivered answer, the
 exact read version of the local SKILL.md and categorical action and check

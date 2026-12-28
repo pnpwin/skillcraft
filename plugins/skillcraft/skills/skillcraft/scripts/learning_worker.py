@@ -2234,8 +2234,8 @@ def _assess_due(config, db, report, reload_config):
         return
     setting = (config.get('automation') or {}).get('benefit_judge') or {}
     scheduled = report.get('trigger', {}).get('kind') == 'scheduled'
-    if not setting.get('enabled') or not (
-            scheduled and report.get('status') in ('done', 'awaiting_checks')
+    if not setting.get('enabled') or not scheduled or not (
+            report.get('status') in ('done', 'awaiting_checks')
             or config.get('task_profile') and report.get('status') == 'no_evidence'):
         return
     from scripts.learning_benefit_judge import run_pending

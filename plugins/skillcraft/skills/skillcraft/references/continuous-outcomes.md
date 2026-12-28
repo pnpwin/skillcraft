@@ -281,7 +281,9 @@ Each row separates scope, profile, source, skill name, snapshot hash and
 client. The same task can load multiple skills. Its joint result alone
 cannot establish which instruction contributed. Duplicate deliveries,
 repeated reads, attempts at a correction and a reimported mirror do not
-create additional tasks. The newest 20 decisions per row include the
+create additional tasks. Conflicting checks of the same joint delivery
+withhold individual credit and retain the evidence IDs for inspection.
+The newest 20 decisions per row include the
 method, evidence IDs, data revision, conflicts and any observed problem.
 
 | Field | Interpretation |

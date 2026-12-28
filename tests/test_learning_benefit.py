@@ -542,3 +542,89 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(self.pending()['results'], {'judged': 1})
             self.assertEqual(model.call_count, 1)
             self.assertIn('56', model.call_args.args[0])
+
+    def test_only_the_scheduled_empty_hermes_scan_can_run_the_judge(self):
+        from scripts import learning_batch, learning_dispatch, learning_profile, learning_task_receipts, learning_worker
+
+        self.opt_in(harnesses=['codex', 'hermes'])
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        self.cli('enable', profile, '--auto-import')
+        self.turn('one', client='hermes', profile=profile)
+        scope = learning_profile.profile_context(self.project, profile)
+
+        def fresh():
+            return learning_profile.profile_policy(scope)
+
+        config = fresh()
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch('scripts.learning_batch._plan', return_value=[]) as plan,
+              patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model):
+            scheduled = learning_batch.run_batch(config, db, reload_config=fresh)
+            self.assertEqual(scheduled['status'], 'no_evidence')
+            db.executescript(learning_task_receipts.SCHEMA)
+            db.execute("INSERT INTO task_wakes VALUES ('policy','family','binding','example',1)")
+            db.commit()
+            pair = learning_batch.run_batch(config, db, reload_config=fresh)
+            self.assertEqual(pair['status'], 'no_evidence')
+            self.assertTrue(plan.call_args.kwargs['pair_only'])
+            learning_worker._assess_due(config, db, pair, fresh)
+            model.assert_not_called()
+            self.assertNotIn('benefit_judge', pair)
+            learning_worker._assess_due(config, db, scheduled, fresh)
+            self.assertEqual(scheduled['benefit_judge']['results'], {'judged': 1})
+            model.assert_called_once()
+
+    def test_escaped_json_holdout_in_a_formatted_answer(self):
+        from scripts.learning_benefit_judge import _protected
+
+        result = {'bin': 'Север', 'total': 7}
+        held = _protected([{'id': 'case', 'prompt': 'Read the entries.',
+                            'checks': [{'type': 'json_equals', 'value': result}]}])
+        for escaped in (False, True):
+            with self.subTest(escaped=escaped):
+                self.assertTrue(held('Result ' + json.dumps(result, ensure_ascii=escaped)))
+                self.assertTrue(held('The location was ' + json.dumps({'location': 'Север'}, ensure_ascii=escaped)))
+                self.assertFalse(held('Another run ' + json.dumps({'bin': 'Юг'}, ensure_ascii=escaped)))
+
+    def test_a_failed_joint_check_cannot_be_turned_into_an_individual_success(self):
+        from scripts import learning_journal
+
+        self.opt_in()
+        other = self.project / '.agents/skills/summary/SKILL.md'
+        other.write_text(other.read_text().replace('Label the two counts Approved and Pending.', 'Use a bullet list.'))
+        self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+        self.turn('two', count=2)
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT id FROM outcome_attempts').fetchone()
+            learning_journal._event(db, attempt, learning_journal._digest('joint', 'artifact'),
+                                    'verdict', 'artifact', 'failure', artifact='a' * 64)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'judged': 1, 'invalid': 1})
+        rows = {r['name']: r for r in self.summary()['versions']}
+        ledger = rows['ledger']
+        self.assertEqual(ledger['applied_tasks'], 1)
+        self.assertEqual(ledger['first_pass'], 0)
+        self.assertEqual(ledger['conflicts'], 1)
+        self.assertEqual(ledger['instruction_effects']['helped'], 0)
+        self.assertEqual(rows['summary']['measured_tasks'], 0)
+
+    def test_contradictory_checks_of_one_joint_delivery_do_not_establish_a_win(self):
+        from scripts import learning_assessment
+
+        self.turn('shared', count=2)
+        with learning.connection(self.config) as db:
+            group, = learning_assessment.attempts(db, self.config)
+        attempt, = group
+        receipts = sorted(attempt['reads'])
+        reviews = {
+            (attempt['id'], *receipt): {'id': str(i), 'applied': True, 'method': 'judge',
+                                        'task_outcome': verdict, 'instruction_effect': 'helped' if not i else 'harmed'}
+            for i, (receipt, verdict) in enumerate(zip(receipts, ('success', 'failure')))
+        }
+        for receipt in receipts:
+            task = learning_assessment._task(group, receipt, 'codex_cli', reviews)
+            self.assertTrue(task['conflict'])
+            self.assertEqual(task['task_outcome'], 'unknown')
+            self.assertEqual(task['instruction_effect'], 'unknown')
+            self.assertTrue({'0', '1'} <= set(task['event_ids']))

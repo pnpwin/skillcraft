@@ -1752,7 +1752,12 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                     db.execute("UPDATE after_turn_queue SET status='done',updated_at=? WHERE id=? AND status='pending'",
                                (stamp, after_turn_id))
                 claim.commit()
-                return {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
+                empty = {'status': 'no_evidence', 'reason': 'No pending reflection for this topic', 'items': []}
+                # No batch row is created here. Preserve which profile wake
+                # consumed the opportunity for the scheduled assessment.
+                if profile_tasks and schedule_kind in ('scheduled', 'pair'):
+                    empty['trigger'] = {'kind': schedule_kind}
+                return empty
             db.execute(
                 "INSERT INTO learning_batches(status,created_at,updated_at,report,manual_topic,after_turn_id,schedule_kind) "
                 "VALUES('running',?,?, '{}',?,?,?)",

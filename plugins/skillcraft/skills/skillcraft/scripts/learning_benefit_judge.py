@@ -144,6 +144,13 @@ def _protected(cases):
     def held(text):
         if matches(text):
             return True
+        # A quoted JSON document can spell any letter as a Unicode escape.
+        # Check the decoded spelling too. Never change what the judge sees.
+        if '\\u' in text:
+            text = re.sub(r'(?:\\u[\da-fA-F]{4})+', lambda m: json.loads('"' + m[0] + '"'), text,
+                          flags=re.ASCII)
+            if matches(text):
+                return True
         if structured:
             present = words(text)
             return any(expected <= present for expected in structured)
