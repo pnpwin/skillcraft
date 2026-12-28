@@ -326,11 +326,12 @@ class TaskCoverageTests(TestCase):
 
         f = self.prepare(mode='near')
         path = self.paths[self.target]
-        data = '  targets:\n    alpha: 1\n  limit: 2'
+        data = '  targets:\n  limit: 2'
         fixture = f.project / 'evals/shape.yaml'
         fixture.write_text(data)
         item = {'path': 'evals/shape.yaml', 'split': 'holdout', 'sha256': sha256(fixture.read_bytes()).hexdigest()}
         guard = catalog_guard({'root': f.project, 'approval': {self.target: {'fixtures': [item]}}})
+        self.assertFalse(guard(path, data.lstrip().encode()))
         for prefix in ('', '    ', '> ', '> > '):
             with self.subTest(prefix=prefix):
                 quoted = '\n'.join(prefix + line for line in data.splitlines())

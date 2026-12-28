@@ -65,15 +65,13 @@ def _holdout_text_files(config, *, include_datasets=False):
             raw = data.decode('utf-8-sig')
         except UnicodeDecodeError:
             continue
-        body = raw.strip()
-        if body:
-            # Keep the first line's indentation when finding the common
-            # prefix of a quoted file. Messages still use stripped text.
-            if include_datasets and (original := raw.strip('\r\n')) != body:
-                yield original
+        # A catalog quotation preserves the first line's indentation.
+        # Stripping it alone could change the structure of a YAML example.
+        body = raw.strip('\r\n') if include_datasets else raw.strip()
+        if body.strip():
             yield body
             clean = _excerpt(body, limit=None)
-            if clean and clean != body and clean != '[redacted]':
+            if clean and clean != body.strip() and clean != '[redacted]':
                 yield clean
 
 
