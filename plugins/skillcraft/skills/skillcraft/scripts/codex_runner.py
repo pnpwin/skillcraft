@@ -289,6 +289,7 @@ class _Rpc:
         self.stderr_chunks: list[str] = []
         self.notifications: list[dict] = []
         self.notification_receipts: list[tuple[int, dict]] = []
+        self.stdout_drained = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         self.stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
@@ -328,6 +329,7 @@ class _Rpc:
                         target.put({"notification": obj})
             else:
                 self.inbox.put(obj)
+        self.stdout_drained.set()
 
     def request(self, method: str, params: dict | None = None, timeout=SERVER_TIMEOUT):
         reqid = str(self.next_id)
@@ -1095,7 +1097,9 @@ def run_request(r, *, dispatch=None):
                 process.wait(timeout=3)
             time.sleep(0.15)
             if r.get("text_only"):
-                # Check the full stream before accepting a text-only answer.
+                # The process can exit before the reader reaches the end of the pipe.
+                if status == "completed" and not rpc.stdout_drained.wait(timeout=3):
+                    raise RuntimeError("Could not finish reading Codex events for the text-only turn")
                 if _tool_activity(rpc.notifications, thread_id, turn_id):
                     if status == "completed":
                         status = "turn_error"

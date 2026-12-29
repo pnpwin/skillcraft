@@ -69,6 +69,8 @@ after confirmation.
 If confirmation fails, the runner returns `preflight_error` before requesting
 admission or starting a model turn. Use a Codex client with an App Server
 that confirms the capability. There is no fallback to an ordinary thread.
+Before accepting a completed text-only turn, the runner waits for the end
+of the event stream. An incomplete read gives a `transport_error`.
 A tool event invalidates a completed text-only turn. The runner reports
 `turn_error` and supplies no answer for evaluation. An interrupted turn
 stays interrupted. The adapter chooses this policy by the explicit

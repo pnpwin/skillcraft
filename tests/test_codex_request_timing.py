@@ -340,11 +340,18 @@ class BackgroundTimingTests(unittest.TestCase):
     def notification(method, **params):
         return {'method': method, 'params': {'threadId': 'thread', 'turnId': 'turn', **params}}
 
-    def reflect_stream(self, chunks, *, late_events=(), start_thread=None, expect_turn=True, **options):
+    def reflect_stream(self, chunks, *, late_events=(), start_thread=None, expect_turn=True,
+                       at_eof=(), drained=True, **options):
         """Advance the receipt clock only when the runner polls the local server."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output = root / 'result'
         rpc = mock.Mock(notifications=[], notification_receipts=[])
+
+        def finish_reading(timeout):
+            rpc.notifications.extend(at_eof)
+            return drained
+
+        rpc.stdout_drained.wait.side_effect = finish_reading
         clock = mock.Mock()
         clock.monotonic.return_value = clock.monotonic_ns.return_value = 0
         stream = iter(chunks)
@@ -479,6 +486,15 @@ class BackgroundTimingTests(unittest.TestCase):
         self.assertEqual(run['status'], 'completed')
         self.assertEqual('{}', (output / 'response.txt').read_text())
         self.assertNotIn('commandExecution', (output / 'messages.json').read_text())
+
+    def test_text_review_waits_for_the_reader_before_accepting_a_completed_turn(self):
+        tool = self.notification('item/started', item={'type': 'commandExecution', 'id': 'tool'})
+        for events, drained, status in (([tool], True, 'turn_error'), ([], False, 'transport_error')):
+            with self.subTest(drained=drained):
+                run, _, _, output = self.reflect_stream(
+                    [(0, self.finished('{}'))], text_only=True, at_eof=events, drained=drained)
+                self.assertEqual(status, run['status'])
+                self.assertEqual('', (output / 'response.txt').read_text())
 
     def test_reflect_interrupts_only_sustained_blank_output_and_rejects_late_success(self):
         for blank in ('', ' \n\t'):

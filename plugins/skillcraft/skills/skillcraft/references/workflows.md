@@ -415,7 +415,7 @@ flowchart TD
     BG_BUDGET -->|Changed demand| BG_HOLD
     BG_BUDGET -->|Yes| BG_ADMIT["Grant submission and hold the slot until the client finishes"]
     BG_ADMIT --> BG_TIMES
-    BG_ADMIT -->|Tool event in a completed text-only Codex turn| TEXT_ERROR["Reject the result and retain the attempt"]
+    BG_ADMIT -->|Completed text-only Codex turn with tool activity or an incomplete stream| TEXT_ERROR["Reject the result and retain the attempt"]
     RECHECK -->|Automatic lesson retry| FOLLOWUP
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
