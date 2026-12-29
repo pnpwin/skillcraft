@@ -324,8 +324,14 @@ def _snapshot(source: Path, destination: Path, *, recheck=None, cleanup=None) ->
                 current = destination.lstat()
             except FileNotFoundError:
                 return
-            if os.path.samestat(identity, current):
-                shutil.rmtree(destination, ignore_errors=True)
+            if not os.path.samestat(identity, current):
+                return
+            # Only our abandoned copy can be made writable. copytree
+            # preserves read-only directories from the installed package.
+            for _, _, _, fd in os.fwalk(destination, follow_symlinks=False):
+                if not os.fstat(fd).st_mode & stat.S_IWUSR:
+                    os.fchmod(fd, 0o700)
+            shutil.rmtree(destination)
 
         def copy(src, dst):
             recheck()
@@ -568,11 +574,18 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
                 and _matches_tree(stage, candidate_hash, candidate_modes)):
             shutil.rmtree(stage, ignore_errors=True)
         raise
+    try:
+        durable = _atomic_exchange(source, stage)
+    except BaseException:
+        # A failed system call leaves both directories in place. If either
+        # moved, preserve the rollback route even on an interrupted return.
+        if cleanup is not None and (not expected_source_identity or not staged_identity
+                                    or directory_identity(source) != expected_source_identity
+                                    or directory_identity(stage) != staged_identity):
+            cleanup.pop_all()
+        raise
     if cleanup is not None:
-        # A committed exchange owns its snapshots. Never discard either side
-        # if a later durability or verification check fails.
         cleanup.pop_all()
-    durable = _atomic_exchange(source, stage)
     _verify_exchange(source, stage, record, expected_displaced_identity=expected_source_identity,
                      expected_active_identity=staged_identity)
     if durable is False:
