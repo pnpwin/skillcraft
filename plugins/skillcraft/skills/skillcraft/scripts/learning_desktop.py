@@ -1,4 +1,4 @@
-"""Reconcile local Codex Desktop text without inferring native hook evidence."""
+"""Reconcile local Codex text without inferring native hook evidence."""
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from hashlib import sha256
@@ -142,7 +142,14 @@ def _record_pair(config, profile, session, turn, prompt, answer, stamp, *, timin
         return inserted
 
 
-def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None, live_stop=False, timing=None):
+RECOVERED_TEXT = {
+    'codex_desktop': 'Recovered Desktop text only. No skill or tool evidence.',
+    'codex_cli': 'Recovered CLI text only. No skill or tool evidence.',
+}
+
+
+def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, prior=None, live_stop=False,
+                 timing=None, cli=False):
     from scripts import learning_journal, learning_scheduler
     from scripts.learning_history import _excerpt
     from scripts.learning_observations import finish_task_prompt, observation_kind, retained_text, save_task_text
@@ -156,6 +163,7 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
     if not user.strip() or not assistant.strip():
         return False
     key = ('codex', session, turn)
+    client = 'codex_cli' if cli else 'codex_desktop'
     rows = {row['role']: row for row in db.execute(
         'SELECT seq,role,excerpt,bindings FROM messages WHERE harness=? AND session=? AND turn=?', key)}
     if ('abandoned' in rows or learning_journal.cancelled(db, key) or len(rows) == 2 or (rows and not allow_partial)
@@ -178,7 +186,7 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
                 seq = db.execute(
                     'INSERT INTO messages(harness,session,turn,role,bindings,diagnostic,case_key,excerpt) '
                     'VALUES (?,?,?,?,?,?,?,?)',
-                    (*key, role, '{}', 'Recovered Desktop text only. No skill or tool evidence.', case, excerpt),
+                    (*key, role, '{}', RECOVERED_TEXT[client], case, excerpt),
                 ).lastrowid
             if extended:
                 table = 'task_prompts' if role == 'user' else 'task_answers'
@@ -193,8 +201,8 @@ def _insert_pair(db, config, session, turn, prompt, answer, *, allow_partial, pr
     db.execute('DELETE FROM pending_feedback WHERE harness=? AND session=? AND turn=?', key)
     db.execute('INSERT INTO observed_turns(harness,session,turn,prompt,answer) VALUES (?,?,?,?,?)',
                (*key, user, assistant))
-    learning_journal.record(db, config, key, origin='desktop_text',
-                            facts={'journal': {'client': 'codex_desktop', **(timing or {})}}, feedback=False)
+    learning_journal.record(db, config, key, origin='cli_text' if cli else 'desktop_text',
+                            facts={'journal': {**(timing or {}), 'client': client}}, feedback=False)
     return True
 
 
@@ -212,8 +220,8 @@ def _record_order(db, session, targets):
     if not targets:
         return
     recovered = {row[0] for row in db.execute(
-        "SELECT turn FROM messages WHERE harness='codex' AND session=? AND diagnostic=?",
-        (session, 'Recovered Desktop text only. No skill or tool evidence.'))}
+        "SELECT turn FROM messages WHERE harness='codex' AND session=? AND diagnostic IN (?,?)",
+        (session, *RECOVERED_TEXT.values()))}
     if not recovered:
         return
     db.execute("""CREATE TABLE IF NOT EXISTS codex_dialogue_order (
@@ -659,7 +667,7 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
 
 
 def reconcile(project, event):
-    """Fill gaps in a verified, currently enabled Desktop session."""
+    """Fill approved gaps in a verified Codex session."""
     if (not isinstance(project, str) or not isinstance(event, dict)
             or event.get('hook_event_name') not in {'SessionStart', 'UserPromptSubmit', 'Stop'}
             or event.get('agent_id') or event.get('agent_type') or event.get('cwd') != project
@@ -752,7 +760,7 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                     if route.get('cli') and (not goal or identity not in goal.changes):
                         continue
                     if _insert_pair(db, config, session, identity, prompt, answer, allow_partial=True,
-                                    prior=targets.get(identity), timing=timing):
+                                    prior=targets.get(identity), timing=timing, cli=route['cli']):
                         recovered += 1
                         attachments += attachment
                 _record_order(db, session, targets)

@@ -404,6 +404,28 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_reads').fetchone()[0], 0)
         self.assertEqual(self.report()['reasons'], {'text_only': 1})
 
+    def test_direct_receipt_preserves_the_recovered_codex_client(self):
+        from scripts.learning_desktop import _insert_pair
+
+        with learning.connection(self.config) as db:
+            for turn in ('legacy', 'cli'):
+                self.assertTrue(_insert_pair(db, self.config, 's', turn, 'Hello', 'Hi', allow_partial=True,
+                                             cli=turn == 'cli'))
+            self.assertFalse(_insert_pair(db, self.config, 's', 'legacy', 'Hello', 'Hi', allow_partial=True,
+                                          cli=True))
+        for turn, client, applications in [('legacy', 'codex_cli', 0), ('cli', 'codex_desktop', 0),
+                                            ('cli', None, 0), ('cli', 'codex', 0),
+                                            ('cli', 'codex_cli', 2), ('cli', 'codex_cli', 2),
+                                            ('legacy', 'codex', 4)]:
+            self.assertFalse(learning.observe(self.project, 'codex', 's', turn, 'assistant', 'Hi', self.loaded,
+                                              capture_facts={'journal': {'client': client}} if client else None))
+            self.assertEqual(self.report()['applications'], applications)
+        with learning.connection(self.config) as db:
+            rows = db.execute('SELECT client,origin FROM outcome_attempts')
+            self.assertEqual(dict(rows), {'codex_desktop': 'desktop_enriched', 'codex_cli': 'cli_enriched'})
+            self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE kind='verdict'").fetchone())
+        self.assertEqual(self.report()['attributed_tasks'], 0)
+
     def test_delivery_skips_are_explicit_and_untrusted_tools_cannot_claim_success(self):
         self.turn('mixed', loaded=self.loaded[:1],
                   events=[{'id': 'call', 'tool': 'read', 'status': 'ok'},

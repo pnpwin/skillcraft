@@ -111,6 +111,25 @@ class CodexGoalFixture(unittest.TestCase):
 
 
 class CodexContinuityTests(CodexGoalFixture):
+    def test_cli_goal_recovers_the_request_after_its_answer_without_inventing_evidence(self):
+        self.start[0][1].update(originator='codex_cli_rs', source='cli')
+        self.write(self.root() + self.goal() + [self.status('complete')] + self.end(GOAL))
+        with learning.connection(self.config) as db:
+            db.execute("INSERT INTO messages(harness,session,turn,role,bindings,excerpt) "
+                       "VALUES ('codex',?,?,'assistant','{}',?)",
+                       (SESSION, OWNER, 'I started checking the synthetic fixture.'))
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        entry, = self.entries()
+        self.assertEqual((entry['turn'], json.loads(entry['details'])['answer']), (OWNER, ANSWER))
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT client,origin,reason,tool_calls FROM outcome_attempts')
+            self.assertEqual(tuple(attempt), ('codex_cli', 'cli_text', 'text_only', None))
+            self.assertEqual(db.execute("SELECT diagnostic FROM messages WHERE role='user'").fetchone()[0],
+                             'Recovered CLI text only. No skill or tool evidence.')
+            self.assertFalse(db.execute('SELECT 1 FROM outcome_reads').fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE kind='verdict'").fetchone())
+
     def test_selected_checkpoint_opens_a_metadata_snapshot_before_reading_the_answer(self):
         self.write(self.root() + self.goal() + [self.status('paused')] + self.end(GOAL))
         self.assertEqual(self.reconcile()['recovered'], 1)
@@ -357,6 +376,16 @@ class CodexContinuationPublicationTests(unittest.TestCase):
         details = json.loads(entry['details'])
         self.assertEqual((details['prompt'], details['answer']), (delivery.request, delivery.answer))
         self.assertEqual(bool(details.get('continuation')), not ordinary)
+        attempt, = delivery.db.execute('SELECT client,origin,reason FROM outcome_attempts')
+        recovered = not (ordinary or existing)
+        self.assertEqual(attempt['client'], f'codex_{client}')
+        self.assertEqual(attempt['origin'], f'{client}_text' if recovered else 'live')
+        if recovered:
+            self.assertEqual(attempt['reason'], 'text_only')
+            self.assertFalse(delivery.db.execute('SELECT 1 FROM outcome_reads').fetchone())
+            label = 'CLI' if client == 'cli' else 'Desktop'
+            self.assertEqual([r[0] for r in delivery.db.execute('SELECT diagnostic FROM messages')],
+                             [f'Recovered {label} text only. No skill or tool evidence.'] * 2)
 
     def review_queue(self, delivery):
         # A resumed Goal replaces its unclaimed checkpoint. Consume the final
