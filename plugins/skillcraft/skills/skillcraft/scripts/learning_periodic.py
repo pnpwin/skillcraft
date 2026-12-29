@@ -112,7 +112,7 @@ def _observation_receipt(row):
 
 
 def _evidence(db, config, name, version, *, active_review=False, handled=None):
-    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, evidence_witnesses
     from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
 
     observations = db.execute(
@@ -125,16 +125,20 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None):
     relation_turns = _holdout_relation_turns(db, config) if withheld else {}
     approved = _without_holdout(db, observations, withheld, relation_turns=relation_turns)
     # Scheduled Improve and periodic review may see two records of the same event.
+    # Legacy Hermes feedback IDs can coincide across profiles. Different retained
+    # corrections must never match just because their native IDs are identical.
     consumed = set() if active_review else {
-        (row['origin'], row['witness'], row['case_id'], row['kind']) for row in db.execute(
-            "SELECT origin,witness,case_id,kind FROM evidence WHERE skill=? AND version=? "
-            "AND origin IN ('tool_check','session') AND consumed=1 AND case_id IS NOT NULL", (name, version))
+        tuple(row) for row in db.execute(
+            "SELECT origin,witness,case_id,kind,CASE WHEN origin='session' THEN substr(note,1,?) END "
+            "FROM evidence WHERE skill=? AND version=? AND origin IN ('tool_check','session') "
+            "AND consumed=1 AND case_id IS NOT NULL", (LEGACY_EXCERPT_LIMIT, name, version))
     }
     result = []
     for row in approved:
         if not active_review and ((row['receipt'] and row['receipt'] == _observation_receipt(row))
-                                  or any((*key, row['case_id'], row['kind']) in consumed
-                                         for key in evidence_witnesses(row))):
+                                  or any((origin, key, row['case_id'], row['kind'],
+                                          row['excerpt'] if origin == 'session' else None) in consumed
+                                         for origin, key in evidence_witnesses(row))):
             if handled is not None:
                 handled.add(row['case_id'])
             continue
@@ -196,7 +200,7 @@ def _training_signals(audits, train, evidence, repeats):
 
 def _finish_training(db, plan, selected):
     """Only finish the exact evidence selected by _training_signals, never an entire turn."""
-    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, evidence_witnesses
 
     for case, item in selected.items():
         kind, _, key = item['id'].partition(':')
@@ -215,8 +219,8 @@ def _finish_training(db, plan, selected):
                 # Consume the matching receipt without changing its original verdict.
                 for origin, witness in evidence_witnesses(row):
                     db.execute("UPDATE evidence SET consumed=1 WHERE skill=? AND version=? AND case_id=? "
-                               "AND witness=? AND origin=? AND kind=?",
-                               (*scope, witness, origin, row['kind']))
+                               "AND witness=? AND origin=? AND kind=? AND (origin!='session' OR substr(note,1,?)=?)",
+                               (*scope, witness, origin, row['kind'], LEGACY_EXCERPT_LIMIT, row['excerpt']))
 
 
 def _optimizer(options, settings, policy):

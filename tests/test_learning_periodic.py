@@ -547,6 +547,27 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
         self.assertEqual(self.optimizer_calls, [])
 
+    def test_imported_receipt_does_not_hide_a_different_retained_correction(self):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        native = ['hermes', 's', 'reply', 'task', self.live.name, 'correction']
+        identity = sha256(json.dumps(native, separators=(',', ':')).encode()).hexdigest()
+        with learning.connection(config) as db:
+            learning.record(db, 'hermes-import:' + identity, self.live.name, version, 'session', 'hermes', 's',
+                            'task', 'family', 'train', 'correction', 'Use the first literal.', True)
+            db.execute("UPDATE evidence SET consumed=1")
+            # A different profile can have the same native IDs, with different retained feedback.
+            write_observation(db, 'hermes', 's', 'task', 'reply', 'correction', self.live.name, 'family',
+                              bindings={self.live.name: version}, case_id='train', excerpt='Use the second literal.',
+                              details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': 'reply'})
+            db.commit()
+        self.optimize = self.no_change
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        self.assertIn('Use the second literal.', self.optimizer_calls[0])
+        self.assertNotIn('Use the first literal.', self.optimizer_calls[0])
+
     def test_periodic_consumes_only_the_original_correction_when_reproduction_came_later(self):
         from scripts import learning_worker
 
