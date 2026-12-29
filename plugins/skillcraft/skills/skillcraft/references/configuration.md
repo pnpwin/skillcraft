@@ -643,6 +643,9 @@ If approval becomes unavailable during automatic selection, the next eligible
 wake resumes the open review. Its deadline stays unchanged until completion.
 Automatic A/B, including periodic audit, post-publication review, selection,
 description and Curator consolidation, runs only when `ab_before_apply: true`.
+Reading [saved publication comparisons](continuous-outcomes.md#publication-comparisons)
+and `follow_up` in `status` uses local records. It makes no model calls and
+does not grant permission to run a comparison, publish or roll back.
 When A/B is required for automatic publication and disabled, the candidate
 remains a draft. Ordinary Reflect checks continue without A/B.
 

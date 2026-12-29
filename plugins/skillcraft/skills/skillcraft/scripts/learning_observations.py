@@ -9,7 +9,7 @@ import stat
 import sys
 from pathlib import Path, PurePosixPath
 
-from scripts.learning import CASE_TAG, classify, prompt_key, sanitize
+from scripts.learning import CASE_TAG, classify, hermes_feedback_identity, prompt_key, sanitize
 
 
 from scripts.learning_dialogue import SCHEMA as DIALOGUE_SCHEMA
@@ -897,6 +897,32 @@ def _resolve_native_artifact(config, pending, tool_events):
     return baseline, verified, binding
 
 
+def _artifact_witness(harness, session, turn, event):
+    return f"artifact:{harness}:{session}:{turn}:{event}"
+
+
+def evidence_witnesses(row):
+    """Match the native, mirrored or owner feedback receipt for one observation."""
+    witness = row['witness']
+    if row['harness'] == 'hermes':
+        yield 'tool_check', 'hermes-tool-check:' + witness
+    try:
+        parts = json.loads(witness)
+    except (TypeError, ValueError):
+        return
+    if (isinstance(parts, list) and len(parts) == 5
+            and parts[:3] == [row['harness'], row['session'], row['turn']] and parts[4] == row['kind']):
+        yield 'tool_check', _artifact_witness(*parts[:4])
+        if row['kind'] == 'correction':
+            # record_feedback keys the reply before the task it corrected.
+            correction = [*parts[:2], parts[3], parts[2], row['skill'], row['kind']]
+            yield 'session', json.dumps(correction)
+            # Imported IDs can coincide across profiles. An excerpt at the
+            # retention limit cannot prove that the corrections were identical.
+            if row['harness'] == 'hermes' and len(row['excerpt']) < LEGACY_EXCERPT_LIMIT:
+                yield 'session', 'hermes-import:' + hermes_feedback_identity(correction)
+
+
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
                          config=None, case_id=None, event_ids_are_hashed=False, completion_proofs=None,
                          allow_inspection=False, joint=None):
@@ -1047,8 +1073,9 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
                            (skill, version, verified['case_id'], verified['input_hash'])).fetchone()
         if prior:
             reported_kind = 'correction'
-    witness = f"artifact:{harness}:{session}:{turn}:{proof_key}:{reported_kind}"
-    inserted = write_observation(db, harness, session, turn, proof_key + ':' + reported_kind,
+    event = proof_key + ':' + reported_kind
+    witness = _artifact_witness(harness, session, turn, event)
+    inserted = write_observation(db, harness, session, turn, event,
                                  reported_kind, verified['topic'], independent, bindings=bindings,
                                  case_id=verified['case_id'], details=details)
     if skill is not None:

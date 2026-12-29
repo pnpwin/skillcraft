@@ -78,11 +78,33 @@ class AssessmentTests(unittest.TestCase):
         self.assertNotIn(str(self.project), json.dumps(result))
         for row in result['versions']:
             self.assertEqual((row['loaded_tasks'], row['applied_tasks'], row['measured_tasks']), (1, 0, 0))
+            self.assertEqual(row['follow_up'], 'monitor')
             self.assertIsNone(row['coverage']['rate'])
             self.assertIsNone(row['first_pass_rate']['interval'])
             self.assertIsNone(row['controlled_delta'])
             self.assertEqual(row['resources']['tool_calls']['total'], 1)
             self.assertIsNone(row['resources']['tokens']['total'])
+
+    def test_follow_up_needs_direct_facts_and_does_not_act_on_a_judge_alone(self):
+        from scripts import learning_journal
+
+        self.opt_in()
+        self.turn('first')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+        self.assertEqual(self.summary()['versions'][0]['follow_up'], 'monitor')
+        self.turn('confirmed', count=0, target='first', prompt='I verified it works.')
+        self.assertEqual(self.summary()['versions'][0]['follow_up'], 'keep')
+        self.turn('another', answer='Approved 16, Pending 7.')
+        with learning.connection(self.config) as db:
+            attempt, = db.execute("SELECT id FROM outcome_attempts ORDER BY answer_seq DESC LIMIT 1").fetchone()
+            learning_journal._event(db, attempt, learning_journal._digest('failed'), 'verdict',
+                                    'artifact', 'failure', artifact='b' * 64)
+            db.commit()
+        result, = self.summary()['versions']
+        self.assertEqual(result['follow_up'], 'improve')
+        self.assertEqual(result['observed_problems'], 1)
+        self.assertIsNone(result['controlled_delta'])
 
     def test_feedback_preserves_outcome_history_without_assuming_instruction_effect(self):
         self.turn('first', usage={'input_tokens': 60, 'output_tokens': 14})

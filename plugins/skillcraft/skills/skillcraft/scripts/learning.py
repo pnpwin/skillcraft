@@ -1903,6 +1903,11 @@ def ingest_feedback(workspace, feedback_path, *, project=None, selection=None):
     return result
 
 
+def hermes_feedback_identity(witness):
+    """Keep the original native session and turn identity across profile moves."""
+    return sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
+
+
 def import_hermes(project, profile, *, completed_session=None, automatic=False):
     """Import current-version conversation evidence from an enrolled Hermes profile."""
     project = Path(project).resolve()
@@ -2048,8 +2053,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                            AND origin='ab' AND kind='failure' AND reproducible=1 ORDER BY id LIMIT 1""",
                         (name, version, entry['case_id']),
                     ).fetchone()
-                # The native session/turn witness survives profile moves and copies.
-                identity = sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
+                identity = hermes_feedback_identity(witness)
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],
                           reproduction['independent'] if reproduction else entry['independent'],
@@ -2740,7 +2744,27 @@ def verify_artifact(project, harness=None, session=None, turn=None, *, topic=Non
         return verify_standalone_artifact(db, config, topic, case_id)
 
 
-def staged_candidates(state, *, limit=20):
+def _published_comparison(config, state, record):
+    """Only status can read sealed pairs for this enrolled publication."""
+    from scripts.learning_controlled import publication_comparison
+
+    name = record.get('name')
+    if (record.get('status') not in ('applied_checked', 'applied_verified')
+            or not isinstance(name, str) or name in config.get('excluded_skills', ())):
+        return None
+    settings = config.get('skills', {}).get(name)
+    if not settings or 'linked_target' in settings:
+        return None
+    try:
+        path = str(skill_source(config, settings))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return None
+    if record.get('target_path') != path or (record.get('kind') == 'revision' and record.get('source_path') != path):
+        return None
+    return publication_comparison(state, record)
+
+
+def staged_candidates(state, *, limit=20, assessment=None):
     root = state / 'candidates'
     if not root.is_dir() or root.is_symlink():
         return []
@@ -2774,6 +2798,8 @@ def staged_candidates(state, *, limit=20):
             verification = record.get('verification') or {}
             details['verification'] = {key: verification.get(key) for key in
                                        ('trusted_pass', 'reason', 'workspace')}
+            if assessment and (comparison := _published_comparison(assessment, state, record)):
+                details['publication_comparison'] = comparison
             records.append(details)
         except (OSError, TypeError, ValueError):
             continue
@@ -3448,7 +3474,13 @@ def main(argv=None):
                         'status': 'ready' if rules['harnesses'] else 'waiting_for_native_model',
                         'cost': 'Reflect and review can use model quota. A/B adds separate model calls.',
                     }
-                records = (staged_candidates(config['state'], limit=None)
+                assessment = None
+                if args.command == 'status':
+                    from scripts import learning_journal_schema
+
+                    if learning_journal_schema.enabled(config) and learning_journal_schema.installed(db):
+                        assessment = config
+                records = (staged_candidates(config['state'], limit=None, assessment=assessment)
                            if home is None or args.command == 'status' else [])
                 if args.command == 'status':
                     from scripts.learning_journal import status as turn_status
@@ -3458,6 +3490,8 @@ def main(argv=None):
                     summary['turn_capture'] = turn_status(db, config)
                     summary['request_timing'] = timing_status(db)
                     summary['current_assessment'] = current_assessment(db, config, candidates=records)
+                    for record in records:
+                        record.pop('publication_comparison', None)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':

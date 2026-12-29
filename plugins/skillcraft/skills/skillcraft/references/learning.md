@@ -995,6 +995,18 @@ Quality review uses approved per-skill train and holdout datasets or
 separately from the optimizer route and profile. Audit records the comparison
 before any editing. Improve mode may propose a revision only with a reproduced
 training failure tied to the comparison or a new approved training case witness.
+Scheduled and periodic Improve share a record of the training evidence each
+has processed. Whichever finishes first, the other skips the same finding.
+When a review resumes, Improve checks that the original evidence is still
+eligible. It skips a stale request if another queue handled the correction or
+if the turn is now linked to a holdout. The journal retains the observation.
+A different correction or artifact remains eligible. When legacy Hermes
+feedback IDs coincide across profiles, a truncated excerpt cannot confirm a
+match. Improve keeps that observation eligible. New observations can
+refresh the estimate while Improve reuses the saved proposal for the same
+version, comparison settings and training problems. A change to a reproduced
+problem can justify another proposal. An interrupted review keeps the key
+that identifies its original proposal and candidate across an upgrade.
 Holdout cases are withheld from the optimizer. Acceptance requires a holdout gain
 and protected checks across configured targets; publication also requires
 `auto_apply` and the existing publication checks. Automatic audit and candidate A/B run only with `ab_before_apply: true`.
@@ -2424,6 +2436,9 @@ Compare only groups with comparable routes and available event coverage.
 Read [current_assessment](continuous-outcomes.md#current-assessment) in
 `status` for a later estimate by source, version and client. A load can
 have a checked outcome while the particular instruction remains unconfirmed.
+The `follow_up` field summarizes the evidence for that version. See
+[publication comparisons](continuous-outcomes.md#publication-comparisons)
+for the checks that preceded publication and their resource measurements.
 The [optional benefit judge](configuration.md#optional-benefit-judge)
 requires its own permission and budgets. It never schedules a replay.
 

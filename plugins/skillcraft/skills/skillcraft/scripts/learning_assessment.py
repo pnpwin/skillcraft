@@ -235,6 +235,20 @@ def _cohort(tasks):
             'models': dict(Counter(a['sample'].get('model') or 'unknown' for a in attempts))}
 
 
+def _follow_up(tasks):
+    """Describe the evidence. Only the existing worker may act on it."""
+    if any(t['problem'] and t['observed_outcome'] in ('failure', 'corrected')
+           and not t['conflict'] for t in tasks):
+        return 'improve'
+    if any(t['problem'] or t['conflict'] or t['instruction_effect'] == 'harmed'
+           or t['task_outcome'] in ('failure', 'corrected') for t in tasks):
+        return 'monitor'
+    if any(t['applied'] and t['observed_outcome'] == 'success'
+           and t['instruction_effect'] == 'helped' for t in tasks):
+        return 'keep'
+    return 'monitor'
+
+
 def _version(key, tasks, as_of):
     summary = _cohort(tasks)
     outcomes = Counter(t['task_outcome'] for t in tasks)
@@ -246,6 +260,7 @@ def _version(key, tasks, as_of):
         support[origin][task['instruction_effect']] += 1
     recent = sorted(tasks, key=lambda x: x['last_seq'], reverse=True)[:20]
     return {**dict(zip(KEY, key)), **summary, 'controlled_delta': None,
+            'follow_up': _follow_up(tasks),
             'data_version': _digest(key, [t['data_version'] for t in tasks], summary),
             'observed_problems': sum(bool(t['problem']) for t in tasks),
             'methods': dict(Counter(m for t in tasks for m in t['methods'])),
@@ -290,7 +305,7 @@ def _comparisons(groups, candidates):
 def current_assessment(db, config, *, candidates=()):
     """No model, dispatch, migration or mutation is allowed on the status path."""
     as_of = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    result = {'schema_version': 1, 'as_of': as_of, 'versions': [], 'comparisons': [],
+    result = {'schema_version': 1, 'as_of': as_of, 'versions': [], 'comparisons': [], 'publication_comparisons': [],
               'controlled_comparison': 'not_measured', 'interval': 'wilson_95'}
     if not enabled(config) or not installed(db):
         return dict(result, status='disabled' if not enabled(config) else 'unavailable')
@@ -312,4 +327,9 @@ def current_assessment(db, config, *, candidates=()):
             groups[key].append(_task(group, receipt, client, reviews))
     result['versions'] = [_version(k, groups[k], as_of) for k in sorted(groups)]
     result['comparisons'] = list(_comparisons(groups, candidates))
+    result['publication_comparisons'] = [
+        {'name': c['name'], 'source_id': c['source_id'], 'version': c['candidate_hash'],
+         'previous_version': c['source_hash'], 'candidate_id': c['id'], **c['publication_comparison']}
+        for c in candidates if c.get('publication_comparison')
+    ]
     return dict(result, status='ok')
