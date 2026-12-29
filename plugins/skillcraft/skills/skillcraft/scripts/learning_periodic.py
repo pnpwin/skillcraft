@@ -16,6 +16,7 @@ from scripts.learning_candidates import (
 from scripts.learning_outcomes import continuous_controls, publication_outcomes
 from scripts.learning_timing_background import periodic_plan
 from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
+from scripts.learning_periodic_schedule import approval_hash
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
@@ -844,6 +845,8 @@ def _write_report(directory, report):
         tokens = 0
     usage = (f"<p>This window: {summary['model_runs']} model runs · "
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
+    if report.get('status') == 'stale_inputs':
+        sections.insert(0, '<p>Approved inputs changed or were not recorded. The next review selects again.</p>')
     curator = report.get('curator') or {}
     if curator:
         summary_text = (f"Curator · {len(curator.get('inventory', []))} skills · "
@@ -1184,6 +1187,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         _check_reader(reader)
     else:
         frozen = {'plans': _plans(config, reader, policy), 'policy_hash': config['fingerprint'],
+                  'approval_hash': approval_hash(config),
                   'continuous_v1': bool(config.get('continuous_v1')),
                   'continuous_disabled': bool(config.get('continuous_disabled'))}
         check_plan()
@@ -1200,6 +1204,13 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
             or (frozen.get('continuous_v1') and not config.get('continuous_v1'))
             or (config.get('continuous_disabled') and not frozen.get('continuous_disabled'))):
         report['status'] = 'stale_policy'
+        _write_report(directory, report)
+        return report
+    # Re-enabling can approve different bytes under the same policy. Legacy
+    # cohorts cannot prove the original inputs. Preserve completed items and
+    # let the next review select pending work under its own ID.
+    if frozen.get('approval_hash') != approval_hash(config):
+        report['status'] = 'stale_inputs'
         _write_report(directory, report)
         return report
     waiting_for_node = False

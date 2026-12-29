@@ -702,8 +702,10 @@ flowchart TD
     CHECK -->|No, automatic| PAUSE["Keep the deadline, prior result and finished items"]
     PAUSE -->|Next eligible wake| CLAIM
     CHECK -->|No, forced planning| ERROR["Report the approval error"]
-    CHECK -->|Yes| P["Select targets or resume unfinished items"]
-    CHECK -->|Eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
+    CHECK -->|Yes| INPUTS{"New selection or matching approval digest?"}
+    INPUTS -->|Changed or missing digest| STALE["Close as stale_inputs, keep completed work and select again next review"]
+    INPUTS -->|Yes| P["Select targets or resume unfinished items"]
+    INPUTS -->|Yes, eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
     VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
     VISIBLE -->|Yes| TRIGGER{"Repeated misses on training positives?"}
     TRIGGER -->|No| END

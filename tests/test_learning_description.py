@@ -30,7 +30,9 @@ class CodexSelectionProfileTests(unittest.TestCase):
         settings = {'model': 'executor', 'codex_home': '/path/to/test/profile'}
         with (patch('shutil.which', return_value='/opt/test/codex'),
               patch('subprocess.run') as cli):
-            check = lambda: selection._codex_descriptions_visible({'root': Path('/project')}, settings, 'sample')
+            def check():
+                return selection._codex_descriptions_visible({'root': Path('/project')}, settings, 'sample')
+
             cli.return_value.stdout = 'apps stable true\nomit_skill_descriptions stable false\n'
             self.assertTrue(check())
             self.assertEqual(cli.call_args.args[0], ['/opt/test/codex', 'features', 'list'])
@@ -315,7 +317,8 @@ class SelectionTests(unittest.TestCase):
                          'event_id': 'selection-test', 'approved_cases': approved, 'before_hash': None}
                 plan = {'name': event['name'], 'target': event['target'], 'description': event,
                         'latest': event, 'start': event, 'events': [event['event_id']]}
-                cohort = {'policy_hash': config['fingerprint'], 'plans': [plan]}
+                cohort = {'policy_hash': config['fingerprint'], 'plans': [plan],
+                          'approval_hash': learning_periodic.approval_hash(config)}
                 write_json(config['state'] / 'periodic-reviews' / str(review_id) / 'cohort.json', cohort)
                 item, = self.fx.review(review_id)['items']
                 self.assertEqual('blocked', item['status'], item)

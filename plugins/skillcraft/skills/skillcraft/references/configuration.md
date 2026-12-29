@@ -641,6 +641,8 @@ provider in the OpenCode server or a supported local endpoint in the Hermes prof
 See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
 If approval becomes unavailable during automatic selection, the next eligible
 wake resumes the open review. Its deadline stays unchanged until completion.
+Approving different inputs closes the old selection as `stale_inputs`.
+The next scheduled or forced review selects pending work again.
 Automatic A/B, including periodic audit, post-publication review, selection,
 description and Curator consolidation, runs only when `ab_before_apply: true`.
 Reading [saved publication comparisons](continuous-outcomes.md#publication-comparisons)

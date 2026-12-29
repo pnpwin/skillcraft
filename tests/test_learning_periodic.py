@@ -304,6 +304,91 @@ class PeriodicReviewTest(unittest.TestCase):
         manual = self.publish('Explicit owner revision.')
         self.assertEqual(tree_hash(self.live), manual['candidate_hash'])
 
+    def interrupt_audit(self, review_id):
+        with (patch.object(periodic, '_review_item', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.review(review_id)
+        return learning.config_for(self.project)['state'] / 'periodic-reviews' / str(review_id) / 'cohort.json'
+
+    def test_changed_case_approval_closes_the_old_selection(self):
+        self.publish('Use the word correct.')
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        train = self.project / 'train.json'
+        train.write_text(train.read_text().replace('separate', 'updated'))
+        self.enroll()
+        with patch.object(periodic, 'review_inputs') as prepare:
+            self.assertEqual('stale_inputs', self.review(1)['status'])
+            prepare.assert_not_called()
+        self.assertEqual(frozen, cohort.read_bytes())
+        self.assertEqual('audited', self.review(2)['items'][0]['status'])
+        self.assertEqual('empty', self.review(3)['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_changed_validation_fixture_and_legacy_selection_need_a_fresh_review(self):
+        self.publish('Use the word correct.')
+        self.policy['automation'].pop('cases')
+        self.policy['skills'] = {self.live.name: {'train': 'train.json', 'holdout': 'holdout.json'}}
+        fixture = self.project / 'notes.txt'
+        fixture.write_text('first')
+        held = self.project / 'holdout.json'
+        data = json.loads(held.read_text())
+        data['evals'][0]['files'] = [{'source': str(fixture), 'destination': 'notes.txt'}]
+        write_json(held, data)
+        self.enroll()
+        self.interrupt_audit(1)
+        fixture.write_text('second')
+        self.enroll()
+        self.assertEqual('stale_inputs', self.review(1)['status'])
+        legacy = self.interrupt_audit(2)
+        selection = json.loads(legacy.read_text())
+        del selection['approval_hash']
+        write_json(legacy, selection)
+        self.assertEqual('stale_inputs', self.review(2)['status'])
+        self.assertFalse(self.quality_calls)
+        self.assertEqual('audited', self.review(3)['items'][0]['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_same_approval_resumes_after_temporary_loss(self):
+        from scripts import learning_dispatch
+
+        self.publish('Use the word correct.')
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        train = self.project / 'train.json'
+        moved = train.rename(self.project / 'unavailable')
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              self.assertRaises(learning_dispatch.Deferred)):
+            self.review(1)
+        self.assertEqual(frozen, cohort.read_bytes())
+        moved.rename(train)
+        self.enroll()
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_input_change_preserves_a_finished_audit(self):
+        self.publish('Use the word correct.')
+        save = periodic._write_report
+
+        def stop_after_commit(directory, report):
+            save(directory, report)
+            if report['items'][0].get('finished'):
+                raise KeyboardInterrupt
+
+        with patch.object(periodic, '_write_report', side_effect=stop_after_commit), self.assertRaises(KeyboardInterrupt):
+            self.review(1)
+        held = self.project / 'holdout.json'
+        held.write_text(held.read_text().replace('separate', 'updated'))
+        self.enroll()
+        report = self.review(1)
+        self.assertEqual('stale_inputs', report['status'])
+        self.assertTrue(report['items'][0]['finished'])
+        self.assertEqual('audited', report['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
     def test_owner_opt_out_cancels_frozen_reconsideration_before_new_calls(self):
         from scripts.learning_defaults import PREFERENCES
 
@@ -347,6 +432,7 @@ class PeriodicReviewTest(unittest.TestCase):
                        'start': {'before_hash': None, 'before_path': None},
                        'events': ['published-event']}],
             'policy_hash': config['fingerprint'],
+            'approval_hash': periodic.approval_hash(config),
         })
 
         with (learning.connection(config) as db,

@@ -990,6 +990,14 @@ before updating the journal so resuming does not repeat the change.
 The preceding Learning result is kept.
 A forced review reports a planning approval error directly.
 
+The saved selection includes a digest of the scope's validation and automation
+approvals. Selection checks holdouts across skills. Re-enabling with unchanged
+approvals lets a paused review continue, including a wait for OpenCode. If
+the approved inputs change, or a selection from an older release has no
+digest, the worker closes the review as `stale_inputs` and keeps completed
+items and their results. The next scheduled or forced review selects pending
+work under a new ID. Editing a dataset does not approve it.
+
 Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles
 separately from the optimizer route and profile. Audit records the comparison
