@@ -635,6 +635,8 @@ class AssessmentTests(unittest.TestCase):
         self.opt_in()
         self.turn('answer', answer=r'{"note": "fixture\u0040example.invalid"}')
         self.turn('question', prompt=r'{"note": "https\u003a//example.invalid/file"}')
+        self.turn('literal-answer', answer='{"note": "fixture@example.invalid"}')
+        self.turn('literal-question', prompt='{"note": "https://example.invalid/file"}')
         # A long answer has already gone through the history formatter
         # before the judge reads it. It must not become a new eligible task.
         self.turn('extended', answer='Details. ' * 90 + r'{"note": "fixture\u0040example.invalid"}')
@@ -664,8 +666,16 @@ class AssessmentTests(unittest.TestCase):
         with patch('scripts.learning_benefit_judge.run_model', side_effect=quote_totals) as model:
             with patch('scripts.learning_benefit_judge._judge_text', side_effect=previous):
                 self.assertEqual(self.pending()['results'], {'judged': 1})
+            with learning.connection(self.config) as db:
+                saved, = db.execute('SELECT * FROM benefit_jobs')
+                self.assertIsNotNone(saved['decision'])
             self.assertEqual(self.pending()['results'], {})
             self.assertEqual(model.call_count, 1)
+            # The journal retains the charge and verdict. It cannot certify
+            # a different excerpt after the representation changed.
+            self.assertEqual(self.summary()['versions'][0]['measured_tasks'], 0)
+            with learning.connection(self.config) as db:
+                self.assertEqual(db.execute('SELECT * FROM benefit_jobs').fetchall(), [saved])
 
     def test_isolated_judgment_requires_a_structured_text_only_request(self):
         from scripts import runtime
