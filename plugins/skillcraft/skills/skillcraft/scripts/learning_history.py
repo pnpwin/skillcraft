@@ -233,14 +233,14 @@ def _json_string_view(text):
 
 def _spellings(text):
     yield text
-    if '\\u' in text or '\\/' in text:
+    if '\\' in text and '"' in text:
         decoded, _ = _json_string_view(text)
         if decoded != text:
             yield decoded
 
 
 def _redact_private_values(text):
-    if '\\u' in text or '\\/' in text:
+    if '\\' in text and '"' in text:
         decoded, offset = _json_string_view(text)
         edits = [(offset(match.start()), offset(match.end()), '[redacted]')
                  for match in patterns.PRIVATE_VALUE.finditer(decoded)]

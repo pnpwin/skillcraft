@@ -604,8 +604,11 @@ it checks the original and decoded spellings. Recognized private values are
 masked before clipping. Other text keeps its original spelling. Reflect
 also masks previously imported excerpts when reading them, leaving existing
 journal rows unchanged. An archived instruction that now needs masking can
-supply context only. When skills are excluded, each source turn needs
-recorded bindings that rule them out.
+supply context only. If holdouts are active, Reflect skips older imports
+whose full source was checked before JSON decoding was supported. Import
+the same unchanged source again to refresh its check in place. A clipped
+preview alone cannot confirm the rest of the text. When skills are excluded,
+each source turn needs recorded bindings that rule them out.
 During automated collection, a bound Codex or OpenCode reply keeps a local
 digest of its source directory until the message is deleted. Hermes uses the
 original profile's reply receipt. A missing profile proof, including an older

@@ -254,9 +254,12 @@ def historical_rule(text):
 def _historical_context(row, detail):
     from scripts.learning_history import _excerpt
 
-    return (row['kind'] == 'historical_context' or detail.get('historical_context') is True
-            or (detail.get('history_import') is True and
-                (not historical_rule(row['excerpt']) or _excerpt(row['excerpt']) != row['excerpt'])))
+    if row['kind'] == 'historical_context' or detail.get('historical_context') is True:
+        return True
+    if detail.get('history_import') is not True:
+        return False
+    original = row['excerpt'].strip()
+    return not historical_rule(row['excerpt']) or _excerpt(original, limit=None) != original
 
 
 def _review_only_historical_ids(rows):
@@ -466,8 +469,11 @@ def _holdout_cases(config, db):
 
 
 def holdout_identities(cases):
-    """Hash the actual protected inputs, independently of evaluation grouping."""
-    return {sha256(json.dumps([case['id'], case['prompt'], sorted(set(case.get('trigger_negatives') or ()))],
+    """Bind the full-source check to its matching rules and protected inputs."""
+    # A legacy preview cannot establish what was checked beyond its limit.
+    # Reimporting an unchanged source refreshes the proof in place.
+    return {sha256(json.dumps(['json-strings-v2', case['id'], case['prompt'],
+                               sorted(set(case.get('trigger_negatives') or ()))],
                               ensure_ascii=False).encode()).hexdigest() for case in cases}
 
 

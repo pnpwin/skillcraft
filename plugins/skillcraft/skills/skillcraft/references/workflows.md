@@ -201,7 +201,7 @@ flowchart TD
     HISTORY_CHECK -->|No| HISTORY_STOP
     HISTORY_CHECK -->|Yes| HISTORY_FILTER["Check holdouts in original and decoded text, enforce exclusions and mask private values before clipping"]
     HISTORY_FILTER -->|Preview| HISTORY_COUNTS["Return counts without retention or Reflect"]
-    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile under the project lock"]
+    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile, refresh full-source checks for unchanged imports under the project lock"]
     HISTORY_SAVE -->|Save| HISTORY_LATER["Leave eligible work queued without advancing live activity"]
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}

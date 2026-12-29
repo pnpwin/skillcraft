@@ -643,6 +643,8 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(self.pending()['results'], {'judged': 1})
             self.assertEqual(model.call_count, 1)
             self.assertNotIn('example.invalid', model.call_args.args[0])
+            request = json.loads(model.call_args.args[0].splitlines()[-1])['request']
+            self.assertEqual(json.loads(request), {'note': 'Итоги по ведомости'})
             self.assertTrue(model.call_args.kwargs.get('isolated_judge'))
 
     def test_isolated_judgment_requires_a_structured_text_only_request(self):

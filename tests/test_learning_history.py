@@ -5,6 +5,7 @@ import sys
 import unittest
 from contextlib import closing
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -122,12 +123,32 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(_excerpt(expected), expected)
 
     def test_history_checks_decoded_holdout_before_masking(self):
-        prompt = 'Сверь два отчёта по проектам'
-        holdout = ({'id': 'case-1', 'prompt': prompt},)
-        text = json.dumps({'note': prompt})
-        rows, inspected = history_observations([session(('quoted', 'Compare them.', text))], ['quoted'],
-                                               holdout=holdout)
-        self.assertEqual((rows, inspected), ([], 1))
+        for prompt in ('Сверь два отчёта по проектам', 'Compare 𠮷 in two reports', 'Compare two\nproject reports'):
+            with self.subTest(prompt=prompt):
+                holdout = ({'id': 'case-1', 'prompt': prompt},)
+                text = 'Report. ' * 100 + json.dumps({'note': prompt})
+                rows, inspected = history_observations([session(('quoted', 'Compare them.', text))], ['quoted'],
+                                                       holdout=holdout)
+                self.assertEqual((rows, inspected), ([], 1))
+
+    def test_import_needs_full_json_check_when_an_old_preview_is_insufficient(self):
+        case = {'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'}
+        source = [session(('user', 'Compare these two reports.', 'Notes. ' * 120))]
+        checked, _ = history_observations(source, ['user'], holdout=[case])
+        old = sha256(json.dumps([case['id'], case['prompt'], []]).encode()).hexdigest()
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            item, = checked
+            _store_observations(db, [{**item, 'details': {**item['details'], 'history_holdout': [old]}}])
+            saved = db.execute('SELECT * FROM observations').fetchall()
+            self.assertEqual(_without_holdout(db, saved, [case]), [])
+            self.assertEqual(_without_holdout(db, saved, []), saved)
+            _store_observations(db, checked)
+            refreshed = db.execute('SELECT * FROM observations').fetchall()
+            self.assertEqual(_without_holdout(db, refreshed, [case]), refreshed)
+            self.assertEqual([r['id'] for r in refreshed], [saved[0]['id']])
 
     def test_saved_import_is_filtered_again_without_changing_the_source(self):
         original = r'{"note": "fixture\u0040example.invalid", "total": 12}'
@@ -148,6 +169,16 @@ class LearningHistoryTests(unittest.TestCase):
         self.assertEqual(evidence['kind'], 'historical_context')
         self.assertIn('[redacted]', evidence['request'])
         self.assertNotIn('example.invalid', evidence['feedback'])
+
+    def test_saved_rule_authority_is_independent_of_preview_formatting(self):
+        start = 'Remember this rule: For future sessions, always show the count before the note'
+        for suffix in ('  ', ' and field' + ' names' * 120):
+            original = start + suffix
+            row = evidence_row({'excerpt': original, 'details': dict(
+                prompt=original, answer='', history_import=True, review_turn='turn')})
+            evidence = _evidence(row)
+            self.assertEqual(evidence['kind'], 'user_rule')
+            self.assertLessEqual(len(evidence['request']), 700)
 
     def test_imported_history_covers_candidate_holdout_subset_without_group_identity(self):
         holdout = ({'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'},
