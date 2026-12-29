@@ -597,8 +597,10 @@ class BackgroundTimingTests(unittest.TestCase):
         rpc.pending = {}
         rpc.lock = threading.Lock()
         rpc.inbox = queue.Queue()
+        rpc.stdout_drained = threading.Event()
         with mock.patch.object(codex_runner.time, 'monotonic_ns', side_effect=[n * 1_000_000 for n in range(11, 19)]):
             rpc._read()
+        self.assertTrue(rpc.stdout_drained.is_set())
         report = codex_runner._request_timing(10, 'thread', 'turn', rpc.notification_receipts)
         self.assertEqual({'clock': 'monotonic', 'start_ms': 10, 'first_text_ms': 14, 'last_text_ms': 16,
                           'fragments_ms': [14, 15, 16], 'outcome': 'completed', 'end_ms': 17}, report)
