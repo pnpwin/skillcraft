@@ -1903,6 +1903,11 @@ def ingest_feedback(workspace, feedback_path, *, project=None, selection=None):
     return result
 
 
+def hermes_feedback_identity(witness):
+    """Keep the original native session and turn identity across profile moves."""
+    return sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
+
+
 def import_hermes(project, profile, *, completed_session=None, automatic=False):
     """Import current-version conversation evidence from an enrolled Hermes profile."""
     project = Path(project).resolve()
@@ -2048,8 +2053,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                            AND origin='ab' AND kind='failure' AND reproducible=1 ORDER BY id LIMIT 1""",
                         (name, version, entry['case_id']),
                     ).fetchone()
-                # The native session/turn witness survives profile moves and copies.
-                identity = sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
+                identity = hermes_feedback_identity(witness)
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],
                           reproduction['independent'] if reproduction else entry['independent'],

@@ -9,7 +9,7 @@ import stat
 import sys
 from pathlib import Path, PurePosixPath
 
-from scripts.learning import CASE_TAG, classify, prompt_key, sanitize
+from scripts.learning import CASE_TAG, classify, hermes_feedback_identity, prompt_key, sanitize
 
 
 from scripts.learning_dialogue import SCHEMA as DIALOGUE_SCHEMA
@@ -918,7 +918,10 @@ def evidence_witnesses(row):
         yield 'tool_check', _artifact_witness(*parts[:4])
         if row['kind'] == 'correction':
             # record_feedback keys the reply before the task it corrected.
-            yield 'session', json.dumps([*parts[:2], parts[3], parts[2], row['skill'], row['kind']])
+            correction = [*parts[:2], parts[3], parts[2], row['skill'], row['kind']]
+            yield 'session', json.dumps(correction)
+            if row['harness'] == 'hermes':
+                yield 'session', 'hermes-import:' + hermes_feedback_identity(correction)
 
 
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,

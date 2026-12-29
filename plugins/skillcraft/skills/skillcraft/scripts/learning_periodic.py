@@ -211,9 +211,11 @@ def _finish_training(db, plan, selected):
             if row and sanitize(row['excerpt'])[:500] == item['note']:
                 db.execute("INSERT OR REPLACE INTO learning_periodic_used VALUES (?,?)",
                            (row['id'], _observation_receipt(row)))
+                # The original correction can predate the successful reproduction.
+                # Consume the matching receipt without changing its original verdict.
                 for origin, witness in evidence_witnesses(row):
                     db.execute("UPDATE evidence SET consumed=1 WHERE skill=? AND version=? AND case_id=? "
-                               "AND witness=? AND origin=? AND reproducible=1 AND kind=?",
+                               "AND witness=? AND origin=? AND kind=?",
                                (*scope, witness, origin, row['kind']))
 
 
