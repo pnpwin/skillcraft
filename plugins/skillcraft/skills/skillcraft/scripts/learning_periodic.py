@@ -107,29 +107,34 @@ def _snapshot(path, version, root, *, recheck=None):
     return location
 
 
+def _observation_receipt(row):
+    return fingerprint([row['skill'], row['version'], row['witness'], row['case_id'], row['excerpt']])
+
+
 def _evidence(db, config, name, version, *, active_review=False, handled=None):
-    from scripts.learning_observations import artifact_witnesses
+    from scripts.learning_observations import evidence_witnesses
     from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
 
     observations = db.execute(
-        "SELECT * FROM observations WHERE skill=? AND version=? "
-        "AND (kind IN ('correction','failure') OR (? AND kind='success')) ORDER BY id",
+        "SELECT o.*, u.receipt FROM observations o LEFT JOIN learning_periodic_used u ON o.id=u.observation_id "
+        "WHERE skill=? AND version=? AND (kind IN ('correction','failure') OR (? AND kind='success')) ORDER BY o.id",
         (name, version, active_review),
     ).fetchall()
 
     withheld = _holdout_cases(config, db)
     relation_turns = _holdout_relation_turns(db, config) if withheld else {}
     approved = _without_holdout(db, observations, withheld, relation_turns=relation_turns)
-    # A scheduled revision can have consumed the same artifact before the
-    # periodic pass. Its observation is a second receipt, not a new problem.
+    # Scheduled Improve and periodic review may see two records of the same event.
     consumed = set() if active_review else {
-        row['witness'] for row in db.execute(
-            "SELECT witness FROM evidence WHERE skill=? AND version=? AND origin='tool_check' "
-            "AND consumed=1 AND reproducible=1 AND case_id IS NOT NULL", (name, version))
+        (row['origin'], row['witness'], row['case_id'], row['kind']) for row in db.execute(
+            "SELECT origin,witness,case_id,kind FROM evidence WHERE skill=? AND version=? "
+            "AND origin IN ('tool_check','session') AND consumed=1 AND case_id IS NOT NULL", (name, version))
     }
     result = []
     for row in approved:
-        if consumed and any(key in consumed for key in artifact_witnesses(row)):
+        if not active_review and ((row['receipt'] and row['receipt'] == _observation_receipt(row))
+                                  or any((*key, row['case_id'], row['kind']) in consumed
+                                         for key in evidence_witnesses(row))):
             if handled is not None:
                 handled.add(row['case_id'])
             continue
@@ -189,13 +194,12 @@ def _training_signals(audits, train, evidence, repeats):
     return signals
 
 
-def _finish_training(db, plan, signals):
+def _finish_training(db, plan, selected):
     """Only finish the exact evidence selected by _training_signals, never an entire turn."""
-    from scripts.learning_observations import artifact_witnesses
+    from scripts.learning_observations import evidence_witnesses
 
-    selected = {row['case_id']: row for row in plan['evidence']}
-    for case in signals.keys() & selected.keys():
-        kind, _, key = selected[case]['id'].partition(':')
+    for case, item in selected.items():
+        kind, _, key = item['id'].partition(':')
         scope = (plan['name'], plan['latest']['after_hash'], case)
         if kind == 'evidence':
             db.execute("UPDATE evidence SET consumed=1 WHERE skill=? AND version=? AND case_id=? "
@@ -204,11 +208,13 @@ def _finish_training(db, plan, signals):
         elif kind == 'observation':
             row = db.execute("SELECT * FROM observations WHERE skill=? AND version=? AND case_id=? "
                              "AND id=? AND kind IN ('failure','correction')", (*scope, key)).fetchone()
-            if row:
-                for witness in artifact_witnesses(row):
+            if row and sanitize(row['excerpt'])[:500] == item['note']:
+                db.execute("INSERT OR REPLACE INTO learning_periodic_used VALUES (?,?)",
+                           (row['id'], _observation_receipt(row)))
+                for origin, witness in evidence_witnesses(row):
                     db.execute("UPDATE evidence SET consumed=1 WHERE skill=? AND version=? AND case_id=? "
-                               "AND witness=? AND origin='tool_check' AND reproducible=1 AND kind=?",
-                               (*scope, witness, row['kind']))
+                               "AND witness=? AND origin=? AND reproducible=1 AND kind=?",
+                               (*scope, witness, origin, row['kind']))
 
 
 def _optimizer(options, settings, policy):
@@ -990,6 +996,14 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     if not signals:
         entry['reason'] = 'No independently reproducible defect in approved training cases'
         return False
+    selected = {row['case_id']: row for row in plan['evidence'] if row['case_id'] in signals}
+    if selected and live_hash == latest['after_hash']:
+        # A pause can span another queue's completion or a newly protected turn.
+        # Revalidate the frozen inputs without adding fresh evidence to this job.
+        eligible = _evidence(review_reader(config, db), config, name, latest['after_hash'])
+        if any(row not in eligible for row in selected.values()):
+            entry['reason'] = 'Selected training evidence is no longer eligible'
+            return False
     from scripts.learning_curator import pinned_source
 
     # A recovered exchange still needs its catalog receipt, even if the
@@ -1019,13 +1033,13 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
                            key, directory, guard)
     if not candidate:
         entry['status'] = 'no_change'
-        _finish_training(review_reader(config, db), plan, signals)
+        _finish_training(review_reader(config, db), plan, selected)
         return False
     entry['status'], retry = _qualify(config, db, entry, candidate, live, current, splits, evals, directory,
                                       options, repeats, timeout, settings=settings, signals=signals, key=key, guard=guard,
                                       publication_guard=publication_guard, fixture_hashes=fixtures)
     if not retry and entry['status'] in {'qualified', 'applied', 'no_independent_gain', 'regressed_candidate'}:
-        _finish_training(review_reader(config, db), plan, signals)
+        _finish_training(review_reader(config, db), plan, selected)
     return retry
 
 

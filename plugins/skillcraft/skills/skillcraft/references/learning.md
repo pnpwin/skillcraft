@@ -997,8 +997,11 @@ before any editing. Improve mode may propose a revision only with a reproduced
 training failure tied to the comparison or a new approved training case witness.
 Scheduled and periodic Improve share a record of the training evidence each
 has processed. Whichever finishes first, the other skips the same finding.
-The journal retains the observation. Evidence from a different artifact or
-Hermes profile remains eligible. New observations can
+When a review resumes, Improve checks that the original evidence is still
+eligible. It skips a stale request if another queue handled the correction or
+if the turn is now linked to a holdout. The journal retains the observation.
+A different correction, artifact or Hermes profile remains eligible.
+New observations can
 refresh the estimate while Improve reuses the saved proposal for the same
 version, comparison settings and training problems. A change to a reproduced
 problem can justify another proposal. An interrupted review keeps the key

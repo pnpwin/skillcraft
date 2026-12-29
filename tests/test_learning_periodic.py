@@ -483,7 +483,9 @@ class PeriodicReviewTest(unittest.TestCase):
                                         plan['evidence_hash'], None, settings.get('optimizer'), settings.get('editable')])
         self.assertTrue((reviews / 'artifacts' / old_key / 'proposal.json').is_file())
         with learning.connection(config) as db:
-            db.execute('ALTER TABLE learning_periodic_seen DROP COLUMN optimizer_basis')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(learning_periodic_seen)')}
+            if 'optimizer_basis' in columns:
+                db.execute('ALTER TABLE learning_periodic_seen DROP COLUMN optimizer_basis')
             db.commit()
         # A new observation can change the live estimate without changing the draft.
         record('repeat', 'Missing the literal.')
@@ -495,6 +497,89 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(4)['items'][0]['status'], 'no_change')
         self.assertEqual((len(self.quality_calls), len(self.optimizer_calls)), (1, 2))
         self.assertIn('wrong file', self.optimizer_calls[-1])
+
+    def test_consumed_session_correction_does_not_return_as_an_observation(self):
+        from scripts.learning_observations import save_feedback
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with patch.object(learning, 'wake'):
+            learning.observe(self.project, 'codex', 's', 'task', 'user', 'Write an output.', [], defer_feedback=True)
+            learning.observe(self.project, 'codex', 's', 'task', 'assistant', 'Output recorded.',
+                             learning.source_inventory(config), defer_feedback=False)
+        with learning.connection(config) as db:
+            learning.record(db, 'prior', self.live.name, version, 'ab', 'codex', 's', 'task',
+                            'family', 'train', 'failure', 'Missing the literal.', True)
+            text = 'Use the required literal instead. [skillcraft-case:train]'
+            self.assertTrue(learning.record_feedback(db, 'codex', 's', 'reply', 'task', text, kind='correction'))
+            save_feedback(db, 'codex', 's', 'reply', 'task', text, 'correction')
+            db.execute('UPDATE evidence SET consumed=1')
+            db.commit()
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_periodic_use_of_observation_only_does_not_consume_a_later_correction(self):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+
+        def correction(db, turn):
+            write_observation(db, 'codex', 's', 'task', turn, 'correction', self.live.name, 'family',
+                              bindings={self.live.name: version}, case_id='train', excerpt=f'Fix the literal in {turn}.',
+                              details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': turn})
+            db.commit()
+
+        def no_change(prompt, output, *args, **kwargs):
+            self.optimizer_calls.append(prompt)
+            write_json(output / 'response.txt', {'rationale': 'No safe fix.', 'changes': []})
+            return {'status': 'completed'}
+
+        self.optimize = no_change
+        with learning.connection(config) as db:
+            correction(db, 'first')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            correction(db, 'second')
+            fresh = periodic._evidence(db, config, self.live.name, version)
+            self.assertEqual([row['note'] for row in fresh], ['Fix the literal in second.'])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='correction'").fetchone()[0], 2)
+        self.review(2)
+        self.assertEqual(len(self.optimizer_calls), 2)
+        self.assertIn('second', self.optimizer_calls[-1])
+
+    def _pause_before_improve(self):
+        from scripts import learning_dispatch
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning.record(db, 'first', self.live.name, version, 'session', 'codex', 's', 't',
+                            'family', 'train', 'failure', 'Detail from original turn.', True)
+            db.commit()
+        with patch.object(periodic, '_review_item', side_effect=learning_dispatch.Deferred('opencode_unavailable')):
+            self.assertEqual(self.review(1)['status'], 'opencode_unavailable')
+        return config
+
+    def test_resumed_improve_skips_evidence_already_handled_by_scheduled_learning(self):
+        config = self._pause_before_improve()
+        with learning.connection(config) as db:
+            db.execute("UPDATE evidence SET consumed=1 WHERE witness='first'")
+            db.commit()
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_resumed_improve_rechecks_late_holdout_relations(self):
+        from scripts.learning_observations import write_observation
+
+        config = self._pause_before_improve()
+        with learning.connection(config) as db:
+            write_observation(db, 'codex', 's', 't', 'later', 'success', self.live.name, 'family',
+                              details={'proof': {'provenance': 'native', 'input_rows_sha256': ['protected-row']}})
+            db.commit()
+        with patch('scripts.learning_experience.protected_row_hashes', return_value={'protected-row'}):
+            self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
 
     def test_consumed_case_does_not_spend_twice_via_a_parallel_artifact_receipt(self):
         from scripts.learning_observations import write_observation

@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS observations (
     independent TEXT NOT NULL, excerpt TEXT NOT NULL, case_id TEXT,
     details TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS learning_periodic_used (
+    observation_id INTEGER PRIMARY KEY, receipt TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS protected_session_cases (
     skill TEXT NOT NULL, version TEXT NOT NULL, family TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(skill, version, family)
@@ -901,18 +904,21 @@ def _artifact_witness(harness, session, turn, event):
     return f"artifact:{harness}:{session}:{turn}:{event}"
 
 
-def artifact_witnesses(row):
-    """Return possible evidence keys for this exact native or mirrored observation."""
+def evidence_witnesses(row):
+    """Match the native, mirrored or owner feedback receipt for one observation."""
     witness = row['witness']
     if row['harness'] == 'hermes':
-        yield 'hermes-tool-check:' + witness
+        yield 'tool_check', 'hermes-tool-check:' + witness
     try:
         parts = json.loads(witness)
     except (TypeError, ValueError):
         return
     if (isinstance(parts, list) and len(parts) == 5
             and parts[:3] == [row['harness'], row['session'], row['turn']] and parts[4] == row['kind']):
-        yield _artifact_witness(*parts[:4])
+        yield 'tool_check', _artifact_witness(*parts[:4])
+        if row['kind'] == 'correction':
+            # record_feedback keys the reply before the task it corrected.
+            yield 'session', json.dumps([*parts[:2], parts[3], parts[2], row['skill'], row['kind']])
 
 
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
