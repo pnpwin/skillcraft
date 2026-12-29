@@ -313,10 +313,11 @@ class _RestoreCopies(ExitStack):
 
     keep = False
 
-    def track(self, path: Path):
+    def track(self, path: Path) -> int:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.callback(os.close, fd)
         self.callback(self._discard, path, fd)
+        return fd
 
     def _discard(self, path: Path, fd: int):
         if self.keep:
@@ -349,14 +350,21 @@ def _snapshot(source: Path, destination: Path, *, recheck=None, cleanup=None) ->
         shutil.copytree(source, destination, symlinks=False, copy_function=shutil.copy2)
     else:
         recheck()
-        destination.mkdir(mode=0o700)
-        cleanup.track(destination)
+        handle = None
 
         def copy(src, dst):
+            nonlocal handle
+            # copytree creates the root exclusively before its first file.
+            if handle is None:
+                handle = cleanup.track(destination)
             recheck()
+            if not os.path.samestat(os.fstat(handle), destination.lstat()) or os.path.lexists(dst):
+                raise ValueError("promotion_conflict: destination changed during restore")
             return shutil.copy2(src, dst)
 
-        shutil.copytree(source, destination, symlinks=False, copy_function=copy, dirs_exist_ok=True)
+        shutil.copytree(source, destination, symlinks=False, copy_function=copy)
+        if handle is None:
+            cleanup.track(destination)
     for root, dirs, files in os.walk(destination, topdown=False):
         for name in files:
             if recheck is not None:
