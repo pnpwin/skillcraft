@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 
 
 SKILL_ROOTS = (".agents/skills", ".codex/skills", ".hermes/skills",
@@ -128,7 +128,7 @@ def archived_skill_source(root: Path, name: str, source: str) -> bool:
 
 
 @contextmanager
-def _mutation_lock(root: Path):
+def _mutation_lock(root: Path, *, source: Path | None = None):
     """Serialize curator metadata changes and package moves for this root."""
     import fcntl
 
@@ -140,7 +140,9 @@ def _mutation_lock(root: Path):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         # Also exclude automatic swaps between hashing a package and moving it.
-        with _pin_lock(root, wait=True):
+        with ExitStack() as locks:
+            for scope in _revision_roots(root, source) if source is not None else (root,):
+                locks.enter_context(_pin_lock(scope, wait=True))
             yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -163,17 +165,33 @@ def _pin_lock(root: Path, *, wait: bool):
         os.close(fd)
 
 
-def pinned_source(root: Path, source: Path) -> bool:
+def _revision_roots(root: Path | None, source: Path) -> list[Path]:
+    """Include the native owner even when an alias or a parent selected the package."""
+    roots = {_root(root)} if root is not None else set()
+    # Local discovery allows one nested category only for Hermes.
+    for layout in SKILL_ROOTS:
+        if source.parent.match(layout):
+            roots.add(source.parents[len(Path(layout).parts)])
+    if source.parent.parent.match('.hermes/skills'):
+        roots.add(source.parents[3])
+    return sorted(roots)
+
+
+def pinned_source(root: Path | None, source: Path) -> bool:
     """A Curator pin protects one local path, independent of discovery settings."""
-    root = _root(root)
-    _, manifest = _manifest(root)
-    return Path(source).relative_to(root).as_posix() in manifest['pins'].values()
+    for scope in _revision_roots(root, source):
+        _, manifest = _manifest(scope)
+        if source.relative_to(scope).as_posix() in manifest['pins'].values():
+            return True
+    return False
 
 
 @contextmanager
-def automatic_revision(root: Path, source: Path):
+def automatic_revision(root: Path | None, source: Path):
     # Never wait while holding publication locks at the final exchange.
-    with _pin_lock(_root(root), wait=False):
+    with ExitStack() as locks:
+        for scope in _revision_roots(root, source):
+            locks.enter_context(_pin_lock(scope, wait=False))
         if pinned_source(root, source):
             raise ValueError("A pinned skill cannot be replaced automatically")
         yield

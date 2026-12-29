@@ -813,7 +813,7 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
         return False
 
     from scripts.learning_candidates import rollback_candidate
-    from scripts.learning_curator import _manifest, _mutation_lock
+    from scripts.learning_curator import _mutation_lock, pinned_source
     candidate_id, _, version = latest['event_id'].partition(':')
     if version != latest['after_hash']:
         return False
@@ -824,9 +824,8 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
             or promotion.get('after_hash') != latest['after_hash']
             or promotion.get('before_hash') != latest['before_hash']):
         return False
-    with _mutation_lock(root):
-        _, curator = _manifest(root)
-        if curator['pins'].get(plan['name']) == live.relative_to(root).as_posix():
+    with _mutation_lock(root, source=live):
+        if pinned_source(root, live):
             return False
         guard()
         restored = rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],

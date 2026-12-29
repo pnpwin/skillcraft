@@ -1182,6 +1182,23 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(tree_hash(self.source), before)
 
     def test_scheduled_activation_rechecks_a_pin_and_keeps_unconsumed_evidence(self):
+        self.check_scheduled_pin(self.project)
+
+    def test_explicit_parent_source_respects_a_pin_in_the_child_project(self):
+        child = self.project / 'child'
+        target = child / '.agents/skills/demo'
+        target.parent.mkdir(parents=True)
+        self.source.rename(target)
+        self.source = target
+        self.markdown = target / 'SKILL.md'
+        write_json(child / learning.CONFIG, {
+            'schema_version': 1, 'enabled': True,
+            'skills': {'demo': {'source': '.agents/skills/demo', 'harnesses': {'codex': {'model': 'gpt-test'}}}},
+        })
+        self.configuration['skills']['demo']['source'] = 'child/.agents/skills/demo'
+        self.check_scheduled_pin(child)
+
+    def check_scheduled_pin(self, owner):
         from scripts.learning_curator import dispatch
 
         original = self.markdown.read_text()
@@ -1195,7 +1212,7 @@ class LearningTest(unittest.TestCase):
         def model(*args, **kwargs):
             decision = dispatch_learning_model(self.fake_proposal, *args, **kwargs)
             if kwargs['mode'] != 'optimizer':
-                dispatch('pin', root=self.project, skill='demo', source='.agents/skills/demo')
+                dispatch('pin', root=owner, skill='demo', source='.agents/skills/demo')
             return decision
 
         def probe(_root, harness, _models):
@@ -1224,7 +1241,7 @@ class LearningTest(unittest.TestCase):
                 self.assertEqual(recovered, expected)
                 if expected == 'blocked':
                     self.assertEqual(tree_hash(self.source), before)
-                    dispatch('unpin', root=self.project, skill='demo')
+                    dispatch('unpin', root=owner, skill='demo')
         self.assertNotEqual(tree_hash(self.source), before)
 
     def test_scheduled_revision_drafts_without_ab_when_disabled(self):
