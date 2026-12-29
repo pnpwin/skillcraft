@@ -1,6 +1,6 @@
 """Exercise Codex CLI and Desktop turn attribution, review and publication."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from itertools import product
 import json
@@ -108,6 +108,205 @@ class CodexGoalFixture(unittest.TestCase):
 
     def poll(self):
         continuity.poll(self.config, self.config['state'] / 'journal.sqlite', time())
+
+
+class CliTimeoutTests(CodexGoalFixture):
+    def setUp(self):
+        super().setUp()
+        from tests.test_learning_capture import capture
+
+        self.capture = capture
+        self.enterContext(patch.object(capture, 'installed_user_plugin', return_value=True))
+        self.enterContext(patch.object(capture, 'python_executable', return_value='python'))
+        self.enterContext(patch.object(capture.subprocess, 'run', side_effect=self.run_hook))
+        self.now += timedelta(seconds=2)
+        self.start[0][1].update(originator='codex_exec', source='exec')
+        self.hook.update(turn_id=OWNER)
+        self.write(self.start + self.begin(OWNER, 'exec'))
+        self.fail_stage = None
+        self.fail_after_commit = None
+
+    def run_hook(self, args, **kwargs):
+        # Use the real hook, receipt protocol and journal. Only the child
+        # process boundary (including its timeout) is simulated.
+        payload = json.loads(kwargs.get('input', '{}'))
+        stage = payload.get('role', args[3])
+        if self.fail_stage == stage:
+            raise self.capture.subprocess.TimeoutExpired(args, kwargs['timeout'])
+        if stage == 'native-inventory':
+            result = json.dumps(dict(root=str(self.project), versions=[], automation=True))
+        else:
+            self.assertEqual(args[3:], ['observe'])
+            with patch.dict('os.environ', kwargs['env']), redirect_stdout(StringIO()) as output, \
+                    patch.object(learning.sys, 'stdin', StringIO(kwargs['input'])):
+                self.assertEqual(learning.main(['observe']), 0)
+            result = output.getvalue()
+            if self.fail_after_commit == stage:
+                raise self.capture.subprocess.TimeoutExpired(args, kwargs['timeout'])
+        return self.capture.subprocess.CompletedProcess(args, 0, stdout=result)
+
+    def submit(self, fail, prompt=PROMPT):
+        self.fail_stage = fail
+        self.capture.capture(dict(self.hook, hook_event_name='UserPromptSubmit', prompt=prompt))
+        self.fail_stage = None
+
+    def finish(self, fail=None, prompt=PROMPT, *, provenance='user', terminal=ANSWER):
+        answer, end = self.end(OWNER)
+        self.write([user_item(OWNER, 'user.text', provenance, prompt), answer])
+        self.fail_stage = fail
+        self.capture.capture(dict(self.hook, last_assistant_message=ANSWER))
+        self.fail_stage = None
+        end[1]['last_agent_message'] = terminal
+        self.write([end])
+        self.hook.update(hook_event_name='SessionStart')
+
+    def check_replay(self):
+        self.write(self.begin(FINAL, 'exec') + [user_item(FINAL, 'user.text', 'user', 'Unrelated')] + self.end(FINAL))
+        self.assertEqual(self.reconcile()['recovered'], 1)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        with learning.connection(self.config) as db:
+            self.assertEqual([tuple(r) for r in db.execute('SELECT turn,excerpt FROM messages ORDER BY seq')],
+                             [(OWNER, PROMPT), (OWNER, ANSWER)])
+            attempt, = db.execute('SELECT client,origin,reason,tool_calls FROM outcome_attempts')
+            self.assertEqual(tuple(attempt), ('codex_cli', 'cli_text', 'text_only', None))
+            for table in ('request_starts', 'outcome_reads', 'pending_feedback'):
+                self.assertFalse(db.execute('SELECT 1 FROM ' + table).fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE kind='verdict'").fetchone())
+
+    def test_inventory_timeout_on_submit(self):
+        # Codex exec can flush task_started and turn_context before SessionStart.
+        self.capture.capture(dict(self.hook, hook_event_name='SessionStart', turn_id=None))
+        self.submit('native-inventory')
+        self.finish()
+        self.check_replay()
+
+    def test_inventory_timeout_on_stop(self):
+        self.capture.capture(dict(self.hook, hook_event_name='SessionStart', turn_id=None))
+        self.submit(None)
+        self.finish('native-inventory')
+        self.check_replay()
+
+    def test_observe_timeout_on_submit(self):
+        self.submit('user')
+        self.finish()
+        self.check_replay()
+
+    def test_observe_timeout_on_stop(self):
+        self.submit(None)
+        self.finish('assistant')
+        self.check_replay()
+
+    def test_submit_committed_before_timeout_keeps_one_prompt(self):
+        self.fail_after_commit = 'user'
+        self.submit(None)
+        self.finish()
+        self.check_replay()
+
+    def test_stop_committed_before_timeout_keeps_its_live_attempt(self):
+        self.submit(None)
+        self.fail_after_commit = 'assistant'
+        with patch.object(learning, 'wake'), patch('scripts.learning_scheduler.arm'):
+            self.finish()
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        with learning.connection(self.config) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT origin FROM outcome_attempts')], ['live'])
+            self.assertFalse(db.execute('SELECT 1 FROM request_starts').fetchone())
+
+    def test_repeated_stop_after_timeout_requires_native_completion(self):
+        self.submit(None)
+        self.finish('assistant')
+        with patch.object(self.capture, 'inventory', side_effect=AssertionError('unexpected direct replay')):
+            self.capture.capture(dict(self.hook, hook_event_name='Stop', last_assistant_message='Wrong answer'))
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        with learning.connection(self.config) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT origin FROM outcome_attempts')], ['cli_text'])
+
+    def test_repeated_submit_after_timeout_keeps_the_original_request(self):
+        self.submit('native-inventory')
+        with patch.object(self.capture, 'inventory', side_effect=AssertionError('unexpected direct replay')):
+            self.submit(None, 'Different request')
+        self.finish()
+        self.check_replay()
+
+    def test_missing_rollout_on_repeated_stop_cannot_supply_the_answer(self):
+        self.submit(None)
+        answer, terminal = self.end(OWNER)
+        self.write([user_item(OWNER, 'user.text', 'user', PROMPT), answer])
+        self.fail_stage = 'assistant'
+        self.capture.capture(dict(self.hook, last_assistant_message=ANSWER))
+        self.fail_stage = None
+        with patch.object(learning, 'wake'), patch('scripts.learning_scheduler.arm'):
+            self.capture.capture(dict(self.hook, transcript_path=None, last_assistant_message='Wrong repeat'))
+        self.assertFalse(self.entries())
+        self.capture.capture(dict(self.hook, last_assistant_message=ANSWER))
+        self.assertFalse(self.entries())
+        self.write([terminal])
+        self.check_replay()
+
+    def test_startup_without_a_timeout_skips_historical_message_text(self):
+        self.write([user_item(OWNER, 'user.text', 'user', PROMPT)] + self.end(OWNER))
+        self.hook.update(hook_event_name='SessionStart', turn_id=None)
+        with patch.object(learning_desktop, '_visible_answer', side_effect=AssertionError('historical answer')):
+            self.assertEqual(self.reconcile()['recovered'], 0)
+
+    def test_no_timeout_does_not_authorize_an_import(self):
+        self.submit(None)
+        self.write([user_item(OWNER, 'user.text', 'user', PROMPT)] + self.end(OWNER))
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
+
+    def test_inventory_timeout_without_submit_verification_leaves_the_gap(self):
+        with patch.object(self.capture, 'reconcile', return_value={'status': 'scan_pending'}):
+            self.submit('native-inventory')
+        self.finish()
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
+
+    def test_a_long_pending_prompt_needs_its_full_match(self):
+        prompt = PROMPT * 30
+        self.submit(None, prompt)
+        self.finish('assistant', prompt)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('UPDATE task_prompts SET excerpt=excerpt || ?', (' other',)).rowcount, 1)
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
+
+    def test_direct_capture_keeps_live_evidence_and_no_retry_state(self):
+        self.submit(None)
+        with patch.object(learning, 'wake') as wake, patch('scripts.learning_scheduler.arm'):
+            self.finish()
+            wake.assert_called_once()
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse({'cli_submit', 'cli_timeout'} & learning_desktop._capture_state(self.profile, SESSION).keys())
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT client,origin FROM outcome_attempts')
+            self.assertEqual(tuple(attempt), ('codex_cli', 'live'))
+
+    def test_changed_approval_does_not_replay_the_turn(self):
+        self.submit('native-inventory')
+        self.finish()
+        stamp = learning_desktop._approval_stamp(self.config)
+        with patch.object(learning_desktop, '_approval_stamp', return_value=stamp + 0.1):
+            self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
+
+    def test_different_request_with_the_same_preview_is_not_the_timed_out_prompt(self):
+        self.submit('native-inventory', PROMPT * 30 + ' one')
+        self.finish(prompt=PROMPT * 30 + ' two')
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
+
+    def test_untyped_input_is_not_replayed(self):
+        self.submit('native-inventory')
+        self.finish(provenance='harness')
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
+
+    def test_terminal_must_correspond_to_the_answer(self):
+        self.submit(None)
+        self.finish('assistant', terminal='different')
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        self.assertFalse(self.entries())
 
 
 class CodexContinuityTests(CodexGoalFixture):

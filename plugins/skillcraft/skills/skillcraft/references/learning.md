@@ -1334,6 +1334,20 @@ request for a suggested next message. Its header and follow-up instructions
 identify the template. An exact copy sent by a user is indistinguishable
 when the client supplies no origin metadata. Existing journal rows stay intact.
 
+For `codex exec`, a timed-out inventory or journal write at Submit or Stop
+can leave a missing pair or a pending request. A later hook in the same
+session, including `exec resume`, can fill the gap once. The live Submit
+must first verify the enrolled project, profile, rollout and top-level
+turn. The hook keeps a digest binding that reservation to the prompt in
+its existing session state. Only a timeout marks the request for retry.
+Recovery requires unchanged approval, a single matching typed request,
+the same workspace and a final answer confirmed by the native terminal
+event. A partial long prompt also needs its complete retained text.
+Recovery records text only. It gives no credit for tools, skill reads
+or feedback. When approval, linkage or completion cannot be verified,
+the gap remains. A timeout during the initial verification alone does
+not authorize a scan of previous CLI requests.
+
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
 session. Only Submit reserves the current turn for direct capture. A late

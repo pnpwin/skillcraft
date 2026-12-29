@@ -327,16 +327,16 @@ def _new_python_notice(state_path, message):
     return True
 
 
-def inventory(python, script, project, *, activate=False, model=None):
+def inventory(python, script, project, *, activate=False, model=None, **options):
     args = ['native-inventory', project, 'codex', '--include-home'] if activate else ['inventory', project]
     if activate:
         args.extend(('--codex-home', str(codex_profile().resolve())))
     if activate and model:
         args.extend(('--model', model))
-    return run_capture(python, script, project, args, 'inventory', SUBPROCESS_TIMEOUT_SECONDS)
+    return run_capture(python, script, project, args, 'inventory', SUBPROCESS_TIMEOUT_SECONDS, **options)
 
 
-def run_capture(python, script, project, args, stage, timeout, *, payload=None, receipt=False):
+def run_capture(python, script, project, args, stage, timeout, *, payload=None, receipt=False, retry=None):
     environment = os.environ.copy()
     if receipt:
         environment['SKILLCRAFT_CAPTURE_RECEIPT'] = '2' if payload and payload.get('role') else '1'
@@ -350,6 +350,12 @@ def run_capture(python, script, project, args, stage, timeout, *, payload=None, 
         return json.loads(result.stdout) if result.stdout else True
     except subprocess.TimeoutExpired:
         diagnostic(project, stage, 'timeout')
+        if retry:
+            path, marker = retry
+            try:
+                write_state(path, {**read_state(path, project), 'cli_timeout': marker})
+            except OSError:
+                diagnostic(project, stage, 'state_unavailable')
     except subprocess.CalledProcessError:
         diagnostic(project, stage, 'nonzero_exit')
     except OSError:
@@ -430,12 +436,12 @@ def native_model(path, session, turn):
     return None
 
 
-def observe(python, script, payload, *, receipt=None):
+def observe(python, script, payload, *, receipt=None, **options):
     project = payload['project']
     roles = {'user': 'prompt', 'assistant': 'stop', 'abandoned': 'abandon'}
     stage = roles.get(payload.get('role'), 'orphan_stop')
     result = run_capture(python, script, project, ['observe'], stage, SUBPROCESS_TIMEOUT_SECONDS,
-                         payload=payload, receipt=True)
+                         payload=payload, receipt=True, **options)
     if isinstance(result, dict):
         if result.get('status') in {'duplicate', 'abandoned'}:
             return True
@@ -1706,6 +1712,15 @@ def capture(event):
         start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
     if automatic and not state_path:
         return 0
+    missed = state.get('cli_timeout')
+    if event_name in {'UserPromptSubmit', 'Stop'} and isinstance(missed, dict) and missed.get('turn') == turn:
+        # A redelivery cannot turn a timed-out request back into a direct
+        # write, even if the native transcript is temporarily unavailable.
+        if route == 'cli':
+            reconcile(python, script, project, event)
+        else:
+            diagnostic(project, 'reconcile', 'transcript_unavailable')
+        return 0
     if scoped_desktop:
         recovered = reconcile(python, script, project, event, desktop_live=prompt or event_name == 'Stop')
         if event_name == 'Stop' and (not recovered or recovered.get('latest') != turn):
@@ -1737,9 +1752,17 @@ def capture(event):
             and aborted_turn(path, session, turn)):
         observe_abandoned(python, script, project, session, turn, path, state_path, state, automatic, live=live)
         return 0
+    # Keep one opaque binding for the in-flight CLI request. Only an actual
+    # timeout marks it for recovery. A rejection or missing hook never does.
+    marker = state.get('cli_submit') if automatic and closing else None
+    if route == 'cli' and prompt and backfill and backfill.get('cli_submit') and isinstance(event.get('prompt'), str):
+        marker = hashlib.sha256((backfill['cli_submit'] + event['prompt']).encode()).hexdigest()
+    retry = {}
+    if isinstance(marker, str) and re.fullmatch('[a-f0-9]{64}', marker):
+        retry['retry'] = state_path, {'turn': turn, 'marker': marker}
     if automatic:
         model = native_model(path, session, turn)
-        resolved = inventory(python, script, project, activate=True, model=model)
+        resolved = inventory(python, script, project, activate=True, model=model, **retry)
         if not isinstance(resolved, dict):
             return 0
         project, versions = resolved['root'], resolved['versions']
@@ -1787,15 +1810,18 @@ def capture(event):
             'capture_facts': {'journal': prompt_journal(path, session, live=live)},
             'diagnostic': missing_read if not target_turn else None,
             'defer_feedback': True,
-        }, receipt=receipt)
+        }, receipt=receipt, **retry)
         if accepted and state_path:
             discard_tool_state(state_path, state.get('pending_turn'))
             recent_turns = [item for item in prompt_turns if isinstance(item, str)] + [turn]
             state.pop('turn_python', None)
             state.pop('request_anchor', None)
+            state.pop('cli_submit', None)
+            state.pop('cli_timeout', None)
             write_state(state_path, {
                 **state,
                 **receipt,
+                **({'cli_submit': marker} if retry else {}),
                 **({'turn_python': check.verified} if check and check.verified else {}),
                 **({'learning_root': project} if automatic else {}),
                 'pending_turn': turn,
@@ -1849,7 +1875,7 @@ def capture(event):
                               'journal': journal, **selection},
             'diagnostic': missing_read if not loaded else None,
             **({'model_steps': model_steps} if model_steps is not None else {}),
-        })
+        }, **retry)
         if accepted and state_path:
             prompt_turns = state.get('prompt_turns', [])
             if not isinstance(prompt_turns, list):
