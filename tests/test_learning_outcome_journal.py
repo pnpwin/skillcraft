@@ -450,6 +450,63 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(self.report()['ambiguous_tasks'], 2)
         self.assertEqual(self.report()['attributed_tasks'], 0)
 
+    def test_recovered_answer_needs_a_complete_match_before_direct_evidence(self):
+        from scripts.learning_desktop import _insert_pair
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        preview = 'Я' * LEGACY_EXCERPT_LIMIT
+        cases = [
+            (preview[:-1], preview[:-1], True),
+            (preview, preview, True),
+            (preview + 'a', preview + 'a', True),
+            (preview + 'a', preview, False),
+            (preview + 'a', preview + 'b', False),
+            ('password=example', '[redacted]', False),
+            (preview + ' password=example', preview + ' [redacted]', False),
+        ]
+        for client in ('codex_cli', 'codex_desktop'):
+            for index, (original, received, match) in enumerate(cases):
+                with self.subTest(client=client, case=index):
+                    turn = f'{client}-{index}'
+                    with learning.connection(self.config) as db:
+                        self.assertTrue(_insert_pair(db, self.config, 's', turn, 'Hello', original,
+                                                     allow_partial=True, cli=client == 'codex_cli'))
+                    for _ in range(2):
+                        self.assertFalse(learning.observe(
+                            self.project, 'codex', 's', turn, 'assistant', received, self.loaded,
+                            tool_events=[{'tool': 'read', 'status': 'ok', 'id': 'r1'}],
+                            capture_facts={'journal': {'client': client}}))
+                    with learning.connection(self.config) as db:
+                        row = db.execute("""
+                            SELECT (SELECT COUNT(*) FROM outcome_reads WHERE attempt=a.id),
+                                   (SELECT COUNT(*) FROM outcome_events WHERE attempt=a.id AND kind='action'),
+                                   (SELECT COUNT(*) FROM outcome_events WHERE attempt=a.id AND kind='verdict')
+                            FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq WHERE m.turn=?
+                        """, (turn,)).fetchone()
+                        self.assertEqual(tuple(row), (2, 1, 0) if match else (0, 0, 0))
+        self.wake.assert_not_called()
+
+    def test_unavailable_task_answer_never_uses_the_preview_as_proof(self):
+        from scripts import learning_journal
+        from scripts.learning_desktop import _insert_pair
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        preview = 'A' * LEGACY_EXCERPT_LIMIT
+        with learning.connection(self.config) as db:
+            self.assertTrue(_insert_pair(db, self.config, 's', 'r', 'Hello', preview, allow_partial=True))
+
+            def replay(config):
+                learning_journal.duplicate(db, config, ('codex', 's', 'r'), preview, self.loaded, {}, {}, [])
+                self.assertFalse(db.execute('SELECT 1 FROM outcome_reads').fetchone())
+
+            replay(dict(self.config, automation=dict(self.config['automation'], reflect=False)))
+            self.assertEqual(db.execute('UPDATE task_answers SET complete=0').rowcount, 1)
+            replay(self.config)
+            db.execute('DELETE FROM task_answers')
+            replay(self.config)
+            db.execute('ALTER TABLE task_answers RENAME TO older_answers')
+            replay(self.config)
+
     def test_recovered_desktop_can_add_direct_proof_once_and_never_resurrect_cancelled_turns(self):
         from scripts.learning_desktop import _insert_pair
 
