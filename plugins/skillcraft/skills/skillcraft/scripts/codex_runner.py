@@ -35,6 +35,8 @@ _CONTROLLED_FEATURES = ("apps", "omit_skill_descriptions", "plugins")
 MAX_COMMAND_OUTPUT_CHARS = 16_000
 _OUTPUT_TRUNCATION = "\n[... command output truncated ...]\n"
 _TIMING_METHODS = {"item/agentMessage/delta", "turn/completed", "error"}
+_TOOL_ITEMS = {"commandExecution", "fileChange", "functionCallOutput", "mcpToolCall", "dynamicToolCall",
+               "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep"}
 _TURN_OUTCOMES = {"completed": "completed", "interrupted": "cancelled", "failed": "error"}
 _MAX_TIMING_FRAGMENTS = 4096
 _TERMINAL_CONTROLS = re.compile(
@@ -685,6 +687,29 @@ def _history_items(context):
         for role, text in selection_history(context)]
 
 
+def _tool_activity(events, thread_id, turn_id):
+    """A tool may be visible only at startup, in progress or in the terminal snapshot."""
+    for event in events:
+        params = event.get("params") or {}
+        if params.get("threadId", thread_id) != thread_id:
+            continue
+        method = event.get("method", "")
+        if method == "turn/completed":
+            turn = params.get("turn") or {}
+            if turn.get("id") != turn_id:
+                continue
+            items = turn.get("items") or []
+        elif params.get("turnId") == turn_id:
+            if method.startswith(("item/commandExecution/", "item/fileChange/", "item/mcpToolCall/", "item/tool/")):
+                return True
+            items = (params.get("item"),)
+        else:
+            continue
+        if any(isinstance(item, dict) and item.get("type") in _TOOL_ITEMS for item in items):
+            return True
+    return False
+
+
 def _messages(r, items, thread_id, turn_id):
     prompt = r.get("prompt", "")
     skill = None
@@ -994,8 +1019,10 @@ def run_request(r, *, dispatch=None):
                     raise RuntimeError("Codex app-server exited during the turn")
                 for event in rpc.notifications[seen_notifications:]:
                     seen_notifications += 1
-                    if event.get("method") == "item/completed" and (event.get("params") or {}).get("turnId") == turn_id:
-                        item = event["params"].get("item")
+                    params = event.get("params") or {}
+                    if (event.get("method") == "item/completed" and params.get("turnId") == turn_id
+                            and params.get("threadId", thread_id) == thread_id):
+                        item = params.get("item")
                         if isinstance(item, dict) and item.get("id") not in seen_items:
                             seen_items.add(item.get("id"))
                             items.append(item)
@@ -1030,18 +1057,12 @@ def run_request(r, *, dispatch=None):
             else:
                 status = done.get("status") or "turn_error"
                 error = "Codex turn did not complete successfully"
-            observed = _messages(r, items, thread_id, turn_id)
-            if r.get("text_only") and any(part.get("type") == "tool"
-                                          for message in observed for part in message["content"]):
-                if status == "completed":
-                    status = "turn_error"
-                raise ValueError("Text-only Codex turn emitted a tool call")
             if error_code == "blank_output":
                 # Never copy interrupted output into the transcript.
                 items.clear()
                 prompt = ""
-            else:
-                messages = observed
+            elif not r.get("text_only"):
+                messages = _messages(r, items, thread_id, turn_id)
             if r.get("attach_skill"):
                 durable = []
                 for event in rpc.notifications:
@@ -1073,6 +1094,14 @@ def run_request(r, *, dispatch=None):
                 process.terminate()
                 process.wait(timeout=3)
             time.sleep(0.15)
+            if r.get("text_only"):
+                # Check the full stream before accepting a text-only answer.
+                if _tool_activity(rpc.notifications, thread_id, turn_id):
+                    if status == "completed":
+                        status = "turn_error"
+                    raise ValueError("Text-only Codex turn emitted a tool call")
+                if error_code != "blank_output":
+                    messages = _messages(r, items, thread_id, turn_id)
             relevant = [x for x in collector.records
                         if x.get("turn_id") == turn_id or
                         (x.get("kind") == "transport_health" and x.get("conversation_scoped"))]
@@ -1121,7 +1150,7 @@ def run_request(r, *, dispatch=None):
             error_code = "authorization_required"
         elif isinstance(exc, VersionCheckInterrupted):
             error_code = "service_unavailable"
-        if status == "running":
+        if status == "running" or (r.get("text_only") and status == "completed"):
             status = "transport_error"
         if not (output / "environment.json").exists():
             _json(output / "environment.json", {"kind": "codex-app-server", "harness": "codex", "server_version": version,

@@ -459,6 +459,27 @@ class BackgroundTimingTests(unittest.TestCase):
                 self.assertEqual('completed', run['status'])
                 self.assertEqual('{}', (output / 'response.txt').read_text())
 
+    def test_text_only_checks_tool_activity_even_without_a_completed_item(self):
+        tool = {'type': 'commandExecution', 'id': 'tool'}
+        last = self.notification('turn/completed', turn={'id': 'turn', 'status': 'completed', 'items': [tool]})
+        done = self.finished('{}')
+        for label, events in {
+            'start': [self.notification('item/started', item=tool), *done],
+            'progress': [self.notification('item/mcpToolCall/progress'), *done],
+            'terminal': [done[0], last],
+            'generated image': [self.notification('item/completed', item={'type': 'imageGeneration'}), *done],
+        }.items():
+            with self.subTest(label=label):
+                run, _, _, output = self.reflect_stream([(0, events)], text_only=True)
+                self.assertEqual(run['status'], 'turn_error')
+                self.assertEqual('', (output / 'response.txt').read_text())
+        foreign = [self.notification('item/started', item=tool, turnId='other'),
+                   self.notification('item/completed', item=tool, threadId='other')]
+        run, _, _, output = self.reflect_stream([(0, [*foreign, *done])], text_only=True)
+        self.assertEqual(run['status'], 'completed')
+        self.assertEqual('{}', (output / 'response.txt').read_text())
+        self.assertNotIn('commandExecution', (output / 'messages.json').read_text())
+
     def test_reflect_interrupts_only_sustained_blank_output_and_rejects_late_success(self):
         for blank in ('', ' \n\t'):
             with self.subTest(blank=blank):
