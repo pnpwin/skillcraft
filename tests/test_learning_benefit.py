@@ -647,6 +647,26 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(json.loads(request), {'note': 'Итоги по ведомости'})
             self.assertTrue(model.call_args.kwargs.get('isolated_judge'))
 
+    def test_json_masking_upgrade_does_not_repeat_an_earlier_judgment(self):
+        self.opt_in()
+        answer = 'Approved 8, Pending 7. ' + json.dumps({'note': 'https://example.invalid/file\nTotals'})
+        self.turn('earlier', answer=answer)
+
+        def previous(text, held):
+            return 'Approved 8, Pending 7. {"note": "[redacted]"}' if text == answer else text.strip()
+
+        def quote_totals(prompt, output, model, **options):
+            run = self.judge(prompt, output, model, **options)
+            path = output / 'response.txt'
+            write_json(path, {**json.loads(path.read_text()), 'result': 'Approved 8, Pending 7.'})
+            return run
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=quote_totals) as model:
+            with patch('scripts.learning_benefit_judge._judge_text', side_effect=previous):
+                self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(self.pending()['results'], {})
+            self.assertEqual(model.call_count, 1)
+
     def test_isolated_judgment_requires_a_structured_text_only_request(self):
         from scripts import runtime
 

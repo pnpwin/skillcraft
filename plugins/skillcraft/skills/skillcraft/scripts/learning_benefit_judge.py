@@ -86,11 +86,11 @@ def _allowed(config):
 def _judge_text(raw, held):
     # Check both sides of masking. A stored JSON string with an existing
     # marker no longer tells us whether decoding changed its meaning.
-    if '[redacted]' in raw and any('[redacted]' in s[1] for s in patterns.JSON_STRING.finditer(raw)):
-        return None
     if ('\\u' in raw or '\\/' in raw) and held(raw.strip()):
         return None
     text = _excerpt(raw, limit=None)
+    if '[redacted]' in text and any('[redacted]' in s[1] for s in patterns.JSON_STRING.finditer(text)):
+        return None
     return text if not held(text) else None
 
 

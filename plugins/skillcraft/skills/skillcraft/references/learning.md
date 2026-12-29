@@ -606,8 +606,10 @@ also masks previously imported excerpts when reading them, leaving existing
 journal rows unchanged. An archived instruction that now needs masking can
 supply context only. If holdouts are active, Reflect skips older imports
 whose full source was checked before JSON decoding was supported. Import
-the same unchanged source again to refresh its check in place. A clipped
-preview alone cannot confirm the rest of the text. When skills are excluded,
+the same source again to refresh the check in place. For a changed preview,
+this requires the same profile and full source digest, and the saved context
+must match after masking. A different teaching classification or incomplete
+match keeps the old record out of use. When skills are excluded,
 each source turn needs recorded bindings that rule them out.
 During automated collection, a bound Codex or OpenCode reply keeps a local
 digest of its source directory until the message is deleted. Hermes uses the

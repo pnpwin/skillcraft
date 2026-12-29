@@ -1616,18 +1616,24 @@ def _observations_for(config, db, sessions, turn_ids, preview):
 
 def _same_history_source(existing, item, details, kind, witness):
     """Allow a proof refresh only for the unchanged native observation."""
-    if (existing['witness'] != witness or existing['kind'] != kind
-            or existing['excerpt'] != item['excerpt']):
+    if existing['witness'] != witness or existing['kind'] != kind:
         return False
     try:
         saved = json.loads(existing['details'])
     except (TypeError, ValueError):
         return False
     feedback_key = 'history_feedback_turn' if kind == 'historical_context' else 'review_turn'
-    return (isinstance(saved, dict) and saved.get('history_import') is True
-            and all(saved.get(key) == details.get(key)
-                    for key in ('prompt', 'answer', 'history_prompt_keys', feedback_key,
-                                'history_profile', 'history_digest')))
+    if (not isinstance(saved, dict) or saved.get('history_import') is not True
+            or any(saved.get(key) != details.get(key)
+                   for key in ('history_prompt_keys', feedback_key, 'history_profile', 'history_digest'))):
+        return False
+    # A full native source match can renew an older context check when only
+    # the masking changed. Never change its stored text or promote its kind.
+    remask = kind == 'historical_context' and details.get('history_profile') and details.get('history_digest')
+    fields = ((existing['excerpt'], item['excerpt']), (saved.get('prompt'), details['prompt']),
+              (saved.get('answer'), details['answer']))
+    return all(old == new or (remask and isinstance(old, str) and '[redacted]' in new and _excerpt(old) == new)
+               for old, new in fields)
 
 
 def _prior_observation(db, harness, session, feedback, profile, witness, live_turn=None):

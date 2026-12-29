@@ -160,6 +160,34 @@ class LearningHistoryTests(unittest.TestCase):
         for field in ('request', 'answer', 'feedback'):
             self.assertEqual(evidence[field], '{"note": "[redacted]", "total": 12}')
 
+    def test_reimport_refreshes_changed_mask_only_for_exact_full_source(self):
+        body = r'{"note": "fixture\u0040example.invalid", "total": 12}'
+        case = {'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'}
+        source = [{**session(('user', body, body)), 'history_profile': 'fixture'}]
+        checked, _ = history_observations(source, ['user'], holdout=[case])
+        item, = checked
+        old = {**item, 'excerpt': body, 'details': {
+            **item['details'], 'prompt': body, 'answer': body, 'history_holdout': []}}
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            _store_observations(db, [old])
+            before, = db.execute('SELECT * FROM observations')
+            self.assertEqual(_without_holdout(db, [before], [case]), [])
+            other = [{**session(('user', body, body + ' ')), 'history_profile': 'fixture'}]
+            changed, _ = history_observations(other, ['user'], holdout=[case])
+            _store_observations(db, changed)
+            self.assertEqual(db.execute('SELECT * FROM observations').fetchall(), [before])
+            _store_observations(db, checked)
+            after, = db.execute('SELECT * FROM observations')
+            self.assertEqual(_without_holdout(db, [after], [case]), [after])
+            for key in ('id', 'witness', 'excerpt'):
+                self.assertEqual(before[key], after[key])
+            self.assertEqual(json.loads(after['details']), {
+                **json.loads(before['details']), 'history_holdout': item['details']['history_holdout']})
+            self.assertEqual(_evidence(after)['answer'], item['details']['answer'])
+
     def test_saved_teaching_that_needs_masking_is_only_context(self):
         original = (r'Remember this rule: For future sessions, always show the count before the note '
                     r'{"note": "fixture\u0040example.invalid"}')
