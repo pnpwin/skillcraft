@@ -124,6 +124,7 @@ class CliTimeoutTests(CodexGoalFixture):
         self.hook.update(turn_id=OWNER)
         self.write(self.start + self.begin(OWNER, 'exec'))
         self.fail_stage = None
+        self.fail_after_commit = None
 
     def run_hook(self, args, **kwargs):
         # Use the real hook, receipt protocol and journal. Only the child
@@ -140,6 +141,8 @@ class CliTimeoutTests(CodexGoalFixture):
                     patch.object(learning.sys, 'stdin', StringIO(kwargs['input'])):
                 self.assertEqual(learning.main(['observe']), 0)
             result = output.getvalue()
+            if self.fail_after_commit == stage:
+                raise self.capture.subprocess.TimeoutExpired(args, kwargs['timeout'])
         return self.capture.subprocess.CompletedProcess(args, 0, stdout=result)
 
     def submit(self, fail, prompt=PROMPT):
@@ -171,11 +174,14 @@ class CliTimeoutTests(CodexGoalFixture):
             self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE kind='verdict'").fetchone())
 
     def test_inventory_timeout_on_submit(self):
+        # Codex exec can flush task_started and turn_context before SessionStart.
+        self.capture.capture(dict(self.hook, hook_event_name='SessionStart', turn_id=None))
         self.submit('native-inventory')
         self.finish()
         self.check_replay()
 
     def test_inventory_timeout_on_stop(self):
+        self.capture.capture(dict(self.hook, hook_event_name='SessionStart', turn_id=None))
         self.submit(None)
         self.finish('native-inventory')
         self.check_replay()
@@ -188,6 +194,38 @@ class CliTimeoutTests(CodexGoalFixture):
     def test_observe_timeout_on_stop(self):
         self.submit(None)
         self.finish('assistant')
+        self.check_replay()
+
+    def test_submit_committed_before_timeout_keeps_one_prompt(self):
+        self.fail_after_commit = 'user'
+        self.submit(None)
+        self.finish()
+        self.check_replay()
+
+    def test_stop_committed_before_timeout_keeps_its_live_attempt(self):
+        self.submit(None)
+        self.fail_after_commit = 'assistant'
+        with patch.object(learning, 'wake'), patch('scripts.learning_scheduler.arm'):
+            self.finish()
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        with learning.connection(self.config) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT origin FROM outcome_attempts')], ['live'])
+            self.assertFalse(db.execute('SELECT 1 FROM request_starts').fetchone())
+
+    def test_repeated_stop_after_timeout_requires_native_completion(self):
+        self.submit(None)
+        self.finish('assistant')
+        with patch.object(self.capture, 'inventory', side_effect=AssertionError('unexpected direct replay')):
+            self.capture.capture(dict(self.hook, hook_event_name='Stop', last_assistant_message='Wrong answer'))
+        self.assertEqual(self.reconcile()['recovered'], 0)
+        with learning.connection(self.config) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT origin FROM outcome_attempts')], ['cli_text'])
+
+    def test_repeated_submit_after_timeout_keeps_the_original_request(self):
+        self.submit('native-inventory')
+        with patch.object(self.capture, 'inventory', side_effect=AssertionError('unexpected direct replay')):
+            self.submit(None, 'Different request')
+        self.finish()
         self.check_replay()
 
     def test_no_timeout_does_not_authorize_an_import(self):

@@ -1720,6 +1720,12 @@ def capture(event):
     if event_name == 'SessionStart':
         reconcile(python, script, project, event)
         return 0
+    missed = state.get('cli_timeout')
+    if route == 'cli' and isinstance(missed, dict) and missed.get('turn') == turn:
+        # A redelivered hook after timeout cannot replace the original
+        # prompt or complete a pending request with unverified hook text.
+        reconcile(python, script, project, event)
+        return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
         # The journal process verifies the current policy and native source before recovery.
         recovered = reconcile(python, script, project, event, desktop_live=route == 'desktop')
@@ -1750,7 +1756,9 @@ def capture(event):
         marker = state.get('cli_submit') if closing else None
         if prompt and backfill and backfill.get('cli_submit') and isinstance(event.get('prompt'), str):
             marker = hashlib.sha256((backfill['cli_submit'] + event['prompt']).encode()).hexdigest()
-    retry = {'retry': (state_path, marker)} if isinstance(marker, str) and re.fullmatch('[a-f0-9]{64}', marker) else {}
+    retry = {}
+    if isinstance(marker, str) and re.fullmatch('[a-f0-9]{64}', marker):
+        retry['retry'] = state_path, {'turn': turn, 'marker': marker}
     if automatic:
         model = native_model(path, session, turn)
         resolved = inventory(python, script, project, activate=True, model=model, **retry)

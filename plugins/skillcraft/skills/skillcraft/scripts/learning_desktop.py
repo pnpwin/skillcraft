@@ -325,8 +325,8 @@ def _desktop_rollout(event, session, project, profile, *, allow_archive=False, r
             route['cli'] = cli
             state = _capture_state(profile, session)
             if cli and origin == ('codex_exec', 'exec'):
-                route['exec'] = True
-                route['timeout'] = state.get('cli_timeout')
+                pending = state.get('cli_timeout')
+                route['exec'] = pending if isinstance(pending, dict) else {}
             # A pre-upgrade hook could have captured later turns under an
             # earlier project. Never copy those into a second journal.
             if state.get('learning_root') not in (None, route.get('owner', project)):
@@ -391,8 +391,7 @@ def _start_details(row, data, stamp, session, identity, *, strict, priority_only
 
 class DesktopTurn:
     def __init__(self, identity, valid, context=False, prompt=None, answer=None, attachment=False,
-                 reason=None, started=None, strict=False, owner_text=False, continuation=False, goal_context=False,
-                 cli_submit=None):
+                 reason=None, started=None, strict=False, owner_text=False, continuation=False, goal_context=False):
         self.identity = identity
         self.valid = valid
         self.context = context
@@ -405,7 +404,6 @@ class DesktopTurn:
         self.owner_text = owner_text
         self.continuation = continuation
         self.goal_context = goal_context
-        self.cli_submit = cli_submit
 
     def reject(self, reason):
         self.valid = False
@@ -522,6 +520,8 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
     stop = monotonic() + SCAN_SLICE_SECONDS
     stream.seek(offset)
     active = DesktopTurn(**progress['active']) if progress and progress.get('active') else None
+    # Keep optional metadata outside the turn constructor for older readers.
+    token = progress.pop('cli_submit', None) if progress else None
     clip = progress.get('clip', False) if progress else False
     predecessor = progress.get('predecessor') if progress else None
     moved = bool(progress and progress.get('moved'))
@@ -529,6 +529,8 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
     def checkpoint(position, more):
         if progress is not None:
             progress.update(active=vars(active) if active else None, clip=clip, predecessor=predecessor)
+            if active and token:
+                progress['cli_submit'] = token
             if moved:
                 progress['moved'] = True
         return position, latest, pairs, skipped, more
@@ -578,7 +580,7 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 continue
             event = data.get('type') if kind == 'event_msg' else None
             if goal and event == 'thread_goal_updated':
-                if active and active.cli_submit:
+                if active and token:
                     active.reject('non_composer_input')
                 goal.update(data, session, active, stream, stream.tell(), _visible_answer)
             elif goal and event == 'thread_goal_cleared' and data.get('threadId') == session:
@@ -593,23 +595,23 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     predecessor = None
                 offset = row_start
                 identity = data.get('turn_id')
+                token = None
                 if not isinstance(identity, str) or not UUID.fullmatch(identity):
                     active = DesktopTurn(None, False, reason='turn_identity_unverified')
                     continue
                 trigger = (data.get('turn_attribution') or {}).get('turn_trigger')
                 linked = bool(goal and goal.value and goal.value['status'] == 'active' and trigger == 'goal')
-                # Only the live Submit can reserve its own top-level exec
-                # turn. Historical exec rows are never enrollment evidence.
-                token = None
-                if cli and current == identity and trigger == 'exec' and not moved:
-                    token = continuity.digest(f"{cli['source']}:{current}:{row_start}")
+                # SessionStart can consume the start before Submit. Retain
+                # the checked position, but issue a receipt only on Submit.
+                if cli and (cli['startup'] or current == identity) and trigger == 'exec' and not moved:
+                    token = continuity.digest(f"{cli['source']}:{identity}:{row_start}")
                 typed = strict or moved or bool(token)
                 started, reason = _start_details(row, data, stamp, session, identity, strict=typed,
                                                  continuation=linked, cli_exec=bool(token))
                 if linked:
                     goal.open(identity)
                 active = DesktopTurn(identity, reason is None, reason=reason, started=started, strict=typed,
-                                     continuation=linked, cli_submit=token)
+                                     continuation=linked)
             elif active and event in ({'task_complete'} | ABORTED):
                 if not _matches_turn(data, session, active.identity, require_root=active.strict):
                     active.reject('turn_identity_unverified')
@@ -644,14 +646,14 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                     if finished.strict and (stamp_at is None or finished.started is None or stamp_at * 1000 < finished.started):
                         finished.reject('timestamps_unverified')
                     owner = goal and goal.value and goal.value['owner'] == finished.identity
-                    if finished.cli_submit and not (cli and cli.get('timeout') and finished.owner_text and not moved):
+                    if token and not (cli and cli['timeout'].get('turn') == finished.identity
+                                      and finished.owner_text and not moved):
                         finished.reject('non_composer_input')
-                    terminal = data if owner or finished.cli_submit else None
+                    terminal = data if owner or token else None
                     pair = finished.complete(stream, stream.tell(), owner_terminal=terminal)
-                    if pair and finished.cli_submit:
-                        if continuity.digest(finished.cli_submit + pair[1]) != cli['timeout']:
-                            finished.reject('prompt_provenance_unverified')
-                            pair = None
+                    if pair and token and continuity.digest(token + pair[1]) != cli['timeout'].get('marker'):
+                        finished.reject('prompt_provenance_unverified')
+                        pair = None
                     if pair:
                         if owner:
                             # Creation and the owner's terminal may straddle a
@@ -662,7 +664,7 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                         timing = ({'started_at_ms': finished.started, 'finished_at_ms': int(stamp_at * 1000)}
                                   if finished.strict else {})
                         pairs.append((*pair, timing))
-                        if finished.cli_submit:
+                        if token:
                             cli['recovered'] = pairs[-1]
                         if targets is not None:
                             targets[pair[0]] = predecessor
@@ -774,8 +776,8 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
                 # after task_complete. Neither is waiting for a future direct Stop.
                 current = event.get('turn_id') if event['hook_event_name'] == 'UserPromptSubmit' else None
                 cli = None
-                if route.get('exec') and expected_source is None and not strict and not context_only:
-                    cli = dict(source=source, timeout=route.get('timeout'))
+                if 'exec' in route and expected_source is None and not strict and not context_only:
+                    cli = dict(source=source, timeout=route['exec'], startup=event['hook_event_name'] == 'SessionStart')
                 offset, latest, pairs, skipped, more = _scan(
                     stream, size, position, latest, stamp, session, project, current,
                     strict=strict, reserved=route.get('reserved', ()), context_only=context_only,
@@ -828,11 +830,11 @@ def _reconcile(project, event, session, profile, *, expected_source=None, now=No
         return {'status': 'policy_inactive', 'require_typed': require_typed}
     active = progress.get('active') or {}
     continuing = active.get('continuation') and active.get('identity') == event.get('turn_id')
-    reserved = (cli and not require_typed and active.get('valid') and active.get('context')
-                and active.get('identity') == current and active.get('cli_submit') and not active.get('answer'))
+    reserved = (cli and current and not require_typed and active.get('valid') and active.get('context')
+                and active.get('identity') == current and progress.get('cli_submit') and not active.get('answer'))
     return {'status': 'scan_pending' if more else 'reconciled', 'recovered': recovered,
             'skipped': skipped, 'attachments': attachments, 'latest': latest,
-            **({'cli_submit': active['cli_submit']} if reserved else {}),
+            **({'cli_submit': progress['cli_submit']} if reserved else {}),
             **({'goal_continuation': True} if continuing else {}),
             **({'require_typed': True} if require_typed else {}),
             **({'skip_reasons': reasons} if reasons else {})}
