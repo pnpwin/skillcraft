@@ -113,6 +113,10 @@ class DeliverableTests(unittest.TestCase):
         self.assertIn('both counts', (self.skill / 'SKILL.md').read_text())
         self.assertEqual(self.batch(3)['items'], [])
 
+        # A later comparison must not inherit this fixture's proposal responder.
+        from scripts import learning_history_repeated, runtime
+        self.assertIsNot(learning_history_repeated.run_model, runtime.run_model)
+
     def test_only_the_delivered_independent_review_applies_to_the_read_version(self):
         from scripts.learning_outcomes import current_assessment
 
