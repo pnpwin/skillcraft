@@ -1426,6 +1426,12 @@ eligible for the existing Reflect queue. A Goal can finish in the original
 turn. Its final answer must match the turn ID and the terminal message,
 even when the two records arrive in separate scans.
 
+If the original pair is missing, recovery records the CLI or Desktop client
+verified from the rollout. This text-only record carries no skill reads, tool
+calls or verdict. A subsequent matching direct receipt can supply evidence,
+but a conflicting client cannot. Recovery leaves existing attempts and their
+original client labels unchanged, including ambiguous older records.
+
 The idle scheduler can observe the terminal record after Stop without waiting
 for another prompt. It uses only rollouts already associated with the enrolled
 project and profile. An active Goal, an interrupted turn, a clear event or an

@@ -220,11 +220,15 @@ def _entries(db, config, *, original=None, for_dispatch=False, assessment=False,
     else:
         columns += ", NULL AS full_prompt"
     order = 'u.seq < a.seq'
+    order_params = ()
     if 'codex_dialogue_order' in tables:
+        from scripts.learning_desktop import RECOVERED_TEXT
+
         # A recovered user message may be newer than its already stored answer.
         # Require the verified native turn and an unbound, exact text pair.
+        order_params = tuple(RECOVERED_TEXT.values())
         order += """ OR (u.harness='codex' AND a.bindings='{}'
-            AND u.diagnostic='Recovered Desktop text only. No skill or tool evidence.'
+            AND u.diagnostic IN (?,?)
             AND EXISTS (SELECT 1 FROM codex_dialogue_order o WHERE o.session=u.session AND o.turn=u.turn))"""
     selected = ' AND (t.harness,t.session,t.turn)=(?,?,?)' if only_turn else ''
     rows = db.execute(f"""
@@ -235,7 +239,7 @@ def _entries(db, config, *, original=None, for_dispatch=False, assessment=False,
         JOIN messages a ON a.harness=t.harness AND a.session=t.session AND a.turn=t.turn AND a.role='assistant'
         {joins}
         WHERE ({order}){selected} ORDER BY u.seq
-    """, only_turn or ())
+    """, order_params + tuple(only_turn or ()))
     from scripts.learning_codex_continuity import digest, sources
 
     continuations, unread = sources(db, config, tables)
