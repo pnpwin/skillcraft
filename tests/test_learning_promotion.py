@@ -187,6 +187,34 @@ class LearningPromotion(unittest.TestCase):
             self.assertEqual(tree_modes(source), record['after_modes'])
             self.assertEqual(_tree_hash(source), record['after_hash'])
 
+    def test_cancelled_restore_only_removes_the_prepared_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp), Path(tmp) / 'state'
+            source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+            candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new'})
+            record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+            saved = set((state / 'snapshots').iterdir())
+            walk = os.fwalk
+            prepared = None
+
+            def check():
+                nonlocal prepared
+                pending = set((state / 'snapshots').iterdir()) - saved
+                if pending:
+                    prepared, = pending
+                    raise RuntimeError('withdrawn')
+
+            def changed_directory(*args, **kwargs):
+                prepared.rename(root / 'moved')
+                self.make_tree(prepared, {'owner.txt': b'keep'})
+                return walk(*args, **kwargs)
+
+            with (patch.object(os, 'fwalk', side_effect=changed_directory),
+                  self.assertRaisesRegex(RuntimeError, 'withdrawn')):
+                rollback(source, record, state, require_directory_identity=True, recheck=check)
+            self.assertTrue((prepared / 'owner.txt').is_file())
+            self.assertEqual(_tree_hash(source), record['after_hash'])
+
     def test_restore_keeps_both_snapshots_only_if_the_exchange_may_have_happened(self):
         exchange = learning_promotion._atomic_exchange
         for exchanged in (False, True):

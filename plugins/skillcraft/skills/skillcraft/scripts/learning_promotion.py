@@ -308,6 +308,40 @@ def _lock(state: Path):
     return descriptor
 
 
+class _RestoreCopies(ExitStack):
+    """Keep handles for our pre-exchange copies until rollback commits."""
+
+    keep = False
+
+    def track(self, path: Path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.callback(os.close, fd)
+        self.callback(self._discard, path, fd)
+
+    def _discard(self, path: Path, fd: int):
+        if self.keep:
+            return
+        # copystat can change birth time on macOS and preserve read-only
+        # directories. Only touch the copy we opened, even if its name moves.
+        def still_here():
+            try:
+                return os.path.samestat(os.fstat(fd), path.lstat())
+            except FileNotFoundError:
+                return False
+
+        if not still_here():
+            return
+        for _, dirs, files, parent in os.fwalk('.', topdown=False, follow_symlinks=False, dir_fd=fd):
+            if not os.fstat(parent).st_mode & stat.S_IWUSR:
+                os.fchmod(parent, 0o700)
+            for name in files:
+                os.unlink(name, dir_fd=parent)
+            for name in dirs:
+                os.rmdir(name, dir_fd=parent)
+        if still_here():
+            path.rmdir()
+
+
 def _snapshot(source: Path, destination: Path, *, recheck=None, cleanup=None) -> str:
     source = Path(source)
     _tree_hash(source, recheck=recheck)  # Validate the complete tree before copying it.
@@ -316,28 +350,12 @@ def _snapshot(source: Path, destination: Path, *, recheck=None, cleanup=None) ->
     else:
         recheck()
         destination.mkdir(mode=0o700)
-        # copystat can move a new directory's birth time back on macOS.
-        identity = destination.lstat()
-
-        def discard():
-            try:
-                current = destination.lstat()
-            except FileNotFoundError:
-                return
-            if not os.path.samestat(identity, current):
-                return
-            # Only our abandoned copy can be made writable. copytree
-            # preserves read-only directories from the installed package.
-            for _, _, _, fd in os.fwalk(destination, follow_symlinks=False):
-                if not os.fstat(fd).st_mode & stat.S_IWUSR:
-                    os.fchmod(fd, 0o700)
-            shutil.rmtree(destination)
+        cleanup.track(destination)
 
         def copy(src, dst):
             recheck()
             return shutil.copy2(src, dst)
 
-        cleanup.callback(discard)
         shutil.copytree(source, destination, symlinks=False, copy_function=copy, dirs_exist_ok=True)
     for root, dirs, files in os.walk(destination, topdown=False):
         for name in files:
@@ -582,10 +600,10 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
         if cleanup is not None and (not expected_source_identity or not staged_identity
                                     or directory_identity(source) != expected_source_identity
                                     or directory_identity(stage) != staged_identity):
-            cleanup.pop_all()
+            cleanup.keep = True
         raise
     if cleanup is not None:
-        cleanup.pop_all()
+        cleanup.keep = True
     _verify_exchange(source, stage, record, expected_displaced_identity=expected_source_identity,
                      expected_active_identity=staged_identity)
     if durable is False:
@@ -645,7 +663,7 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
         if backup_hash != record.get("backup_hash") or (
                 record.get("before_modes") is not None and tree_modes(backup) != record["before_modes"]):
             raise ValueError("rollback_backup_mismatch: backup snapshot changed")
-        with ExitStack() as cleanup:
+        with _RestoreCopies() as cleanup:
             return _promote_locked(source, backup, record.get("after_hash", ""), state,
                                    backup_hash, record_path,
                                    expected_source_modes=record.get("after_modes"),
