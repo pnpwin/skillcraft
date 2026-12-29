@@ -1005,10 +1005,14 @@ directory identity and both snapshots still match and the owner has not
 pinned or adopted the revision. Check an item marked `needs_review` manually.
 Updating another skill's data alone does not repeat a completed description
 comparison.
-During re-enrollment with the same policy, the worker can still identify
-older completion records from the previous approvals. It records their
-per-skill identifiers in the journal before replacing those approvals.
-This keeps completed work separate from evidence for the new inputs.
+
+Older description records identified the full `automation.cases` approval
+and omitted per-skill validation. On re-enrollment under the same policy,
+SkillCraft can link a completed comparison to its individual automation
+dataset while the previous approval is still available. If the approval
+is missing or cannot prove the original inputs, including per-skill
+validation, SkillCraft keeps the history without crediting a new dataset.
+A fresh review may compare the currently approved inputs once.
 
 Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles

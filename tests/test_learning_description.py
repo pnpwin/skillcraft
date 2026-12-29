@@ -235,7 +235,40 @@ class SelectionTests(unittest.TestCase):
         self.fx.review(2)
         self.runner.assert_called_once()
 
+    def test_legacy_validation_cannot_attest_to_a_later_approval(self):
+        self.approved_cases()
+        self.policy['skills'] = {self.live.name: self.auto.pop('cases')[self.live.name]}
+        self.fx.enroll()
+        old = learning.config_for(self.fx.project)
+        legacy = 'description:' + learning_worker.fingerprint(
+            [str(self.live), self.before, old['fingerprint'], old['automation_inputs'], None])
+        with learning.connection(old) as db:
+            learning_periodic._ensure_review_state(db)
+            db.execute('INSERT INTO learning_periodic_seen(event_id,evidence_hash,regressed) VALUES (?,?,0)',
+                       (legacy, legacy))
+        (old['state'] / 'enabled').unlink()
+        train = self.fx.project / 'train.json'
+        original = train.read_text()
+        for revision in ('second', 'third'):
+            train.write_text(original.replace('separate', revision))
+            self.fx.enroll()
+        current = learning.config_for(self.fx.project)
+        with learning.connection(current) as db:
+            rows = {r['event_id']: r for r in db.execute('SELECT * FROM learning_periodic_seen')}
+            self.assertEqual(list(rows), [legacy])
+            self.assertIn(self.live.name, selection.opportunities(current, db, rows))
+        self.failure = 'no_miss'
+        self.fx.review(1)
+        self.fx.review(2)
+        self.runner.assert_called_once()
+
     def test_description_recovery_stops_at_the_first_revoked_record(self):
+        self.withdraw_during_recovery('index')
+
+    def test_stop_before_reading_the_staged_tree_after_withdrawal(self):
+        self.withdraw_during_recovery('candidate')
+
+    def withdraw_during_recovery(self, step):
         from scripts import learning_dispatch
         from scripts.learning_scheduler_registry import InspectionStopped
 
@@ -251,8 +284,15 @@ class SelectionTests(unittest.TestCase):
         write_json(directory / 'cohort.json', cohort)
         for i in range(3):
             write_json(state / f'candidates/other-{i}/candidate.json', {'id': f'other-{i}'})
-        opened = []
-        read = learning.read_regular
+        opened, snapshots = [], []
+        module, method = ((learning, 'read_regular') if step == 'index' else (learning_candidates, '_read_json'))
+        read = getattr(module, method)
+        read_bytes = Path.read_bytes
+
+        def watch(path):
+            if opened and path.is_relative_to(state / 'candidates'):
+                snapshots.append(path)
+            return read_bytes(path)
 
         def withdraw(path, *args, **kwargs):
             result = read(path, *args, **kwargs)
@@ -262,10 +302,11 @@ class SelectionTests(unittest.TestCase):
             return result
 
         with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
-              patch.object(learning, 'read_regular', side_effect=withdraw),
+              patch.object(module, method, side_effect=withdraw), patch.object(Path, 'read_bytes', watch),
               patch.object(learning_candidates, 'rollback_candidate') as restore, self.assertRaises(InspectionStopped)):
             self.fx.review(1)
         self.assertEqual(len(opened), 1)
+        self.assertEqual(snapshots, [])
         restore.assert_not_called()
 
     def test_approved_selection_to_verified_publication(self):

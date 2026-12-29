@@ -81,9 +81,14 @@ def _description_targets(config, db):
         # A fresh selection must not repeat a finished comparison just because
         # another skill's approved examples changed. Honor old receipts too.
         subject = [str(live), version, config['fingerprint']]
-        legacy = 'description:' + fingerprint([*subject, config['automation_inputs'], None])
         validation = (config.get('approval') or {}).get(name)
-        event = 'description:inputs:' + fingerprint([*subject, validation, approved.get(name)])
+        per_skill = {'train', 'holdout'} <= settings.keys()
+        # A legacy scope-wide key attests only to automation.cases. It did
+        # not hash per-skill validation. A later marker cannot supply proof.
+        legacy = None
+        if not per_skill and not validation and name in approved:
+            legacy = 'description:' + fingerprint([*subject, config['automation_inputs'], None])
+        event = 'description:inputs:' + fingerprint([*subject, validation, None if per_skill else approved.get(name)])
         yield name, live, version, event, legacy
 
 

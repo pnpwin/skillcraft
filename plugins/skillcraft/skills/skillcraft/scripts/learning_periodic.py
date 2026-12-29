@@ -1159,16 +1159,17 @@ def _interrupted_revision(config, plan, directory, reader):
     from scripts.learning import staged_candidates
 
     state = config['state']
+    recheck = reader.check if isinstance(reader, Inspection) else None
     if plan.get('description'):
         # Older selection receipts link back from the candidate, not vice versa.
         if not any(directory.glob('selection-*/selection.json')):
             return None
-        for item in staged_candidates(state, limit=None, recheck=lambda: _check_reader(reader)):
+        for item in staged_candidates(state, limit=None, recheck=recheck):
             _check_reader(reader)
             if (item['status'] != 'applying' or item['name'] != plan['name']
                     or item['verification']['reason'] != 'native_selection_gain'):
                 continue
-            record, _ = load_candidate(candidate_id=item['id'], state_dir=state)
+            record, _ = load_candidate(candidate_id=item['id'], state_dir=state, recheck=recheck)
             path = Path(record['verification']['report'])
             if path.name == 'selection.json' and path.parent.parent == directory:
                 return record
@@ -1177,8 +1178,7 @@ def _interrupted_revision(config, plan, directory, reader):
         if receipt.is_file() and not receipt.is_symlink():
             candidate_id = read_json(receipt)['candidate_id']
             if isinstance(candidate_id, str) and candidate_id.startswith('periodic-'):
-                _check_reader(reader)
-                record, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
+                record, _ = load_candidate(candidate_id=candidate_id, state_dir=state, recheck=recheck)
                 if record['status'] == 'applying':
                     return record
     return None
@@ -1216,7 +1216,8 @@ def _retire_exchange(config, plan, directory, reader, reload_config):
         # The normal rollback checks the revision, directory identity, modes
         # and both trees again at the actual exchange. Never start a new apply.
         rollback_candidate(candidate_id=record['id'], state_dir=config['state'], enrolled_source=live,
-                           expected_revision=record['record_revision'], require_directory_identity=True)
+                           expected_revision=record['record_revision'], require_directory_identity=True,
+                           recheck=reader.check if isinstance(reader, Inspection) else None)
     return record['id']
 
 
