@@ -191,7 +191,10 @@ class AssessmentTests(unittest.TestCase):
         self.turn('part', events=[self.measurement(8)], answer='Approved 18, Pending 8.7.')
         self.turn('no_call', events=[dict(self.measurement(8), completed=False)])
         with learning.connection(self.config) as db:
-            data = [json.loads(item['prompt'].splitlines()[-1]) for item in judge._items(self.config, db)]
+            inputs = [item['prompt'].rsplit('\n', 1) for item in judge._items(self.config, db)]
+        data = [json.loads(payload) for _, payload in inputs]
+        for (rubric, _), row in zip(inputs, data):
+            self.assertEqual('measurement_in_answer' in rubric, 'measurement_in_answer' in row)
         self.assertEqual([x.get('measurement_in_answer') for x in data],
                          [True, False, False, False, None, False, None])
         self.assertEqual({**data[0], 'measurement_in_answer': False}, data[1])

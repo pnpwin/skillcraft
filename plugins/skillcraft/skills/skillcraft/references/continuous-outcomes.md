@@ -308,6 +308,9 @@ version, lesson, request and delivered result still match. The
 [optional judge](configuration.md#optional-benefit-judge) can inspect
 remaining gaps. It must quote the requirement, answer and any claimed
 instruction, provide an independent check and consider an alternative.
+The judge records a specific step visible in the answer or actions even if
+the step failed or the request also required it. That match alone cannot
+establish that the skill helped. The effect can remain unknown.
 The prompt hides the optimizer's forecast. Invalid references and
 unattributable statements cannot supply a positive conclusion. The local
 receipt stores categories and hashes. The profile shares only a validated
