@@ -206,7 +206,7 @@ class LearningCuratorTest(unittest.TestCase):
             curator.dispatch("archive", root=self.root, skill="generated-skill",
                              source=".agents/skills/generated-skill", state_dir=self.state)
 
-    def test_automatic_revision_does_not_wait_behind_archive_or_block_siblings(self):
+    def test_automatic_revision_respects_pin_scope_and_defers_on_lock_contention(self):
         curator.dispatch("pin", root=self.root, skill="generated-skill",
                          source=".agents/skills/generated-skill", state_dir=self.state)
         sibling = self.skills / "other-skill"

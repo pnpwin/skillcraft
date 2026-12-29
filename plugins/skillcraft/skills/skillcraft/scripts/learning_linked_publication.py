@@ -1,4 +1,5 @@
 """Owner-authorized publication for exact linked skill sources."""
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
@@ -278,6 +279,17 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
         write_recovery_record(directory / 'proposal.json', metadata)
         if proposal_only or grant['mode'] != AUTO_APPLY or not _auto_allowed(current, name, reflection=reflection):
             return result
+        from scripts.learning_curator import automatic_revision, pinned_source
+
+        def pin_root(scope):
+            owner = _source_owner(scope, name, source)
+            if owner:
+                return owner['root']
+            return scope['root'] if source.is_relative_to(scope['root']) else None
+
+        owner_root = pin_root(current)
+        if owner_root and pinned_source(owner_root, source):
+            return {**result, 'reason': 'The source owner pinned this skill.'}
         if source.parent.stat().st_dev != config['state'].stat().st_dev:
             raise ValueError('Linked auto-apply requires the source and private state on the same filesystem')
 
@@ -286,6 +298,10 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
             if live != source or not _auto_allowed(fresh, name, reflection=reflection):
                 raise ValueError('The linked source publication permission changed')
             verify_review(fresh, live, staged, receipt)
+            if pin_root(fresh) != owner_root:
+                raise ValueError('The linked source owner changed during publication')
+            if owner_root:
+                pins.enter_context(automatic_revision(owner_root, live))
             # At most one tree swap can be in flight under the scope's worker
             # lock. Retain the exact pre-authorized rollback even on unenrollment.
             if pending.exists() or pending.is_symlink():
@@ -297,12 +313,13 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
             })
 
         pending = current['state'] / 'linked-pending.json'
-        promotion = promote(source, candidate, version, config['state'],
-                            track_directory_identity=True,
-                            expected_candidate_hash=candidate_hash,
-                            expected_source_modes=metadata['source_modes'],
-                            expected_candidate_modes=metadata['candidate_modes'],
-                            record_path=directory / 'promotion.json', before_write=before_write)
+        with ExitStack() as pins:
+            promotion = promote(source, candidate, version, config['state'],
+                                track_directory_identity=True,
+                                expected_candidate_hash=candidate_hash,
+                                expected_source_modes=metadata['source_modes'],
+                                expected_candidate_modes=metadata['candidate_modes'],
+                                record_path=directory / 'promotion.json', before_write=before_write)
         try:
             check_policy()
             catalogs = _catalog(current, name, settings, source, harnesses, candidate_hash)

@@ -128,7 +128,7 @@ def archived_skill_source(root: Path, name: str, source: str) -> bool:
 
 
 @contextmanager
-def _mutation_lock(root: Path, *, wait=True):
+def _mutation_lock(root: Path):
     """Serialize curator metadata changes and package moves for this root."""
     import fcntl
 
@@ -138,13 +138,26 @@ def _mutation_lock(root: Path, *, wait=True):
         raise ValueError("curator_state_symlink")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@contextmanager
+def _pin_lock(root: Path, *, wait: bool):
+    """Serialize pin changes and exchanges without writing into a linked owner project."""
+    import fcntl
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError("Curator is busy. Retry the automatic revision later.") from error
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
@@ -157,9 +170,8 @@ def pinned_source(root: Path, source: Path) -> bool:
 
 @contextmanager
 def automatic_revision(root: Path, source: Path):
-    # Archive takes Curator before the candidate lock. Never wait for the
-    # reverse order at the final exchange, including on an interrupted retry.
-    with _mutation_lock(_root(root), wait=False):
+    # Never wait while holding publication locks at the final exchange.
+    with _pin_lock(_root(root), wait=False):
         if pinned_source(root, source):
             raise ValueError("A pinned skill cannot be replaced automatically")
         yield
@@ -489,17 +501,19 @@ def pin(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -
     inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
         raise ValueError("curator_skill_not_in_local_inventory")
-    path, data = _manifest(root)
-    data["pins"][skill] = source
-    _atomic_json(path, data)
+    with _pin_lock(root, wait=True):
+        path, data = _manifest(root)
+        data["pins"][skill] = source
+        _atomic_json(path, data)
     return {"status": "pinned", "name": skill, "source": source}
 
 
 def unpin(*, root: Path, skill: str, state_dir: Path | None = None) -> dict:
     root = _root(root)
-    path, data = _manifest(root)
-    source = data["pins"].pop(skill, None)
-    _atomic_json(path, data)
+    with _pin_lock(root, wait=True):
+        path, data = _manifest(root)
+        source = data["pins"].pop(skill, None)
+        _atomic_json(path, data)
     return {"status": "unpinned" if source else "not_pinned", "name": skill, "source": source}
 
 

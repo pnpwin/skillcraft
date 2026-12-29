@@ -236,6 +236,8 @@ class PeriodicReviewTest(unittest.TestCase):
     def test_pin_defers_automatic_replacement_until_unpinned(self):
         from scripts.learning_curator import dispatch
 
+        self.policy['automation']['periodic_review']['max_skills_per_batch'] = 1
+        self.enroll()
         self.publish('Use the word correct.')
         self.review(1)
         broken = self.publish('Use the word incorrect.')
@@ -246,9 +248,31 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(pinned['status'], 'pinned')
         self.assertTrue(pinned['regressions'])
         self.assertEqual(self.optimizer_calls, [])
+        other = self.skill(self.live.with_name('other-skill'), 'Report the count.') / 'SKILL.md'
+        other.write_text(other.read_text().replace('name: fixture-skill', 'name: other-skill'))
+        self.assertEqual(self.review(3)['items'][0]['name'], 'other-skill')
         dispatch('unpin', root=self.project, skill=self.live.name)
-        self.assertEqual(self.review(3)['items'][0]['status'], 'applied')
+        self.assertEqual(self.review(4)['items'][0]['status'], 'applied')
         self.assertNotEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_pin_after_exchange_completes_the_interrupted_catalog_check(self):
+        from scripts.learning_curator import dispatch
+
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+        with (patch.object(candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.review(2)
+        installed = tree_hash(self.live)
+        self.assertNotEqual(installed, broken['candidate_hash'])
+        dispatch('pin', root=self.project, skill=self.live.name, source=self.live.relative_to(self.project).as_posix())
+        with patch.object(candidates, 'verify_catalog', wraps=candidates.verify_catalog) as verify:
+            result = self.review(2)['items'][0]
+        self.assertEqual(result['status'], 'applied', result.get('reason'))
+        verify.assert_called_once()
+        self.assertEqual(tree_hash(self.live), installed)
         self.assertEqual(len(self.optimizer_calls), 1)
 
     def test_pin_during_revision_review_preserves_live_tree_and_allows_manual_apply(self):

@@ -219,6 +219,39 @@ class LinkedPublicationTest(unittest.TestCase):
             self.assertNotIn('SKILLCRAFT_UNRELATED_SETTING', call.kwargs['env'])
             self.assertEqual('1', call.kwargs['env']['GIT_CONFIG_NOSYSTEM'])
 
+    def test_autonomous_exchange_does_not_create_curator_files_in_the_linked_checkout(self):
+        config = self.enroll(linked.AUTO_APPLY)
+        self.enroll_owner()
+        state = self.source_root / '.skillcraft' / 'curator'
+        self.assertFalse(state.exists())
+        result = self.work(config)
+        self.assertEqual(result['status'], 'applied', result)
+        self.assertFalse(state.exists())
+
+    def test_linked_apply_respects_the_source_owners_pin_during_review(self):
+        from scripts.learning_curator import dispatch
+
+        target = self.source_root / '.agents' / 'skills' / self.target.name
+        target.parent.mkdir(parents=True)
+        self.target.rename(target)
+        self.target = target
+        self.alias.unlink()
+        self.alias.symlink_to(target, target_is_directory=True)
+        config = self.enroll(linked.AUTO_APPLY)
+        self.enroll_owner()
+
+        def approve(*args, **kwargs):
+            decision = self.approve_review(*args, **kwargs)
+            dispatch('pin', root=self.source_root, skill=target.name, source=str(target.relative_to(self.source_root)))
+            return decision
+
+        self.review.side_effect = approve
+        result = self.work(config)
+        self.assertEqual(tree_hash(self.target), self.original_hash)
+        self.assertEqual(result['status'], 'linked_patch_ready')
+        self.assertFalse((config['state'] / 'linked-pending.json').exists())
+        self.native.assert_not_called()
+
     def test_reflect_auto_apply_verifies_catalog_and_cli_rolls_back(self):
         config = self.enroll(linked.AUTO_APPLY)
         result = self.work(config)

@@ -1670,6 +1670,8 @@ available. A periodic improvement with a reproducible training problem can
 report `pinned`. A pin added during verification blocks the automatic write.
 Use `unpin` to allow a later pass under the current policy, or apply a
 specific candidate manually with its usual checks.
+When a pin is added after the directory exchange, SkillCraft must still
+finish the native catalog check or restore an unverified replacement.
 
 Archiving requires an
 explicit command and accepts only unpinned, non-symlinked

@@ -945,8 +945,10 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         return False
     from scripts.learning_curator import pinned_source
 
-    if (config['automation']['auto_apply'] and settings.get('auto_apply') is not False
-            and pinned_source(config['root'], live)):
+    # A recovered exchange still needs its catalog receipt, even if the
+    # owner has since pinned the installed revision.
+    if (live_hash == latest['after_hash'] and config['automation']['auto_apply']
+            and settings.get('auto_apply') is not False and pinned_source(config['root'], live)):
         entry.update(status='pinned', reason='Unpin this source to allow automatic improvement.')
         return True
     key = fingerprint([audit_key, signals, plan['evidence_hash'], policy.get('optimizer'), settings.get('optimizer'),
