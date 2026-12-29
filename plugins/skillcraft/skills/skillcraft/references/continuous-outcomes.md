@@ -289,6 +289,7 @@ method, evidence IDs, data revision, conflicts and any observed problem.
 | Field | Interpretation |
 | --- | --- |
 | `loaded_tasks` | Unique completed tasks with an exact read of this version. |
+| `observed_outcomes` | Outcomes supported by local checks or explicit feedback before model inference. See `observed_outcome` for each recent task. A shared delivery alone gives no individual verdict. |
 | `task_outcomes` | Known success, corrected answer, failure or unknown across loaded tasks. An artifact check, a verified native check, linked feedback or a validated independent assessment can support a result. A successful command alone cannot. |
 | `applied_tasks` | Tasks with a grounded instruction match in an independently reviewed delivery. A review of a patch cannot establish application. |
 | `measured_tasks` | Applied tasks with a known outcome. |
@@ -313,12 +314,29 @@ receipt stores categories and hashes. The profile shares only a validated
 receipt on the next Hermes import. Unchanged inputs and judge profile
 reuse the decision, including an abstention.
 
+New judge entries in `recent[].independent_checks` include the quoted
+step's digest in `instruction_id`, cited event IDs and a `diagnosis`.
+The judge explains its check in the transient response. Only the following
+categories and evidence references are retained with the judgment.
+
+| Category | Interpretation |
+| --- | --- |
+| `possible_error` | A mistake possibly `caused` by a harmful step on a failed task, or `prevented` by a helpful step on a successful one. These are hypotheses. |
+| `avoidable_work` | An `unnecessary_action` requires a cited action event. The judge can also flag `redundant_output`. |
+| `improvement` | A suggestion for the identified step to `clarify_scope`, `correct_step`, `add_check` or `remove_repetition`. |
+
+Each category also allows `none` or `unknown`. Older receipts lack the
+diagnosis and remain usable without a second call. A suggestion supplies
+neither an editable instruction nor permission to roll back.
+
 If Reflect later verifies a delivery the judge already assessed, the
 report keeps both conclusions in `recent[].independent_checks`. Each
 entry identifies the method, evidence ID, use of the instruction, outcome
 and estimated effect. Agreement counts once. Opposing independent
 outcomes flag a conflict and leave the outcome and effect unknown.
-A directly observed failure still counts as a failure.
+A directly observed failure still counts as a failure. A judge that
+disputes a verified success cannot turn it into an observed failure.
+The combined outcome stays unknown and the observed result stays visible.
 
 `comparisons` uses only shared task families of a published revision and
 its recorded source, within one profile and client. Inspect sample sizes,

@@ -119,7 +119,7 @@ def _task(group, receipt, client, reviews):
     ambiguous = any(a['missing'] or a['client'] != client or set(a['reads']) - {receipt} for a in group)
     methods, ids, effects, steps = set(), [], set(), set()
     independent = []
-    result = 'unknown'
+    result = observed = 'unknown'
     applied = conflict = changed = False
     family = None
     for a in selected:
@@ -137,8 +137,11 @@ def _task(group, receipt, client, reviews):
         if any(r['method'] == 'judge' for r in checks):
             ids.extend(e['event_id'] for e in a['events'] if e['kind'] == 'action')
         for review in checks:
-            independent.append({k: review[k] for k in
-                                ('id', 'method', 'applied', 'task_outcome', 'instruction_effect')})
+            check = {k: review[k] for k in ('id', 'method', 'applied', 'task_outcome', 'instruction_effect')}
+            if 'diagnosis' in review:
+                check.update(instruction_id=review['instruction'], diagnosis=review['diagnosis'],
+                             event_ids=review['event_ids'])
+            independent.append(check)
             if review.get('instruction'):
                 steps.add(review['instruction'])
             ids.append(review['id'])
@@ -173,14 +176,21 @@ def _task(group, receipt, client, reviews):
             if inferred != 'unknown' and not pending:
                 if outcome != 'unknown' and (outcome == 'failure') != (inferred == 'failure'):
                     conflict = True
-                    outcome = 'failure'
+                    # Preserve a directly observed failure. A contrary opinion alone
+                    # cannot turn a verified delivery into a second observed failure.
+                    if outcome != 'failure':
+                        outcome = 'unknown'
                 elif outcome == 'unknown':
                     outcome = inferred
         changed |= pending or outcome == 'corrected' or a['ordinal'] > 1
         result = outcome
+    if ambiguous:
+        observed = 'unknown'
     if len(group) > 1 and group[-1] is not selected[-1]:
         # A retry without this version cannot lend its verdict to this version.
-        result = 'unknown'
+        result = observed = 'unknown'
+    if observed == 'success' and changed:
+        observed = 'corrected'
     if result == 'success' and changed:
         result = 'corrected'
     if conflict and result == 'success':
@@ -195,10 +205,12 @@ def _task(group, receipt, client, reviews):
                and e['event_id'] in evidence for a in selected for e in a['events']):
             problem = 'observed_correction_or_failure'
     return {'task_id': group[0]['task'], 'applied': applied, 'ambiguous': ambiguous, 'conflict': conflict,
+            'observed_outcome': observed,
             'task_outcome': result, 'instruction_effect': effect, 'controlled_delta': None,
             'instruction_ids': sorted(steps), 'problem': problem,
             'methods': sorted(methods) or ['read'], 'event_ids': evidence, 'independent_checks': independent,
-            'data_version': _digest(evidence, [a['id'] for a in group], result, effect, applied),
+            'data_version': _digest(evidence, [a['id'] for a in group], result, effect, applied,
+                                    *(r for r in independent if 'diagnosis' in r)),
             'last_seq': max(a['answer_seq'] or 0 for a in selected), 'family': family,
             'attempts': selected if ambiguous else group}
 
@@ -225,6 +237,7 @@ def _cohort(tasks):
 def _version(key, tasks, as_of):
     summary = _cohort(tasks)
     outcomes = Counter(t['task_outcome'] for t in tasks)
+    observed = Counter(t['observed_outcome'] for t in tasks)
     effects = Counter(t['instruction_effect'] for t in tasks)
     support = defaultdict(Counter)
     for task in tasks:
@@ -238,6 +251,7 @@ def _version(key, tasks, as_of):
             'ambiguous_tasks': sum(t['ambiguous'] for t in tasks),
             'conflicts': sum(t['conflict'] for t in tasks),
             'task_outcomes': {k: outcomes[k] for k in OUTCOMES},
+            'observed_outcomes': {k: observed[k] for k in OUTCOMES},
             'instruction_effects': {k: effects[k] for k in EFFECTS},
             'effect_sources': dict(support),
             'coverage': _ratio(summary['measured_tasks'], summary['applied_tasks']),

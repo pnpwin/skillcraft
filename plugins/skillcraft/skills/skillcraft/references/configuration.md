@@ -583,7 +583,12 @@ submission and before saving a decision.
 
 The judge can receive the redacted request, the delivered answer, the
 exact read version of the local SKILL.md and categorical action and check
-records. Only eligible retained work is considered. Unavailable snapshots,
+records. For one successful data action with one reported measurement,
+the worker can add a local `measurement_in_answer` flag. It looks for the
+numeric literal in the redacted answer. The flag adds no tool values or raw
+output. A match can belong to another label, and formatting or unit changes
+can obscure a match. The flag alone cannot certify or reject the answer.
+Only eligible retained work is considered. Unavailable snapshots,
 linked sources and protected examples are skipped. The check covers quoted
 expectations and structured answers, including reordered keys and rows.
 The worker skips a JSON string containing a masking marker, whether the
@@ -595,7 +600,8 @@ enables A/B. Remove the object or set `enabled` to `false` and re-enable to
 stop new requests. A prior decision counts only while the retained evidence
 matches the exact text that was judged. If masking changes that text, the
 charge and decision stay in the journal but the estimate excludes the
-decision. Existing approvals grant no new calls on upgrade.
+decision. The same applies if a previously used measurement flag can no
+longer be reproduced. Existing approvals grant no new calls on upgrade.
 
 ### Periodic review
 

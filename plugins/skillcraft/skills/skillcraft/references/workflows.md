@@ -189,7 +189,8 @@ flowchart TD
     READY_JUDGE -->|Yes| CLEAN_JUDGE{"Fresh text-only context confirmed by the adapter?"}
     CLEAN_JUDGE -->|No| CURRENT_ESTIMATE
     CLEAN_JUDGE -->|Yes| ASK_STEP["Assess one skill in a fresh text-only request and check citations"]
-    ASK_STEP -->|Recheck evidence and consent| RECONCILE_CHECKS["Keep all independent checks of one delivery. Flag conflicts and count the task once"]
+    ASK_STEP -->|Recheck evidence and consent| STEP_NOTE["Bind error, avoidable work and improvement hypotheses to the checked evidence"]
+    STEP_NOTE --> RECONCILE_CHECKS["Keep observed outcomes separate. Flag conflicts and count the task once"]
     ASSESS -.->|Previously judged work| RECONCILE_CHECKS
     RECONCILE_CHECKS --> CURRENT_ESTIMATE
     CURRENT_ESTIMATE --> OBS_ONLY["Keep the publication snapshot intact. No A/B or automatic action"]

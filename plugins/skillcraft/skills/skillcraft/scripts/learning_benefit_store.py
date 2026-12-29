@@ -4,12 +4,17 @@ import json
 import time
 
 from scripts.learning_assessment import EFFECTS, OUTCOMES
-from scripts.learning_benefit_evidence import _retained
+from scripts.learning_benefit_evidence import _retained, measurement_in_answer
 from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_resources import resource_totals
 from scripts.runtime import ModelLaunchDenied
 
 _RETRY = ('transient', 'timeout', 'deferred', 'withdrawn', 'budget_exhausted', 'over_input_limit')
+DIAGNOSIS = {
+    'avoidable_work': ('unnecessary_action', 'redundant_output', 'none', 'unknown'),
+    'possible_error': ('caused', 'prevented', 'none', 'unknown'),
+    'improvement': ('clarify_scope', 'correct_step', 'add_check', 'remove_repetition', 'none', 'unknown'),
+}
 
 
 def _exists(db):
@@ -120,6 +125,19 @@ def events(a):
             for e in a['events'] if e['origin'] != 'feedback' and e['kind'] in ('action', 'verdict')]
 
 
+def diagnosis(answer):
+    """Keep only typed suggestions. A judgment cannot supply a new rule or an observed fact."""
+    fields = answer.get('diagnosis', answer)
+    if not isinstance(fields, dict) or any(fields.get(k) not in choices for k, choices in DIAGNOSIS.items()):
+        raise ValueError('Invalid assessment categories')
+    outcome = answer['task_outcome'], answer['instruction_effect']
+    if ((fields['possible_error'] == 'caused' and outcome != ('failure', 'harmed'))
+            or (fields['possible_error'] == 'prevented' and outcome != ('success', 'helped'))
+            or (not answer['applied'] and fields['improvement'] not in ('unknown', 'none'))):
+        raise ValueError('Unattributed assessment')
+    return {k: fields[k] for k in DIAGNOSIS}
+
+
 def _decision(raw):
     try:
         decision = json.loads(raw)
@@ -129,11 +147,31 @@ def _decision(raw):
                 and (decision['instruction'] is None or DIGEST.fullmatch(decision['instruction']))
                 and decision['applied'] == bool(decision['instruction'])
                 and (decision['applied'] or decision['instruction_effect'] == 'unknown')):
-            return {k: decision[k] for k in ('task_outcome', 'instruction_effect', 'applied', 'dialogue',
-                                             'facts', 'check', 'instruction')}
+            result = {k: decision[k] for k in ('task_outcome', 'instruction_effect', 'applied', 'dialogue',
+                                               'facts', 'check', 'instruction')}
+            if 'diagnosis' in decision:
+                ids = decision['event_ids']
+                if not isinstance(ids, list) or not all(DIGEST.fullmatch(i) for i in ids):
+                    return None
+                result.update(diagnosis=diagnosis(decision), event_ids=ids)
+            if 'measurement_in_answer' in decision:
+                if type(decision['measurement_in_answer']) is not bool:
+                    return None
+                result['measurement_in_answer'] = decision['measurement_in_answer']
+            return result
     except (TypeError, KeyError, ValueError):
         pass
     return None
+
+
+def _matches(db, attempt, answer, decision):
+    if not answer or _digest(answer) != decision['dialogue']:
+        return False
+    if 'measurement_in_answer' not in decision:
+        return True
+    key = db.execute('''SELECT m.harness,m.session,m.turn FROM outcome_attempts a
+                        JOIN messages m ON m.seq=a.answer_seq WHERE a.id=?''', (attempt,)).fetchone()
+    return bool(key) and measurement_in_answer(db, key, answer[1]) is decision['measurement_in_answer']
 
 
 def reviews(db, config, groups):
@@ -148,11 +186,17 @@ def reviews(db, config, groups):
         if not a or not decision or not DIGEST.fullmatch(row['job']) or a['missing']:
             continue
         if a['origin'] == 'live':
-            if row['status'] != 'judged' or _digest(answers.get(a['id'])) != decision['dialogue']:
+            if row['status'] != 'judged' or not _matches(db, a['id'], answers.get(a['id']), decision):
                 continue
         elif a['origin'] != 'hermes_mirror' or row['status'] != 'mirror':
             continue
-        if decision['facts'] != _digest(events(a)):
+        facts = events(a)
+        if decision['facts'] != _digest(facts):
+            continue
+        cited = set(decision.get('event_ids', ()))
+        if (cited - {event['id'] for event in facts}
+                or (decision.get('diagnosis', {}).get('avoidable_work') == 'unnecessary_action'
+                    and not any(e['id'] in cited and e['kind'] == 'action' for e in facts))):
             continue
         for receipt in a['reads']:
             if (receipt[0], receipt[2]) == (row['source_id'], row['version']):
@@ -178,7 +222,7 @@ def mirror(db, hermes, config, copied):
                 WHERE attempt=? AND status='judged' ORDER BY seq""", (attempt,)):
             decision = _decision(row['decision'])
             if (not decision or not DIGEST.fullmatch(row['job'])
-                    or decision['dialogue'] != _digest(answers[attempt])
+                    or not _matches(hermes, attempt, answers[attempt], decision)
                     or not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=?
                             AND source_id=? AND version=?""", (attempt, row['source_id'], row['version'])).fetchone()):
                 continue

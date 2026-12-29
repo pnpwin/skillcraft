@@ -1,10 +1,29 @@
 """Bind independent checks to a retained delivery, never to the proposed patch."""
 import json
+import re
 
 from scripts import learning_deliverables as delivered
 from scripts.learning_history import _excerpt
 from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+
+def measurement_in_answer(db, key, answer):
+    """Only a single reported measurement can supply this literal-presence hint."""
+    from scripts.learning_turn_facts import turn_facts
+
+    actions = turn_facts(db, *key)['actions']
+    reads = [a for a in actions if isinstance(a, dict) and a.get('area') == 'data' and a.get('status') == 'ok']
+    if len(reads) != 1 or not isinstance(report := reads[0].get('reported'), dict):
+        return None
+    measurement = report.get('measurement')
+    if not isinstance(measurement, dict):
+        return None
+    value = measurement.get('value')
+    if type(value) not in (int, float) or not -1e15 <= value <= 1e15:
+        return None
+    numbers = re.finditer(r'(?<![\w.+-])[+-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+-]?[0-9]+)?(?!\w)', answer)
+    return any(m[0] == str(value) for m in numbers)
 
 
 def _retained(db, config):
