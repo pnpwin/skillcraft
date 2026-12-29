@@ -217,6 +217,27 @@ class LearningCuratorTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "busy"), curator.automatic_revision(self.root, sibling):
                 self.fail("A second writer entered the Curator lock")
 
+    def test_archive_preserves_the_original_version_during_an_automatic_revision(self):
+        from scripts.learning_promotion import promote
+
+        self.applied_candidate()
+        original = tree_hash(self.source)
+        candidate = self.root / 'updated'
+        candidate.mkdir()
+        (candidate / 'SKILL.md').write_text((self.source / 'SKILL.md').read_text() + 'Revised.\n')
+        rename = curator._rename_noreplace
+
+        def finish_archive(source, target):
+            with self.assertRaisesRegex(ValueError, 'busy'):
+                promote(source, candidate, original, self.root / 'separate-worker', curator_root=self.root)
+            rename(source, target)
+
+        with patch.object(curator, '_rename_noreplace', side_effect=finish_archive):
+            result = curator.dispatch('archive', root=self.root, skill=self.source.name,
+                                      source='.agents/skills/generated-skill', state_dir=self.state)
+        curator.dispatch('restore', root=self.root, archive_id=result['archive_id'], state_dir=self.state)
+        self.assertEqual(tree_hash(self.source), original)
+
     def test_pin_protects_package_from_archive(self):
         self.applied_candidate()
         curator.dispatch("pin", root=self.root, skill="generated-skill",

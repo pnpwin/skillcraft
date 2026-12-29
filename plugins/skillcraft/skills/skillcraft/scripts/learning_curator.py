@@ -139,7 +139,9 @@ def _mutation_lock(root: Path):
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        # Also exclude automatic swaps between hashing a package and moving it.
+        with _pin_lock(root, wait=True):
+            yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -147,7 +149,7 @@ def _mutation_lock(root: Path):
 
 @contextmanager
 def _pin_lock(root: Path, *, wait: bool):
-    """Serialize pin changes and exchanges without writing into a linked owner project."""
+    """Serialize Curator mutations and exchanges without writing into a linked owner project."""
     import fcntl
 
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -501,19 +503,17 @@ def pin(*, root: Path, skill: str, source: str, state_dir: Path | None = None) -
     inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
         raise ValueError("curator_skill_not_in_local_inventory")
-    with _pin_lock(root, wait=True):
-        path, data = _manifest(root)
-        data["pins"][skill] = source
-        _atomic_json(path, data)
+    path, data = _manifest(root)
+    data["pins"][skill] = source
+    _atomic_json(path, data)
     return {"status": "pinned", "name": skill, "source": source}
 
 
 def unpin(*, root: Path, skill: str, state_dir: Path | None = None) -> dict:
     root = _root(root)
-    with _pin_lock(root, wait=True):
-        path, data = _manifest(root)
-        source = data["pins"].pop(skill, None)
-        _atomic_json(path, data)
+    path, data = _manifest(root)
+    source = data["pins"].pop(skill, None)
+    _atomic_json(path, data)
     return {"status": "unpinned" if source else "not_pinned", "name": skill, "source": source}
 
 

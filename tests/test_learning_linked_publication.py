@@ -229,7 +229,17 @@ class LinkedPublicationTest(unittest.TestCase):
         self.assertFalse(state.exists())
 
     def test_linked_apply_respects_the_source_owners_pin_during_review(self):
+        self.check_owner_pin('explicit')
+
+    def test_linked_apply_respects_a_curator_pin_without_enrollment(self):
+        self.check_owner_pin('manual')
+
+    def test_linked_apply_respects_a_managed_pin_without_project_markers(self):
+        self.check_owner_pin('managed')
+
+    def check_owner_pin(self, scope):
         from scripts.learning_curator import dispatch
+        from scripts.learning_defaults import enroll_native_scope
 
         target = self.source_root / '.agents' / 'skills' / self.target.name
         target.parent.mkdir(parents=True)
@@ -238,7 +248,10 @@ class LinkedPublicationTest(unittest.TestCase):
         self.alias.unlink()
         self.alias.symlink_to(target, target_is_directory=True)
         config = self.enroll(linked.AUTO_APPLY)
-        self.enroll_owner()
+        if scope == 'explicit':
+            self.enroll_owner()
+        elif scope == 'managed':
+            self.assertEqual(self.source_root, enroll_native_scope(self.source_root, 'codex', 'fixture-model'))
 
         def approve(*args, **kwargs):
             decision = self.approve_review(*args, **kwargs)

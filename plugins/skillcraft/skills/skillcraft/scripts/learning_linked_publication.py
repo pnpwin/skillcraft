@@ -279,16 +279,25 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
         write_recovery_record(directory / 'proposal.json', metadata)
         if proposal_only or grant['mode'] != AUTO_APPLY or not _auto_allowed(current, name, reflection=reflection):
             return result
-        from scripts.learning_curator import automatic_revision, pinned_source
+        from scripts.learning_curator import SKILL_ROOTS, automatic_revision, pinned_source
 
-        def pin_root(scope):
+        def pin_roots(scope):
+            # Curator can pin a local package even without Learning enrollment.
+            # Only native collection layouts (including one Hermes category)
+            # identify an owner in an otherwise unmarked checkout.
             owner = _source_owner(scope, name, source)
-            if owner:
-                return owner['root']
-            return scope['root'] if source.is_relative_to(scope['root']) else None
+            roots = {owner['root']} if owner else set()
+            if source.is_relative_to(scope['root']):
+                roots.add(scope['root'])
+            for layout in SKILL_ROOTS:
+                if source.parent.match(layout):
+                    roots.add(source.parents[len(Path(layout).parts)])
+            if source.parent.parent.match('.hermes/skills'):
+                roots.add(source.parents[3])
+            return sorted(roots)
 
-        owner_root = pin_root(current)
-        if owner_root and pinned_source(owner_root, source):
+        owner_roots = pin_roots(current)
+        if any(pinned_source(root, source) for root in owner_roots):
             return {**result, 'reason': 'The source owner pinned this skill.'}
         if source.parent.stat().st_dev != config['state'].stat().st_dev:
             raise ValueError('Linked auto-apply requires the source and private state on the same filesystem')
@@ -298,10 +307,10 @@ def publish(config, name, settings, original, candidate, directory, *, version, 
             if live != source or not _auto_allowed(fresh, name, reflection=reflection):
                 raise ValueError('The linked source publication permission changed')
             verify_review(fresh, live, staged, receipt)
-            if pin_root(fresh) != owner_root:
+            if pin_roots(fresh) != owner_roots:
                 raise ValueError('The linked source owner changed during publication')
-            if owner_root:
-                pins.enter_context(automatic_revision(owner_root, live))
+            for root in owner_roots:
+                pins.enter_context(automatic_revision(root, live))
             # At most one tree swap can be in flight under the scope's worker
             # lock. Retain the exact pre-authorized rollback even on unenrollment.
             if pending.exists() or pending.is_symlink():
