@@ -351,7 +351,11 @@ def _matches_answer(db, config, seq, preview, answer):
     from scripts.learning import retain_task_content
     from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
 
-    if not preview or '[redacted]' in answer or preview != answer[:LEGACY_EXCERPT_LIMIT]:
+    if not preview or preview != answer[:LEGACY_EXCERPT_LIMIT]:
+        return False
+    # History also masks custom sshpass prompts. A standalone [prompt]
+    # placeholder in an ordinary template is still meaningful text.
+    if '[redacted]' in answer or re.search(r'-v*P \[prompt\]', answer):
         return False
     if len(preview) < LEGACY_EXCERPT_LIMIT:
         return True
@@ -380,15 +384,15 @@ def duplicate(db, config, key, answer, loaded, bindings, facts, tools):
                            (attempt, *key)).fetchone()
     if not recovered:
         return
-    from scripts.learning_observations import normalize_events
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, normalize_events
 
     recorded, seq, preview = recovered
     client = _metadata(facts).get('client')
-    if recorded == 'codex_cli':
-        if client != 'codex_cli':
+    if recorded == 'codex_cli' or len(answer) >= LEGACY_EXCERPT_LIMIT:
+        if client != recorded:
             return
     elif client not in (None, 'codex', 'codex_desktop'):
-        # Older Desktop receipts may lack a specific client.
+        # Preserve older Desktop receipts for short answers only.
         return
     if not _matches_answer(db, config, seq, preview, answer):
         return

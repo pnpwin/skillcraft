@@ -463,6 +463,8 @@ class JournalTest(unittest.TestCase):
             (preview + 'a', preview + 'b', False),
             ('password=example', '[redacted]', False),
             (preview + ' password=example', preview + ' [redacted]', False),
+            ('sshpass -P Label example', 'sshpass -P [prompt] example', False),
+            ('Use [prompt] here.', 'Use [prompt] here.', True),
         ]
         for client in ('codex_cli', 'codex_desktop'):
             for index, (original, received, match) in enumerate(cases):
@@ -495,10 +497,13 @@ class JournalTest(unittest.TestCase):
         with learning.connection(self.config) as db:
             self.assertTrue(_insert_pair(db, self.config, 's', 'r', 'Hello', preview, allow_partial=True))
 
-            def replay(config):
-                learning_journal.duplicate(db, config, ('codex', 's', 'r'), preview, self.loaded, {}, {}, [])
+            def replay(config, client='codex_desktop'):
+                facts = {'journal': {'client': client}} if client else {}
+                learning_journal.duplicate(db, config, ('codex', 's', 'r'), preview, self.loaded, {}, facts, [])
                 self.assertFalse(db.execute('SELECT 1 FROM outcome_reads').fetchone())
 
+            replay(self.config, None)
+            replay(self.config, 'codex')
             replay(dict(self.config, automation=dict(self.config['automation'], reflect=False)))
             self.assertEqual(db.execute('UPDATE task_answers SET complete=0').rowcount, 1)
             replay(self.config)

@@ -1431,10 +1431,11 @@ verified from the rollout. This text-only record carries no skill reads, tool
 calls or verdict. A later receipt can add reads and actions once for the
 same turn and complete answer. A CLI receipt must identify the same client.
 A conflicting client or a masked answer cannot supply evidence. At the
-700-character preview limit, both clients require an exact match against
-the complete answer already retained with permission. A preview alone is
-insufficient. Recovery leaves existing attempts and their original client
-labels unchanged, including ambiguous older records.
+700-character preview limit, both clients require a specific matching client
+and an exact match against the complete answer already retained with
+permission. A preview alone is insufficient. Older Desktop receipts without
+a specific client remain eligible only for shorter answers. Recovery leaves
+existing attempts and their original client labels unchanged.
 
 The idle scheduler can observe the terminal record after Stop without waiting
 for another prompt. It uses only rollouts already associated with the enrolled
