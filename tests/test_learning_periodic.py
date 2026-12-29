@@ -454,6 +454,119 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(3)['status'], 'empty')
         self.assertEqual(len(self.quality_calls), 3)
 
+    def test_reopen_only_spends_on_a_new_reproduced_training_problem(self):
+        publication = self.publish('Use the word pending.')
+        version = publication['candidate_hash']
+        config = learning.config_for(self.project)
+
+        def no_change(prompt, output, *args, **kwargs):
+            self.optimizer_calls.append(prompt)
+            write_json(output / 'response.txt', {'rationale': 'No safe fix.', 'changes': []})
+            return {'status': 'completed'}
+
+        self.optimize = no_change
+
+        def record(turn, reason):
+            with learning.connection(config) as db:
+                learning.record(db, turn, 'fixture-skill', version, 'session', 'codex', 's', turn,
+                                'family', 'train', 'failure', reason, reproducible=True)
+                db.commit()
+
+        record('bad', 'Missing the literal.')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        # A previous release tied this proposal to the evidence hash in its cohort.
+        reviews = config['state'] / 'periodic-reviews'
+        plan, = json.loads((reviews / '1/cohort.json').read_text())['plans']
+        audit, = (reviews / 'artifacts').glob('*/codex.json')
+        settings = config['skills'][self.live.name]
+        old_key = periodic.fingerprint([audit.parent.name, {'train': 'Missing the literal.'},
+                                        plan['evidence_hash'], None, settings.get('optimizer'), settings.get('editable')])
+        self.assertTrue((reviews / 'artifacts' / old_key / 'proposal.json').is_file())
+        with learning.connection(config) as db:
+            db.execute('ALTER TABLE learning_periodic_seen DROP COLUMN optimizer_basis')
+            db.commit()
+        # A new observation can change the live estimate without changing the draft.
+        record('repeat', 'Missing the literal.')
+        self.review(2)
+        record('again', 'Missing the literal.')
+        self.review(3)
+        self.assertEqual((len(self.quality_calls), len(self.optimizer_calls)), (1, 1))
+        record('new', 'The literal was printed in the wrong file.')
+        self.assertEqual(self.review(4)['items'][0]['status'], 'no_change')
+        self.assertEqual((len(self.quality_calls), len(self.optimizer_calls)), (1, 2))
+        self.assertIn('wrong file', self.optimizer_calls[-1])
+
+    def test_consumed_case_does_not_spend_twice_via_a_parallel_artifact_receipt(self):
+        from scripts.learning_observations import write_observation
+
+        publication = self.publish('Use the word pending.')
+        version = publication['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning.record(db, 'artifact:codex:s:bad:digest:failure', 'fixture-skill', version, 'tool_check', 'codex', 's', 'bad',
+                            'family', 'train', 'failure', 'Missing literal.', reproducible=True)
+            db.execute("UPDATE evidence SET consumed=1 WHERE origin='tool_check'")
+            write_observation(db, 'codex', 's', 'bad', 'digest:failure', 'failure', 'fixture-skill', 'family',
+                              bindings={'fixture-skill': version}, case_id='train')
+            db.commit()
+        with patch('scripts.learning_reflection._evidence', return_value=True):
+            self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+            self.assertEqual(self.optimizer_calls, [])
+            with learning.connection(config) as db:
+                # Another artifact on the same turn is still eligible for follow-up.
+                write_observation(db, 'codex', 's', 'bad', 'other:failure', 'failure', 'fixture-skill', 'family',
+                                  bindings={'fixture-skill': version}, case_id='train')
+                db.commit()
+            self.review(2)
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_consumed_mirrored_check_does_not_silence_another_profile(self):
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db, patch('scripts.learning_reflection._evidence', return_value=True):
+            for profile in ('first', 'second'):
+                witness = json.dumps(['hermes', 's', 't', 'proof:failure', 'failure', profile], separators=(',', ':'))
+                db.execute("""INSERT INTO observations
+                    (witness,harness,session,turn,kind,topic,skill,version,independent,case_id,excerpt,details)
+                    VALUES (?,'hermes','s','t','failure','fixture-skill','fixture-skill',?,'family','train',?,?)""",
+                           (witness, version, profile, json.dumps({'hermes_profile': profile})))
+                if profile == 'first':
+                    learning.record(db, 'hermes-tool-check:' + witness, 'fixture-skill', version, 'tool_check',
+                                    'hermes', 's', 't', 'family', 'train', 'failure', 'No literal.', True)
+                    db.execute("UPDATE evidence SET consumed=1 WHERE origin='tool_check'")
+            db.commit()
+        with patch('scripts.learning_reflection._evidence', return_value=True):
+            self.review(1)
+        prompt, = self.optimizer_calls
+        training, = json.loads(prompt.split('\n', 1)[1])['training_checks']
+        self.assertEqual(training['evidence'], 'second')
+
+    def test_periodic_first_finishes_only_the_artifact_actually_used(self):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            for case in ('train', 'holdout'):
+                event = case + ':failure'
+                learning.record(db, 'artifact:codex:s:t:' + event, 'fixture-skill', version, 'tool_check',
+                                'codex', 's', 't', 'family', case, 'failure', 'Missing literal.', True)
+                write_observation(db, 'codex', 's', 't', event, 'failure', 'fixture-skill', 'family',
+                                  bindings={'fixture-skill': version}, case_id=case)
+            db.commit()
+
+        def no_change(prompt, output, *args, **kwargs):
+            self.optimizer_calls.append(prompt)
+            write_json(output / 'response.txt', {'rationale': 'No safe fix.', 'changes': []})
+            return {'status': 'completed'}
+
+        self.optimize = no_change
+        with patch('scripts.learning_reflection._evidence', return_value=True):
+            self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            self.assertEqual(dict(db.execute("SELECT case_id,consumed FROM evidence")), {'train': 1, 'holdout': 0})
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE skill='fixture-skill'").fetchone()[0], 2)
+
     def test_periodic_optimizer_omits_holdout_copies_in_frozen_skill(self):
         references = self.home / 'proposal' / 'references'
         references.mkdir(parents=True)

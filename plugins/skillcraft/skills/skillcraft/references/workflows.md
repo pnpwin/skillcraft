@@ -193,7 +193,9 @@ flowchart TD
     STEP_NOTE --> RECONCILE_CHECKS["Keep observed outcomes separate. Flag conflicts and count the task once"]
     ASSESS -.->|Previously judged work| RECONCILE_CHECKS
     RECONCILE_CHECKS --> CURRENT_ESTIMATE
-    CURRENT_ESTIMATE --> OBS_ONLY["Keep the publication snapshot intact. No A/B or automatic action"]
+    CURRENT_ESTIMATE --> OBS_ONLY["Report keep, monitor or improve. No automatic action from status"]
+    ASSESS -.->|Complete saved verification pairs| PAIRS["Report publication deltas separately from later observations"]
+    PAIRS --> OBS_ONLY
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
     HISTORY -->|No| HISTORY_STOP["Reject before saving"]
@@ -716,7 +718,11 @@ flowchart TD
     A --> R["Record audit and per-harness reports"]
     R --> M{"Improve mode and eligible training evidence?"}
     M -->|No| END["Keep the report"]
-    M -->|Yes| O["Optimize on approved training evidence"]
+    M -->|Yes| REUSE{"Same comparison, optimizer and reproduced problems?"}
+    REUSE -->|Reuse saved proposal| O["Check the proposal for this exact version"]
+    REUSE -->|New inputs or missing proposal| DRAFT["Optimize on approved training evidence"]
+    DRAFT --> O
+    O -->|No change| END
     O -->|Text candidate| H["Check withheld holdout and protected cases across targets"]
     O -->|Eligible script candidate| SC["Run static checks and any required text-only A/B"]
     SC --> PRESERVE

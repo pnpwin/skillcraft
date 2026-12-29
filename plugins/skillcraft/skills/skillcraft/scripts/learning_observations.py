@@ -897,6 +897,24 @@ def _resolve_native_artifact(config, pending, tool_events):
     return baseline, verified, binding
 
 
+def _artifact_witness(harness, session, turn, event):
+    return f"artifact:{harness}:{session}:{turn}:{event}"
+
+
+def artifact_witnesses(row):
+    """Return possible evidence keys for this exact native or mirrored observation."""
+    witness = row['witness']
+    if row['harness'] == 'hermes':
+        yield 'hermes-tool-check:' + witness
+    try:
+        parts = json.loads(witness)
+    except (TypeError, ValueError):
+        return
+    if (isinstance(parts, list) and len(parts) == 5
+            and parts[:3] == [row['harness'], row['session'], row['turn']] and parts[4] == row['kind']):
+        yield _artifact_witness(*parts[:4])
+
+
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
                          config=None, case_id=None, event_ids_are_hashed=False, completion_proofs=None,
                          allow_inspection=False, joint=None):
@@ -1047,8 +1065,9 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
                            (skill, version, verified['case_id'], verified['input_hash'])).fetchone()
         if prior:
             reported_kind = 'correction'
-    witness = f"artifact:{harness}:{session}:{turn}:{proof_key}:{reported_kind}"
-    inserted = write_observation(db, harness, session, turn, proof_key + ':' + reported_kind,
+    event = proof_key + ':' + reported_kind
+    witness = _artifact_witness(harness, session, turn, event)
+    inserted = write_observation(db, harness, session, turn, event,
                                  reported_kind, verified['topic'], independent, bindings=bindings,
                                  case_id=verified['case_id'], details=details)
     if skill is not None:

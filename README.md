@@ -553,6 +553,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_selection_signals.py  # Local selection diagnostics
 │           ├── learning_selection_examples.py # Paired session selection examples
 │           ├── learning_assessment.py         # Observed results for exact skill versions
+│           ├── learning_controlled.py         # Paired evidence from publication checks
 │           ├── learning_benefit_evidence.py   # Reuse of independent task checks
 │           ├── learning_benefit_judge.py      # Optional text-only assessment
 │           ├── learning_benefit_store.py      # Local receipts and judge budgets

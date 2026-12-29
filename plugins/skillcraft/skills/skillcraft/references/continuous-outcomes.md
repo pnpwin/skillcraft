@@ -296,6 +296,15 @@ method, evidence IDs, data revision, conflicts and any observed problem.
 | `coverage`, `first_pass_rate`, `correction_rate` | Measured / applied, first-pass successes / measured, and corrected / measured. Each ratio includes both counts and a descriptive 95% Wilson interval. A zero denominator gives a null rate and interval. Related tasks can be correlated. |
 | `instruction_effects`, `effect_sources`, `judge_share` | Counts of helped, harmed, neutral and unknown, their origins and the share of loaded tasks with judge conclusions. These inferences cannot authorize a change, rollback or archive. |
 | `resources`, `models` | Known sums, coverage and complete totals across attempts. Tokens require both input and output. Unknown totals stay null. Model identities are opaque. Costs of joint attempts can appear in more than one row and cannot be summed across skills. |
+| `follow_up` | Advice for this version and client. Reading the report cannot schedule a change. |
+
+An unambiguous observed failure or correction without conflicting evidence
+gives `improve`. The existing worker still checks the approved scope and
+training evidence. A judge's suggestion alone cannot trigger a revision.
+If there is no contrary evidence, a successful observed task with supported
+application and a positive effect estimate gives `keep`. Use `monitor` for
+inconclusive results, including conflicts. A version without observed loads
+has no task row.
 
 For example, ten supported applications with six measured outcomes and
 four first-pass successes give coverage 6/10 and a first-pass rate of 4/6.
@@ -351,6 +360,27 @@ model mix and missing observations on each side before interpreting
 resource changes per loaded task. This estimate never requests a control
 run. `controlled_comparison` stays `not_measured` and `controlled_delta`
 stays null even for a positive observation.
+
+### Publication comparisons
+
+`current_assessment.publication_comparisons` reports existing verification
+pairs separately, even before the first later use. Match the candidate ID,
+source and snapshot hashes. SkillCraft checks the local publication record
+and the saved benchmark digest. It omits missing, incomplete or incompatible
+comparisons. A change to the live assessment never rewrites the publication
+record or launches another comparison.
+
+For each baseline (`without_skill` and, for a revision, `previous_skill`),
+`pairs` counts matched cases and repeats. For `pass_rate` and `tokens`,
+`delta` is the mean of the published version minus the baseline on the same
+runs. A negative token delta means fewer executor tokens during verification.
+It excludes optimizer and grading costs. Missing measurements leave the
+delta null. These reports do not store executor tool counts, so the
+`tool_calls` values are null.
+
+`dataset_scope: verification_cases` does not identify a data split.
+`mixed_training_holdout` combines training and withheld cases in periodic
+verification. Neither result establishes a gain on later tasks.
 
 ## First-pass success
 
