@@ -344,6 +344,18 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(edited, tree_hash(self.live))
         self.assertEqual('needs_review', report['items'][0]['status'])
 
+    def test_stale_review_never_undoes_a_pin(self):
+        from scripts.learning_curator import dispatch
+
+        self.interrupt_exchange()
+        installed = tree_hash(self.live)
+        dispatch('pin', root=self.project, skill=self.live.name, source=self.live.relative_to(self.project).as_posix())
+        with patch.object(candidates, 'rollback_candidate') as restore:
+            self.assertEqual('needs_review', self.review(2)['items'][0]['status'])
+            self.assertEqual('needs_review', self.review(2)['items'][0]['status'])
+            restore.assert_not_called()
+        self.assertEqual(installed, tree_hash(self.live))
+
     def test_changed_case_approval_closes_the_old_selection(self):
         self.publish('Use the word correct.')
         cohort = self.interrupt_audit(1)

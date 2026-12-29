@@ -208,6 +208,66 @@ class SelectionTests(unittest.TestCase):
         cases[self.live.name]['holdout']['sha256'] = 'updated'
         self.assertIn(self.live.name, selection.opportunities(config, None, seen))
 
+    def test_legacy_description_is_carried_over_before_replacing_approval(self):
+        self.approved_cases()
+        other = self.fx.project / 'other.json'
+        data = read_json(self.fx.project / 'train.json')
+        data['evals'][0]['prompt'] = 'Sort these unrelated records.'
+        write_json(other, data)
+        self.auto['cases']['other'] = dict(self.auto['cases'][self.live.name], train=other.name)
+        self.fx.enroll()
+        old = learning.config_for(self.fx.project)
+        legacy = 'description:' + learning_worker.fingerprint(
+            [str(self.live), self.before, old['fingerprint'], old['automation_inputs'], None])
+        with learning.connection(old) as db:
+            learning_periodic._ensure_review_state(db)
+            db.execute('INSERT INTO learning_periodic_seen(event_id,evidence_hash,regressed) VALUES (?,?,0)',
+                       (legacy, legacy))
+        data['evals'][0]['prompt'] = 'Count the unrelated records instead.'
+        write_json(other, data)
+        self.fx.enroll()
+        self.fx.review(1)
+        self.runner.assert_not_called()
+        train = self.fx.project / 'train.json'
+        train.write_text(train.read_text().replace('separate', 'updated'))
+        self.fx.enroll()
+        self.failure = 'no_miss'
+        self.fx.review(2)
+        self.runner.assert_called_once()
+
+    def test_description_recovery_stops_at_the_first_revoked_record(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.approved_cases()
+        with (patch.object(learning_candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.fx.review(1)
+        config = learning.config_for(self.fx.project)
+        state = config['state']
+        directory = state / 'periodic-reviews/1'
+        cohort = read_json(directory / 'cohort.json')
+        del cohort['approval_hash']
+        write_json(directory / 'cohort.json', cohort)
+        for i in range(3):
+            write_json(state / f'candidates/other-{i}/candidate.json', {'id': f'other-{i}'})
+        opened = []
+        read = learning.read_regular
+
+        def withdraw(path, *args, **kwargs):
+            result = read(path, *args, **kwargs)
+            if Path(path).name == 'candidate.json':
+                opened.append(path)
+                (state / 'enabled').unlink(missing_ok=True)
+            return result
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(learning, 'read_regular', side_effect=withdraw),
+              patch.object(learning_candidates, 'rollback_candidate') as restore, self.assertRaises(InspectionStopped)):
+            self.fx.review(1)
+        self.assertEqual(len(opened), 1)
+        restore.assert_not_called()
+
     def test_approved_selection_to_verified_publication(self):
         self.approved_cases()
         report = self.fx.review(1)

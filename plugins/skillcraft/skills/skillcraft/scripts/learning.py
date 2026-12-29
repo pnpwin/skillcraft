@@ -684,7 +684,7 @@ def _reject_out_of_project_fixtures(items, base, root):
             raise ValueError(f'Fixture source must be inside the approved project: {resolved}')
 
 
-def approval_record(config):
+def approval_record(config, *, previous=None):
     from scripts.learning_linked_publication import source_grant
 
     record = {'config_sha256': config['fingerprint'], 'validation': approval_inputs(config),
@@ -699,6 +699,14 @@ def approval_record(config):
         if config['automation'].get('reflect') is True:
             with connection(config) as db:
                 db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')
+                if previous and config['automation'].get('ab_before_apply') is True:
+                    from scripts.learning_description import preserve_completed_descriptions
+
+                    try:
+                        old = matching_marker(previous, config['fingerprint'])
+                    except UnicodeError:
+                        old = None
+                    preserve_completed_descriptions(config, db, old)
             record['activity_v1'] = True
             record['continuous_v1'] = True
     return record
@@ -2595,7 +2603,8 @@ def enable_learning(args, home):
 
         marker = config['state'] / 'enabled'
         if home is None or refresh_profile:
-            approval = approval_record(shared_config if refresh_profile else config)
+            approval = approval_record(shared_config if refresh_profile else config,
+                                       previous=shared_original if refresh_profile else profile_original)
             if refresh_profile:
                 changes.append((shared_path, shared_original,
                                 (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
@@ -2764,16 +2773,20 @@ def _published_comparison(config, state, record):
     return publication_comparison(state, record)
 
 
-def staged_candidates(state, *, limit=20, assessment=None):
+def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
     root = state / 'candidates'
     if not root.is_dir() or root.is_symlink():
         return []
     records = []
     for directory in root.iterdir():
+        if recheck is not None:
+            recheck()
         if not directory.is_dir() or directory.is_symlink():
             continue
         try:
             snapshot = read_regular(directory / 'candidate.json')
+            if recheck is not None:
+                recheck()
             record = json.loads(snapshot[0]) if snapshot else {}
             if not isinstance(record, dict) or record.get('id') != directory.name:
                 continue

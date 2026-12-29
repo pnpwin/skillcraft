@@ -1163,7 +1163,7 @@ def _interrupted_revision(config, plan, directory, reader):
         # Older selection receipts link back from the candidate, not vice versa.
         if not any(directory.glob('selection-*/selection.json')):
             return None
-        for item in staged_candidates(state, limit=None):
+        for item in staged_candidates(state, limit=None, recheck=lambda: _check_reader(reader)):
             _check_reader(reader)
             if (item['status'] != 'applying' or item['name'] != plan['name']
                     or item['verification']['reason'] != 'native_selection_gain'):
@@ -1191,6 +1191,7 @@ def _retire_exchange(config, plan, directory, reader, reload_config):
     from scripts.learning_promotion import checking_rollback
 
     record = _interrupted_revision(config, plan, directory, reader)
+    _check_reader(reader)
     if not record:
         return None
     name = plan['name']
@@ -1278,7 +1279,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     waiting_for_node = False
     for index, plan in enumerate(plans):
         prior = report['items'][index] if index < len(report['items']) else {}
-        if prior.get('finished'):
+        if prior.get('finished') or (stale_inputs and prior.get('status') == 'needs_review'):
             continue
         _check_reader(reader)
         latest, start = plan['latest'], plan.get('start')
