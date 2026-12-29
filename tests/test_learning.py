@@ -1181,6 +1181,69 @@ class LearningTest(unittest.TestCase):
         learning_worker.rollback_revision(self.config, revision['id'])
         self.assertEqual(tree_hash(self.source), before)
 
+    def test_scheduled_activation_rechecks_a_pin_and_keeps_unconsumed_evidence(self):
+        self.check_scheduled_pin(self.project)
+
+    def test_explicit_parent_source_respects_a_pin_in_the_child_project(self):
+        child = self.project / 'child'
+        target = child / '.agents/skills/demo'
+        target.parent.mkdir(parents=True)
+        self.source.rename(target)
+        self.source = target
+        self.markdown = target / 'SKILL.md'
+        write_json(child / learning.CONFIG, {
+            'schema_version': 1, 'enabled': True,
+            'skills': {'demo': {'source': '.agents/skills/demo', 'harnesses': {'codex': {'model': 'gpt-test'}}}},
+        })
+        self.configuration['skills']['demo']['source'] = 'child/.agents/skills/demo'
+        self.check_scheduled_pin(child)
+
+    def check_scheduled_pin(self, owner):
+        from scripts.learning_curator import dispatch
+
+        original = self.markdown.read_text()
+        self.markdown.write_text(original.replace('\n---\n', '\nmetadata: {provenance: skillcraft}\n---\n', 1))
+        self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': True}
+        write_json(self.project / learning.CONFIG, self.configuration)
+        self.config = learning.config_for(self.project, enrolling=True)
+        self.seed_worker()
+        before = tree_hash(self.source)
+
+        def model(*args, **kwargs):
+            decision = dispatch_learning_model(self.fake_proposal, *args, **kwargs)
+            if kwargs['mode'] != 'optimizer':
+                dispatch('pin', root=owner, skill='demo', source='.agents/skills/demo')
+            return decision
+
+        def probe(_root, harness, _models):
+            return lambda path, **kwargs: {'harness': harness, 'path': str(path), 'hash': tree_hash(path)}
+
+        with (patch.object(learning_worker, 'run_model', side_effect=model),
+              patch.object(learning_worker, 'run_quality', side_effect=self.fake_quality),
+              patch('scripts.learning_triggers.qualify', return_value={'trigger_validation': 'passed'}),
+              patch('scripts.learning_candidates.native_catalog_probe', side_effect=probe),
+              patch('scripts.learning_candidates.render_quality_review', side_effect=lambda path: path / 'review.html')):
+            result = learning_worker.work(self.config)['items'][0]['result']
+        self.assertEqual(tree_hash(self.source), before)
+        self.assertEqual(result['status'], 'blocked')
+        attempt = Path(result['candidate']['report']).parent
+        report = json.loads((attempt / 'report.json').read_text())
+        self.assertIn('pinned', report['reason'])
+        with learning.connection(self.config) as db:
+            consumed, = db.execute("SELECT consumed FROM evidence WHERE witness='correction'").fetchone()
+            self.assertFalse(consumed)
+            settings = self.config['skills']['demo']
+            for expected in ('blocked', 'applied'):
+                with patch('scripts.learning_candidates.native_catalog_probe', side_effect=probe):
+                    recovered = learning_worker.recover_attempt(
+                        attempt, self.source, self.config['state'], config=self.config,
+                        settings=settings, db=db, name='demo')
+                self.assertEqual(recovered, expected)
+                if expected == 'blocked':
+                    self.assertEqual(tree_hash(self.source), before)
+                    dispatch('unpin', root=owner, skill='demo')
+        self.assertNotEqual(tree_hash(self.source), before)
+
     def test_scheduled_revision_drafts_without_ab_when_disabled(self):
         self.configuration['automation'] = {'improve': True, 'auto_apply': True, 'ab_before_apply': False}
         write_json(self.project / learning.CONFIG, self.configuration)

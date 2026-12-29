@@ -1503,6 +1503,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                         scheduled=scheduled, metadata_stamp=metadata_stamp)
 
             report['promotion'] = promote(source, candidate, version, config['state'],
+                                          curator_root=config['root'],
                                           track_directory_identity=scheduled,
                                           expected_candidate_hash=candidate_hash,
                                           expected_source_modes=source_modes,
@@ -1623,6 +1624,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                         or tree_modes(candidate) != intent.get('candidate_modes')):
                     raise ValueError('Verified activation no longer matches the current policy or package')
                 promote(source, candidate, intent['before_hash'], state,
+                        curator_root=config['root'],
                         track_directory_identity=True,
                         expected_candidate_hash=intent['after_hash'],
                         expected_source_modes=report.get('source_modes'),
@@ -1684,7 +1686,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                     raise ValueError('Unverified catalog rollback; activation was not replayed')
                 current_hash = _tree_hash(source)
                 if current_hash == record.get('before_hash'):
-                    if not report.get('scheduled') or not intent_path.is_file():
+                    if not config or not report.get('scheduled') or not intent_path.is_file():
                         raise ValueError('Promotion was not activated and its verified candidate is unavailable')
                     intent = read_json(intent_path)
                     candidate = Path(report['candidate']).resolve(strict=True)
@@ -1697,6 +1699,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                             or tree_modes(candidate) != checked_modes):
                         raise ValueError('Promotion was not activated and its verified candidate is unavailable')
                     record = promote(source, candidate, record['before_hash'], state,
+                                     curator_root=config['root'],
                                      track_directory_identity=True,
                                      expected_candidate_hash=record['after_hash'],
                                      expected_source_modes=record.get('before_modes'),

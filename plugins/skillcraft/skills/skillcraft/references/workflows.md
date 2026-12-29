@@ -572,13 +572,15 @@ flowchart TD
     EXISTING -->|No| RECHECK
     PRESERVE -->|Approved for exact source, candidate, and policy| RECHECK
     PRESERVE -->|Missing or rejected| PREVIEW
-    RECHECK -->|Match| NATIVE["Write exact native catalog path and verify path and content hash"]
+    RECHECK -->|Match| PINNED{"Is this revision target pinned in Curator?"}
+    PINNED -->|Yes| PREVIEW
+    PINNED -->|No or new package| NATIVE["Write exact native catalog path and verify path and content hash"]
     RECHECK -->|Mismatch| PREVIEW
     NATIVE -->|Match; A/B skipped| CHECKED["Record applied_checked"]
     NATIVE -->|Match; A/B passed| VERIFIED["Record verified publication"]
     NATIVE -->|Mismatch| RESTORE["Restore prior content from rollback data"]
-    NATIVE -->|Interrupted| RECOVER["Resume from saved intent; recheck required review and hashes before retrying a write"]
-    RECOVER --> NATIVE
+    NATIVE -->|Interrupted| RECOVER["Recheck the saved intent, review and hashes before retrying a write"]
+    RECOVER --> PINNED
     ANY -->|Ordinary creation| AUTHOR_CHECK{"Do the source turns or author input overlap an existing holdout?"}
     AUTHOR_CHECK -->|Yes| WAIT_CREATION["Keep the evidence and wait for independent checks without calling the author"]
     AUTHOR_CHECK -->|No or no holdout yet| ORDINARY["Draft from approved training evidence"]
@@ -722,7 +724,9 @@ flowchart TD
     G -->|No| END
     G -->|Yes| PRESERVE{"Independent preservation review passes?"}
     PRESERVE -->|Missing or rejected| END
-    PRESERVE -->|Approved| PUB["Recheck the review and publish with native checks and rollback protection"]
+    PRESERVE -->|Approved| PIN{"Is the exact source pinned?"}
+    PIN -->|Yes| END
+    PIN -->|No| PUB["Recheck approval and publish with native checks and rollback protection"]
 ```
 
 The periodic deadline is separate from the ordinary batch and a forced review
@@ -789,6 +793,7 @@ an ID for manual verification or apply. Reflected drafts already have an ID.
 
 Curator operations are separate from Learning publication: `curate` reports
 local skills, duplicate signals, pins, and archive protection and eligibility. Use `pin` and
-`unpin` to manage archive eligibility. `archive` requires an explicit command and
+`unpin` to control automatic revisions, regression rollback and archival for a local
+source. `archive` requires an explicit command and
 an unpinned, non-symlinked skill created and applied by SkillCraft in a
 supported local skill root. `restore` names the resulting archive ID.

@@ -6,7 +6,6 @@ Archive and restore operate on complete, locally managed package directories.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +13,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 
 
 SKILL_ROOTS = (".agents/skills", ".codex/skills", ".hermes/skills",
@@ -129,7 +128,7 @@ def archived_skill_source(root: Path, name: str, source: str) -> bool:
 
 
 @contextmanager
-def _mutation_lock(root: Path):
+def _mutation_lock(root: Path, *, source: Path | None = None):
     """Serialize curator metadata changes and package moves for this root."""
     import fcntl
 
@@ -140,10 +139,62 @@ def _mutation_lock(root: Path):
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        # Also exclude automatic swaps between hashing a package and moving it.
+        with ExitStack() as locks:
+            for scope in _revision_roots(root, source) if source is not None else (root,):
+                locks.enter_context(_pin_lock(scope, wait=True))
+            yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+@contextmanager
+def _pin_lock(root: Path, *, wait: bool):
+    """Serialize Curator mutations and exchanges without writing into a linked owner project."""
+    import fcntl
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Curator is busy. Retry the automatic revision later.") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def _revision_roots(root: Path | None, source: Path) -> list[Path]:
+    """Include the native owner even when an alias or a parent selected the package."""
+    roots = {_root(root)} if root is not None else set()
+    # Local discovery allows one nested category only for Hermes.
+    for layout in SKILL_ROOTS:
+        if source.parent.match(layout):
+            roots.add(source.parents[len(Path(layout).parts)])
+    if source.parent.parent.match('.hermes/skills'):
+        roots.add(source.parents[3])
+    return sorted(roots)
+
+
+def pinned_source(root: Path | None, source: Path) -> bool:
+    """A Curator pin protects one local path, independent of discovery settings."""
+    for scope in _revision_roots(root, source):
+        _, manifest = _manifest(scope)
+        if source.relative_to(scope).as_posix() in manifest['pins'].values():
+            return True
+    return False
+
+
+@contextmanager
+def automatic_revision(root: Path | None, source: Path):
+    # Never wait while holding publication locks at the final exchange.
+    with ExitStack() as locks:
+        for scope in _revision_roots(root, source):
+            locks.enter_context(_pin_lock(scope, wait=False))
+        if pinned_source(root, source):
+            raise ValueError("A pinned skill cannot be replaced automatically")
+        yield
 
 
 def _rename_noreplace(source: Path, destination: Path) -> None:
@@ -530,7 +581,7 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
             raise ValueError("curator_archive_replacement_requires_evaluation")
         check_destination()
     archive_id = uuid.uuid4().hex
-    state = _state(root)
+    _state(root)
     archive_dir = _inside_no_links(root, Path(".skillcraft/curator/archives") / archive_id, exists=False)
     target = archive_dir / skill
     if target.exists() or target.is_symlink():

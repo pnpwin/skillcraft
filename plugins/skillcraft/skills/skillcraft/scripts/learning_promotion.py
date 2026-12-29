@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import ctypes
 import hashlib
@@ -554,15 +554,25 @@ def promote(source: Path, candidate: Path, expected_hash: str, state: Path, *,
             expected_source_modes: str | None = None,
             expected_candidate_modes: str | None = None,
             track_directory_identity: bool = False,
+            curator_root: Path | None = None,
             before_write=None) -> dict:
     """Atomically exchange snapshots if source still matches its expected hash."""
     source, candidate, state = Path(source).absolute(), Path(candidate).absolute(), Path(state).absolute()
     descriptor = _lock(state)
     try:
-        return _promote_locked(source, candidate, expected_hash, state, expected_candidate_hash, record_path,
-                               expected_source_modes=expected_source_modes,
-                               expected_candidate_modes=expected_candidate_modes,
-                               track_directory_identity=track_directory_identity, before_write=before_write)
+        with ExitStack() as locks:
+            def authorize(live, staged):
+                if before_write is not None:
+                    before_write(live, staged)
+                if curator_root is not None:
+                    from scripts.learning_curator import automatic_revision
+
+                    locks.enter_context(automatic_revision(curator_root, live))
+
+            return _promote_locked(source, candidate, expected_hash, state, expected_candidate_hash, record_path,
+                                   expected_source_modes=expected_source_modes,
+                                   expected_candidate_modes=expected_candidate_modes,
+                                   track_directory_identity=track_directory_identity, before_write=authorize)
     finally:
         os.close(descriptor)
 

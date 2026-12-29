@@ -1662,7 +1662,20 @@ this way. The term IP is allowed, but addresses and numeric literals are not.
 
 Review curator recommendations before changing the active skill set. `curate`
 reports local inventory, duplicate signals, pins, and archive eligibility.
-Use `pin` and `unpin` to manage archive eligibility. Archiving requires an
+Use `pin` to keep the selected package at its current path. A Curator pin
+prevents automatic revisions, regression rollback and archival of that
+source. It is separate from selecting a path with `skills.<name>.source`.
+The pin follows the exact native package even when a parent project
+selects it directly or another project points to it through a linked skill.
+Observations and audits can continue. Scheduled Improve leaves the evidence
+available. A periodic improvement with a reproducible training problem can
+report `pinned`. A pin added during verification blocks the automatic write.
+Use `unpin` to allow a later pass under the current policy, or apply a
+specific candidate manually with its usual checks.
+When a pin is added after the directory exchange, SkillCraft must still
+finish the native catalog check or restore an unverified replacement.
+
+Archiving requires an
 explicit command and accepts only unpinned, non-symlinked
 packages in supported local skill roots with provenance showing that SkillCraft
 created and applied the skill. An explicitly enrolled skill stays in the policy

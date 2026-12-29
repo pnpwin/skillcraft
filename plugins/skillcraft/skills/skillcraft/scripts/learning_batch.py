@@ -982,6 +982,7 @@ def _filter_reflection_holdout(config, db, observations):
 
 def _improve_groups(config, db, automation):
     from scripts.learning import scheduled_source_allowed, skill_source
+    from scripts.learning_curator import pinned_source
     from scripts.learning_worker import unique_batch
 
     if automation.get("improve") is not True or not _table_exists(db, "evidence"):
@@ -991,7 +992,11 @@ def _improve_groups(config, db, automation):
         try:
             if not scheduled_source_allowed(config, name, settings):
                 continue
-            version = tree_hash(skill_source(config, settings))
+            source = skill_source(config, settings)
+            if (automation.get('auto_apply') and settings.get('auto_apply') is not False
+                    and 'linked_target' not in settings and pinned_source(config['root'], source)):
+                continue
+            version = tree_hash(source)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             continue
         rows = db.execute(

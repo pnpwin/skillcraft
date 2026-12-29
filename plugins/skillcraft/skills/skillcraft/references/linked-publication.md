@@ -80,6 +80,12 @@ protected behavior cases require it. Ordinary instrumental Reflect exports
 a checked proposal for the source owner. Scheduled A/B revisions still use
 the configured behavior and trigger gates.
 
+A Curator pin on the owner's exact local source prevents an automatic
+replacement through another project's alias. This also covers native skill
+directories without a Learning enrollment. When the pin is present at
+export, SkillCraft keeps the reviewed patch for the owner.
+It checks the pin again before exchanging directories.
+
 The source and private state must share a filesystem supporting atomic
 directory exchange. Before activation, SkillCraft revalidates the approval,
 alias, snapshot hashes, file modes, and independent review. It checks the
