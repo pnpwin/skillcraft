@@ -635,12 +635,47 @@ class AssessmentTests(unittest.TestCase):
         self.opt_in()
         self.turn('answer', answer=r'{"note": "fixture\u0040example.invalid"}')
         self.turn('question', prompt=r'{"note": "https\u003a//example.invalid/file"}')
+        self.turn('literal-answer', answer='{"note": "fixture@example.invalid"}')
+        self.turn('literal-question', prompt='{"note": "https://example.invalid/file"}')
+        # A long answer has already gone through the history formatter
+        # before the judge reads it. It must not become a new eligible task.
+        self.turn('extended', answer='Details. ' * 90 + r'{"note": "fixture\u0040example.invalid"}')
         self.turn('ordinary', prompt=json.dumps({'note': 'Итоги по ведомости'}))
         with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
             self.assertEqual(self.pending()['results'], {'judged': 1})
             self.assertEqual(model.call_count, 1)
             self.assertNotIn('example.invalid', model.call_args.args[0])
+            request = json.loads(model.call_args.args[0].splitlines()[-1])['request']
+            self.assertEqual(json.loads(request), {'note': 'Итоги по ведомости'})
             self.assertTrue(model.call_args.kwargs.get('isolated_judge'))
+
+    def test_json_masking_upgrade_does_not_repeat_an_earlier_judgment(self):
+        self.opt_in()
+        answer = 'Approved 8, Pending 7. ' + json.dumps({'note': 'https://example.invalid/file\nTotals'})
+        self.turn('earlier', answer=answer)
+
+        def previous(text, held):
+            return 'Approved 8, Pending 7. {"note": "[redacted]"}' if text == answer else text.strip()
+
+        def quote_totals(prompt, output, model, **options):
+            run = self.judge(prompt, output, model, **options)
+            path = output / 'response.txt'
+            write_json(path, {**json.loads(path.read_text()), 'result': 'Approved 8, Pending 7.'})
+            return run
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=quote_totals) as model:
+            with patch('scripts.learning_benefit_judge._judge_text', side_effect=previous):
+                self.assertEqual(self.pending()['results'], {'judged': 1})
+            with learning.connection(self.config) as db:
+                saved, = db.execute('SELECT * FROM benefit_jobs')
+                self.assertIsNotNone(saved['decision'])
+            self.assertEqual(self.pending()['results'], {})
+            self.assertEqual(model.call_count, 1)
+            # The journal retains the charge and verdict. It cannot certify
+            # a different excerpt after the representation changed.
+            self.assertEqual(self.summary()['versions'][0]['measured_tasks'], 0)
+            with learning.connection(self.config) as db:
+                self.assertEqual(db.execute('SELECT * FROM benefit_jobs').fetchall(), [saved])
 
     def test_isolated_judgment_requires_a_structured_text_only_request(self):
         from scripts import runtime

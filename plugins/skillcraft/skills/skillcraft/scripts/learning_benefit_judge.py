@@ -6,7 +6,7 @@ import re
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from scripts import learning, learning_benefit_store as store, learning_tasks
+from scripts import learning, learning_benefit_store as store, learning_history_patterns as patterns, learning_tasks
 from scripts.learning_assessment import EFFECTS, attempts
 from scripts.learning_automation import automation_approval, benefit_budget, capture_tasks, options, permits
 from scripts.learning_benefit_evidence import reflect_reviews
@@ -83,6 +83,17 @@ def _allowed(config):
                                            or config.get('task_profile') and policy['ab_before_apply'] is False))
 
 
+def _judge_text(raw, held):
+    # Check both sides of masking. A stored JSON string with an existing
+    # marker no longer tells us whether decoding changed its meaning.
+    if ('\\u' in raw or '\\/' in raw) and held(raw.strip()):
+        return None
+    text = _excerpt(raw, limit=None)
+    if '[redacted]' in text and any('[redacted]' in s[1] for s in patterns.JSON_STRING.finditer(text)):
+        return None
+    return text if not held(text) else None
+
+
 def _instructions(config, receipt, protect, held):
     source, name, version = receipt
     settings = config['skills'][name]
@@ -104,8 +115,7 @@ def _instructions(config, receipt, protect, held):
 
     if tree_hash(path, read_file=read_file) != version or not snapshot or protect(file, snapshot[0]):
         return None
-    text = _excerpt(snapshot[0].decode('utf-8-sig'), limit=None)
-    return text if not held(text) else None
+    return _judge_text(snapshot[0].decode('utf-8-sig'), held)
 
 
 def _protected(cases):
@@ -184,8 +194,8 @@ def _items(config, db, *, focus=None):
         task = entries.get((harness, a['session'], a['turn']))
         if not task or (harness == 'hermes') != bool(config.get('task_profile')):
             continue
-        request, answer = (_excerpt(task[k], limit=None) for k in ('prompt', 'answer'))
-        if not request or not answer or held(request) or held(answer):
+        request, answer = (_judge_text(task[k], held) for k in ('prompt', 'answer'))
+        if not request or not answer:
             continue
         # Every question about a shared delivery includes the same request
         # and answer. All participants must permit that exact runner.

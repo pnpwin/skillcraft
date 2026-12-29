@@ -5,18 +5,19 @@ import sys
 import unittest
 from contextlib import closing
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import REPO as ROOT
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA, main
 from scripts.learning_after_turn import enqueue_observations
-from scripts.learning_history import (_check_session_scope, _scope, history_observations, import_history,
+from scripts.learning_history import (_check_session_scope, _excerpt, _scope, history_observations, import_history,
                                       _store_observations, require_current_archive_consent)
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_observations import save_feedback
@@ -90,6 +91,122 @@ class LearningHistoryTests(unittest.TestCase):
         turns = [('quoted', 'Compare these two reports.', f'The original request was: {prompt}')]
         rows, inspected = history_observations([session(*turns)], ['quoted'], holdout=holdout)
         self.assertEqual((rows, inspected), ([], 1))
+
+    def test_equivalent_json_text_masks_only_the_private_span(self):
+        for value, spelling in (('fixture@example.invalid', r'fixture\u0040example.invalid'),
+                                ('https://example.invalid/file', r'https\u003a\/\/example.invalid\/file')):
+            with self.subTest(value=value):
+                literal = json.dumps({'notes': [{'text': '資料 ' + value + ' итоги'}], 'count': 3}, ensure_ascii=False)
+                alternate = literal.replace(value, spelling)
+                self.assertEqual(json.loads(literal), json.loads(alternate))
+                expected = literal.replace(value, '[redacted]')
+                for text in (literal, alternate):
+                    self.assertEqual(_excerpt('До ' + text + ' после'), 'До ' + expected + ' после')
+                    self.assertEqual(_excerpt(text[:-3]), expected[:-3])
+                    self.assertEqual(_excerpt(text.split(' итоги')[0]), expected.split(' итоги')[0])
+
+    def test_json_text_keeps_ordinary_spelling_and_clips_after_masking(self):
+        ordinary = json.dumps({'note': 'Заказы 📊 東京', 'count': 12})
+        self.assertEqual(_excerpt(ordinary), ordinary)
+        original = ordinary + r' {"note": "fixture\u0040example.invalid", "count": 3}'
+        safe = ordinary + ' {"note": "[redacted]", "count": 3}'
+        self.assertEqual(_excerpt(original, limit=None), safe)
+        self.assertEqual(_excerpt(original, limit=len(ordinary) + 17), safe[:len(ordinary) + 17])
+        for limit in (700, 4000):
+            prefix = 'a' * (limit - len(ordinary) - 16)
+            self.assertEqual(_excerpt(prefix + original, limit=limit), (prefix + safe)[:limit])
+
+    def test_json_text_preserves_unrelated_strings_and_repeated_fields(self):
+        body = r'{"field":"\u0414\u0430", "field":"fixture\u0040example.invalid", "field":"資料"}'
+        expected = r'{"field":"\u0414\u0430", "field":"[redacted]", "field":"資料"}'
+        self.assertEqual(_excerpt(body), expected)
+        self.assertEqual(_excerpt(expected), expected)
+
+    def test_history_checks_decoded_holdout_before_masking(self):
+        for prompt in ('Сверь два отчёта по проектам', 'Compare 𠮷 in two reports', 'Compare two\nproject reports'):
+            with self.subTest(prompt=prompt):
+                holdout = ({'id': 'case-1', 'prompt': prompt},)
+                text = 'Report. ' * 100 + json.dumps({'note': prompt})
+                rows, inspected = history_observations([session(('quoted', 'Compare them.', text))], ['quoted'],
+                                                       holdout=holdout)
+                self.assertEqual((rows, inspected), ([], 1))
+
+    def test_import_needs_full_json_check_when_an_old_preview_is_insufficient(self):
+        case = {'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'}
+        source = [session(('user', 'Compare these two reports.', 'Notes. ' * 120))]
+        checked, _ = history_observations(source, ['user'], holdout=[case])
+        old = sha256(json.dumps([case['id'], case['prompt'], []]).encode()).hexdigest()
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            item, = checked
+            _store_observations(db, [{**item, 'details': {**item['details'], 'history_holdout': [old]}}])
+            saved = db.execute('SELECT * FROM observations').fetchall()
+            self.assertEqual(_without_holdout(db, saved, [case]), [])
+            self.assertEqual(_without_holdout(db, saved, []), saved)
+            _store_observations(db, checked)
+            refreshed = db.execute('SELECT * FROM observations').fetchall()
+            self.assertEqual(_without_holdout(db, refreshed, [case]), refreshed)
+            self.assertEqual([r['id'] for r in refreshed], [saved[0]['id']])
+
+    def test_saved_import_is_filtered_again_without_changing_the_source(self):
+        original = r'{"note": "fixture\u0040example.invalid", "total": 12}'
+        row = evidence_row({'excerpt': original, 'details': dict(
+            prompt=original, answer=original, history_import=True, historical_context=True, review_turn='turn')})
+        before = dict(row)
+        evidence = _evidence(row)
+        self.assertEqual(row, before)
+        for field in ('request', 'answer', 'feedback'):
+            self.assertEqual(evidence[field], '{"note": "[redacted]", "total": 12}')
+
+    def test_reimport_refreshes_changed_mask_only_for_exact_full_source(self):
+        body = r'{"note": "fixture\u0040example.invalid", "total": 12}'
+        case = {'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'}
+        source = [{**session(('user', body, body)), 'history_profile': 'fixture'}]
+        checked, _ = history_observations(source, ['user'], holdout=[case])
+        item, = checked
+        old = {**item, 'excerpt': body, 'details': {
+            **item['details'], 'prompt': body, 'answer': body, 'history_holdout': []}}
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(JOURNAL_SCHEMA)
+            db.executescript(OBSERVATION_SCHEMA)
+            _store_observations(db, [old])
+            before, = db.execute('SELECT * FROM observations')
+            self.assertEqual(_without_holdout(db, [before], [case]), [])
+            other = [{**session(('user', body, body + ' ')), 'history_profile': 'fixture'}]
+            changed, _ = history_observations(other, ['user'], holdout=[case])
+            _store_observations(db, changed)
+            self.assertEqual(db.execute('SELECT * FROM observations').fetchall(), [before])
+            _store_observations(db, checked)
+            after, = db.execute('SELECT * FROM observations')
+            self.assertEqual(_without_holdout(db, [after], [case]), [after])
+            for key in ('id', 'witness', 'excerpt'):
+                self.assertEqual(before[key], after[key])
+            self.assertEqual(json.loads(after['details']), {
+                **json.loads(before['details']), 'history_holdout': item['details']['history_holdout']})
+            self.assertEqual(_evidence(after)['answer'], item['details']['answer'])
+
+    def test_saved_teaching_that_needs_masking_is_only_context(self):
+        original = (r'Remember this rule: For future sessions, always show the count before the note '
+                    r'{"note": "fixture\u0040example.invalid"}')
+        row = evidence_row({'excerpt': original, 'details': dict(
+            prompt=original, answer='', history_import=True, review_turn='turn')})
+        evidence = _evidence(row)
+        self.assertEqual(evidence['kind'], 'historical_context')
+        self.assertIn('[redacted]', evidence['request'])
+        self.assertNotIn('example.invalid', evidence['feedback'])
+
+    def test_saved_rule_authority_is_independent_of_preview_formatting(self):
+        start = 'Remember this rule: For future sessions, always show the count before the note'
+        for suffix in ('  ', ' and field' + ' names' * 120):
+            original = start + suffix
+            row = evidence_row({'excerpt': original, 'details': dict(
+                prompt=original, answer='', history_import=True, review_turn='turn')})
+            evidence = _evidence(row)
+            self.assertEqual(evidence['kind'], 'user_rule')
+            self.assertLessEqual(len(evidence['request']), 700)
 
     def test_imported_history_covers_candidate_holdout_subset_without_group_identity(self):
         holdout = ({'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'},

@@ -184,7 +184,8 @@ flowchart TD
     MORE -->|Yes| READY_JUDGE{"Exact local snapshot, unprotected pair, approved runner and both budgets?"}
     READY_JUDGE -->|Prompt over 128,000 bytes or full daily limit| NEXT_JUDGE["Skip without charging and consider later jobs"]
     NEXT_JUDGE --> CURRENT_ESTIMATE
-    READY_JUDGE -->|Temporary exhaustion or missing requirements| CURRENT_ESTIMATE
+    READY_JUDGE -->|Masked JSON, ambiguous decoding or missing requirements| CURRENT_ESTIMATE
+    READY_JUDGE -->|Temporary exhaustion| CURRENT_ESTIMATE
     READY_JUDGE -->|Yes| CLEAN_JUDGE{"Fresh text-only context confirmed by the adapter?"}
     CLEAN_JUDGE -->|No| CURRENT_ESTIMATE
     CLEAN_JUDGE -->|Yes| ASK_STEP["Assess one skill in a fresh text-only request and check citations"]
@@ -198,9 +199,9 @@ flowchart TD
     HISTORY -->|Yes| HISTORY_NATIVE["Read local Codex, OpenCode V2 or Hermes turns with native IDs"]
     HISTORY_NATIVE --> HISTORY_CHECK{"Selection complete and in scope?"}
     HISTORY_CHECK -->|No| HISTORY_STOP
-    HISTORY_CHECK -->|Yes| HISTORY_FILTER["Filter holdouts, exclusions and ineligible turns"]
+    HISTORY_CHECK -->|Yes| HISTORY_FILTER["Check holdouts in original and decoded text, enforce exclusions and mask private values before clipping"]
     HISTORY_FILTER -->|Preview| HISTORY_COUNTS["Return counts without retention or Reflect"]
-    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile under the project lock"]
+    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile, refresh full-source checks for unchanged imports under the project lock"]
     HISTORY_SAVE -->|Save| HISTORY_LATER["Leave eligible work queued without advancing live activity"]
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
