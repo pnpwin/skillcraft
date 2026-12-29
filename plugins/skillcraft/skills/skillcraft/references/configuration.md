@@ -819,6 +819,11 @@ actual wording. [Automatic description learning](learning.md#learning-when-to-se
 also checks the selected Codex client's `omit_skill_descriptions` setting and
 does not edit the profile.
 
+On both Codex clients, [text-only Learning requests](codex-runner.md)
+require an App Server that confirms `isolatedDynamicTools` before the first
+turn. If this check fails, update the selected Codex client. No extra
+setting is required. File-based evaluation keeps its usual permissions.
+
 Deterministic grading of an existing artifact can also run locally without a
 judge model. For Learning in Hermes, see the
 [profile enrollment and shared worker workflow](#hermes-learning-cycle).

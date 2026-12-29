@@ -12,6 +12,15 @@ from scripts import codex_runner
 
 
 class CodexRunnerTests(unittest.TestCase):
+    def test_text_only_is_a_structured_baseline_not_a_catalog_or_file_run(self):
+        request = {"schema_version": 1, "mode": "judge", "text_only": True, "model": {"id": "test"},
+                   "directory": "/tmp/work", "output": "/tmp/result", "output_schema": {"type": "object"}}
+        codex_runner._validate_request(request)
+        for change in ({"mode": "trigger"}, {"mode": "quality"}, {"operation": "probe"},
+                       {"text_only": "false"}, {"skill_path": "/tmp/skill/SKILL.md"}, {"output_schema": None}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "text-only"):
+                codex_runner._validate_request({**request, **change})
+
     def test_isolated_judge_needs_positive_confirmation_before_any_turn(self):
         params = {"ephemeral": True, "developerInstructions": "Judge only this answer."}
         thread = {"id": "test", "environments": [], "ephemeral": True, "turns": []}

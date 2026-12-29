@@ -404,7 +404,10 @@ flowchart TD
     OC_LOCAL -->|Next eligible pass| RECHECK
     BG_CHECK -->|Active or uncertain| BG_HOLD["Keep the item and release the database writer"]
     BG_HOLD -->|Recheck without new input| BG_CHECK
-    BG_CHECK -->|Client ready| BG_SLOT{"Provider slot available after rechecking current load?"}
+    BG_CHECK -->|Text-only Codex call| TEXT_CHECK{"Fresh thread with tool isolation confirmed?"}
+    TEXT_CHECK -->|No| TEXT_STOP["Report preflight error before admission"]
+    TEXT_CHECK -->|Yes| BG_SLOT
+    BG_CHECK -->|Other client or file workflow ready| BG_SLOT{"Provider slot available after rechecking current load?"}
     BG_SLOT -->|No| BG_HOLD
     BG_SLOT -->|Yes| BG_BUDGET{"Attempt still available?"}
     BG_BUDGET -->|No| BG_PENDING["Resume the same item when budget returns"]
@@ -412,6 +415,7 @@ flowchart TD
     BG_BUDGET -->|Changed demand| BG_HOLD
     BG_BUDGET -->|Yes| BG_ADMIT["Grant submission and hold the slot until the client finishes"]
     BG_ADMIT --> BG_TIMES
+    BG_ADMIT -->|Completed text-only Codex turn with tool activity or an incomplete stream| TEXT_ERROR["Reject the result and retain the attempt"]
     RECHECK -->|Automatic lesson retry| FOLLOWUP
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
