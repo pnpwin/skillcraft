@@ -281,6 +281,7 @@ class AssessmentTests(unittest.TestCase):
         self.turn('first')
         with (patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model,
               patch('scripts.learning_worker.run_model', side_effect=self.fail),
+              patch('scripts.learning_history_repeated.run_model', side_effect=self.fail),
               patch('scripts.runtime.run_model', side_effect=self.fail),
               patch('scripts.learning_batch._plan', return_value=[])):
             with learning.private_worker_file(self.config['state'] / 'worker.lock') as lock:
@@ -475,6 +476,7 @@ class AssessmentTests(unittest.TestCase):
         self.turn('first')
         with (patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model,
               patch('scripts.learning_worker.run_model', side_effect=self.fail),
+              patch('scripts.learning_history_repeated.run_model', side_effect=self.fail),
               patch('scripts.runtime.run_model', side_effect=self.fail),
               patch('scripts.learning_batch._plan', return_value=[])):
             report = learning_worker.work(self.config)
