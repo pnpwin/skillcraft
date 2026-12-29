@@ -204,7 +204,7 @@ class AssessmentTests(unittest.TestCase):
         self.turn('test', events=[self.measurement(8)])
         with learning.connection(self.config) as db:
             for text in ('8.5ms', '8,5ms', '8.5', '−8', '-8', '18', '8e3', '0.8', 'count8', '8x',
-                         '−1,8', 'log1,8', '-1,8', 'item=1.2,8', '1,234,8'):
+                         '−1,8', 'log1,8', '-1,8', 'item=1.2,8', '1,234,8', '8.e3', '8.E+03'):
                 with self.subTest(text=text):
                     self.assertIs(measurement_in_answer(db, ('codex', 'session', 'test'), text), False)
             for text in ('Count 8.', '8, 7', '8%', 'count=8'):

@@ -22,9 +22,9 @@ def measurement_in_answer(db, key, answer):
     value = measurement.get('value')
     if type(value) not in (int, float) or not -1e15 <= value <= 1e15:
         return None
-    # Neither part of a decimal (8.5ms, −1,8) is a standalone 8.
+    # Keep terminal punctuation, but reject parts of numbers (8.5ms, −1,8, 8.e3).
     literal = re.escape(str(value))
-    return bool(re.search(rf'(?<![\w.+−-])(?<!\d,){literal}(?!\w|[.,]\d)', answer))
+    return bool(re.search(rf'(?<![\w.+−-])(?<!\d,){literal}(?!\w|[.,]\w)', answer))
 
 
 def _retained(db, config, *, only=None):
