@@ -228,6 +228,27 @@ class CliTimeoutTests(CodexGoalFixture):
         self.finish()
         self.check_replay()
 
+    def test_missing_rollout_on_repeated_stop_cannot_supply_the_answer(self):
+        self.submit(None)
+        answer, terminal = self.end(OWNER)
+        self.write([user_item(OWNER, 'user.text', 'user', PROMPT), answer])
+        self.fail_stage = 'assistant'
+        self.capture.capture(dict(self.hook, last_assistant_message=ANSWER))
+        self.fail_stage = None
+        with patch.object(learning, 'wake'), patch('scripts.learning_scheduler.arm'):
+            self.capture.capture(dict(self.hook, transcript_path=None, last_assistant_message='Wrong repeat'))
+        self.assertFalse(self.entries())
+        self.capture.capture(dict(self.hook, last_assistant_message=ANSWER))
+        self.assertFalse(self.entries())
+        self.write([terminal])
+        self.check_replay()
+
+    def test_startup_without_a_timeout_skips_historical_message_text(self):
+        self.write([user_item(OWNER, 'user.text', 'user', PROMPT)] + self.end(OWNER))
+        self.hook.update(hook_event_name='SessionStart', turn_id=None)
+        with patch.object(learning_desktop, '_visible_answer', side_effect=AssertionError('historical answer')):
+            self.assertEqual(self.reconcile()['recovered'], 0)
+
     def test_no_timeout_does_not_authorize_an_import(self):
         self.submit(None)
         self.write([user_item(OWNER, 'user.text', 'user', PROMPT)] + self.end(OWNER))

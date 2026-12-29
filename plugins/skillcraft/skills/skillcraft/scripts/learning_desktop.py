@@ -686,6 +686,10 @@ def _scan(stream, size, offset, latest, stamp, session, project, current, *, str
                 if kind == 'turn_context' and isinstance(data.get('cwd'), str) and data['cwd'] != project:
                     # A return to the opening workspace still needs explicit typed provenance.
                     moved = True
+                if (token and active.context and kind == 'response_item' and data.get('type') == 'message'
+                        and data.get('role') in ('user', 'assistant')
+                        and not (cli and cli['timeout'].get('turn') == active.identity)):
+                    active.reject('non_composer_input')
                 active.consume(kind, data, session, project, row_start)
         except (AttributeError, KeyError, TypeError, UnicodeError, ValueError):
             if goal:

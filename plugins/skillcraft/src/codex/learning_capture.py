@@ -1712,18 +1712,21 @@ def capture(event):
         start_scheduler_lifecycle(script.with_name('learning_agent_lifecycle.py'))
     if automatic and not state_path:
         return 0
+    missed = state.get('cli_timeout')
+    if event_name in {'UserPromptSubmit', 'Stop'} and isinstance(missed, dict) and missed.get('turn') == turn:
+        # A redelivery cannot turn a timed-out request back into a direct
+        # write, even if the native transcript is temporarily unavailable.
+        if route == 'cli':
+            reconcile(python, script, project, event)
+        else:
+            diagnostic(project, 'reconcile', 'transcript_unavailable')
+        return 0
     if scoped_desktop:
         recovered = reconcile(python, script, project, event, desktop_live=prompt or event_name == 'Stop')
         if event_name == 'Stop' and (not recovered or recovered.get('latest') != turn):
             observe(python, script, {'project': project, 'desktop_stop': event})
         return 0
     if event_name == 'SessionStart':
-        reconcile(python, script, project, event)
-        return 0
-    missed = state.get('cli_timeout')
-    if route == 'cli' and isinstance(missed, dict) and missed.get('turn') == turn:
-        # A redelivered hook after timeout cannot replace the original
-        # prompt or complete a pending request with unverified hook text.
         reconcile(python, script, project, event)
         return 0
     if automatic and event_name == 'Stop' and state.get('pending_turn') != turn:
@@ -1751,11 +1754,9 @@ def capture(event):
         return 0
     # Keep one opaque binding for the in-flight CLI request. Only an actual
     # timeout marks it for recovery. A rejection or missing hook never does.
-    marker = None
-    if route == 'cli':
-        marker = state.get('cli_submit') if closing else None
-        if prompt and backfill and backfill.get('cli_submit') and isinstance(event.get('prompt'), str):
-            marker = hashlib.sha256((backfill['cli_submit'] + event['prompt']).encode()).hexdigest()
+    marker = state.get('cli_submit') if automatic and closing else None
+    if route == 'cli' and prompt and backfill and backfill.get('cli_submit') and isinstance(event.get('prompt'), str):
+        marker = hashlib.sha256((backfill['cli_submit'] + event['prompt']).encode()).hexdigest()
     retry = {}
     if isinstance(marker, str) and re.fullmatch('[a-f0-9]{64}', marker):
         retry['retry'] = state_path, {'turn': turn, 'marker': marker}
