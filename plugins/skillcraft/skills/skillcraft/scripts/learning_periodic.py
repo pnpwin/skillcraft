@@ -111,13 +111,23 @@ def _observation_receipt(row):
     return fingerprint([row['skill'], row['version'], row['witness'], row['case_id'], row['excerpt']])
 
 
+def _same_finding(observation, receipt):
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+    # Legacy Hermes IDs can coincide across profiles. Compare exactly the text
+    # retained by save_feedback, including any embedded null characters.
+    return (receipt is not None
+            and all(receipt[field] == observation[field] for field in ('case_id', 'kind', 'harness', 'session', 'turn'))
+            and (receipt['origin'] != 'session' or receipt['note'][:LEGACY_EXCERPT_LIMIT] == observation['excerpt']))
+
+
 def _evidence(db, config, name, version, *, active_review=False, handled=None):
-    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, evidence_witnesses
+    from scripts.learning_observations import evidence_witnesses
     from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
 
     observations = db.execute(
-        "SELECT o.*, u.receipt FROM observations o LEFT JOIN learning_periodic_used u ON o.id=u.observation_id "
-        "WHERE skill=? AND version=? AND (kind IN ('correction','failure') OR (? AND kind='success')) ORDER BY o.id",
+        "SELECT * FROM observations WHERE skill=? AND version=? "
+        "AND (kind IN ('correction','failure') OR (? AND kind='success')) ORDER BY id",
         (name, version, active_review),
     ).fetchall()
 
@@ -125,20 +135,19 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None):
     relation_turns = _holdout_relation_turns(db, config) if withheld else {}
     approved = _without_holdout(db, observations, withheld, relation_turns=relation_turns)
     # Scheduled Improve and periodic review may see two records of the same event.
-    # Legacy Hermes feedback IDs can coincide across profiles. Different retained
-    # corrections must never match just because their native IDs are identical.
-    consumed = set() if active_review else {
-        tuple(row) for row in db.execute(
-            "SELECT origin,witness,case_id,kind,CASE WHEN origin='session' THEN substr(note,1,?) END "
-            "FROM evidence WHERE skill=? AND version=? AND origin IN ('tool_check','session') "
-            "AND consumed=1 AND case_id IS NOT NULL", (LEGACY_EXCERPT_LIMIT, name, version))
+    used = {}
+    if not active_review and db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_periodic_used'").fetchone():
+        used = dict(db.execute("SELECT observation_id,receipt FROM learning_periodic_used "
+                               "JOIN observations ON id=observation_id WHERE skill=? AND version=?", (name, version)))
+    consumed = {} if active_review else {
+        (row['origin'], row['witness']): row for row in db.execute(
+            "SELECT origin,witness,case_id,kind,harness,session,turn,note FROM evidence WHERE skill=? AND version=? "
+            "AND origin IN ('tool_check','session') AND consumed=1 AND case_id IS NOT NULL", (name, version))
     }
     result = []
     for row in approved:
-        if not active_review and ((row['receipt'] and row['receipt'] == _observation_receipt(row))
-                                  or any((origin, key, row['case_id'], row['kind'],
-                                          row['excerpt'] if origin == 'session' else None) in consumed
-                                         for origin, key in evidence_witnesses(row))):
+        if ((row['id'] in used and used[row['id']] == _observation_receipt(row))
+                or (consumed and any(_same_finding(row, consumed.get(key)) for key in evidence_witnesses(row)))):
             if handled is not None:
                 handled.add(row['case_id'])
             continue
@@ -200,7 +209,7 @@ def _training_signals(audits, train, evidence, repeats):
 
 def _finish_training(db, plan, selected):
     """Only finish the exact evidence selected by _training_signals, never an entire turn."""
-    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, evidence_witnesses
+    from scripts.learning_observations import evidence_witnesses
 
     for case, item in selected.items():
         kind, _, key = item['id'].partition(':')
@@ -218,9 +227,10 @@ def _finish_training(db, plan, selected):
                 # The original correction can predate the successful reproduction.
                 # Consume the matching receipt without changing its original verdict.
                 for origin, witness in evidence_witnesses(row):
-                    db.execute("UPDATE evidence SET consumed=1 WHERE skill=? AND version=? AND case_id=? "
-                               "AND witness=? AND origin=? AND kind=? AND (origin!='session' OR substr(note,1,?)=?)",
-                               (*scope, witness, origin, row['kind'], LEGACY_EXCERPT_LIMIT, row['excerpt']))
+                    receipt = db.execute("SELECT * FROM evidence WHERE skill=? AND version=? AND case_id=? "
+                                         "AND witness=? AND origin=?", (*scope, witness, origin)).fetchone()
+                    if _same_finding(row, receipt):
+                        db.execute("UPDATE evidence SET consumed=1 WHERE id=?", (receipt['id'],))
 
 
 def _optimizer(options, settings, policy):
@@ -509,6 +519,9 @@ def _qualify(config, db, entry, candidate, live, current, splits, evals, item_di
 
 
 def _ensure_review_state(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS learning_periodic_used (
+        observation_id INTEGER PRIMARY KEY, receipt TEXT NOT NULL
+    )''')
     db.execute('''CREATE TABLE IF NOT EXISTS learning_periodic_targets (
         target TEXT NOT NULL, kind TEXT NOT NULL, review_id INTEGER NOT NULL,
         evidence_hash TEXT, PRIMARY KEY (target, kind)

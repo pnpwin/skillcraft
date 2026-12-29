@@ -569,16 +569,24 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertNotIn('Use the first literal.', self.optimizer_calls[0])
 
     def test_truncated_hermes_correction_cannot_prove_an_imported_receipt_matches(self):
-        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, write_observation
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        prefix = 'x' * LEGACY_EXCERPT_LIMIT
+        self._check_distinct_corrections(prefix, prefix + ' first.')
+
+    def test_imported_correction_is_not_equal_to_the_prefix_before_a_null_character(self):
+        self._check_distinct_corrections('Keep the literal.', 'Keep the literal.\x00 Additional correction.')
+
+    def _check_distinct_corrections(self, prefix, note):
+        from scripts.learning_observations import write_observation
 
         version = self.publish('Use the word pending.')['candidate_hash']
         config = learning.config_for(self.project)
-        prefix = 'x' * LEGACY_EXCERPT_LIMIT
         native = ['hermes', 's', 'reply', 'task', self.live.name, 'correction']
         identity = sha256(json.dumps(native, separators=(',', ':')).encode()).hexdigest()
         with learning.connection(config) as db:
             learning.record(db, 'hermes-import:' + identity, self.live.name, version, 'session', 'hermes', 's',
-                            'task', 'family', 'train', 'correction', prefix + ' first.')
+                            'task', 'family', 'train', 'correction', note)
             write_observation(db, 'hermes', 's', 'task', 'reply', 'correction', self.live.name, 'family',
                               bindings={self.live.name: version}, case_id='train', excerpt=prefix,
                               details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': 'reply'})

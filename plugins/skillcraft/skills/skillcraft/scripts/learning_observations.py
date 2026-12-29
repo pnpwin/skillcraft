@@ -39,9 +39,6 @@ CREATE TABLE IF NOT EXISTS observations (
     independent TEXT NOT NULL, excerpt TEXT NOT NULL, case_id TEXT,
     details TEXT NOT NULL DEFAULT '{}'
 );
-CREATE TABLE IF NOT EXISTS learning_periodic_used (
-    observation_id INTEGER PRIMARY KEY, receipt TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS protected_session_cases (
     skill TEXT NOT NULL, version TEXT NOT NULL, family TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(skill, version, family)
