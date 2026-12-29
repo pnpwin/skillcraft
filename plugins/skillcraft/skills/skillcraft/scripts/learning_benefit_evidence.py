@@ -1,5 +1,6 @@
 """Bind independent checks to a retained delivery, never to the proposed patch."""
 import json
+import re
 
 from scripts import learning_deliverables as delivered
 from scripts.learning_history import _excerpt
@@ -7,7 +8,26 @@ from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
 
 
-def _retained(db, config):
+def measurement_in_answer(db, key, answer):
+    """Only a single reported measurement can supply this literal-presence hint."""
+    from scripts.learning_turn_facts import turn_facts
+
+    actions = turn_facts(db, *key)['actions']
+    reads = [a for a in actions if isinstance(a, dict) and a.get('area') == 'data' and a.get('status') == 'ok']
+    if len(reads) != 1 or not isinstance(report := reads[0].get('reported'), dict):
+        return None
+    measurement = report.get('measurement')
+    if not isinstance(measurement, dict):
+        return None
+    value = measurement.get('value')
+    if type(value) not in (int, float) or not -1e15 <= value <= 1e15:
+        return None
+    # Keep terminal punctuation, but reject parts of numbers (8.5ms, −1,8, 8.e3).
+    literal = re.escape(str(value))
+    return bool(re.search(rf'(?<![\w.+−-])(?<!\d,){literal}(?!\w|[.,]\w)', answer))
+
+
+def _retained(db, config, *, only=None):
     """Match the actual delivered text, including a verified resumed Goal."""
     from scripts.learning_codex_continuity import sources
 
@@ -23,7 +43,9 @@ def _retained(db, config):
         JOIN observed_turns t ON t.harness=u.harness AND t.session=u.session AND t.turn=u.turn
         LEFT JOIN task_prompts p ON p.seq=u.seq LEFT JOIN task_answers r ON r.seq=v.seq AND r.complete=1
         WHERE a.origin='live' AND a.state='completed' AND u.role='user' AND v.role='assistant' AND u.seq<v.seq
-          AND t.prompt=u.excerpt AND t.answer=v.excerpt"""):
+          AND t.prompt=u.excerpt AND t.answer=v.excerpt
+          AND (? IS NULL OR a.id IN (SELECT value FROM json_each(?)))""",
+                          (None, None) if only is None else (1, json.dumps(sorted(only)))):
         if (len(row['prompt']) >= LEGACY_EXCERPT_LIMIT and not row['request']
                 or len(row['answer']) >= LEGACY_EXCERPT_LIMIT and not row['result']):
             continue

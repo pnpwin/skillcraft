@@ -161,7 +161,8 @@ class DeliverableTests(unittest.TestCase):
                 'instruction_effect': 'harmed' if verdict == 'failure' else 'helped',
                 'instruction': self.old, 'requirement': self.request, 'result': self.answer,
                 'check': 'Compare the labelled fraction with the input.',
-                'alternative': 'The task also asked for a denominator.', 'avoidable_work': '', 'possible_error': '',
+                'alternative': 'The task also asked for a denominator.', 'avoidable_work': 'unknown',
+                'possible_error': 'unknown', 'improvement': 'none',
                 'references': ['request', 'answer', 'instructions']})
             return {'status': 'completed'}
 

@@ -129,7 +129,7 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(options['mode'], 'judge')
         self.assertEqual(model, self.automation['harnesses'][options['harness']]['model'])
         data = json.loads(prompt.splitlines()[-1])
-        self.assertEqual(set(data), {'request', 'answer', 'skill', 'instructions', 'events'})
+        self.assertEqual(set(data) - {'measurement_in_answer'}, {'request', 'answer', 'skill', 'instructions', 'events'})
         self.assertNotIn(str(self.project), prompt)
         output.mkdir()
         correct = data['answer'] == 'Approved 8, Pending 7.'
@@ -139,9 +139,10 @@ class AssessmentTests(unittest.TestCase):
             'instruction_effect': 'helped' if correct else 'neutral', 'applied': True,
             'requirement': data['request'], 'result': data['answer'],
             'instruction': 'Label the two counts Approved and Pending.',
-            'check': 'Compare the labelled counts with 8 and 7.', 'avoidable_work': '', 'possible_error': '',
+            'check': 'Compare the labelled counts with 8 and 7.', 'avoidable_work': 'none',
+            'possible_error': 'unknown', 'improvement': 'none',
             'alternative': 'The labels could also come from the request.',
-            'references': ['request', 'answer', 'instructions']})
+            'references': ['request', 'answer', 'instructions', *(e['id'] for e in data['events'])]})
         write_json(output / 'usage.json', {'executor': {'total_tokens': 123, 'cost': 0.02}})
         return {'status': 'completed'}
 
@@ -173,6 +174,224 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(model.call_count, 2)
             self.assertFalse(self.config['automation']['ab_before_apply'])
             self.assertFalse(self.config['automation']['auto_apply'])
+
+    @staticmethod
+    def measurement(value, tool_id='query'):
+        return {'tool': 'mcp__metrics__query', 'id': tool_id, 'completed': True, 'status': 'ok',
+                'result_sample': json.dumps({'value': value, 'period': 'hour', 'unit': 'count',
+                                              'other': 'raw output must stay local'})}
+
+    def test_tool_measurement_is_a_local_literal_check_not_an_extra_number(self):
+        from scripts import learning_benefit_judge as judge
+
+        self.opt_in()
+        for i, value in enumerate((8, 16, -8, 8.5)):
+            self.turn(str(i), events=[self.measurement(value)])
+        self.turn('ambiguous', events=[self.measurement(8), self.measurement(42, 'other')])
+        self.turn('part', events=[self.measurement(8)], answer='Approved 18, Pending 8.7.')
+        self.turn('no_call', events=[dict(self.measurement(8), completed=False)])
+        with learning.connection(self.config) as db:
+            inputs = [item['prompt'].rsplit('\n', 1) for item in judge._items(self.config, db)]
+        data = [json.loads(payload) for _, payload in inputs]
+        for (rubric, _), row in zip(inputs, data):
+            self.assertEqual('measurement_in_answer' in rubric, 'measurement_in_answer' in row)
+        self.assertEqual([x.get('measurement_in_answer') for x in data],
+                         [True, False, False, False, None, False, None])
+        self.assertEqual({**data[0], 'measurement_in_answer': False}, data[1])
+        self.assertNotIn('raw output', json.dumps(data))
+        self.assertNotIn('"value"', json.dumps(data))
+
+    def test_measurement_never_matches_the_prefix_of_a_numeric_literal(self):
+        from scripts.learning_benefit_evidence import measurement_in_answer
+
+        self.turn('test', events=[self.measurement(8)])
+        with learning.connection(self.config) as db:
+            for text in ('8.5ms', '8,5ms', '8.5', '−8', '-8', '18', '8e3', '0.8', 'count8', '8x',
+                         '−1,8', 'log1,8', '-1,8', 'item=1.2,8', '1,234,8', '8.e3', '8.E+03'):
+                with self.subTest(text=text):
+                    self.assertIs(measurement_in_answer(db, ('codex', 'session', 'test'), text), False)
+            for text in ('Count 8.', '8, 7', '8%', 'count=8'):
+                with self.subTest(text=text):
+                    self.assertIs(measurement_in_answer(db, ('codex', 'session', 'test'), text), True)
+
+    def test_repeated_native_id_does_not_invent_an_observed_correction(self):
+        from scripts import learning_journal
+
+        for turn in ('start', 'finish'):
+            key = self.project, 'codex', 'session', turn
+            learning.observe(*key, 'user', 'Report totals.', [])
+            learning.observe(*key, 'assistant', 'Approved 8.', self.inventory[:1],
+                             capture_facts={'journal': {'task_id': 'same', 'client': 'codex_cli'}})
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT id FROM outcome_attempts WHERE ordinal=2').fetchone()
+            learning_journal._event(db, attempt, learning_journal._digest('checked'),
+                                    'verdict', 'artifact', 'success', artifact='a' * 64)
+        row, = self.summary()['versions']
+        self.assertEqual(row['observed_outcomes']['success'], 1)
+        self.assertEqual(row['observed_outcomes']['corrected'], 0)
+
+    def test_mirror_requires_the_same_cited_events_in_both_journals(self):
+        from scripts import learning_profile
+
+        self.opt_in(harnesses=['hermes'])
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        self.cli('enable', profile, '--auto-import')
+        event = {'id': 'read', 'tool': 'read', 'completed': True, 'status': 'ok'}
+        self.turn('one', client='hermes', profile=profile, events=[event])
+        scope = learning_profile.profile_context(self.project, profile)
+
+        def fresh():
+            return learning_profile.profile_policy(scope)
+
+        def copy_count():
+            learning.import_hermes(self.project, profile, completed_session='session', automatic=True)
+            with learning.connection(self.config) as db:
+                return db.execute("SELECT COUNT(*) FROM benefit_jobs WHERE status='mirror'").fetchone()[0]
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending(config=fresh(), reload_config=fresh)['results'], {'judged': 1})
+            self.assertEqual(copy_count(), 1)
+            with learning.connection(fresh()) as db:
+                raw, = db.execute('SELECT decision FROM benefit_jobs').fetchone()
+                wrong = dict(json.loads(raw), event_ids=['a' * 64])
+                db.execute('UPDATE benefit_jobs SET decision=?', (json.dumps(wrong),))
+            self.assertEqual(copy_count(), 0)
+            with learning.connection(fresh()) as db:
+                db.execute('UPDATE benefit_jobs SET decision=?', (raw,))
+            self.assertEqual(copy_count(), 1)
+            with learning.connection(fresh()) as db:
+                db.execute("UPDATE outcome_reads SET basis='unconfirmed'")
+            self.assertEqual(copy_count(), 0)
+            with learning.connection(fresh()) as db:
+                db.execute("UPDATE outcome_reads SET basis='bound'")
+            self.assertEqual(copy_count(), 1)
+            with learning.connection(fresh()) as db:
+                db.execute("DELETE FROM outcome_events WHERE kind='action'")
+            self.assertEqual(copy_count(), 0)
+            model.assert_called_once()
+
+    def test_measurement_receipt_expires_without_a_new_charge(self):
+        self.opt_in()
+        self.turn('query', events=[self.measurement(8)])
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(self.summary()['versions'][0]['first_pass'], 1)
+            with learning.connection(self.config) as db:
+                db.execute("DELETE FROM observations WHERE kind='turn_facts'")
+            self.assertEqual(self.summary()['versions'][0]['measured_tasks'], 0)
+            self.assertEqual(self.pending()['results'], {})
+            model.assert_called_once()
+        self.assertEqual(self.summary()['judge']['calls_24h'], 1)
+
+    def test_judgment_preserves_only_categorical_diagnostics_bound_to_the_step(self):
+        from scripts import learning_benefit_judge as judge
+
+        self.opt_in()
+        self.turn('one', events=[{'id': 'read', 'tool': 'read', 'completed': True, 'status': 'ok'}])
+
+        def revision(prompt, output, model, **options):
+            run = self.judge(prompt, output, model, **options)
+            path = output / 'response.txt'
+            payload = json.loads(path.read_text())
+            payload.update(possible_error='prevented', avoidable_work='unnecessary_action',
+                           improvement='remove_repetition', check='The labels avoided a swap. Private analysis.')
+            write_json(path, payload)
+            return run
+
+        with patch.object(judge, 'run_model', side_effect=revision) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.assertEqual(self.pending()['results'], {})
+            model.assert_called_once()
+        row, = self.summary()['versions']
+        task, = row['recent']
+        check, = task['independent_checks']
+        self.assertEqual(check['instruction_id'], task['instruction_ids'][0])
+        self.assertEqual(check['diagnosis'], {'possible_error': 'prevented', 'avoidable_work': 'unnecessary_action',
+                                             'improvement': 'remove_repetition'})
+        self.assertEqual(len(check['event_ids']), 1)
+        self.assertIn(check['event_ids'][0], task['event_ids'])
+        self.assertEqual((task['observed_outcome'], task['task_outcome']), ('unknown', 'success'))
+        self.assertIsNone(task['problem'])
+        with learning.connection(self.config) as db:
+            raw, = db.execute('SELECT decision FROM benefit_jobs').fetchone()
+        for needle in ('Private analysis', 'Approved', 'could also come'):
+            self.assertNotIn(needle, raw + json.dumps(row))
+
+    def test_diagnostics_need_a_consistent_effect_and_cited_action(self):
+        from scripts import learning_benefit_judge as judge
+
+        self.opt_in()
+        self.turn('case')
+        with learning.connection(self.config) as db:
+            item, = judge._items(self.config, db)
+        data = item['data']
+        answer = dict(task_outcome='failure', applied=True, instruction_effect='harmed',
+                      requirement=data['request'], result=data['answer'],
+                      instruction='Label the two counts Approved and Pending.', check='Check missing input.',
+                      alternative='The source could be incomplete.', references=['request', 'answer', 'instructions'],
+                      avoidable_work='unknown', possible_error='caused', improvement='add_check')
+        self.assertEqual(judge._verify(item, answer)['diagnosis']['possible_error'], 'caused')
+        for change in ({'possible_error': 'prevented'}, {'task_outcome': 'success'},
+                       {'improvement': 'free text'}, {'avoidable_work': 'unnecessary_action'},
+                       {'applied': False, 'instruction': '', 'instruction_effect': 'unknown',
+                        'possible_error': 'unknown', 'references': ['request', 'answer']}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                judge._verify(item, {**answer, **change})
+
+    def test_conflict_does_not_convert_a_direct_success_into_an_observed_failure(self):
+        from scripts import learning_assessment, learning_journal
+
+        self.turn('direct')
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT id FROM outcome_attempts').fetchone()
+            learning_journal._event(db, attempt, learning_journal._digest('checked'),
+                                    'verdict', 'artifact', 'success', artifact='a' * 64)
+            group, = learning_assessment.attempts(db, self.config)
+        receipt, = group[0]['reads']
+        checks = {(attempt, *receipt): [dict(id='judge', method='judge', task_outcome='failure',
+                                             applied=True, instruction_effect='harmed')]}
+        task = learning_assessment._task(group, receipt, 'codex_cli', checks)
+        self.assertEqual((task['observed_outcome'], task['task_outcome'], task['instruction_effect']),
+                         ('success', 'unknown', 'unknown'))
+        self.assertTrue(task['conflict'])
+        self.assertIsNone(task['problem'])
+        self.assertEqual(task['independent_checks'][0]['task_outcome'], 'failure')
+
+    def test_old_judge_receipt_needs_neither_new_data_nor_a_second_charge(self):
+        self.opt_in()
+        self.turn('first')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            with learning.connection(self.config) as db:
+                decision = json.loads(db.execute('SELECT decision FROM benefit_jobs').fetchone()[0])
+                for key in ('diagnosis', 'event_ids'):
+                    decision.pop(key, None)
+                db.execute('UPDATE benefit_jobs SET decision=?', (json.dumps(decision),))
+            self.assertEqual(self.pending()['results'], {})
+            model.assert_called_once()
+        row, = self.summary()['versions']
+        self.assertEqual(row['first_pass'], 1)
+        self.assertNotIn('diagnosis', row['recent'][0]['independent_checks'][0])
+
+    def test_judge_without_observable_result_abstains_once(self):
+        self.opt_in()
+        self.turn('missing')
+
+        def abstain(prompt, output, model, **options):
+            result = self.judge(prompt, output, model, **options)
+            path = output / 'response.txt'
+            write_json(path, dict(json.loads(path.read_text()), applied=False, instruction='', references=[],
+                                  task_outcome='unknown', instruction_effect='unknown', improvement='unknown'))
+            return result
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=abstain) as model:
+            self.assertEqual(self.pending()['results'], {'abstained': 1})
+            self.assertEqual(self.pending()['results'], {})
+            model.assert_called_once()
+        result = self.summary()
+        self.assertEqual(result['judge']['tokens']['total'], 123)
+        self.assertEqual(result['versions'][0]['measured_tasks'], 0)
 
     def test_explicit_bounds_and_two_budgets_survive_restarts_and_config_changes(self):
         from scripts.learning_automation import parse_automation
@@ -305,8 +524,8 @@ class AssessmentTests(unittest.TestCase):
         profile.mkdir()
         self.cli('enable', profile, '--auto-import')
         for client in ('codex_cli', 'codex_desktop', 'opencode'):
-            self.turn(client, client=client)
-        self.turn('hermes', client='hermes', profile=profile)
+            self.turn(client, client=client, events=[self.measurement(8)])
+        self.turn('hermes', client='hermes', profile=profile, events=[self.measurement(8)])
         scope = learning_profile.profile_context(self.project, profile)
 
         def fresh():
@@ -329,7 +548,37 @@ class AssessmentTests(unittest.TestCase):
             source, = direct['versions']
             mirror, = [r for r in shared['versions'] if r['client'] == 'hermes']
             self.assertEqual(source['recent'][0]['data_version'], mirror['recent'][0]['data_version'])
+            for entry in shared['versions']:
+                check, = entry['recent'][0]['independent_checks']
+                self.assertEqual(check['diagnosis']['possible_error'], 'unknown')
+                self.assertEqual(len(check['event_ids']), 1)
             self.assertNotIn('Approved', json.dumps(shared))
+            original = learning.config_for
+
+            def paused(*args, **kwargs):
+                config = original(*args, **kwargs)
+                return {**config, 'continuous_disabled': True} if kwargs.get('hermes_home') else config
+
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
+            self.assertEqual(len([v for v in self.summary()['versions']
+                                  if v['client'] == 'hermes' and v['measured_tasks'] == 1]), 1)
+            with learning.connection(self.config) as db:
+                db.execute("DELETE FROM benefit_jobs WHERE status='mirror'")
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
+            with learning.connection(self.config) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM benefit_jobs WHERE status='mirror'").fetchone())
+            learning.import_hermes(self.project, profile)
+            self.assertEqual(len([v for v in self.summary()['versions']
+                                  if v['client'] == 'hermes' and v['measured_tasks'] == 1]), 1)
+            with learning.connection(fresh()) as db:
+                db.execute("DELETE FROM observations WHERE kind='turn_facts'")
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
+            refreshed = [v for v in self.summary()['versions'] if v['client'] == 'hermes']
+            self.assertEqual([v['measured_tasks'] for v in refreshed], [0])
+            self.assertEqual(model.call_count, 4)
             with learning.connection(fresh()) as db:
                 db.execute("DELETE FROM messages WHERE role='assistant'")
             learning.import_hermes(self.project, profile)

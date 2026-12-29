@@ -4,12 +4,17 @@ import json
 import time
 
 from scripts.learning_assessment import EFFECTS, OUTCOMES
-from scripts.learning_benefit_evidence import _retained
+from scripts.learning_benefit_evidence import _retained, measurement_in_answer
 from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_resources import resource_totals
 from scripts.runtime import ModelLaunchDenied
 
 _RETRY = ('transient', 'timeout', 'deferred', 'withdrawn', 'budget_exhausted', 'over_input_limit')
+DIAGNOSIS = {
+    'avoidable_work': ('unnecessary_action', 'redundant_output', 'none', 'unknown'),
+    'possible_error': ('caused', 'prevented', 'none', 'unknown'),
+    'improvement': ('clarify_scope', 'correct_step', 'add_check', 'remove_repetition', 'none', 'unknown'),
+}
 
 
 def _exists(db):
@@ -120,6 +125,19 @@ def events(a):
             for e in a['events'] if e['origin'] != 'feedback' and e['kind'] in ('action', 'verdict')]
 
 
+def diagnosis(answer):
+    """Keep only typed suggestions. A judgment cannot supply a new rule or an observed fact."""
+    fields = answer.get('diagnosis', answer)
+    if not isinstance(fields, dict) or any(fields.get(k) not in choices for k, choices in DIAGNOSIS.items()):
+        raise ValueError('Invalid assessment categories')
+    outcome = answer['task_outcome'], answer['instruction_effect']
+    if ((fields['possible_error'] == 'caused' and outcome != ('failure', 'harmed'))
+            or (fields['possible_error'] == 'prevented' and outcome != ('success', 'helped'))
+            or (not answer['applied'] and fields['improvement'] not in ('unknown', 'none'))):
+        raise ValueError('Unattributed assessment')
+    return {k: fields[k] for k in DIAGNOSIS}
+
+
 def _decision(raw):
     try:
         decision = json.loads(raw)
@@ -129,11 +147,48 @@ def _decision(raw):
                 and (decision['instruction'] is None or DIGEST.fullmatch(decision['instruction']))
                 and decision['applied'] == bool(decision['instruction'])
                 and (decision['applied'] or decision['instruction_effect'] == 'unknown')):
-            return {k: decision[k] for k in ('task_outcome', 'instruction_effect', 'applied', 'dialogue',
-                                             'facts', 'check', 'instruction')}
+            result = {k: decision[k] for k in ('task_outcome', 'instruction_effect', 'applied', 'dialogue',
+                                               'facts', 'check', 'instruction')}
+            if 'diagnosis' in decision:
+                ids = decision['event_ids']
+                if not isinstance(ids, list) or not all(DIGEST.fullmatch(i) for i in ids):
+                    return None
+                result.update(diagnosis=diagnosis(decision), event_ids=ids)
+            if 'measurement_in_answer' in decision:
+                if type(decision['measurement_in_answer']) is not bool:
+                    return None
+                result['measurement_in_answer'] = decision['measurement_in_answer']
+            return result
     except (TypeError, KeyError, ValueError):
         pass
     return None
+
+
+def _matches(db, attempt, answer, decision):
+    if not answer or _digest(answer) != decision['dialogue']:
+        return False
+    if 'measurement_in_answer' not in decision:
+        return True
+    key = db.execute('''SELECT m.harness,m.session,m.turn FROM outcome_attempts a
+                        JOIN messages m ON m.seq=a.answer_seq WHERE a.id=?''', (attempt,)).fetchone()
+    return bool(key) and measurement_in_answer(db, key, answer[1]) is decision['measurement_in_answer']
+
+
+def _supported(decision, facts):
+    cited = set(decision.get('event_ids', ()))
+    if decision['facts'] != _digest(facts) or cited - {event['id'] for event in facts}:
+        return False
+    return (decision.get('diagnosis', {}).get('avoidable_work') != 'unnecessary_action'
+            or any(e['id'] in cited and e['kind'] == 'action' for e in facts))
+
+
+def _journal_supports(db, row, decision):
+    if not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=? AND source_id=? AND version=?
+                         AND basis IN ('bound','snapshot')""",
+                      (row['attempt'], row['source_id'], row['version'])).fetchone():
+        return False
+    rows = db.execute('SELECT * FROM outcome_events WHERE attempt=? ORDER BY seq', (row['attempt'],))
+    return _supported(decision, events({'events': rows}))
 
 
 def reviews(db, config, groups):
@@ -148,11 +203,11 @@ def reviews(db, config, groups):
         if not a or not decision or not DIGEST.fullmatch(row['job']) or a['missing']:
             continue
         if a['origin'] == 'live':
-            if row['status'] != 'judged' or _digest(answers.get(a['id'])) != decision['dialogue']:
+            if row['status'] != 'judged' or not _matches(db, a['id'], answers.get(a['id']), decision):
                 continue
         elif a['origin'] != 'hermes_mirror' or row['status'] != 'mirror':
             continue
-        if decision['facts'] != _digest(events(a)):
+        if not _supported(decision, events(a)):
             continue
         for receipt in a['reads']:
             if (receipt[0], receipt[2]) == (row['source_id'], row['version']):
@@ -161,27 +216,44 @@ def reviews(db, config, groups):
     return result
 
 
-def mirror(db, hermes, config, copied):
+def mirror(db, hermes, config, copied, *, expire_only=False):
     """Only import typed conclusions on already accepted, identical Hermes attempts."""
-    if not copied or not (_exists(db) or _exists(hermes)):
+    if not copied or (not _exists(db) and (expire_only or not _exists(hermes))):
         return
-    _ensure(db)
+    if expire_only:
+        copied = copied.intersection(row[0] for row in db.execute(
+            "SELECT DISTINCT attempt FROM benefit_jobs WHERE status='mirror'"))
+        if not copied:
+            return
+    else:
+        _ensure(db)
     if _exists(hermes):
-        answers = dict(_retained(hermes, config))
+        answers = dict(_retained(hermes, config, only=copied))
     else:
         answers = {}
     for attempt in copied:
-        db.execute("DELETE FROM benefit_jobs WHERE status='mirror' AND attempt=?", (attempt,))
-        if attempt not in answers:
-            continue
-        for row in hermes.execute("""SELECT * FROM benefit_jobs
-                WHERE attempt=? AND status='judged' ORDER BY seq""", (attempt,)):
+        # A pause can retract obsolete evidence, never add or replace a decision.
+        old = {(r['job'], r['source_id'], r['version']): r for r in db.execute(
+            "SELECT * FROM benefit_jobs WHERE status='mirror' AND attempt=?", (attempt,))}
+        incoming = hermes.execute("""SELECT * FROM benefit_jobs
+                WHERE attempt=? AND status='judged' ORDER BY seq""", (attempt,)) if attempt in answers else ()
+        for row in incoming:
+            key = row['job'], row['source_id'], row['version']
+            if expire_only and key not in old:
+                continue
             decision = _decision(row['decision'])
             if (not decision or not DIGEST.fullmatch(row['job'])
-                    or decision['dialogue'] != _digest(answers[attempt])
-                    or not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=?
-                            AND source_id=? AND version=?""", (attempt, row['source_id'], row['version'])).fetchone()):
+                    or not _matches(hermes, attempt, answers[attempt], decision)
+                    or not _journal_supports(hermes, row, decision)
+                    or not _journal_supports(db, row, decision)):
+                continue
+            encoded = json.dumps(decision)
+            if key in old and old[key]['decision'] == encoded:
+                del old[key]
+                continue
+            if expire_only:
                 continue
             db.execute("""INSERT INTO benefit_jobs(job,attempt,source_id,version,created,status,decision)
                           VALUES(?,?,?,?,?,'mirror',?)""",
-                       (row['job'], attempt, row['source_id'], row['version'], int(time.time()), json.dumps(decision)))
+                       (row['job'], attempt, row['source_id'], row['version'], int(time.time()), encoded))
+        db.executemany('DELETE FROM benefit_jobs WHERE seq=?', ((r['seq'],) for r in old.values()))
