@@ -1428,8 +1428,9 @@ even when the two records arrive in separate scans.
 
 If the original pair is missing, recovery records the CLI or Desktop client
 verified from the rollout. This text-only record carries no skill reads, tool
-calls or verdict. A subsequent matching direct receipt can supply evidence,
-but a conflicting client cannot. Recovery leaves existing attempts and their
+calls or verdict. A direct CLI receipt must identify the same client and
+match an untruncated answer before it can add evidence. A conflicting
+client cannot supply evidence. Recovery leaves existing attempts and their
 original client labels unchanged, including ambiguous older records.
 
 The idle scheduler can observe the terminal record after Stop without waiting

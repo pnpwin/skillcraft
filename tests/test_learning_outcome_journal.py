@@ -413,10 +413,11 @@ class JournalTest(unittest.TestCase):
                                              cli=turn == 'cli'))
             self.assertFalse(_insert_pair(db, self.config, 's', 'legacy', 'Hello', 'Hi', allow_partial=True,
                                           cli=True))
-        for turn, client, applications in [('legacy', 'cli', 0), ('cli', 'desktop', 0),
-                                            ('cli', 'cli', 2), ('cli', 'cli', 2)]:
+        for turn, client, applications in [('legacy', 'codex_cli', 0), ('cli', 'codex_desktop', 0),
+                                            ('cli', None, 0), ('cli', 'codex', 0),
+                                            ('cli', 'codex_cli', 2), ('cli', 'codex_cli', 2)]:
             self.assertFalse(learning.observe(self.project, 'codex', 's', turn, 'assistant', 'Hi', self.loaded,
-                                              capture_facts={'journal': {'client': f'codex_{client}'}}))
+                                              capture_facts={'journal': {'client': client}} if client else None))
             self.assertEqual(self.report()['applications'], applications)
         with learning.connection(self.config) as db:
             rows = db.execute('SELECT client,origin FROM outcome_attempts')

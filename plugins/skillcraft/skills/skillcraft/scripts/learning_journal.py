@@ -360,9 +360,14 @@ def duplicate(db, config, key, answer, loaded, bindings, facts, tools):
                               WHERE a.id=? AND a.origin IN ('desktop_text','cli_text') AND m.excerpt=?""",
                            (attempt, answer)).fetchone()
     client = _metadata(facts).get('client')
-    if not recovered or (client in ('codex_cli', 'codex_desktop') and client != recovered[0]):
+    if not recovered or (client is not None and client != recovered[0]):
         return
-    from scripts.learning_observations import normalize_events
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, normalize_events
+
+    # A CLI receipt must identify its client. At the preview limit the
+    # stored excerpt alone cannot establish that the reply is complete.
+    if recovered[0] == 'codex_cli' and (client is None or len(answer) >= LEGACY_EXCERPT_LIMIT):
+        return
 
     versions, reason = _versions(config, loaded, facts, bindings)
     events, _, skipped = normalize_events('codex', tools)
