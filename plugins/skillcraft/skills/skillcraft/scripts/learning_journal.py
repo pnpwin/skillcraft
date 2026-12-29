@@ -359,14 +359,17 @@ def duplicate(db, config, key, answer, loaded, bindings, facts, tools):
     recovered = db.execute("""SELECT a.client FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
                               WHERE a.id=? AND a.origin IN ('desktop_text','cli_text') AND m.excerpt=?""",
                            (attempt, answer)).fetchone()
-    client = _metadata(facts).get('client')
-    if not recovered or (client is not None and client != recovered[0]):
+    if not recovered:
         return
     from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, normalize_events
 
-    # A CLI receipt must identify its client. At the preview limit the
-    # stored excerpt alone cannot establish that the reply is complete.
-    if recovered[0] == 'codex_cli' and (client is None or len(answer) >= LEGACY_EXCERPT_LIMIT):
+    client = _metadata(facts).get('client')
+    if recovered[0] == 'codex_cli':
+        # The preview alone cannot establish that a long answer is complete.
+        if client != 'codex_cli' or len(answer) >= LEGACY_EXCERPT_LIMIT:
+            return
+    elif client not in (None, 'codex', 'codex_desktop'):
+        # Older Desktop receipts may lack a specific client.
         return
 
     versions, reason = _versions(config, loaded, facts, bindings)

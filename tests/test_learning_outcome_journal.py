@@ -415,13 +415,14 @@ class JournalTest(unittest.TestCase):
                                           cli=True))
         for turn, client, applications in [('legacy', 'codex_cli', 0), ('cli', 'codex_desktop', 0),
                                             ('cli', None, 0), ('cli', 'codex', 0),
-                                            ('cli', 'codex_cli', 2), ('cli', 'codex_cli', 2)]:
+                                            ('cli', 'codex_cli', 2), ('cli', 'codex_cli', 2),
+                                            ('legacy', 'codex', 4)]:
             self.assertFalse(learning.observe(self.project, 'codex', 's', turn, 'assistant', 'Hi', self.loaded,
                                               capture_facts={'journal': {'client': client}} if client else None))
             self.assertEqual(self.report()['applications'], applications)
         with learning.connection(self.config) as db:
             rows = db.execute('SELECT client,origin FROM outcome_attempts')
-            self.assertEqual(dict(rows), {'codex_desktop': 'desktop_text', 'codex_cli': 'cli_enriched'})
+            self.assertEqual(dict(rows), {'codex_desktop': 'desktop_enriched', 'codex_cli': 'cli_enriched'})
             self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE kind='verdict'").fetchone())
         self.assertEqual(self.report()['attributed_tasks'], 0)
 
