@@ -1579,7 +1579,8 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
                 if (recovered.get("before_hash") != record.get("source_hash")
                         or recovered.get("after_hash") != record.get("candidate_hash")
                         or not learning_promotion.recover_exchange(
-                            target, recovered, state, require_directory_identity=require_directory_identity)):
+                            target, recovered, state, require_directory_identity=require_directory_identity,
+                            recheck=recheck)):
                     raise ValueError("candidate_not_applied")
                 promotion = {**recovered, "pending": False}
             record["promotion"] = promotion
@@ -1627,7 +1628,7 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
             result = {"rolled_back": True, "removed": str(target), "archive": str(archive)}
         else:
             result = learning_promotion.rollback(target, promotion, state,
-                                                 require_directory_identity=require_directory_identity)
+                                                 require_directory_identity=require_directory_identity, recheck=recheck)
         record["rollback"] = result
         record["status"] = "rolled_back"
         publication = record.get("publication")

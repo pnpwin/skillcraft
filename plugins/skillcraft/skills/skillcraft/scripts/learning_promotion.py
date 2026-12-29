@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import ctypes
+from functools import partial
 import hashlib
 import json
 import os
@@ -307,12 +308,35 @@ def _lock(state: Path):
     return descriptor
 
 
-def _snapshot(source: Path, destination: Path) -> str:
+def _snapshot(source: Path, destination: Path, *, recheck=None, cleanup=None) -> str:
     source = Path(source)
-    _tree_hash(source)  # Validate the complete tree before copying it.
-    shutil.copytree(source, destination, symlinks=False, copy_function=shutil.copy2)
+    _tree_hash(source, recheck=recheck)  # Validate the complete tree before copying it.
+    if recheck is None:
+        shutil.copytree(source, destination, symlinks=False, copy_function=shutil.copy2)
+    else:
+        recheck()
+        destination.mkdir(mode=0o700)
+        # copystat can move a new directory's birth time back on macOS.
+        identity = destination.lstat()
+
+        def discard():
+            try:
+                current = destination.lstat()
+            except FileNotFoundError:
+                return
+            if os.path.samestat(identity, current):
+                shutil.rmtree(destination, ignore_errors=True)
+
+        def copy(src, dst):
+            recheck()
+            return shutil.copy2(src, dst)
+
+        cleanup.callback(discard)
+        shutil.copytree(source, destination, symlinks=False, copy_function=copy, dirs_exist_ok=True)
     for root, dirs, files in os.walk(destination, topdown=False):
         for name in files:
+            if recheck is not None:
+                recheck()
             path = Path(root) / name
             with path.open("rb") as handle:
                 os.fsync(handle.fileno())
@@ -322,7 +346,7 @@ def _snapshot(source: Path, destination: Path) -> str:
             os.fsync(fd)
         finally:
             os.close(fd)
-    return _tree_hash(destination)
+    return _tree_hash(destination, recheck=recheck)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -382,15 +406,15 @@ def _cancel_rollback_intent(path, installed, record, previous):
 
 
 def _verify_exchange(source: Path, stage: Path, record: dict, *, expected_displaced_identity=None,
-                     expected_active_identity=None, restore_displaced=True) -> None:
+                     expected_active_identity=None, restore_displaced=True, recheck=None) -> None:
     try:
         displaced_matches = ((expected_displaced_identity is None or
                               directory_identity(stage) == expected_displaced_identity)
-                             and _matches_tree(stage, record["before_hash"], record.get("before_modes")))
+                             and _matches_tree(stage, record["before_hash"], record.get("before_modes"), recheck=recheck))
     except (OSError, ValueError):
         displaced_matches = False
     active_matches = ((expected_active_identity is None or directory_identity(source) == expected_active_identity)
-                      and _matches_tree(source, record["after_hash"], record.get("after_modes")))
+                      and _matches_tree(source, record["after_hash"], record.get("after_modes"), recheck=recheck))
     if not displaced_matches:
         if not restore_displaced:
             raise ValueError("promotion_conflict: displaced tree changed before recovery")
@@ -424,7 +448,7 @@ def _valid_exchange_path(source: Path, stage: Path, state: Path, operation: str)
             and stage.name.startswith(f".{source.name}.{operation}-"))
 
 
-def recover_exchange(source: Path, record: dict, state: Path, *, require_directory_identity=False) -> bool:
+def recover_exchange(source: Path, record: dict, state: Path, *, require_directory_identity=False, recheck=None) -> bool:
     """Reconcile a recorded operation if its candidate is currently active."""
     source = Path(source).resolve(strict=True)
     stage = Path(record["exchange_stage"])
@@ -436,14 +460,14 @@ def recover_exchange(source: Path, record: dict, state: Path, *, require_directo
         identity = record.get("directory_identity") if require_directory_identity else None
         if require_directory_identity and (not identity or directory_identity(source) != identity):
             return False
-        if not _matches_tree(source, record["after_hash"], record.get("after_modes")):
+        if not _matches_tree(source, record["after_hash"], record.get("after_modes"), recheck=recheck):
             return False
         if stage.parent == source.parent and not stage.exists() and not stage.is_symlink():
             stage = _exchange_parent(source, state) / stage.name
-            if not _matches_tree(stage, record["before_hash"], record.get("before_modes")):
+            if not _matches_tree(stage, record["before_hash"], record.get("before_modes"), recheck=recheck):
                 raise ValueError("promotion_archive_mismatch: archived exchange copy changed")
         _verify_exchange(source, stage, record, expected_active_identity=identity,
-                         restore_displaced=not require_directory_identity)
+                         restore_displaced=not require_directory_identity, recheck=recheck)
         try:
             _fsync_directory(source.parent)
             if stage.parent != source.parent:
@@ -462,7 +486,7 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
                     expected_candidate_modes: str | None = None,
                     track_directory_identity: bool = False,
                     expected_source_identity: dict | None = None,
-                    before_write=None) -> dict:
+                    before_write=None, recheck=None, cleanup=None) -> dict:
     source, candidate, state = Path(source), Path(candidate), Path(state)
     for path, name in ((source, "source"), (candidate, "candidate")):
         _reject_symlink(path, name)
@@ -471,10 +495,10 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
     source, candidate = source.resolve(strict=True), candidate.resolve(strict=True)
     if source.resolve() == candidate.resolve():
         raise ValueError("source and candidate must be distinct directories")
-    candidate_hash = _tree_hash(candidate)
+    candidate_hash = _tree_hash(candidate, recheck=recheck)
     if expected_candidate_hash is not None and candidate_hash != expected_candidate_hash:
         raise ValueError("candidate_hash_mismatch: candidate differs from its verified fingerprint")
-    before_hash = _tree_hash(source)
+    before_hash = _tree_hash(source, recheck=recheck)
     if before_hash != expected_hash:
         raise ValueError("source_hash_mismatch: source changed since it was inspected")
     before_modes = tree_modes(source)
@@ -488,14 +512,16 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
     suffix = f"{int(time.time())}-{uuid.uuid4().hex}"
     backup = snapshots / f"before-{before_hash}-{suffix}"
     candidate_snapshot = snapshots / f"candidate-{candidate_hash}-{suffix}"
-    backup_hash = _snapshot(source, backup)
+    snapshot = partial(_snapshot, recheck=recheck, cleanup=cleanup) if recheck is not None else _snapshot
+    backup_hash = snapshot(source, backup)
     if backup_hash != before_hash or tree_modes(backup) != before_modes:
         raise ValueError("source_hash_mismatch: backup differs from the verified source")
-    if _snapshot(candidate, candidate_snapshot) != candidate_hash or tree_modes(candidate_snapshot) != candidate_modes:
+    if snapshot(candidate, candidate_snapshot) != candidate_hash or tree_modes(candidate_snapshot) != candidate_modes:
         raise ValueError("candidate_hash_mismatch: candidate changed while snapshotting")
     _fsync_directory(snapshots)
     stage = _exchange_parent(source, state) / f".{source.name}.promotion-{uuid.uuid4().hex}"
-    if _snapshot(candidate, stage) != candidate_hash or not _matches_tree(candidate, candidate_hash, candidate_modes):
+    if (snapshot(candidate, stage) != candidate_hash
+            or not _matches_tree(candidate, candidate_hash, candidate_modes, recheck=recheck)):
         raise ValueError("candidate_hash_mismatch: candidate changed while staging")
     preserve_identity = track_directory_identity or expected_source_identity is not None
     staged_identity = directory_identity(stage) if preserve_identity else None
@@ -505,7 +531,8 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
         try:
             before_write(source, stage)
         except Exception:
-            shutil.rmtree(stage, ignore_errors=True)
+            if cleanup is None:
+                shutil.rmtree(stage, ignore_errors=True)
             raise
     record = {"source": str(source), "before_hash": before_hash,
               "after_hash": candidate_hash, "before_modes": before_modes, "after_modes": candidate_modes,
@@ -523,9 +550,9 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
         except FileNotFoundError:
             pass
     installed = write_recovery_record(record_path, record)
-    if not _matches_tree(stage, candidate_hash, candidate_modes):
+    if not _matches_tree(stage, candidate_hash, candidate_modes, recheck=recheck):
         raise ValueError("candidate_hash_mismatch: staged copy changed before exchange")
-    if not _matches_tree(source, before_hash, before_modes):
+    if not _matches_tree(source, before_hash, before_modes, recheck=recheck):
         raise ValueError("source_hash_mismatch: source changed before exchange")
     if preserve_identity and directory_identity(stage) != staged_identity:
         raise ValueError("candidate_identity_mismatch: staged directory changed before exchange")
@@ -536,10 +563,15 @@ def _promote_locked(source: Path, candidate: Path, expected_hash: str, state: Pa
         check_rollback()
     except Exception:
         if (_cancel_rollback_intent(record_path, installed, record, previous)
+                and cleanup is None
                 and staged_identity and directory_identity(stage) == staged_identity
                 and _matches_tree(stage, candidate_hash, candidate_modes)):
             shutil.rmtree(stage, ignore_errors=True)
         raise
+    if cleanup is not None:
+        # A committed exchange owns its snapshots. Never discard either side
+        # if a later durability or verification check fails.
+        cleanup.pop_all()
     durable = _atomic_exchange(source, stage)
     _verify_exchange(source, stage, record, expected_displaced_identity=expected_source_identity,
                      expected_active_identity=staged_identity)
@@ -578,7 +610,7 @@ def promote(source: Path, candidate: Path, expected_hash: str, state: Path, *,
 
 
 def rollback(source: Path, record: dict, state: Path, *, record_path: Path | None = None,
-             require_directory_identity: bool = False) -> dict:
+             require_directory_identity: bool = False, recheck: Callable[[], None] | None = None) -> dict:
     """Restore a promoted snapshot only if the live source still matches the record."""
     source, state = Path(source).absolute(), Path(state).absolute()
     descriptor = _lock(state)
@@ -592,20 +624,22 @@ def rollback(source: Path, record: dict, state: Path, *, record_path: Path | Non
             raise ValueError("rollback_identity_missing: no recorded revision directory")
         if identity and directory_identity(source) != identity:
             raise ValueError("rollback_identity_mismatch: source directory was replaced")
-        if not _matches_tree(source, record.get("after_hash"), record.get("after_modes")):
+        if not _matches_tree(source, record.get("after_hash"), record.get("after_modes"), recheck=recheck):
             raise ValueError("rollback_hash_mismatch: source changed after promotion")
         backup = Path(record.get("backup", ""))
         _reject_symlink(backup, "backup")
-        backup_hash = _tree_hash(backup)
+        backup_hash = _tree_hash(backup, recheck=recheck)
         if backup_hash != record.get("backup_hash") or (
                 record.get("before_modes") is not None and tree_modes(backup) != record["before_modes"]):
             raise ValueError("rollback_backup_mismatch: backup snapshot changed")
-        return _promote_locked(source, backup, record.get("after_hash", ""), state,
-                               backup_hash, record_path,
-                               expected_source_modes=record.get("after_modes"),
-                               expected_candidate_modes=record.get("before_modes"),
-                               track_directory_identity=require_directory_identity,
-                               expected_source_identity=identity,
-                               before_write=lambda *_: check_rollback())
+        with ExitStack() as cleanup:
+            return _promote_locked(source, backup, record.get("after_hash", ""), state,
+                                   backup_hash, record_path,
+                                   expected_source_modes=record.get("after_modes"),
+                                   expected_candidate_modes=record.get("before_modes"),
+                                   track_directory_identity=require_directory_identity,
+                                   expected_source_identity=identity,
+                                   before_write=lambda *_: check_rollback(), recheck=recheck,
+                                   cleanup=cleanup if recheck is not None else None)
     finally:
         os.close(descriptor)

@@ -395,6 +395,57 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual('audited', self.review(3)['items'][0]['status'])
         self.assertEqual(1, len(self.quality_calls))
 
+    def test_approval_withdrawn_while_checking_the_installed_version(self):
+        self.withdraw_restore('installed')
+
+    def test_approval_withdrawn_while_preparing_a_restore(self):
+        self.withdraw_restore('copy')
+
+    def withdraw_restore(self, point):
+        from scripts import learning_dispatch, learning_promotion
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        previous = self.interrupt_exchange()
+        installed = tree_hash(self.live)
+        config = learning.config_for(self.project)
+        marker = config['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        rollback = learning_promotion.rollback
+        read, copy = Path.read_bytes, shutil.copy2
+        after = []
+
+        def watch(path):
+            data = read(path)
+            if held.exists() and path.name == 'SKILL.md':
+                after.append('read')
+            elif point == 'installed' and path == self.live / 'SKILL.md':
+                marker.rename(held)
+            return data
+
+        def snapshot(source, target, **kwargs):
+            if held.exists():
+                after.append('copy')
+            result = copy(source, target, **kwargs)
+            if point == 'copy' and marker.exists():
+                marker.rename(held)
+            return result
+
+        def interrupt(*args, **kwargs):
+            with patch.object(Path, 'read_bytes', watch), patch.object(shutil, 'copy2', snapshot):
+                return rollback(*args, **kwargs)
+
+        before = set((config['state'] / 'promotion').glob('*/snapshots/*'))
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(learning_promotion, 'rollback', side_effect=interrupt), self.assertRaises(InspectionStopped)):
+            self.review(2)
+        self.assertTrue(held.exists())
+        self.assertEqual(installed, tree_hash(self.live))
+        self.assertEqual(after, [])
+        self.assertEqual(before, set((config['state'] / 'promotion').glob('*/snapshots/*')))
+        held.rename(marker)
+        self.assertEqual('publication_restored', self.review(2)['items'][0]['status'])
+        self.assertEqual(previous, tree_hash(self.live))
+
     def test_same_approval_resumes_after_temporary_loss(self):
         from scripts import learning_dispatch
 
