@@ -206,6 +206,17 @@ class LearningCuratorTest(unittest.TestCase):
             curator.dispatch("archive", root=self.root, skill="generated-skill",
                              source=".agents/skills/generated-skill", state_dir=self.state)
 
+    def test_automatic_revision_does_not_wait_behind_archive_or_block_siblings(self):
+        curator.dispatch("pin", root=self.root, skill="generated-skill",
+                         source=".agents/skills/generated-skill", state_dir=self.state)
+        sibling = self.skills / "other-skill"
+        sibling.mkdir()
+        with self.assertRaisesRegex(ValueError, "pinned"), curator.automatic_revision(self.root, self.source):
+            self.fail("Pinned source was accepted")
+        with curator.automatic_revision(self.root, sibling):
+            with self.assertRaisesRegex(ValueError, "busy"), curator.automatic_revision(self.root, sibling):
+                self.fail("A second writer entered the Curator lock")
+
     def test_pin_protects_package_from_archive(self):
         self.applied_candidate()
         curator.dispatch("pin", root=self.root, skill="generated-skill",

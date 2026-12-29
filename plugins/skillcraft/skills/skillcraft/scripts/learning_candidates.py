@@ -1177,6 +1177,14 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         source_modes = record.get("source_modes")
         source_written = bool(source is not None and pending and learning_promotion._matches_tree(
             source, record["candidate_hash"], record["candidate_modes"]))
+        curator_root = None
+        if source is not None and not manual and not source_written:
+            from scripts.learning_curator import pinned_source
+
+            curator_root = (home_root if home_root and not source.is_relative_to(Path(project_root).resolve())
+                            else project_root)
+            if pinned_source(curator_root, source):
+                raise ValueError("A pinned skill cannot be replaced automatically")
 
         def verify_stamp(live, staged):
             require_revision_stamp(live, staged, record.get("metadata_stamp"),
@@ -1387,6 +1395,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         record_path=recovery_path,
                         expected_source_modes=source_modes or learning_promotion.tree_modes(source),
                         track_directory_identity=not manual,
+                        curator_root=curator_root,
                         before_write=before_write)
                     shutil.rmtree(deployment, ignore_errors=True)
                     promotion["pending"] = False
@@ -1413,6 +1422,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     expected_candidate_modes=record["candidate_modes"], record_path=recovery_path,
                     expected_source_modes=source_modes or learning_promotion.tree_modes(source),
                     track_directory_identity=not manual,
+                    curator_root=curator_root,
                     before_write=before_write)
                 shutil.rmtree(deployment, ignore_errors=True)
                 promotion["pending"] = False

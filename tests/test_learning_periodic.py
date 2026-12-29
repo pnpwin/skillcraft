@@ -233,6 +233,48 @@ class PeriodicReviewTest(unittest.TestCase):
             self.assertTrue((folder / 'request.json').is_file())
             self.assertEqual(2, compare.call_count)
 
+    def test_pin_defers_automatic_replacement_until_unpinned(self):
+        from scripts.learning_curator import dispatch
+
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+        source = self.live.relative_to(self.project).as_posix()
+        dispatch('pin', root=self.project, skill=self.live.name, source=source)
+        pinned = self.review(2)['items'][0]
+        self.assertEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(pinned['status'], 'pinned')
+        self.assertTrue(pinned['regressions'])
+        self.assertEqual(self.optimizer_calls, [])
+        dispatch('unpin', root=self.project, skill=self.live.name)
+        self.assertEqual(self.review(3)['items'][0]['status'], 'applied')
+        self.assertNotEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_pin_during_revision_review_preserves_live_tree_and_allows_manual_apply(self):
+        from scripts.learning_curator import dispatch
+
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+
+        approve = approved_review_response
+
+        def late_pin(*args, **kwargs):
+            decision = approve(*args, **kwargs)
+            dispatch('pin', root=self.project, skill=self.live.name,
+                     source=self.live.relative_to(self.project).as_posix())
+            return decision
+
+        with patch(__name__ + '.approved_review_response', side_effect=late_pin):
+            item = self.review(2)['items'][0]
+        self.assertEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('pinned', item['reason'])
+        self.assertEqual(len(self.review_evidence), 1)
+        manual = self.publish('Explicit owner revision.')
+        self.assertEqual(tree_hash(self.live), manual['candidate_hash'])
+
     def test_owner_opt_out_cancels_frozen_reconsideration_before_new_calls(self):
         from scripts.learning_defaults import PREFERENCES
 

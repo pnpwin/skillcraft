@@ -117,6 +117,19 @@ class ScriptApplyTests(unittest.TestCase):
             self.apply(candidate, origin='scheduled', expect_review=False)
         self.assertEqual(tree_hash(self.source), candidate['source_hash'])
 
+    def test_curator_pin_protects_script_revision_even_without_ab(self):
+        from scripts.learning_curator import dispatch
+
+        before = tree_hash(self.source)
+        candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new')})
+        dispatch('pin', root=self.project, skill=self.name, source=self.settings['source'])
+        with self.assertRaisesRegex(ValueError, 'pinned'):
+            self.apply(candidate)
+        self.assertEqual(tree_hash(self.source), before)
+        dispatch('unpin', root=self.project, skill=self.name)
+        self.assertEqual(self.apply(candidate)['status'], 'applied_checked')
+        self.assertEqual(tree_hash(self.source), candidate['candidate_hash'])
+
     def test_publishes_new_and_changed_scripts_without_running_either(self):
         candidate = self.stage(**{'fixture.py': self.original.replace('old', 'new'),
                                   'extra.py': 'VALUE = "extra"\n'})

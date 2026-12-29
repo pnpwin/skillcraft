@@ -6,7 +6,6 @@ Archive and restore operate on complete, locally managed package directories.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -129,7 +128,7 @@ def archived_skill_source(root: Path, name: str, source: str) -> bool:
 
 
 @contextmanager
-def _mutation_lock(root: Path):
+def _mutation_lock(root: Path, *, wait=True):
     """Serialize curator metadata changes and package moves for this root."""
     import fcntl
 
@@ -139,11 +138,31 @@ def _mutation_lock(root: Path):
         raise ValueError("curator_state_symlink")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Curator is busy. Retry the automatic revision later.") from error
         yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def pinned_source(root: Path, source: Path) -> bool:
+    """A Curator pin protects one local path, independent of discovery settings."""
+    root = _root(root)
+    _, manifest = _manifest(root)
+    return Path(source).relative_to(root).as_posix() in manifest['pins'].values()
+
+
+@contextmanager
+def automatic_revision(root: Path, source: Path):
+    # Archive takes Curator before the candidate lock. Never wait for the
+    # reverse order at the final exchange, including on an interrupted retry.
+    with _mutation_lock(_root(root), wait=False):
+        if pinned_source(root, source):
+            raise ValueError("A pinned skill cannot be replaced automatically")
+        yield
 
 
 def _rename_noreplace(source: Path, destination: Path) -> None:
@@ -530,7 +549,7 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
             raise ValueError("curator_archive_replacement_requires_evaluation")
         check_destination()
     archive_id = uuid.uuid4().hex
-    state = _state(root)
+    _state(root)
     archive_dir = _inside_no_links(root, Path(".skillcraft/curator/archives") / archive_id, exists=False)
     target = archive_dir / skill
     if target.exists() or target.is_symlink():
