@@ -22,7 +22,9 @@ def measurement_in_answer(db, key, answer):
     value = measurement.get('value')
     if type(value) not in (int, float) or not -1e15 <= value <= 1e15:
         return None
-    numbers = re.finditer(r'(?<![\w.+-])[+-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+-]?[0-9]+)?(?!\w)', answer)
+    # Keep a whole decimal or exponent together even if an adjacent unit
+    # violates the final word boundary (8.5ms must not yield a standalone 8).
+    numbers = re.finditer(r'(?<![\w.+−-])(?>[+-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+-]?[0-9]+)?)(?!\w)', answer)
     return any(m[0] == str(value) for m in numbers)
 
 

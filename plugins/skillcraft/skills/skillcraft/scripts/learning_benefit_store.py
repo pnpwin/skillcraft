@@ -174,6 +174,19 @@ def _matches(db, attempt, answer, decision):
     return bool(key) and measurement_in_answer(db, key, answer[1]) is decision['measurement_in_answer']
 
 
+def _supported(decision, facts):
+    cited = set(decision.get('event_ids', ()))
+    if decision['facts'] != _digest(facts) or cited - {event['id'] for event in facts}:
+        return False
+    return (decision.get('diagnosis', {}).get('avoidable_work') != 'unnecessary_action'
+            or any(e['id'] in cited and e['kind'] == 'action' for e in facts))
+
+
+def _journal_supports(db, attempt, decision):
+    rows = db.execute('SELECT * FROM outcome_events WHERE attempt=? ORDER BY seq', (attempt,))
+    return _supported(decision, events({'events': rows}))
+
+
 def reviews(db, config, groups):
     if not _exists(db):
         return {}
@@ -190,13 +203,7 @@ def reviews(db, config, groups):
                 continue
         elif a['origin'] != 'hermes_mirror' or row['status'] != 'mirror':
             continue
-        facts = events(a)
-        if decision['facts'] != _digest(facts):
-            continue
-        cited = set(decision.get('event_ids', ()))
-        if (cited - {event['id'] for event in facts}
-                or (decision.get('diagnosis', {}).get('avoidable_work') == 'unnecessary_action'
-                    and not any(e['id'] in cited and e['kind'] == 'action' for e in facts))):
+        if not _supported(decision, events(a)):
             continue
         for receipt in a['reads']:
             if (receipt[0], receipt[2]) == (row['source_id'], row['version']):
@@ -223,6 +230,8 @@ def mirror(db, hermes, config, copied):
             decision = _decision(row['decision'])
             if (not decision or not DIGEST.fullmatch(row['job'])
                     or not _matches(hermes, attempt, answers[attempt], decision)
+                    or not _journal_supports(hermes, attempt, decision)
+                    or not _journal_supports(db, attempt, decision)
                     or not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=?
                             AND source_id=? AND version=?""", (attempt, row['source_id'], row['version'])).fetchone()):
                 continue

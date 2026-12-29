@@ -120,7 +120,7 @@ def _task(group, receipt, client, reviews):
     methods, ids, effects, steps = set(), [], set(), set()
     independent = []
     result = observed = 'unknown'
-    applied = conflict = changed = False
+    applied = conflict = changed = observed_change = False
     family = None
     for a in selected:
         ids.extend(a['reads'][receipt])
@@ -129,6 +129,7 @@ def _task(group, receipt, client, reviews):
         conflict |= disagreement
         family = family or key
         observed = outcome
+        observed_change |= pending or observed in ('failure', 'corrected')
         if ambiguous:
             outcome = 'unknown'
         else:
@@ -189,7 +190,7 @@ def _task(group, receipt, client, reviews):
     if len(group) > 1 and group[-1] is not selected[-1]:
         # A retry without this version cannot lend its verdict to this version.
         result = observed = 'unknown'
-    if observed == 'success' and changed:
+    if observed == 'success' and observed_change:
         observed = 'corrected'
     if result == 'success' and changed:
         result = 'corrected'

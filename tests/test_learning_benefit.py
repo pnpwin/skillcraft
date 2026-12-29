@@ -198,6 +198,69 @@ class AssessmentTests(unittest.TestCase):
         self.assertNotIn('raw output', json.dumps(data))
         self.assertNotIn('"value"', json.dumps(data))
 
+    def test_measurement_never_matches_the_prefix_of_a_numeric_literal(self):
+        from scripts.learning_benefit_evidence import measurement_in_answer
+
+        self.turn('test', events=[self.measurement(8)])
+        with learning.connection(self.config) as db:
+            for text in ('8.5ms', '8,5ms', '8.5', '−8', '-8', '18', '8e3', '0.8', 'count8', '8x'):
+                with self.subTest(text=text):
+                    self.assertIs(measurement_in_answer(db, ('codex', 'session', 'test'), text), False)
+            for text in ('Count 8.', '8, 7', '8%', 'count=8'):
+                with self.subTest(text=text):
+                    self.assertIs(measurement_in_answer(db, ('codex', 'session', 'test'), text), True)
+
+    def test_repeated_native_id_does_not_invent_an_observed_correction(self):
+        from scripts import learning_journal
+
+        for turn in ('start', 'finish'):
+            key = self.project, 'codex', 'session', turn
+            learning.observe(*key, 'user', 'Report totals.', [])
+            learning.observe(*key, 'assistant', 'Approved 8.', self.inventory[:1],
+                             capture_facts={'journal': {'task_id': 'same', 'client': 'codex_cli'}})
+        with learning.connection(self.config) as db:
+            attempt, = db.execute('SELECT id FROM outcome_attempts WHERE ordinal=2').fetchone()
+            learning_journal._event(db, attempt, learning_journal._digest('checked'),
+                                    'verdict', 'artifact', 'success', artifact='a' * 64)
+        row, = self.summary()['versions']
+        self.assertEqual(row['observed_outcomes']['success'], 1)
+        self.assertEqual(row['observed_outcomes']['corrected'], 0)
+
+    def test_mirror_requires_the_same_cited_events_in_both_journals(self):
+        from scripts import learning_profile
+
+        self.opt_in(harnesses=['hermes'])
+        profile = self.home / 'hermes-profile'
+        profile.mkdir()
+        self.cli('enable', profile, '--auto-import')
+        event = {'id': 'read', 'tool': 'read', 'completed': True, 'status': 'ok'}
+        self.turn('one', client='hermes', profile=profile, events=[event])
+        scope = learning_profile.profile_context(self.project, profile)
+
+        def fresh():
+            return learning_profile.profile_policy(scope)
+
+        def copy_count():
+            learning.import_hermes(self.project, profile, completed_session='session', automatic=True)
+            with learning.connection(self.config) as db:
+                return db.execute("SELECT COUNT(*) FROM benefit_jobs WHERE status='mirror'").fetchone()[0]
+
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.assertEqual(self.pending(config=fresh(), reload_config=fresh)['results'], {'judged': 1})
+            self.assertEqual(copy_count(), 1)
+            with learning.connection(fresh()) as db:
+                raw, = db.execute('SELECT decision FROM benefit_jobs').fetchone()
+                wrong = dict(json.loads(raw), event_ids=['a' * 64])
+                db.execute('UPDATE benefit_jobs SET decision=?', (json.dumps(wrong),))
+            self.assertEqual(copy_count(), 0)
+            with learning.connection(fresh()) as db:
+                db.execute('UPDATE benefit_jobs SET decision=?', (raw,))
+            self.assertEqual(copy_count(), 1)
+            with learning.connection(fresh()) as db:
+                db.execute("DELETE FROM outcome_events WHERE kind='action'")
+            self.assertEqual(copy_count(), 0)
+            model.assert_called_once()
+
     def test_measurement_receipt_expires_without_a_new_charge(self):
         self.opt_in()
         self.turn('query', events=[self.measurement(8)])
