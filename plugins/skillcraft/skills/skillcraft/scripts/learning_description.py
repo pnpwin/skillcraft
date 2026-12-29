@@ -82,10 +82,13 @@ def opportunities(config, db, seen):
             version = tree_hash(live, recheck=db.check if isinstance(db, Inspection) else None)
         except (ValueError, OSError):
             continue
-        # Keep the event identity of previously approved comparisons.
-        key = fingerprint([str(live), version, config['fingerprint'], config['automation_inputs'], None])
-        event = 'description:' + key
-        if event in seen and seen[event]['completed']:
+        # A fresh selection must not repeat a finished comparison just because
+        # another skill's approved examples changed. Honor old receipts too.
+        subject = [str(live), version, config['fingerprint']]
+        legacy = 'description:' + fingerprint([*subject, config['automation_inputs'], None])
+        validation = (config.get('approval') or {}).get(name)
+        event = 'description:' + fingerprint([*subject, 'inputs', validation, approved.get(name)])
+        if any(key in seen and seen[key]['completed'] for key in (event, legacy)):
             continue
         found[name] = {'event_id': event, 'after_hash': version, 'target': str(live),
                        'name': name, 'approved_cases': True}

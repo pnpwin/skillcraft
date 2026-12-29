@@ -997,6 +997,14 @@ the approved inputs change, or a selection from an older release has no
 digest, the worker closes the review as `stale_inputs` and keeps completed
 items and their results. The next scheduled or forced review selects pending
 work under a new ID. Editing a dataset does not approve it.
+If a rollback already finished on disk, the worker completes its journal
+entry without repeating the change. For an automatic revision interrupted
+before catalog confirmation, a stale selection cannot finish publication.
+The worker restores the exact predecessor only if the grant, original
+directory identity and both snapshots still match and the owner has not
+pinned or adopted the revision. Check an item marked `needs_review` manually.
+Updating another skill's data alone does not repeat a completed description
+comparison.
 
 Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles

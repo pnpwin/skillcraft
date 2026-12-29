@@ -181,6 +181,33 @@ class SelectionTests(unittest.TestCase):
         self.auto['cases'] = {'fixture-skill': {'train': 'train.json', 'holdout': 'holdout.json'}}
         self.fx.enroll()
 
+    def test_stale_review_restores_an_unconfirmed_description(self):
+        self.approved_cases()
+        with (patch.object(learning_candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.fx.review(1)
+        self.assertNotEqual(self.before, tree_hash(self.live))
+        train = self.fx.project / 'train.json'
+        train.write_text(train.read_text().replace('separate', 'updated'))
+        self.fx.enroll()
+        report = self.fx.review(1)
+        self.assertEqual('stale_inputs', report['status'])
+        self.assertEqual(self.before, tree_hash(self.live))
+        self.assertEqual('publication_restored', report['items'][0]['status'])
+        self.optimizer.assert_called_once()
+
+    def test_new_approval_for_another_skill_does_not_repeat_a_finished_description(self):
+        self.approved_cases()
+        config = learning.config_for(self.fx.project)
+        cases = config['automation_inputs']['cases']
+        cases['other'] = {'train': {'sha256': 'first'}}
+        event = selection.opportunities(config, None, {})[self.live.name]['event_id']
+        cases['other']['train']['sha256'] = 'updated'
+        seen = {event: {'completed': True}}
+        self.assertEqual({}, selection.opportunities(config, None, seen))
+        cases[self.live.name]['holdout']['sha256'] = 'updated'
+        self.assertIn(self.live.name, selection.opportunities(config, None, seen))
+
     def test_approved_selection_to_verified_publication(self):
         self.approved_cases()
         report = self.fx.review(1)

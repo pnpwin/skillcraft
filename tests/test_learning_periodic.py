@@ -310,6 +310,40 @@ class PeriodicReviewTest(unittest.TestCase):
             self.review(review_id)
         return learning.config_for(self.project)['state'] / 'periodic-reviews' / str(review_id) / 'cohort.json'
 
+    def interrupt_exchange(self):
+        self.publish('Use the word correct.')
+        self.review(1)
+        previous = self.publish('Use the word incorrect.')
+        with (patch.object(candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.review(2)
+        self.assertNotEqual(tree_hash(self.live), previous['candidate_hash'])
+        train = self.project / 'train.json'
+        train.write_text(train.read_text().replace('separate', 'updated'))
+        self.enroll()
+        return previous['candidate_hash']
+
+    def test_stale_review_restores_only_the_unconfirmed_exchange(self):
+        previous = self.interrupt_exchange()
+        calls = len(self.quality_calls), len(self.optimizer_calls)
+        with patch.object(candidates, 'rollback_candidate', wraps=candidates.rollback_candidate) as restore:
+            report = self.review(2)
+            self.assertEqual('stale_inputs', report['status'])
+            self.assertEqual(previous, tree_hash(self.live))
+            self.assertEqual('publication_restored', report['items'][0]['status'])
+            self.review(2)
+            restore.assert_called_once()
+        self.assertEqual(calls, (len(self.quality_calls), len(self.optimizer_calls)))
+
+    def test_stale_review_preserves_owner_edits_after_exchange(self):
+        self.interrupt_exchange()
+        self.skill(self.live, 'Owner changed the installed copy.')
+        edited = tree_hash(self.live)
+        report = self.review(2)
+        self.assertEqual('stale_inputs', report['status'])
+        self.assertEqual(edited, tree_hash(self.live))
+        self.assertEqual('needs_review', report['items'][0]['status'])
+
     def test_changed_case_approval_closes_the_old_selection(self):
         self.publish('Use the word correct.')
         cohort = self.interrupt_audit(1)
