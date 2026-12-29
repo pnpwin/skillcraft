@@ -313,13 +313,13 @@ class _RestoreCopies(ExitStack):
 
     keep = False
 
-    def track(self, path: Path) -> int:
+    def track(self, path: Path, copied: dict) -> int:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.callback(os.close, fd)
-        self.callback(self._discard, path, fd)
+        self.callback(self._discard, path, fd, copied)
         return fd
 
-    def _discard(self, path: Path, fd: int):
+    def _discard(self, path: Path, fd: int, copied: dict):
         if self.keep:
             return
         # copystat can change birth time on macOS and preserve read-only
@@ -332,7 +332,14 @@ class _RestoreCopies(ExitStack):
 
         if not still_here():
             return
-        for _, dirs, files, parent in os.fwalk('.', topdown=False, follow_symlinks=False, dir_fd=fd):
+        for root, dirs, files, parent in os.fwalk('.', topdown=False, follow_symlinks=False, dir_fd=fd):
+            # A directory handle alone does not establish ownership of its contents.
+            for name in files:
+                before = copied.get(Path(root) / name)
+                now = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (before is None or not os.path.samestat(before, now)
+                        or before.st_size != now.st_size or before.st_mtime_ns != now.st_mtime_ns):
+                    return
             if not os.fstat(parent).st_mode & stat.S_IWUSR:
                 os.fchmod(parent, 0o700)
             for name in files:
@@ -351,20 +358,23 @@ def _snapshot(source: Path, destination: Path, *, recheck=None, cleanup=None) ->
     else:
         recheck()
         handle = None
+        copied = {}
 
         def copy(src, dst):
             nonlocal handle
             # copytree creates the root exclusively before its first file.
             if handle is None:
-                handle = cleanup.track(destination)
+                handle = cleanup.track(destination, copied)
             recheck()
             if not os.path.samestat(os.fstat(handle), destination.lstat()) or os.path.lexists(dst):
                 raise ValueError("promotion_conflict: destination changed during restore")
-            return shutil.copy2(src, dst)
+            result = shutil.copy2(src, dst)
+            copied[Path(dst).relative_to(destination)] = Path(dst).lstat()
+            return result
 
         shutil.copytree(source, destination, symlinks=False, copy_function=copy)
         if handle is None:
-            cleanup.track(destination)
+            cleanup.track(destination, copied)
     for root, dirs, files in os.walk(destination, topdown=False):
         for name in files:
             if recheck is not None:

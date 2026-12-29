@@ -233,6 +233,25 @@ class LearningPromotion(unittest.TestCase):
             self.assertEqual(exclusive, [True, True, True])
             self.assertEqual(record['before_hash'], _tree_hash(source))
 
+    def test_cancelled_restore_preserves_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp), Path(tmp) / 'state'
+            source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+            candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new'})
+            record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+            saved = set((state / 'snapshots').iterdir())
+
+            def check():
+                for path in set((state / 'snapshots').iterdir()) - saved:
+                    if (path / 'SKILL.md').exists():
+                        (path / 'owner.txt').write_bytes(b'keep')
+                        raise RuntimeError('withdrawn')
+
+            with self.assertRaisesRegex(RuntimeError, 'withdrawn'):
+                rollback(source, record, state, require_directory_identity=True, recheck=check)
+            self.assertEqual([b'keep'], [p.read_bytes() for p in state.rglob('owner.txt')])
+            self.assertEqual(_tree_hash(source), record['after_hash'])
+
     def test_restore_keeps_both_snapshots_only_if_the_exchange_may_have_happened(self):
         exchange = learning_promotion._atomic_exchange
         for exchanged in (False, True):
