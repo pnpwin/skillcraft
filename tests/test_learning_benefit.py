@@ -635,6 +635,9 @@ class AssessmentTests(unittest.TestCase):
         self.opt_in()
         self.turn('answer', answer=r'{"note": "fixture\u0040example.invalid"}')
         self.turn('question', prompt=r'{"note": "https\u003a//example.invalid/file"}')
+        # A long answer has already gone through the history formatter
+        # before the judge reads it. It must not become a new eligible task.
+        self.turn('extended', answer='Details. ' * 90 + r'{"note": "fixture\u0040example.invalid"}')
         self.turn('ordinary', prompt=json.dumps({'note': 'Итоги по ведомости'}))
         with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
             self.assertEqual(self.pending()['results'], {'judged': 1})

@@ -11,12 +11,12 @@ from unittest.mock import patch
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'plugins/skillcraft/skills/skillcraft'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import REPO as ROOT
 from scripts.learning import SCHEMA as JOURNAL_SCHEMA, main
 from scripts.learning_after_turn import enqueue_observations
-from scripts.learning_history import (_check_session_scope, _scope, history_observations, import_history,
+from scripts.learning_history import (_check_session_scope, _excerpt, _scope, history_observations, import_history,
                                       _store_observations, require_current_archive_consent)
 from scripts.learning_observations import SCHEMA as OBSERVATION_SCHEMA
 from scripts.learning_observations import save_feedback
@@ -90,6 +90,64 @@ class LearningHistoryTests(unittest.TestCase):
         turns = [('quoted', 'Compare these two reports.', f'The original request was: {prompt}')]
         rows, inspected = history_observations([session(*turns)], ['quoted'], holdout=holdout)
         self.assertEqual((rows, inspected), ([], 1))
+
+    def test_equivalent_json_text_masks_only_the_private_span(self):
+        for value, spelling in (('fixture@example.invalid', r'fixture\u0040example.invalid'),
+                                ('https://example.invalid/file', r'https\u003a\/\/example.invalid\/file')):
+            with self.subTest(value=value):
+                literal = json.dumps({'notes': [{'text': '資料 ' + value + ' итоги'}], 'count': 3}, ensure_ascii=False)
+                alternate = literal.replace(value, spelling)
+                self.assertEqual(json.loads(literal), json.loads(alternate))
+                expected = literal.replace(value, '[redacted]')
+                for text in (literal, alternate):
+                    self.assertEqual(_excerpt('До ' + text + ' после'), 'До ' + expected + ' после')
+                    self.assertEqual(_excerpt(text[:-3]), expected[:-3])
+                    self.assertEqual(_excerpt(text.split(' итоги')[0]), expected.split(' итоги')[0])
+
+    def test_json_text_keeps_ordinary_spelling_and_clips_after_masking(self):
+        ordinary = json.dumps({'note': 'Заказы 📊 東京', 'count': 12})
+        self.assertEqual(_excerpt(ordinary), ordinary)
+        original = ordinary + r' {"note": "fixture\u0040example.invalid", "count": 3}'
+        safe = ordinary + ' {"note": "[redacted]", "count": 3}'
+        self.assertEqual(_excerpt(original, limit=None), safe)
+        self.assertEqual(_excerpt(original, limit=len(ordinary) + 17), safe[:len(ordinary) + 17])
+        for limit in (700, 4000):
+            prefix = 'a' * (limit - len(ordinary) - 16)
+            self.assertEqual(_excerpt(prefix + original, limit=limit), (prefix + safe)[:limit])
+
+    def test_json_text_preserves_unrelated_strings_and_repeated_fields(self):
+        body = r'{"field":"\u0414\u0430", "field":"fixture\u0040example.invalid", "field":"資料"}'
+        expected = r'{"field":"\u0414\u0430", "field":"[redacted]", "field":"資料"}'
+        self.assertEqual(_excerpt(body), expected)
+        self.assertEqual(_excerpt(expected), expected)
+
+    def test_history_checks_decoded_holdout_before_masking(self):
+        prompt = 'Сверь два отчёта по проектам'
+        holdout = ({'id': 'case-1', 'prompt': prompt},)
+        text = json.dumps({'note': prompt})
+        rows, inspected = history_observations([session(('quoted', 'Compare them.', text))], ['quoted'],
+                                               holdout=holdout)
+        self.assertEqual((rows, inspected), ([], 1))
+
+    def test_saved_import_is_filtered_again_without_changing_the_source(self):
+        original = r'{"note": "fixture\u0040example.invalid", "total": 12}'
+        row = evidence_row({'excerpt': original, 'details': dict(
+            prompt=original, answer=original, history_import=True, historical_context=True, review_turn='turn')})
+        before = dict(row)
+        evidence = _evidence(row)
+        self.assertEqual(row, before)
+        for field in ('request', 'answer', 'feedback'):
+            self.assertEqual(evidence[field], '{"note": "[redacted]", "total": 12}')
+
+    def test_saved_teaching_that_needs_masking_is_only_context(self):
+        original = (r'Remember this rule: For future sessions, always show the count before the note '
+                    r'{"note": "fixture\u0040example.invalid"}')
+        row = evidence_row({'excerpt': original, 'details': dict(
+            prompt=original, answer='', history_import=True, review_turn='turn')})
+        evidence = _evidence(row)
+        self.assertEqual(evidence['kind'], 'historical_context')
+        self.assertIn('[redacted]', evidence['request'])
+        self.assertNotIn('example.invalid', evidence['feedback'])
 
     def test_imported_history_covers_candidate_holdout_subset_without_group_identity(self):
         holdout = ({'id': 'case-1', 'prompt': 'Inspect the archived worksheet.'},

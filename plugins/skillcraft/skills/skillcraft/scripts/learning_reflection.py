@@ -140,6 +140,7 @@ def _key(row):
 
 def _evidence(row):
     from scripts.learning import sanitize
+    from scripts.learning_history import _excerpt
     from scripts.learning_home import TASK_KIND
 
     detail = json.loads(row['details'])
@@ -157,8 +158,6 @@ def _evidence(row):
     if _historical_context(row, detail):
         authority = 'historical_context'
     elif row['kind'] == 'task':
-        from scripts.learning_history import _excerpt
-
         diagnostic = detail.get('test_diagnostic')
         if diagnostic:
             return {'id': row['id'], 'kind': 'unittest_diagnostic', 'draft_only': True,
@@ -194,8 +193,11 @@ def _evidence(row):
         authority = 'user_rule' if row['kind'] == 'correction' else 'user_confirmation'
     else:
         return None
-    evidence = {'id': row['id'], 'kind': authority, 'request': sanitize(detail['prompt'])[:700],
-                'answer': sanitize(answer)[:700], 'feedback': sanitize(row['excerpt'])[:700],
+    # Older imports keep their witness and original bytes. Apply current
+    # masking to the copy used by Reflect, before clipping its preview.
+    clean = _excerpt if authority == 'historical_context' or detail.get('history_import') else sanitize
+    evidence = {'id': row['id'], 'kind': authority, 'request': clean(detail['prompt'])[:700],
+                'answer': clean(answer)[:700], 'feedback': clean(row['excerpt'])[:700],
                 'skill': row['skill'], 'version': row['version'],
                 'ambiguous_use': detail.get('ambiguous_use') is True}
     case = detail.get('case')
@@ -250,8 +252,11 @@ def historical_rule(text):
 
 
 def _historical_context(row, detail):
+    from scripts.learning_history import _excerpt
+
     return (row['kind'] == 'historical_context' or detail.get('historical_context') is True
-            or (detail.get('history_import') is True and not historical_rule(row['excerpt'])))
+            or (detail.get('history_import') is True and
+                (not historical_rule(row['excerpt']) or _excerpt(row['excerpt']) != row['excerpt'])))
 
 
 def _review_only_historical_ids(rows):
@@ -468,6 +473,7 @@ def holdout_identities(cases):
 
 def _holdout_text_matches(holdout, *, task_text=False, author_limits=()):
     from scripts.learning import CASE_TAG, sanitize
+    from scripts.learning_history import _spellings
     from scripts.learning_observations import TOPIC_TAG
     from scripts.learning_worker import families
 
@@ -480,7 +486,7 @@ def _holdout_text_matches(holdout, *, task_text=False, author_limits=()):
         value = TOPIC_TAG.sub('', value)
         return CASE_TAG.sub('', value).strip() if author_limits else value
 
-    variants = [sanitize(prompt) for prompt in prompts]
+    variants = [sanitize(text) for prompt in prompts for text in _spellings(prompt)]
     literals = set()
     if author_limits:
         # JSON checks retain full strings. Observations can carry the same
@@ -505,7 +511,7 @@ def _holdout_text_matches(holdout, *, task_text=False, author_limits=()):
                 variants.append(masked)
     withheld = {value for _, value in families([{'prompt': item} for item in variants]) if value}
 
-    def matches(field):
+    def matches_spelling(field):
         if ids.intersection(CASE_TAG.findall(field)):
             return True
         field = untagged(field)
@@ -513,6 +519,9 @@ def _holdout_text_matches(holdout, *, task_text=False, author_limits=()):
             return True
         text = re.sub(r'\W+', ' ', field.casefold()).strip()
         return any(f' {prompt} ' in f' {text} ' for prompt in withheld)
+
+    def matches(field):
+        return any(matches_spelling(text) for text in _spellings(field))
 
     return matches, prompts
 
@@ -1705,8 +1714,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             early_attempt_batch_id=None, now=None, resume_only=False):
     from scripts.learning import sanitize, staged_candidates
     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, REPEATED_WITNESS_PREFIX
-    from scripts.learning_history import (_archived_owner_sources, _legacy_candidate_may_include_archived_prior,
-                                          repeated_bindings_match)
+    from scripts.learning_history import (_archived_owner_sources, _excerpt,
+                                          _legacy_candidate_may_include_archived_prior, repeated_bindings_match)
     from scripts.learning_home import TASK_KIND, TransferPaused, guard_routes, stage_task_lesson
     from scripts.learning_worker import approved_runner, completed_optimizer, optimizer_profile
     from scripts.runtime import ModelLaunchDenied, require_model_consent, run_model
@@ -1726,7 +1735,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
         saved = json.loads(seed['lesson'])
         if saved.get('queue_blocked_reason'):
             return {'status': 'needs_review', 'reason': sanitize(saved['queue_blocked_reason'])[:350]}
-        repeated = {key: sanitize(saved[key])[:700] for key in ('rule', 'applies_when')}
+        repeated = {key: _excerpt(saved[key]) for key in ('rule', 'applies_when')}
 
     count = len(rows)
     tasks = any(row['kind'] == 'task' for row in rows)
@@ -1905,8 +1914,6 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             hypothesis, stop = discover(config, db, rows, early_witness, batch_id, discovery_batch_id, slot, now=now)
             if stop:
                 return stop
-        from scripts.learning_history import _excerpt
-
         supporting = set().union(*(episode_sources(item) for item in hypothesis['episodes']))
         rows = [row for row in rows if row['id'] in supporting]
         evidence = [item for item in evidence if item['id'] in supporting]

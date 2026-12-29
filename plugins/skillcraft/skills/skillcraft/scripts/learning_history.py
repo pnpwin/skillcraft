@@ -193,20 +193,16 @@ def _structured_json_end(text, start, quote_width, limit):
     return None
 
 
-def _json_quote_view(text):
-    """Normalize Unicode-escaped quotes while retaining original redaction offsets."""
+def _mapped_view(text, tokens, decode):
+    """Keep offsets into the original spelling for edits selected on a decoded view."""
     parts = []
     offsets = []
     removed = [0]
     end = 0
-    for token in patterns.JSON_UNICODE_QUOTE.finditer(text):
-        slash_count = len(token['escapes'])
-        # A wrapper doubles each slash and adds a slash to literal quotes. The
-        # odd factor counts the Unicode introducer plus preceding encoded slashes.
-        wrapper_width = slash_count & -slash_count
-        quote = '\\' * (slash_count + wrapper_width - 1) + '"'
-        parts.extend((text[end:token.start()], quote))
-        removed.append(removed[-1] + len(token[0]) - len(quote))
+    for token in tokens:
+        value = decode(token)
+        parts.extend((text[end:token.start()], value))
+        removed.append(removed[-1] + len(token[0]) - len(value))
         offsets.append(token.end() - removed[-1])
         end = token.end()
 
@@ -214,6 +210,43 @@ def _json_quote_view(text):
         return position + removed[bisect_right(offsets, position)]
 
     return ''.join(parts) + text[end:], original_offset
+
+
+def _json_quote_view(text):
+    def quote(token):
+        slash_count = len(token['escapes'])
+        # A wrapper doubles each slash and adds a slash to literal quotes. The
+        # odd factor counts the Unicode introducer plus preceding encoded slashes.
+        wrapper_width = slash_count & -slash_count
+        return '\\' * (slash_count + wrapper_width - 1) + '"'
+
+    return _mapped_view(text, patterns.JSON_UNICODE_QUOTE.finditer(text), quote)
+
+
+def _json_string_view(text):
+    # Work on strings, including an incomplete last string. Parsing and
+    # re-serializing objects would discard duplicate keys and adjacent prose.
+    escapes = (token for string in patterns.JSON_STRING.finditer(text)
+               for token in patterns.JSON_ESCAPE.finditer(text, string.start(1), string.end(1)))
+    return _mapped_view(text, escapes, lambda token: json.loads('"' + token[0] + '"'))
+
+
+def _spellings(text):
+    yield text
+    if '\\u' in text or '\\/' in text:
+        decoded, _ = _json_string_view(text)
+        if decoded != text:
+            yield decoded
+
+
+def _redact_private_values(text):
+    if '\\u' in text or '\\/' in text:
+        decoded, offset = _json_string_view(text)
+        edits = [(offset(match.start()), offset(match.end()), '[redacted]')
+                 for match in patterns.PRIVATE_VALUE.finditer(decoded)]
+        if edits:
+            text = _apply_redactions(text, edits)
+    return patterns.PRIVATE_VALUE.sub('[redacted]', text)
 
 
 def _yaml_scalar_ranges(text):
@@ -1321,7 +1354,7 @@ def _excerpt(raw, *, limit=_EXCERPT_LIMIT):
     if patterns.CURL_COMMAND.search(folded):
         # Keep command matching separate so every short option can be redacted.
         scrubbed = patterns.CURL_SECRET.sub('[redacted]', scrubbed)
-    scrubbed = patterns.PRIVATE_VALUE.sub('[redacted]', scrubbed)
+    scrubbed = _redact_private_values(scrubbed)
     if protected == raw and scrubbed == folded and not SECRET.search(scrubbed):
         scrubbed = raw
     return SECRET.sub('[redacted]', scrubbed.strip())[:limit]
@@ -1335,16 +1368,17 @@ def _holdout_terms(cases):
     ids = {case['id'] for case in cases}
     prompts = {prompt for case in cases for prompt in [case['prompt'], *(case.get('trigger_negatives') or ())]
                if isinstance(prompt, str) and prompt.strip()}
-    return ids, {_holdout_text(prompt) for prompt in prompts} - {''}
+    return ids, {_holdout_text(text) for prompt in prompts for text in _spellings(prompt)} - {''}
 
 
 def _matches_holdout(fields, ids, prompts):
-    if any(ids.intersection(CASE_TAG.findall(field)) for field in fields):
-        return True
     for field in fields:
-        text = f' {_holdout_text(field)} '
-        if any(f' {prompt} ' in text for prompt in prompts):
-            return True
+        for spelling in _spellings(field):
+            if ids.intersection(CASE_TAG.findall(spelling)):
+                return True
+            text = f' {_holdout_text(spelling)} '
+            if any(f' {prompt} ' in text for prompt in prompts):
+                return True
     return False
 
 

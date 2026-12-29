@@ -586,10 +586,10 @@ exact read version of the local SKILL.md and categorical action and check
 records. Only eligible retained work is considered. Unavailable snapshots,
 linked sources and protected examples are skipped. The check covers quoted
 expectations and structured answers, including reordered keys and rows.
-The worker also skips JSON text that needs more redaction after decoding
-Unicode escapes. Approximate text matches can withhold an unrelated
-example. The judge cannot call
-tools, run the task again or approve changes. Enabling this judge never
+The worker also skips previously masked JSON strings and JSON text that
+needs more redaction after decoding escapes. Approximate text matches can
+withhold an unrelated example. The judge cannot call tools, run the task
+again or approve changes. Enabling this judge never
 enables A/B. Remove the object or set `enabled` to `false` and re-enable to
 stop new requests. Prior decisions remain available while their evidence
 is retained. Existing approvals grant no new calls on upgrade.
