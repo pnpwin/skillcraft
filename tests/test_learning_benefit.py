@@ -203,7 +203,8 @@ class AssessmentTests(unittest.TestCase):
 
         self.turn('test', events=[self.measurement(8)])
         with learning.connection(self.config) as db:
-            for text in ('8.5ms', '8,5ms', '8.5', '−8', '-8', '18', '8e3', '0.8', 'count8', '8x'):
+            for text in ('8.5ms', '8,5ms', '8.5', '−8', '-8', '18', '8e3', '0.8', 'count8', '8x',
+                         '−1,8', 'log1,8', '-1,8', 'item=1.2,8', '1,234,8'):
                 with self.subTest(text=text):
                     self.assertIs(measurement_in_answer(db, ('codex', 'session', 'test'), text), False)
             for text in ('Count 8.', '8, 7', '8%', 'count=8'):
@@ -255,6 +256,12 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(copy_count(), 0)
             with learning.connection(fresh()) as db:
                 db.execute('UPDATE benefit_jobs SET decision=?', (raw,))
+            self.assertEqual(copy_count(), 1)
+            with learning.connection(fresh()) as db:
+                db.execute("UPDATE outcome_reads SET basis='unconfirmed'")
+            self.assertEqual(copy_count(), 0)
+            with learning.connection(fresh()) as db:
+                db.execute("UPDATE outcome_reads SET basis='bound'")
             self.assertEqual(copy_count(), 1)
             with learning.connection(fresh()) as db:
                 db.execute("DELETE FROM outcome_events WHERE kind='action'")
@@ -543,9 +550,29 @@ class AssessmentTests(unittest.TestCase):
                 self.assertEqual(check['diagnosis']['possible_error'], 'unknown')
                 self.assertEqual(len(check['event_ids']), 1)
             self.assertNotIn('Approved', json.dumps(shared))
+            original = learning.config_for
+
+            def paused(*args, **kwargs):
+                config = original(*args, **kwargs)
+                return {**config, 'continuous_disabled': True} if kwargs.get('hermes_home') else config
+
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
+            self.assertEqual(len([v for v in self.summary()['versions']
+                                  if v['client'] == 'hermes' and v['measured_tasks'] == 1]), 1)
+            with learning.connection(self.config) as db:
+                db.execute("DELETE FROM benefit_jobs WHERE status='mirror'")
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
+            with learning.connection(self.config) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM benefit_jobs WHERE status='mirror'").fetchone())
+            learning.import_hermes(self.project, profile)
+            self.assertEqual(len([v for v in self.summary()['versions']
+                                  if v['client'] == 'hermes' and v['measured_tasks'] == 1]), 1)
             with learning.connection(fresh()) as db:
                 db.execute("DELETE FROM observations WHERE kind='turn_facts'")
-            learning.import_hermes(self.project, profile)
+            with patch.object(learning, 'config_for', side_effect=paused):
+                learning.import_hermes(self.project, profile)
             refreshed = [v for v in self.summary()['versions'] if v['client'] == 'hermes']
             self.assertEqual([v['measured_tasks'] for v in refreshed], [0])
             self.assertEqual(model.call_count, 4)

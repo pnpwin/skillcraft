@@ -182,8 +182,12 @@ def _supported(decision, facts):
             or any(e['id'] in cited and e['kind'] == 'action' for e in facts))
 
 
-def _journal_supports(db, attempt, decision):
-    rows = db.execute('SELECT * FROM outcome_events WHERE attempt=? ORDER BY seq', (attempt,))
+def _journal_supports(db, row, decision):
+    if not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=? AND source_id=? AND version=?
+                         AND basis IN ('bound','snapshot')""",
+                      (row['attempt'], row['source_id'], row['version'])).fetchone():
+        return False
+    rows = db.execute('SELECT * FROM outcome_events WHERE attempt=? ORDER BY seq', (row['attempt'],))
     return _supported(decision, events({'events': rows}))
 
 
@@ -212,29 +216,44 @@ def reviews(db, config, groups):
     return result
 
 
-def mirror(db, hermes, config, copied):
+def mirror(db, hermes, config, copied, *, expire_only=False):
     """Only import typed conclusions on already accepted, identical Hermes attempts."""
-    if not copied or not (_exists(db) or _exists(hermes)):
+    if not copied or (not _exists(db) and (expire_only or not _exists(hermes))):
         return
-    _ensure(db)
+    if expire_only:
+        copied = copied.intersection(row[0] for row in db.execute(
+            "SELECT DISTINCT attempt FROM benefit_jobs WHERE status='mirror'"))
+        if not copied:
+            return
+    else:
+        _ensure(db)
     if _exists(hermes):
-        answers = dict(_retained(hermes, config))
+        answers = dict(_retained(hermes, config, only=copied))
     else:
         answers = {}
     for attempt in copied:
-        db.execute("DELETE FROM benefit_jobs WHERE status='mirror' AND attempt=?", (attempt,))
-        if attempt not in answers:
-            continue
-        for row in hermes.execute("""SELECT * FROM benefit_jobs
-                WHERE attempt=? AND status='judged' ORDER BY seq""", (attempt,)):
+        # A pause can retract obsolete evidence, never add or replace a decision.
+        old = {(r['job'], r['source_id'], r['version']): r for r in db.execute(
+            "SELECT * FROM benefit_jobs WHERE status='mirror' AND attempt=?", (attempt,))}
+        incoming = hermes.execute("""SELECT * FROM benefit_jobs
+                WHERE attempt=? AND status='judged' ORDER BY seq""", (attempt,)) if attempt in answers else ()
+        for row in incoming:
+            key = row['job'], row['source_id'], row['version']
+            if expire_only and key not in old:
+                continue
             decision = _decision(row['decision'])
             if (not decision or not DIGEST.fullmatch(row['job'])
                     or not _matches(hermes, attempt, answers[attempt], decision)
-                    or not _journal_supports(hermes, attempt, decision)
-                    or not _journal_supports(db, attempt, decision)
-                    or not db.execute("""SELECT 1 FROM outcome_reads WHERE attempt=?
-                            AND source_id=? AND version=?""", (attempt, row['source_id'], row['version'])).fetchone()):
+                    or not _journal_supports(hermes, row, decision)
+                    or not _journal_supports(db, row, decision)):
+                continue
+            encoded = json.dumps(decision)
+            if key in old and old[key]['decision'] == encoded:
+                del old[key]
+                continue
+            if expire_only:
                 continue
             db.execute("""INSERT INTO benefit_jobs(job,attempt,source_id,version,created,status,decision)
                           VALUES(?,?,?,?,?,'mirror',?)""",
-                       (row['job'], attempt, row['source_id'], row['version'], int(time.time()), json.dumps(decision)))
+                       (row['job'], attempt, row['source_id'], row['version'], int(time.time()), encoded))
+        db.executemany('DELETE FROM benefit_jobs WHERE seq=?', ((r['seq'],) for r in old.values()))

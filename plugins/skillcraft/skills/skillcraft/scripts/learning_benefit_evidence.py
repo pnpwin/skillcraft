@@ -22,13 +22,12 @@ def measurement_in_answer(db, key, answer):
     value = measurement.get('value')
     if type(value) not in (int, float) or not -1e15 <= value <= 1e15:
         return None
-    # Keep a whole decimal or exponent together even if an adjacent unit
-    # violates the final word boundary (8.5ms must not yield a standalone 8).
-    numbers = re.finditer(r'(?<![\w.+−-])(?>[+-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+-]?[0-9]+)?)(?!\w)', answer)
-    return any(m[0] == str(value) for m in numbers)
+    # Neither part of a decimal (8.5ms, −1,8) is a standalone 8.
+    literal = re.escape(str(value))
+    return bool(re.search(rf'(?<![\w.+−-])(?<!\d,){literal}(?!\w|[.,]\d)', answer))
 
 
-def _retained(db, config):
+def _retained(db, config, *, only=None):
     """Match the actual delivered text, including a verified resumed Goal."""
     from scripts.learning_codex_continuity import sources
 
@@ -44,7 +43,9 @@ def _retained(db, config):
         JOIN observed_turns t ON t.harness=u.harness AND t.session=u.session AND t.turn=u.turn
         LEFT JOIN task_prompts p ON p.seq=u.seq LEFT JOIN task_answers r ON r.seq=v.seq AND r.complete=1
         WHERE a.origin='live' AND a.state='completed' AND u.role='user' AND v.role='assistant' AND u.seq<v.seq
-          AND t.prompt=u.excerpt AND t.answer=v.excerpt"""):
+          AND t.prompt=u.excerpt AND t.answer=v.excerpt
+          AND (? IS NULL OR a.id IN (SELECT value FROM json_each(?)))""",
+                          (None, None) if only is None else (1, json.dumps(sorted(only)))):
         if (len(row['prompt']) >= LEGACY_EXCERPT_LIMIT and not row['request']
                 or len(row['answer']) >= LEGACY_EXCERPT_LIMIT and not row['result']):
             continue

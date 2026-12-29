@@ -314,6 +314,10 @@ receipt stores categories and hashes. The profile shares only a validated
 receipt on the next Hermes import. Unchanged inputs and judge profile
 reuse the decision, including an abstention.
 
+The importer checks the read version, event history and cited actions in
+both journals before retaining a judgment. A paused import can retract a
+stored judgment whose evidence expired. It cannot add or replace one.
+
 New judge entries in `recent[].independent_checks` include the quoted
 step's digest in `instruction_id`, cited event IDs and a `diagnosis`.
 The judge explains its check in the transient response. Only the following

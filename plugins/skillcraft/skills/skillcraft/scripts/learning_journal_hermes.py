@@ -188,11 +188,13 @@ def mirror(db, hermes, source, target, session, destination):
         WHERE t.profile_id=? AND t.scope_id=? AND a.origin='hermes_mirror'
           AND (? IS NULL OR t.session_id=?)""", (profile, scope, session, _id(session)))}
     from scripts.learning_timing_store import mirror as mirror_timing
+    from scripts.learning_benefit_store import mirror as mirror_assessments
 
     if not enabled(source) or not enabled(target):
         # Pausing measurements stops new copies, never the expiry of old
         # receipts. Compare only the keys already held by this destination.
         mirror_timing(db, hermes, previous, expire_only=True)
+        mirror_assessments(db, hermes, source, previous, expire_only=True)
         for attempt in previous:
             if not hermes.execute("SELECT 1 FROM outcome_attempts WHERE id=? AND origin='live' "
                                   "AND state='completed'", (attempt,)).fetchone():
@@ -267,6 +269,4 @@ def mirror(db, hermes, source, target, session, destination):
             if (attempt, event[0]) not in retained:
                 db.execute("DELETE FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?",
                            (attempt, event[0]))
-    from scripts.learning_benefit_store import mirror as mirror_assessments
-
     mirror_assessments(db, hermes, source, copied)
