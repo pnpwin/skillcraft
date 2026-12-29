@@ -1000,8 +1000,9 @@ has processed. Whichever finishes first, the other skips the same finding.
 When a review resumes, Improve checks that the original evidence is still
 eligible. It skips a stale request if another queue handled the correction or
 if the turn is now linked to a holdout. The journal retains the observation.
-A different correction, artifact or Hermes profile remains eligible.
-New observations can
+A different correction or artifact remains eligible. When legacy Hermes
+feedback IDs coincide across profiles, a truncated excerpt cannot confirm a
+match. Improve keeps that observation eligible. New observations can
 refresh the estimate while Improve reuses the saved proposal for the same
 version, comparison settings and training problems. A change to a reproduced
 problem can justify another proposal. An interrupted review keeps the key

@@ -920,7 +920,9 @@ def evidence_witnesses(row):
             # record_feedback keys the reply before the task it corrected.
             correction = [*parts[:2], parts[3], parts[2], row['skill'], row['kind']]
             yield 'session', json.dumps(correction)
-            if row['harness'] == 'hermes':
+            # Imported IDs can coincide across profiles. An excerpt at the
+            # retention limit cannot prove that the corrections were identical.
+            if row['harness'] == 'hermes' and len(row['excerpt']) < LEGACY_EXCERPT_LIMIT:
                 yield 'session', 'hermes-import:' + hermes_feedback_identity(correction)
 
 

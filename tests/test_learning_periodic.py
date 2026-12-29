@@ -568,6 +568,29 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertIn('Use the second literal.', self.optimizer_calls[0])
         self.assertNotIn('Use the first literal.', self.optimizer_calls[0])
 
+    def test_truncated_hermes_correction_cannot_prove_an_imported_receipt_matches(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        prefix = 'x' * LEGACY_EXCERPT_LIMIT
+        native = ['hermes', 's', 'reply', 'task', self.live.name, 'correction']
+        identity = sha256(json.dumps(native, separators=(',', ':')).encode()).hexdigest()
+        with learning.connection(config) as db:
+            learning.record(db, 'hermes-import:' + identity, self.live.name, version, 'session', 'hermes', 's',
+                            'task', 'family', 'train', 'correction', prefix + ' first.')
+            write_observation(db, 'hermes', 's', 'task', 'reply', 'correction', self.live.name, 'family',
+                              bindings={self.live.name: version}, case_id='train', excerpt=prefix,
+                              details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': 'reply'})
+            db.execute("UPDATE evidence SET consumed=1")
+            self.assertEqual(len(periodic._evidence(db, config, self.live.name, version)), 1)
+            db.execute("UPDATE evidence SET consumed=0")
+            db.commit()
+        self.optimize = self.no_change
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute("SELECT consumed FROM evidence WHERE origin='session'").fetchone()[0], 0)
+
     def test_periodic_consumes_only_the_original_correction_when_reproduction_came_later(self):
         from scripts import learning_worker
 
