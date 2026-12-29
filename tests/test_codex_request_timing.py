@@ -340,7 +340,7 @@ class BackgroundTimingTests(unittest.TestCase):
     def notification(method, **params):
         return {'method': method, 'params': {'threadId': 'thread', 'turnId': 'turn', **params}}
 
-    def reflect_stream(self, chunks, *, late_events=(), **options):
+    def reflect_stream(self, chunks, *, late_events=(), start_thread=None, expect_turn=True, **options):
         """Advance the receipt clock only when the runner polls the local server."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output = root / 'result'
@@ -364,6 +364,10 @@ class BackgroundTimingTests(unittest.TestCase):
                 return {'data': [{'name': k, 'enabled': False} for k in codex_runner._TEXT_FEATURES]}
             if method == 'mcpServerStatus/list':
                 return {'data': []}
+            if method == 'thread/start':
+                if start_thread is not None:
+                    return start_thread(params)
+                return self.thread_started(params)
             if method == 'turn/start':
                 calls.append(method)
                 deliver(*next(stream))
@@ -385,13 +389,75 @@ class BackgroundTimingTests(unittest.TestCase):
             run = codex_runner.run_request({'schema_version': 1, 'mode': 'optimizer', 'lesson_id': 'lesson',
                                             'output_schema': {'type': 'object'}, 'directory': str(root),
                                             'output': str(output), 'model': {'id': 'fixture'}, **options})
-        self.assertEqual(['turn/start'], [c for c in calls if c == 'turn/start'])
+        self.assertEqual(['turn/start'] if expect_turn else [], [c for c in calls if c == 'turn/start'])
         timing = json.loads((output / 'timing.json').read_text())['request']
         return run, timing, calls[1:], output
 
     def finished(self, text):
         return [self.notification('item/completed', item={'type': 'agentMessage', 'id': 'final', 'text': text}),
                 self.notification('turn/completed', turn={'id': 'turn', 'status': 'completed'})]
+
+    @staticmethod
+    def thread_started(params):
+        if not params.get('isolatedDynamicTools'):
+            return {'thread': {'id': 'thread'}}
+        return {'isolatedDynamicTools': True, 'instructionSources': [],
+                'thread': {'id': 'thread', 'ephemeral': True, 'environments': [], 'turns': []}}
+
+    def test_only_text_requests_need_tool_isolation_before_the_first_turn(self):
+        for mode in ('judge', 'optimizer'):
+            fingerprints = set()
+            for text_only in (True, False):
+                with self.subTest(mode=mode, text_only=text_only):
+                    start = mock.Mock(side_effect=self.thread_started)
+                    run, _, _, output = self.reflect_stream(
+                        [(0, self.finished('{}'))], mode=mode, text_only=text_only,
+                        instructions='Check the fixture.', start_thread=start)
+                    self.assertEqual('completed', run['status'])
+                    self.assertEqual('{}', (output / 'response.txt').read_text())
+                    params, = start.call_args.args
+                    self.assertEqual('Check the fixture.', params['developerInstructions'])
+                    env = run['environment']
+                    fingerprints.add(env['configuration_fingerprint'])
+                    if text_only:
+                        self.assertIs(params.get('isolatedDynamicTools'), True)
+                        self.assertEqual(([], []), (params['dynamicTools'], params['environments']))
+                        self.assertNotIn('judge', params['baseInstructions'].lower())
+                        self.assertIs(env['isolated_dynamic_tools'], True)
+                    else:
+                        self.assertNotIn('isolatedDynamicTools', params)
+                        self.assertNotIn('baseInstructions', params)
+                        self.assertNotIn('isolated_dynamic_tools', env)
+            self.assertEqual(len(fingerprints), 2)
+
+    def test_unsupported_text_isolation_stops_before_admission(self):
+        for reply in ({'thread': {'id': 'legacy'}}, RuntimeError('Codex rejected thread/start')):
+            start = mock.Mock(side_effect=[reply])
+            with self.subTest(reply=reply), mock.patch.object(codex_runner, 'wait_for_dispatch', return_value=0) as admit:
+                run, timing, _, output = self.reflect_stream(
+                    [(0, self.finished('{}'))], text_only=True, start_thread=start, expect_turn=False)
+                start.assert_called_once()
+                admit.assert_not_called()
+                self.assertEqual('preflight_error', run['status'])
+                self.assertIn('isolatedDynamicTools', run['error'])
+                self.assertIsNone(timing)
+                self.assertIsNone(run['turn_id'])
+                self.assertNotIn('isolated_dynamic_tools', json.loads((output / 'environment.json').read_text()))
+
+    def test_completed_turn_with_tool_output_is_not_a_text_review(self):
+        tool = self.notification('item/completed', item={'type': 'commandExecution', 'id': 'fixture',
+                                                        'aggregatedOutput': 'fixture output'})
+        for text_only in (True, False):
+            run, _, _, output = self.reflect_stream(
+                [(0, [tool, *self.finished('{}')])], mode='judge', text_only=text_only)
+            if text_only:
+                self.assertEqual('turn_error', run['status'])
+                self.assertIn('tool call', run['error'])
+                self.assertEqual('', (output / 'response.txt').read_text())
+                self.assertNotIn('fixture output', (output / 'messages.json').read_text())
+            else:
+                self.assertEqual('completed', run['status'])
+                self.assertEqual('{}', (output / 'response.txt').read_text())
 
     def test_reflect_interrupts_only_sustained_blank_output_and_rejects_late_success(self):
         for blank in ('', ' \n\t'):
