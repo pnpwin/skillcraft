@@ -555,6 +555,17 @@ and known client on both versions. CLI and Desktop remain separate. A
 follow-up reply without another read leaves the original attribution intact.
 Older turns without a matching source receipt cannot establish a regression.
 
+For Hermes, the project can prioritize an independently checked failure
+received through automatic sync. Both message references must belong to
+the same enrolled profile. The check must match the source, version and
+input. A linked correction can invalidate a pass. A read alone counts as
+unmeasured. An older copy without an automatic sync record needs another
+permitted automatic sync before it can establish a checked failure.
+Manual imports may retract expired evidence. They cannot give a new check
+priority, even if the turn was synced automatically in the past.
+This signal supplies no training text, permission to run A/B or decision
+to publish or roll back.
+
 When the same content returns, periodic priority uses the latest publication
 and its immediate predecessor. After A → B → C → B, only the last B and C
 contribute to this comparison. Match feedback to the original use, even if

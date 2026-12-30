@@ -75,7 +75,63 @@ def input_representatives(checks):
     return representative
 
 
-def _reconcile_attempts(db, attempts, *, sources=None, turns=None):
+def _publication_key(row):
+    # A project observation with coincident native IDs is not a profile receipt.
+    if row['origin'] == 'hermes_mirror':
+        return 'hermes', row['id'], row['profile_id'], 'mirror'
+    return _key(row)
+
+
+def _journal_reads(db, *, mirrors=False, scope=None):
+    """Use only the two message anchors of a consented, automatic mirror."""
+    mirror = ''
+    if mirrors and db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_messages'").fetchone():
+        mirror = """ OR (a.origin='hermes_mirror' AND a.client='hermes' AND t.harness='hermes'
+            AND m.harness='hermes' AND m.role='assistant' AND EXISTS (
+                SELECT 1 FROM messages u
+                JOIN outcome_mirror_messages x ON x.seq=u.seq AND x.profile_id=t.profile_id
+                JOIN outcome_mirror_messages y ON y.seq=m.seq AND y.profile_id=t.profile_id
+                WHERE u.seq=a.user_seq AND u.harness=m.harness AND u.role='user'
+                  AND u.session=m.session AND u.turn=m.turn))"""
+    return db.execute("""
+        SELECT m.harness,m.session,m.turn,m.bindings,a.task,a.ordinal,a.reason,a.client,a.origin,a.id,
+               a.started_at_ms,a.finished_at_ms,t.scope_id,t.profile_id,r.skill,r.source_id,r.version,r.basis
+        FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
+        JOIN outcome_tasks t ON t.id=a.task
+        LEFT JOIN outcome_reads r ON r.attempt=a.id
+        WHERE a.state='completed' AND (? IS NULL OR t.scope_id=?) AND (a.origin='live'""" + mirror + """)
+        ORDER BY a.task,a.ordinal""", (scope, scope))
+
+
+def _bound(row):
+    return (row['basis'] in ('bound', 'snapshot') and VERSION.fullmatch(row['version'] or '')
+            and (row['origin'] == 'hermes_mirror' or _mapping(row['bindings']).get(row['skill']) == row['version']))
+
+
+def _mirror_facts(db):
+    from scripts.learning_journal_hermes import has_automatic_inputs
+
+    checked = {}
+    if not has_automatic_inputs(db):
+        return checked
+    for row in db.execute("""
+            SELECT e.attempt,e.origin,e.status,i.source_id,i.version,i.family,i.literal,i.normalized
+            FROM outcome_mirror_inputs i JOIN outcome_events e ON i.event_seq=e.seq
+            WHERE i.automatic=1 AND e.kind='verdict' AND e.origin IN ('artifact','task_check')
+            ORDER BY e.seq"""):
+        if not all(isinstance(row[k], str) and VERSION.fullmatch(row[k]) for k in ('family', 'literal', 'normalized')):
+            continue
+        key = row['attempt'], row['source_id'], row['version']
+        fact = checked.setdefault(key, {'verdicts': set(), 'verified': True, 'native_failure': False})
+        fact['verdicts'].add(row['status'])
+        if row['origin'] == 'artifact' or 'input' not in fact:
+            fact.update(family=row['family'], literal=row['literal'], input=row['normalized'])
+        if row['origin'] == 'artifact' and row['status'] == 'failure':
+            fact['native_failure'] = True
+    return checked
+
+
+def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False):
     """Late feedback may invalidate an old pass. It never grants new positive evidence."""
     from scripts.learning_journal import CLIENTS
 
@@ -86,14 +142,10 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None):
     loads = set()
     ambiguous = set()
     retried = set()
-    for row in db.execute("""
-        SELECT m.harness,m.session,m.turn,m.bindings,a.task,a.ordinal,a.reason,a.client,
-               t.scope_id,t.profile_id,r.skill,r.source_id,r.version,r.basis
-        FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
-        JOIN outcome_tasks t ON t.id=a.task
-        LEFT JOIN outcome_reads r ON r.attempt=a.id
-        WHERE a.state='completed' AND a.origin='live' ORDER BY a.task,a.ordinal"""):
-        task, key = row['task'], _key(row)
+    checked = _mirror_facts(db) if mirrors else {}
+    automatic = set()
+    for row in _journal_reads(db, mirrors=mirrors):
+        task, key = row['task'], _publication_key(row)
         if row['ordinal'] > 1:
             retried.add(task)
         if row['reason'] in ('missing_snapshot', 'unbound_read'):
@@ -108,10 +160,14 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None):
                     continue
             owner = row['scope_id'], row['profile_id'], row['source_id'], row['client']
             clients[task].add(row['client'])
-            if (row['basis'] in ('bound', 'snapshot') and VERSION.fullmatch(row['version'] or '')
-                    and (row['scope_id'], row['skill'], row['source_id']) in sources
-                    and _mapping(row['bindings']).get(row['skill']) == row['version']):
+            if _bound(row) and (row['scope_id'], row['skill'], row['source_id']) in sources:
                 loads.add((key, row['skill'], row['version']))
+                if row['origin'] == 'hermes_mirror' and key not in attempts:
+                    automatic.add(row['id'])
+                    check = checked.get((row['id'], row['source_id'], row['version']))
+                    attempts[key] = dict(name=row['skill'], version=row['version'], **(check or {
+                        'family': None, 'input': None, 'verified': False, 'native_failure': False, 'verdicts': set(),
+                    }))
                 if key in attempts:
                     attempts[key]['owner'] = owner
             else:
@@ -121,11 +177,12 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None):
         if key in attempts and (not links[task] or key != links[task][-1]):
             links[task].append(key)
     revisions = defaultdict(set)
-    for task, kind in db.execute("""
-        SELECT a.task,e.status FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
-        WHERE a.origin='live' AND e.kind='verdict' AND e.origin='feedback'
+    for task, kind, origin, attempt in db.execute("""
+        SELECT a.task,e.status,a.origin,a.id FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
+        WHERE a.origin IN ('live','hermes_mirror') AND e.kind='verdict' AND e.origin='feedback'
           AND e.status IN ('failure','correction') AND e.review_seq IS NOT NULL"""):
-        revisions[task].add(kind)
+        if origin == 'live' or attempt in automatic:
+            revisions[task].add(kind)
     for task, group in links.items():
         for key in group:
             current = attempts[key]
@@ -227,7 +284,10 @@ def _attempts(db, config, *, sources=None, turns=None):
             attempt['verified'] = True
             attempt['verdicts'].add('correction' if receipt.get('corrected') else 'success')
     if (attempts or sources) and {'outcome_attempts', 'outcome_reads', 'outcome_events', 'outcome_tasks'} <= tables:
-        bound = _reconcile_attempts(db, attempts, sources=sources, turns=turns)
+        from scripts.learning_journal_schema import enabled
+
+        bound = _reconcile_attempts(db, attempts, sources=sources, turns=turns,
+                                    mirrors=sources is not None and enabled(config))
     else:
         bound = Counter()
     if sources is not None:
@@ -400,26 +460,21 @@ def publication_turns(db, config, *, recheck=None):
     scope = _digest(config.get('scope'), str(config.get('root')))
     # A linked reply with no read can correct the earlier result. Its own
     # delivery time does not extend the period in which the skill was used.
-    attempts = db.execute("""
-        SELECT a.task,a.started_at_ms,a.finished_at_ms,m.harness,m.session,m.turn,m.bindings,
-               r.source_id,r.skill,r.version,r.basis
-        FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
-        JOIN messages m ON m.seq=a.answer_seq JOIN outcome_reads r ON r.attempt=a.id
-        WHERE t.scope_id=? AND a.state='completed' AND a.origin='live'
-        ORDER BY a.task,a.ordinal""", (scope,))
+    from scripts.learning_journal_schema import enabled
+
+    attempts = (a for a in _journal_reads(db, mirrors=enabled(config), scope=scope) if a['source_id'])
     for _, task in groupby(attempts, key=lambda a: a['task']):
         rows = list(task)
         complete = {}
         for row in rows:
             name, version = row['skill'], row['version']
             period = windows.get((row['source_id'], name, version))
-            if (period and row['basis'] in ('bound', 'snapshot')
-                    and _mapping(row['bindings']).get(name) == version and in_period((row,), period)):
+            if period and _bound(row) and in_period((row,), period):
                 # Across an exchange only an independent failure on this read
                 # can stand alone. Never borrow the verdict of another attempt.
                 if period not in complete:
                     complete[period] = in_period(rows, period)
-                allowed[name, version][_key(row)] = complete[period]
+                allowed[name, version][_publication_key(row)] = complete[period]
     return allowed
 
 

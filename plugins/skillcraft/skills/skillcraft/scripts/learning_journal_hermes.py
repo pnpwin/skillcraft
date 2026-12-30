@@ -187,22 +187,30 @@ def _save_inputs(db, inputs):
     """Optional extension of the existing journal. No input text or new verdicts."""
     db.execute("""CREATE TABLE IF NOT EXISTS outcome_mirror_inputs(
         event_seq INTEGER PRIMARY KEY, source_id TEXT NOT NULL, version TEXT NOT NULL,
-        family TEXT NOT NULL, literal TEXT NOT NULL, normalized TEXT NOT NULL)""")
+        family TEXT NOT NULL, literal TEXT NOT NULL, normalized TEXT NOT NULL,
+        automatic INTEGER NOT NULL DEFAULT 0)""")
+    if not has_automatic_inputs(db):
+        db.execute("ALTER TABLE outcome_mirror_inputs ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
     db.execute("""CREATE TRIGGER IF NOT EXISTS outcome_mirror_input_removed AFTER DELETE ON outcome_events BEGIN
         DELETE FROM outcome_mirror_inputs WHERE event_seq=OLD.seq;
     END""")
     db.executemany("""INSERT INTO outcome_mirror_inputs
-        SELECT seq,?,?,?,?,? FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?
+        SELECT seq,?,?,?,?,?,? FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?
         ON CONFLICT(event_seq) DO UPDATE SET
-            family=excluded.family, literal=excluded.literal, normalized=excluded.normalized
+            family=excluded.family, literal=excluded.literal, normalized=excluded.normalized, automatic=excluded.automatic
         WHERE source_id=excluded.source_id AND version=excluded.version
-          AND (family,literal,normalized) != (excluded.family,excluded.literal,excluded.normalized)""", inputs)
+          AND ((family,literal,normalized) != (excluded.family,excluded.literal,excluded.normalized)
+               OR automatic < excluded.automatic)""", inputs)
+
+
+def has_automatic_inputs(db):
+    return any(row[1] == 'automatic' for row in db.execute('PRAGMA table_info(outcome_mirror_inputs)'))
 
 
 def mirror_inputs(db, focus):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_inputs'").fetchone():
         return {}
-    query = "SELECT i.* FROM outcome_mirror_inputs i"
+    query = "SELECT i.event_seq,i.source_id,i.version,i.family,i.literal,i.normalized FROM outcome_mirror_inputs i"
     if focus is not None:
         query += " JOIN outcome_events e ON e.seq=i.event_seq WHERE e.attempt=?"
     rows = db.execute(query, () if focus is None else (focus,))
@@ -353,7 +361,13 @@ def mirror(db, hermes, source, target, session, destination):
                 identity = _input_receipt(hermes, event, bound.get(event['attempt']))
                 if not identity:
                     continue
-                inputs.append((*identity, event['attempt'], event['event_id']))
+                # A later manual import can replace a verdict but cannot confer
+                # automatic priority on its replacement, even on a linked turn.
+                db.execute("""DELETE FROM outcome_events WHERE attempt=? AND event_id=? AND kind='verdict'
+                              AND (origin!=? OR status!=? OR artifact IS NOT ?)""",
+                           (event['attempt'], event['event_id'], event['origin'], event['status'],
+                            _hash(event['artifact'])))
+                inputs.append((*identity, int(bool(destination)), event['attempt'], event['event_id']))
             _copy_event(db, event, messages, retained)
     if inputs:
         _save_inputs(db, inputs)
