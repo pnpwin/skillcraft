@@ -1,6 +1,7 @@
 """Independent, prospective examples for controlled comparison. No provider calls."""
 import json
 import time
+from unittest.mock import patch
 
 from scripts import learning, learning_followup, learning_tasks
 from tests.test_learning_followup import FollowupFixture
@@ -10,6 +11,11 @@ ANSWER = 'ash, elm, willow'
 
 
 class SampleFixture(FollowupFixture):
+    def assess(self, **kw):
+        # Inspect the selection before the scheduled comparison can consume it.
+        with patch('scripts.learning_followup_replay.run_pending', return_value='idle'):
+            return super().assess(**kw)
+
     def open_window(self, **kw):
         self.publish(**kw)
         self.assess()

@@ -115,6 +115,11 @@ def _instructions(config, receipt, protect, held):
     path = learning.skill_source(config, settings)
     if _digest(str(path)) != source or tree_hash(path) != version:
         return None
+    return instruction_text(path, version, protect, held)
+
+
+def instruction_text(path, version, protect, held, *, recheck=None):
+    """Read exactly the entry point participating in the confirmed tree."""
     file = path / 'SKILL.md'
     snapshot = None
 
@@ -126,7 +131,7 @@ def _instructions(config, receipt, protect, held):
         snapshot = learning.read_regular(file, max_bytes=128_000)
         return snapshot[0] if snapshot else b''
 
-    if tree_hash(path, read_file=read_file) != version or not snapshot or protect(file, snapshot[0]):
+    if tree_hash(path, read_file=read_file, recheck=recheck) != version or not snapshot or protect(file, snapshot[0]):
         return None
     return _judge_text(snapshot[0].decode('utf-8-sig'), held)
 

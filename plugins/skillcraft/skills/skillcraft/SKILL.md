@@ -134,7 +134,9 @@ reference and script changes require matching verified results on different
 inputs from two independent tasks. Keep the existing paths for verified
 repairs and persistent owner corrections. Publication requires `reflect`,
 `auto_apply` and the applicable `create` or `improve` permission. A later
-independent A/B measures benefit. [Continuous Learning](references/configuration.md#continuous-learning)
+independent A/B measures benefit. For [automatic comparisons on later tasks](references/continuous-outcomes.md#blind-comparisons),
+confirm separate permission and strict A/B. Report measured pairs, unknowns
+and costs separately. [Continuous Learning](references/configuration.md#continuous-learning)
 queues complex tasks and possible corrections after completion. An idle timer
 or the [optional macOS LaunchAgent](references/learning.md#resuming-after-login)
 drains eligible work. Check `status` for current permissions, scheduler state,

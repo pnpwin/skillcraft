@@ -1,0 +1,492 @@
+"""The scheduled follow-up route. All installed runners and usage records here are synthetic."""
+from hashlib import sha256
+import json
+import os
+from unittest.mock import patch
+
+from scripts import learning, learning_assessment, learning_dispatch, learning_followup
+from scripts import learning_followup_results as results, learning_followup_scoring as scoring
+from scripts import learning_worker, runtime
+from scripts.harness import model_ref
+from scripts.utils import write_json
+from tests.test_learning_followup import FollowupFixture
+from tests.test_learning_followup_samples import ANSWER, REQUEST, SampleFixture
+
+
+class ReplayTests(SampleFixture):
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.answers = {'without_skill': 'wrong order', 'previous_skill': 'missing label',
+                        'published': 'in order'}
+        self.grades = {'wrong order': 'fail', 'missing label': 'fail', 'in order': 'pass'}
+        self.modify = lambda run, reply, folder: None
+        self.enterContext(patch.object(runtime, 'run_model', side_effect=self.respond))
+
+    def scheduled(self, **kw):
+        return FollowupFixture.assess(self, **kw)
+
+    def respond(self, prompt, folder, model, **options):
+        runtime.require_model_consent()
+        harness = options['harness']
+        data = json.loads(prompt.splitlines()[-1])
+        self.assertNotIn(ANSWER, prompt)
+        self.assertEqual(options['mode'], 'judge')
+        self.assertTrue(options['text_only'])
+        self.assertFalse(options['retry_transient'])
+        self.assertEqual(options['skill_id'], 'ledger')
+        self.assertFalse(any(options.get(k) for k in ('files', 'profile', 'skill', 'attach', 'preparation')))
+        self.assertEqual(options['isolated_judge'], 'answers' in data)
+        if 'answers' in data:
+            self.assertEqual(set(data), {'request', 'answers'})
+            self.assertNotIn('Use labels', prompt)
+            self.assertNotIn('Report the total', prompt)
+            self.assertNotIn('ledger', prompt)
+            reply = {label: self.grades[v] for label, v in data['answers'].items()}
+            arm = 'judge'
+        else:
+            self.assertEqual(set(data), {'request', 'instructions'})
+            text = data['instructions']
+            arm = ('without_skill' if text is None else 'published' if 'Use labels' in text else 'previous_skill')
+            reply = {'answer': self.answers[arm]}
+        self.assertEqual(set(options['output_schema']['required']), set(reply))
+        self.calls.append((arm, folder, model, data, options['timeout']))
+        sid = str(len(self.calls))
+        run = {'harness': harness, 'model': model_ref(model, harness), 'runner_hash': 'a' * 64,
+               'profile': {'controlled': True}, 'status': 'completed', 'thread_id': sid, 'session_id': sid,
+               'environment': {'controlled': True, 'background': [], 'plugins': [], 'server_version': 'one',
+                               'candidate': None, 'isolated_dynamic_tools': True, 'configuration_fingerprint': 'b' * 64}}
+        folder.mkdir(parents=True)
+        write_json(folder / 'usage.json', {'executor': {'total_tokens': 10, 'cost': 0.125}})
+        self.modify(run, reply, folder)
+        raw = json.dumps(reply).encode()
+        (folder / 'response.txt').write_bytes(raw)
+        run.setdefault('evidence_hashes', {'response.txt': sha256(raw).hexdigest()})
+        return run
+
+    def prepare(self, **kwargs):
+        self.open_window(**kwargs)
+        self.send('one')
+
+    def test_scheduled_worker_measures_a_revision_once_without_training_on_the_task(self):
+        self.rules['harnesses']['codex']['judge_model'] = 'other-model#low'
+        self.enable()
+        self.prepare()
+        self.assertEqual(self.status()['reserved'], 1)
+        self.assertEqual(self.calls, [])
+        with (patch('scripts.learning_batch._plan', return_value=[]),
+              learning.private_worker_file(self.state / 'worker.lock') as lock):
+            report = learning_worker.work(self.config, lock_fd=os.dup(lock.fileno()))
+        self.assertEqual(report['trigger']['kind'], 'scheduled')
+        summary = report['followup_comparisons']
+        self.assertEqual(summary['dispatch'], 'matched')
+        self.assertEqual(summary['calls_24h'], 4)
+        self.assertEqual(summary['matched_tasks'], 1)
+        group, = summary['comparisons']
+        self.assertEqual((group['version'], group['previous_version']),
+                         (self.window['version'], self.window['previous_version']))
+        self.assertEqual(len(group['comparisons']), 2)
+        for pair in group['comparisons']:
+            self.assertEqual((pair['wins'], pair['losses'], pair['pass_rate_delta']), (1, 0, 1))
+            self.assertLess(pair['published_pass']['interval'][0], .5)
+        self.assertEqual({k: r['tokens']['total'] for k, r in group['usage'].items()},
+                         {arm: 10 for arm in [*self.answers, 'judge']})
+        self.assertEqual(group['usage']['judge']['cost_usd']['total'], .125)
+        self.assertEqual([x[2] for x in self.calls], ['test-model'] * 3 + ['other-model#low'])
+        self.assertEqual(len({entry[4] for entry in self.calls}), 1)
+        self.assertEqual({r['request'] for _, _, _, r, _ in self.calls}, {REQUEST})
+        self.assertEqual(len({folder for _, folder, *_ in self.calls}), 4)
+        self.assertTrue(all(not folder.parent.exists() for _, folder, *_ in self.calls))
+        self.assertEqual(self.entered(), [])
+        self.assertTrue(self.entered(assessment=True))
+        self.assertEqual(self.scheduled()['ready'], 0)
+        with learning.connection(self.config) as db:
+            db.execute('PRAGMA query_only=ON')
+            current = learning_assessment.current_assessment(db, self.config)
+            self.assertEqual(current['controlled_comparison'], 'measured')
+            self.assertEqual(current['followup_comparisons']['matched_tasks'], 1)
+            saved = json.dumps(list(db.execute('SELECT * FROM followup_runs').fetchone()))
+            for text in (REQUEST, ANSWER, 'in order', 'wrong order', 'ledger', str(self.project)):
+                self.assertNotIn(text, saved)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_new_skill_has_only_one_control_and_no_phantom_predecessor(self):
+        self.prepare(new=True)
+        self.grades['wrong order'] = 'pass'
+        report = self.scheduled()
+        self.assertEqual(report['calls_24h'], 3)
+        pair, = report['comparisons'][0]['comparisons']
+        self.assertEqual((pair['baseline'], pair['losses'], pair['pass_rate_delta']), ('without_skill', 1, -1))
+        self.assertEqual(len(self.calls), 3)
+
+    def test_identical_answers_are_a_tie_even_when_both_fail(self):
+        self.prepare()
+        self.answers = dict.fromkeys(self.answers, 'wrong order')
+        summary = self.scheduled()
+        for pair in summary['comparisons'][0]['comparisons']:
+            self.assertEqual((pair['ties'], pair['pass_rate_delta'], pair['published_pass']['rate']), (1, 0, 0))
+
+    def test_disagreeing_grades_on_the_same_answer_abstain(self):
+        self.prepare()
+        self.answers = dict.fromkeys(self.answers, 'in order')
+
+        def inconsistent(run, reply, folder):
+            if 'A' in reply:
+                reply['A'] = 'fail'
+
+        self.modify = inconsistent
+        summary = self.scheduled()
+        self.assertEqual(summary['states'], {'abstained': 1})
+        self.assertEqual(summary['controlled_comparison'], 'not_measured')
+        for pair in summary['comparisons'][0]['comparisons']:
+            self.assertEqual((pair['unknown'], pair['ties'], pair['pass_rate_delta']), (1, 0, None))
+
+    def test_partial_uncertainty_preserves_only_the_known_pair(self):
+        self.prepare()
+        self.grades['missing label'] = 'unknown'
+        group, = self.scheduled()['comparisons']
+        self.assertEqual(group['matched_tasks'], 1)
+        self.assertEqual([c['matched_tasks'] for c in group['comparisons']], [1, 0])
+        self.assertIsNone(group['comparisons'][1]['published_pass']['rate'])
+
+    def test_all_permutations_preserve_the_label_mapping(self):
+        from itertools import permutations
+        for order in permutations(self.answers):
+            with patch.object(scoring, 'shuffled', return_value=order):
+                key, (prompt, schema) = scoring.blind(REQUEST, self.answers, 'codex')
+            options = json.loads(prompt.splitlines()[-1])['answers']
+            self.assertEqual(list(options), ['A', 'B', 'C'])
+            reply = {label: self.grades[text] for label, text in options.items()}
+            self.assertEqual(scoring.verdicts(reply, key, self.answers),
+                             {'published': 'pass', 'previous_skill': 'fail', 'without_skill': 'fail'})
+
+    def test_unknown_cost_is_not_zero(self):
+        self.prepare()
+
+        def no_usage(run, reply, folder):
+            (folder / 'usage.json').unlink()
+
+        self.modify = no_usage
+        group, = self.scheduled()['comparisons']
+        for values in group['usage'].values():
+            self.assertEqual(values['tokens']['unknown_count'], 1)
+            self.assertIsNone(values['cost_usd']['total'])
+        for pair in group['comparisons']:
+            self.assertEqual(pair['resource_delta']['tokens']['unknown_count'], 1)
+            self.assertIsNone(pair['resource_delta']['cost_usd']['total'])
+
+    def test_only_known_pairs_share_cost_and_quality_denominators(self):
+        self.prepare()
+        self.grades['missing label'] = 'unknown'
+
+        def prices(run, reply, folder):
+            units = {'without_skill': 13, 'previous_skill': 5, 'published': 7, 'judge': 29}
+            weight = units[self.calls[-1][0]]
+            write_json(folder / 'usage.json', {'executor': {'total_tokens': weight, 'cost': weight / 64}})
+
+        self.modify = prices
+        group, = self.scheduled()['comparisons']
+        known, unsure = group['comparisons']
+        self.assertEqual(known['resource_delta']['tokens']['total'], -6)
+        self.assertEqual(known['resource_delta']['cost_usd']['total'], -6 / 64)
+        self.assertEqual(known['resource_delta']['elapsed_ms']['known_count'], 1)
+        self.assertEqual(unsure['resource_delta']['tokens']['known_count'], 0)
+        self.assertIsNone(unsure['resource_delta']['tokens']['total'])
+        self.assertEqual(group['usage']['judge']['tokens']['total'], 29)
+
+    def test_solver_and_judge_versions_partition_aggregates(self):
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = 10
+            self.prepare()
+            self.assertEqual(self.scheduled()['matched_tasks'], 1)
+
+            def version(run, reply, folder):
+                if 'A' in reply or len(self.calls) > 8:
+                    run['environment']['server_version'] = 'two'
+
+            self.modify = version
+            for name, request in [('two', 'Sort the receipt numbers: 19, 7, 4.'),
+                                  ('three', 'Sort the letters: d, b, a.')]:
+                clock.time.return_value += 86401
+                self.send(name, request, answer='Independent synthetic answer.')
+                last = self.scheduled()
+            self.assertEqual(last['matched_tasks'], 3)
+            self.assertEqual(len({g['protocol'] for g in last['comparisons']}), 3)
+            self.assertTrue(all(g['matched_tasks'] == 1 for g in last['comparisons']))
+
+    def test_only_eligible_scheduled_work_can_spend(self):
+        self.prepare()
+        for kind in ('manual', 'pair', 'after_turn', 'catchup'):
+            self.scheduled(kind=kind)
+        self.scheduled(background=False)
+        self.scheduled(report_status='in_progress')
+        with learning.connection(self.config) as db:
+            self.assertEqual(learning_followup.refresh(self.config, db, reload_config=lambda: self.config,
+                                                       compare=True)['dispatch'], 'disabled')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.scheduled(report_status='awaiting_checks')['dispatch'], 'matched')
+
+    def test_explicit_and_quoted_instructions_do_not_make_a_clean_control(self):
+        self.open_window()
+        self.send('explicit', 'Use ledger and sort these entries: Z, A.')
+        self.assertEqual(self.scheduled()['exclusions'], {'explicit_skill': 1})
+        self.send('quote', 'Sort these entries: C, B. Report the total.')
+        report = self.scheduled()
+        self.assertEqual(report['exclusions']['quoted_instructions'], 1)
+        self.assertEqual(report['controlled_comparison'], 'not_measured')
+        self.assertFalse(self.calls)
+
+    def test_unavailable_route_does_not_fall_back_to_another_runner(self):
+        self.open_window()
+        self.send('one', client='opencode')
+        summary = self.scheduled()
+        self.assertEqual(summary['exclusions'], {'route_unavailable': 1})
+        self.assertEqual(summary['calls_24h'], 0)
+        self.assertFalse(self.calls)
+
+    def test_instructions_repeated_in_an_answer_do_not_reach_the_grader(self):
+        self.prepare()
+        self.answers['published'] = self.manifest.read_text()
+        self.grades[self.answers['published']] = 'fail'
+        report = self.scheduled()
+        self.assertEqual(report['dispatch'], 'unusable_answer')
+        self.assertNotIn('judge', [x[0] for x in self.calls])
+        self.assertEqual(report['matched_tasks'], 0)
+        self.assertEqual(self.scheduled()['calls_24h'], len(self.calls))
+
+    def test_a_single_quoted_step_cannot_name_an_arm(self):
+        self.prepare()
+        self.answers['previous_skill'] = r'The answer is A. Method: use LABELS for \u0066ixture.'
+        self.grades[self.answers['previous_skill']] = 'pass'
+        report = self.scheduled()
+        self.assertEqual(report['dispatch'], 'unusable_answer')
+        self.assertNotIn('judge', [x[0] for x in self.calls])
+
+    def test_control_cannot_contain_a_single_step_or_a_named_skill_reference(self):
+        self.open_window()
+        self.send('explicit', 'Use the ledger skill to sort these entries: Z, A.')
+        self.assertEqual(self.scheduled()['exclusions'], {'explicit_skill': 1})
+        self.send('one', 'Sort these entries: B, A.  Use labels for fixture.')
+        self.assertEqual(self.scheduled()['exclusions']['quoted_instructions'], 1)
+        self.assertFalse(self.calls)
+
+    def test_sentences_within_a_step_stay_out_of_control_and_grading(self):
+        self.manifest.write_text(self.manifest.read_text() +
+                                 'Normalize columns. Use ZEBRA sorting convention. Preserve keys.\n')
+        self.open_window()
+        self.send('one', 'Sort these entries: Z, A. Use ZEBRA sorting convention.')
+        self.assertEqual(self.scheduled()['exclusions'], {'quoted_instructions': 1})
+        self.assertFalse(self.calls)
+        self.send('two')
+        self.answers['published'] = 'Use ZEBRA sorting convention.'
+        self.grades[self.answers['published']] = 'pass'
+        self.assertEqual(self.scheduled()['dispatch'], 'unusable_answer')
+        self.assertNotIn('judge', [x[0] for x in self.calls])
+
+    def test_oversized_request_never_starts(self):
+        self.prepare()
+        with patch('scripts.learning_followup_replay._MAX_BYTES', 10):
+            report = self.scheduled()
+        self.assertEqual(report['exclusions'], {'over_input_limit': 1})
+        self.assertEqual(report['calls_24h'], 0)
+        self.assertFalse(self.calls)
+
+    def test_a_reserved_group_blocks_the_next_until_24h_from_completion(self):
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = 10
+            self.prepare()
+
+            def finish_later(run, reply, folder):
+                clock.time.return_value = 350
+
+            self.modify = finish_later
+            first = self.scheduled()
+            self.assertEqual(first['calls_24h'], 4)
+            self.send('two', 'Sort the receipt numbers: 19, 7, 4.', answer='4, 7, 19')
+            self.modify = lambda *args: None
+            clock.time.return_value = 350 + 86400 - .01
+            report = self.scheduled()
+            self.assertEqual((report['dispatch'], report['ready']), ('budget_exhausted', 1))
+            self.assertEqual(len(self.calls), 4)
+            clock.time.return_value += .02
+            second = self.scheduled()
+            self.assertEqual((second['dispatch'], second['ready']), ('matched', 0))
+            self.assertEqual((second['matched_tasks'], second['calls_24h']), (2, 4))
+            self.assertEqual(len(self.calls), 8)
+
+    def test_charge_outlives_the_retained_decision(self):
+        self.prepare()
+        first = self.scheduled()
+        with learning.connection(self.config) as db:
+            db.execute('DELETE FROM outcome_attempts')
+            self.assertEqual(tuple(db.execute('SELECT attempt,usage,grades FROM followup_runs').fetchone()),
+                             (None, None, None))
+        seen = self.status()
+        self.assertEqual(seen['calls_24h'], 4)
+        self.assertEqual(seen['input_bytes_24h'], first['input_bytes_24h'])
+        self.assertEqual(seen['comparisons'], [])
+
+    def test_crash_after_admission_cannot_repeat_an_uncertain_charge(self):
+        self.prepare()
+
+        def crash(*args):
+            raise KeyboardInterrupt
+
+        self.modify = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.scheduled()
+        report = self.scheduled()
+        self.assertEqual(report['states'], {'interrupted': 1})
+        self.assertEqual((report['calls_24h'], report['matched_tasks'], len(self.calls)), (4, 0, 1))
+        self.assertEqual(self.entered(), [])
+
+    def test_local_deferral_before_any_admission_can_resume(self):
+        self.prepare()
+        with patch.object(runtime, 'run_model', side_effect=learning_dispatch.Deferred('service_unavailable')):
+            report = self.scheduled()
+        self.assertEqual((report['calls_24h'], report['ready']), (0, 1))
+        self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_unadmitted_preflight_is_not_billed(self):
+        self.prepare()
+
+        def preflight(prompt, folder, model, **options):
+            uid = 'c' * 32
+            learning_dispatch.start_preparation(folder, uid)
+            return {'run_id': uid, 'status': 'runner_error'}
+
+        with patch.object(runtime, 'run_model', side_effect=preflight):
+            report = self.scheduled()
+        self.assertEqual((report['states'], report['calls_24h']), ({'unavailable': 1}, 0))
+
+    def test_solver_timeout_does_not_run_another_arm_or_retry(self):
+        self.prepare()
+
+        def timeout(run, reply, folder):
+            if len(self.calls) == 2:
+                run['status'] = 'timeout'
+
+        self.modify = timeout
+        self.assertEqual(self.scheduled()['dispatch'], 'timeout')
+        settled = self.scheduled()
+        self.assertEqual((settled['calls_24h'], len(self.calls), settled['matched_tasks']), (2, 2, 0))
+        self.assertEqual(settled['states'], {'timeout': 1})
+
+    def test_admission_loss_with_pending_attempt_is_not_refunded(self):
+        self.prepare()
+        lost = runtime.ModelLaunchDenied()
+        lost.previous_attempts = 1
+        with patch.object(runtime, 'run_model', side_effect=lost):
+            first = self.scheduled()
+        self.assertEqual((first['calls_24h'], first['dispatch']), (1, 'discarded'))
+        self.assertEqual(self.scheduled()['calls_24h'], 1)
+        self.assertFalse(self.calls)
+
+    def test_changed_snapshot_interrupts_before_second_arm(self):
+        self.prepare()
+        self.modify = lambda *args: self.manifest.write_text('The owner edited this skill.')
+        result = self.scheduled()
+        self.assertEqual(result['states'], {'discarded': 1})
+        self.assertEqual((len(self.calls), result['matched_tasks']), (1, 0))
+
+    def test_withdrawal_after_judge_discards_the_verdict(self):
+        self.prepare()
+
+        def withdraw(run, reply, folder):
+            if 'A' in reply:
+                self.rules['ab_before_apply'] = False
+                self.enable()
+
+        self.modify = withdraw
+        self.scheduled()
+        self.assertEqual(len(self.calls), 4)
+        with learning.connection(self.config) as db:
+            self.assertEqual(tuple(db.execute("SELECT state,calls,grades FROM followup_runs").fetchone()),
+                             ('discarded', 4, None))
+        self.assertFalse(self.status()['enabled'])
+
+    def test_replaced_user_evidence_invalidates_pending_grades(self):
+        self.prepare()
+
+        def replace(run, reply, folder):
+            with learning.connection(self.config) as db:
+                db.execute("UPDATE messages SET excerpt='Sort the letters: d, a.' WHERE role='user'")
+
+        self.modify = replace
+        self.assertEqual(self.scheduled()['states'], {'discarded': 1})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_change_during_final_write_still_counts_spend_but_discards_grades(self):
+        self.prepare()
+        changes = []
+
+        def watch(statement):
+            if 'UPDATE followup_runs SET updated=' in statement and not changes:
+                self.manifest.write_text('The owner edited this skill.')
+                changes.append(True)
+
+        def during_judge(run, reply, folder):
+            if 'A' in reply:
+                learning_dispatch.current().db.set_trace_callback(watch)
+
+        self.modify = during_judge
+        self.scheduled()
+        self.assertEqual(changes, [True])
+        self.assertEqual(len(self.calls), 4)
+        with learning.connection(self.config) as db:
+            row, = db.execute('SELECT state,calls,grades FROM followup_runs')
+            self.assertEqual(tuple(row), ('discarded', 4, None))
+
+    def test_reading_cases_does_not_hold_a_journal_writer(self):
+        from scripts import learning_followup_samples as samples
+        self.prepare()
+        windows = []
+        original = samples._protected_examples
+
+        def inspect(config, db):
+            windows.append(db.in_transaction)
+            return original(config, db)
+
+        with patch.object(samples, '_protected_examples', side_effect=inspect):
+            self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.assertTrue(windows)
+        self.assertNotIn(True, windows)
+
+    def test_reused_session_is_not_independent(self):
+        self.prepare()
+
+        def duplicate(run, reply, folder):
+            run['thread_id'] = 'first'
+
+        self.modify = duplicate
+        self.assertEqual(self.scheduled()['dispatch'], 'unconfirmed_environment')
+        self.assertEqual(len(self.calls), 2)
+
+    def test_changed_solver_environment_cannot_form_a_pair(self):
+        self.prepare()
+
+        def change(run, reply, folder):
+            run['environment']['server_version'] = str(len(self.calls))
+
+        self.modify = change
+        self.assertEqual(self.scheduled()['dispatch'], 'environment_changed')
+        self.assertEqual(len(self.calls), 2)
+
+    def test_malformed_grade_never_converts_to_a_loss(self):
+        self.prepare()
+
+        def incomplete(run, reply, folder):
+            reply.pop('C', None)
+
+        self.modify = incomplete
+        report = self.scheduled()
+        self.assertEqual((report['states'], report['matched_tasks']), ({'invalid': 1}, 0))
+        self.assertEqual(report['comparisons'][0]['graded_tasks'], 0)
+        self.assertIsNone(report['comparisons'][0]['comparisons'][0]['pass_rate_delta'])
+
+    def test_empty_solver_reply_stops_before_grading(self):
+        self.prepare()
+        self.answers = dict.fromkeys(self.answers, '')
+        self.assertEqual(self.scheduled()['dispatch'], 'unusable_answer')
+        self.assertEqual(len(self.calls), 1)

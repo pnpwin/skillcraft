@@ -2254,7 +2254,7 @@ def _assess_due(config, db, report, reload_config):
     if policy.get('followup_comparisons') is True:
         from scripts.learning_followup import refresh
 
-        report['followup_comparisons'] = refresh(config, db, reload_config=fresh)
+        report['followup_comparisons'] = refresh(config, db, reload_config=fresh, compare=True)
     if setting.get('enabled'):
         from scripts.learning_benefit_judge import run_pending
 
