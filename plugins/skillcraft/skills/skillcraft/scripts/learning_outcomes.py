@@ -49,6 +49,15 @@ def verified_receipt(receipt, bindings):
             and facts.get('checks'))
 
 
+def task_input(facts):
+    """Keep the same opaque literal and normalized aliases in both journals."""
+    from scripts.learning_journal import _digest
+
+    alias = facts.get('normalized_body')
+    value = alias if isinstance(alias, str) and alias else facts['input']
+    return _digest('task_check', facts['family']), _digest(facts['input']), _digest(value)
+
+
 def input_representatives(checks):
     """Resolve all aliases before counting. A later receipt can connect two earlier copies."""
     aliases = {}
