@@ -225,16 +225,18 @@ def _task(group, receipt, client, reviews):
         if any(e['kind'] == 'verdict' and e['status'] in ('failure', 'correction')
                and e['event_id'] in evidence for a in selected for e in a['events']):
             problem = 'observed_correction_or_failure'
-    identity = next(iter(inputs)) if len(inputs) == 1 and not ambiguous else None
+    families = {key[0] for key in inputs}
+    if not ambiguous and len(families) == 1:
+        family, = families
     return {'task_id': group[0]['task'], 'applied': applied, 'ambiguous': ambiguous, 'conflict': conflict,
-            'checked_input': identity,
+            'checked_inputs': set() if ambiguous else inputs,
             'observed_outcome': observed,
             'task_outcome': result, 'instruction_effect': effect, 'controlled_delta': None,
             'instruction_ids': sorted(steps), 'problem': problem,
             'methods': sorted(methods) or ['read'], 'event_ids': evidence, 'independent_checks': independent,
             'data_version': _digest(evidence, [a['id'] for a in group], result, effect, applied,
                                     *(r for r in independent if 'diagnosis' in r)),
-            'last_seq': max(a['answer_seq'] or 0 for a in selected), 'family': identity[0] if identity else family,
+            'last_seq': max(a['answer_seq'] or 0 for a in selected), 'family': family,
             'attempts': selected if ambiguous else group}
 
 
@@ -250,15 +252,15 @@ def _independent(tasks):
         return key
 
     for task in tasks:
-        if task['checked_input']:
-            family, value, normalized = task['checked_input']
+        for family, value, normalized in task['checked_inputs']:
             literal = representative((family, value))
             renamed = representative((family, normalized))
             if literal != renamed:
                 aliases[renamed] = literal
     groups = defaultdict(list)
     for task in tasks:
-        key = representative(task['checked_input'][:2]) if task['checked_input'] else task['task_id']
+        identities = {representative(check[:2]) for check in task['checked_inputs']}
+        key = identities.pop() if len(identities) == 1 else task['task_id']
         groups[key].append(task)
     for copies in groups.values():
         if len(copies) == 1:
@@ -339,7 +341,7 @@ def _version(key, tasks, as_of, deliveries):
             'effect_sources': dict(support),
             'coverage': _ratio(summary['measured_tasks'], summary['applied_tasks']),
             'judge_share': _ratio(sum('judge' in t['methods'] for t in tasks), len(tasks)),
-            'recent': [dict({k: v for k, v in t.items() if k not in ('family', 'last_seq', 'attempts', 'checked_input')},
+            'recent': [dict({k: v for k, v in t.items() if k not in ('family', 'last_seq', 'attempts', 'checked_inputs')},
                             as_of=as_of) for t in recent]}
 
 

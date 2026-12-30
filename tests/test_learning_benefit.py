@@ -48,12 +48,13 @@ class AssessmentTests(unittest.TestCase):
 
     def turn(self, turn, *, client='codex_cli', count=1, target=None, events=None, usage=None, profile=None,
              prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.',
-             session='session'):
+             session='session', task=None):
         harness = 'codex' if client.startswith('codex') else client
         key = self.project, harness, session, turn
         learning.observe(*key, 'user', prompt, [], target_turn=target, defer_feedback=True, hermes_home=profile)
         learning.observe(*key, 'assistant', answer, self.inventory[:count], tool_events=events,
-                         capture_facts={'journal': {'client': client, 'usage': usage or {}}}, hermes_home=profile)
+                         capture_facts={'journal': {'client': client, 'usage': usage or {}, 'task_id': task}},
+                         hermes_home=profile)
 
     def summary(self):
         with learning.connection(self.config) as db:
@@ -253,12 +254,14 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(row['observed_outcomes']['success'], 1)
         self.assertEqual(row['observed_outcomes']['corrected'], 0)
 
-    def checked_turn(self, session, value, *, case='count', client='codex_cli', normalized=None, kind='success'):
+    def checked_turn(self, session, value, *, case='count', client='codex_cli', normalized=None,
+                     kind='success', turn='result', task=None):
         from scripts import learning_journal as journal, learning_observations
 
         answer = 'Approved 16, Pending 7.' if kind == 'failure' else 'Approved 8, Pending 7.'
-        self.turn('result', session=session, client=client, answer=answer, usage={'input_tokens': 10, 'output_tokens': 3})
-        key = ('codex', session, 'result')
+        self.turn(turn, session=session, client=client, answer=answer, usage={'input_tokens': 10, 'output_tokens': 3},
+                  task=task)
+        key = ('codex', session, turn)
         with learning.connection(self.config) as db:
             attempt = journal._keys(db, self.config, key)[1]
             bindings = json.loads(db.execute(
@@ -331,6 +334,15 @@ class AssessmentTests(unittest.TestCase):
         self.assertNotEqual(before['data_version'], after['data_version'])
         self.assertNotEqual(after['follow_up'], 'keep')
         self.assertEqual(after['resources'], before['resources'])
+
+    def test_literal_aliases_across_attempts_of_one_task(self):
+        self.checked_turn('one', 'alpha', normalized='first', task='copy')
+        self.checked_turn('one', 'alpha', normalized='second', task='copy', turn='again')
+        self.checked_turn('two', 'alpha', normalized='third')
+        row, = self.summary()['versions']
+        self.assertEqual(row['loaded_tasks'], 1)
+        self.assertEqual(len(row['recent']), 2)
+        self.assertEqual(row['resources']['tokens']['total'], 39)
 
     def test_mirror_requires_the_same_cited_events_in_both_journals(self):
         from scripts import learning_profile
