@@ -414,6 +414,10 @@ For Python tests, import `isolated_home` from `tests` and call
 A temporary project or a client profile alone still shares the caller's
 scheduler and preferences.
 
+The [Reflect context comparison](tests/reflect_context.md) shows how to check
+the first decision, immediate full text and a focused second lookup on the
+same tasks. It reports skill selection separately from results on new tasks.
+
 For a [native client check](tests/macos_scheduler.md#a-native-turn-between-two-reflect-requests),
 start the client and its children with `env -i`, a trusted `PATH` and a private
 test directory containing `HOME`, client profiles, XDG directories and a fresh
