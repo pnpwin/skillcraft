@@ -486,6 +486,37 @@ class ProfileSampleTests(SampleFixture):
         self.assertEqual(self.status()['ready'], 0)
         self.assertEqual(self.assess()['ready'], 0)
 
+    def test_prior_manual_import_before_publication_prevents_replay(self):
+        self._prior_manual_import(inside=False)
+
+    def test_prior_manual_import_inside_window_prevents_replay(self):
+        self._prior_manual_import(inside=True)
+
+    def test_auto_sync_after_manual_import_cannot_redate_an_earlier_attempt(self):
+        self._prior_manual_import(inside=False, sync_late=True)
+
+    def _prior_manual_import(self, *, inside, sync_late=False):
+        profile = self.enroll()
+        if inside:
+            self.open_window()
+        else:
+            self.inventory = learning.source_inventory(self.config)
+        self._import_correction(profile, 'imported-', REQUEST, automatic=False)
+        if not inside:
+            self.open_window()
+        with learning.connection(self.config) as db:
+            self.assertTrue(db.execute("""SELECT 1 FROM outcome_attempts WHERE origin='hermes_mirror'
+                                          AND user_seq IS NULL AND answer_seq IS NULL""").fetchone())
+        self.send('copy', REQUEST.upper())
+        if sync_late:
+            self.sync(profile, session='shared')
+            with learning.connection(self.config) as db:
+                self.assertFalse(db.execute("""SELECT 1 FROM outcome_attempts WHERE origin='hermes_mirror'
+                                               AND user_seq IS NULL""").fetchone())
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('other', 'Sort these colors: white, red.', answer='red, white')
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_prior_auto_import_blocks_replay_in_codex(self):
         self._prior_auto_import('codex_cli')
 

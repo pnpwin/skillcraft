@@ -413,6 +413,8 @@ second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
 approval and the matching mirror. To detect a repeat of an earlier Hermes
 import, it checks the request fingerprint in the approved original profile.
+This includes manual imports without a shared message sequence. Without
+current approval to check a required profile, the task cannot qualify.
 If a manual or automatic Hermes import adds feedback or observations
 between a request and reservation of its answer, Learning skips that
 comparison. It keeps only the latest import time and message sequence

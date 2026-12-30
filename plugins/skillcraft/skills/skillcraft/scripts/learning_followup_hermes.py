@@ -131,13 +131,17 @@ def _checked_source(db, original, scope, config, stamp):
 
 
 def independent_of_mirrors(db, config, sample):
-    """Check only the earlier project mirrors. Shared stubs intentionally have no prompt key."""
-    earlier = db.execute("""
-        SELECT DISTINCT t.profile_id,m.owner FROM outcome_attempts a
+    """Include evidence-only imports. A missing sequence cannot establish that work was later."""
+    # A later auto-import can add message sequences to an earlier manual
+    # receipt. Treat earlier insertions as a reason to check for duplicates
+    # as well. Never persist a rowid or use it to authorize a comparison.
+    earlier = """
+        SELECT a.id,t.profile_id,m.owner FROM outcome_attempts a
         JOIN outcome_tasks t ON t.id=a.task JOIN outcome_mirrors m USING(scope_id,profile_id)
-        WHERE a.origin='hermes_mirror' AND a.user_seq<? AND t.profile_id<>?""",
-        (sample['user_seq'], sample['profile_id'])).fetchall()
-    for profile_id, owner in earlier:
+        WHERE a.origin='hermes_mirror' AND t.profile_id<>?
+          AND (a.user_seq IS NULL OR a.user_seq<? OR a.rowid<(SELECT rowid FROM outcome_attempts WHERE id=?))"""
+    args = sample['profile_id'], sample['user_seq'], sample['attempt']
+    for profile_id, owner in db.execute(f"SELECT DISTINCT profile_id,owner FROM ({earlier})", args):
         scope = _scope(config, owner)
         stamp = _stamp(scope, config)
         if not stamp:
@@ -150,9 +154,7 @@ def independent_of_mirrors(db, config, sample):
                 SELECT a.id FROM messages u JOIN outcome_attempts a ON a.user_seq=u.seq
                 WHERE u.harness='hermes' AND u.role='user' AND u.case_key=?""", (sample['prompt_key'],))
             for attempt, in matches:
-                if db.execute("""SELECT 1 FROM outcome_attempts
-                                 WHERE id=? AND origin='hermes_mirror' AND user_seq<?""",
-                              (attempt, sample['user_seq'])).fetchone():
+                if db.execute(f"SELECT 1 FROM ({earlier}) WHERE id=?", (*args, attempt)).fetchone():
                     return False
             source.check()
     return True
