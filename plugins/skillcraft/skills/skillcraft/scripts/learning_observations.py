@@ -913,6 +913,12 @@ def evidence_witnesses(row):
         parts = json.loads(witness)
     except (TypeError, ValueError):
         return
+    if (row['harness'] == 'hermes' and row['kind'] == 'correction' and 'details' in row.keys()
+            and len(row['excerpt']) >= LEGACY_EXCERPT_LIMIT):
+        pair = json.loads(row['details']).get('hermes_feedback_receipt')
+        if isinstance(pair, str) and re.fullmatch(r'[0-9a-f]{64}', pair):
+            yield 'session', 'hermes-import:' + pair
+            return
     if (row['harness'] == 'hermes' and row['kind'] == 'correction' and isinstance(parts, list)
             and len(parts) == 6 and parts[:3] == ['hermes', row['session'], row['turn']]
             and parts[4] == 'correction' and isinstance(parts[5], str)
@@ -935,9 +941,6 @@ def evidence_witnesses(row):
                 # An older observation can precede its first imported receipt.
                 yield 'session', 'hermes-import:' + hermes_feedback_identity(
                     [correction, row['version'], row['case_id'], sanitize(row['excerpt'])])
-            elif ('details' in row.keys() and
-                  json.loads(row['details']).get('hermes_legacy_receipt') == hermes_feedback_identity(correction)):
-                yield 'session', 'hermes-import:' + hermes_feedback_identity(correction)
 
 
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
@@ -1154,7 +1157,7 @@ def save_standalone_rule(db, harness, session, turn):
         save_feedback(db, harness, session, turn, turn, row['prompt'], 'correction', reflect=True)
 
 
-def _imported_correction(db, source, row, detail):
+def _imported_correction(db, source, row, detail, profile):
     """Pair a mirrored observation with its own retained session note, even beyond the preview."""
     session, target, reply = row['session'], row['turn'], detail['review_turn']
     native = ['hermes', session, target, reply, 'correction']
@@ -1173,37 +1176,71 @@ def _imported_correction(db, source, row, detail):
     linked = receipt and receipt[0][:LEGACY_EXCERPT_LIMIT] == row['excerpt']
     note = sanitize(receipt[0] if linked else row['excerpt'])
     identity = hermes_import_identity(db, witness, row['version'], row['case_id'], note)
-    # Keep a previously imported observation and its references. At the
-    # excerpt limit the corresponding full receipt must agree as well.
-    if (len(row['excerpt']) < LEGACY_EXCERPT_LIMIT or linked and identity == hermes_feedback_identity(witness)):
-        existing = db.execute("""SELECT id FROM observations WHERE witness=? AND skill IS ? AND version IS ?
-                                 AND case_id IS ? AND excerpt=?""",
-                              (row['witness'], row['skill'], row['version'], row['case_id'], row['excerpt'])).fetchone()
-        if existing:
-            if len(row['excerpt']) == LEGACY_EXCERPT_LIMIT:
-                # Only a replay with the exact original note resolves an
-                # ambiguous old preview. Preserve its ID and usage fingerprint.
-                db.execute("""UPDATE observations SET details=json_set(details,'$.hermes_legacy_receipt',?)
-                              WHERE id=? AND json_valid(details)
-                              AND json_extract(details,'$.hermes_legacy_receipt') IS NULL""", (identity, existing[0]))
+    clipped = len(row['excerpt']) == LEGACY_EXCERPT_LIMIT
+    if not clipped or (linked and identity == hermes_feedback_identity(witness)):
+        old = db.execute("""SELECT id FROM observations WHERE witness=? AND skill IS ? AND version IS ?
+                            AND case_id IS ? AND excerpt=?""",
+                         (row['witness'], row['skill'], row['version'], row['case_id'], row['excerpt'])).fetchone()
+        if old:
+            if clipped:
+                _pair_preview(db, old[0], identity)
             return
-    # A complete short preview already identifies its future receipt, even
-    # when importing the observation before that receipt becomes available.
-    tag = 'feedback:' if linked or row['skill'] and len(row['excerpt']) < LEGACY_EXCERPT_LIMIT else 'observation:'
-    row['witness'] = json.dumps([*native, tag + identity], separators=(',', ':'))
-    if linked and len(note) > LEGACY_EXCERPT_LIMIT and db.execute(
-            "SELECT 1 FROM evidence WHERE origin='session' AND witness=? AND note=?",
-            ('hermes-import:' + identity, note)).fetchone():
-        # Reflect and the holdout filter must see the same approved text.
-        row['excerpt'] = note
-    # Queue equivalent lessons once without folding case-sensitive literals,
-    # including explicit rules with no version-bound session receipt.
+
+    # A missing receipt may arrive later. An ambiguous preview can be
+    # completed only by the profile that supplied it or its exact replay.
+    def tagged(kind, key):
+        return json.dumps([*native, kind + ':' + key], separators=(',', ':'))
+
+    if clipped and row['skill'] and profile:
+        if linked:
+            preview = hermes_import_identity(db, witness, row['version'], row['case_id'], row['excerpt'])
+            prior = db.execute("""SELECT id,details,witness FROM observations WHERE witness=? AND excerpt=?""",
+                               (tagged('observation', preview), row['excerpt'])).fetchone()
+            if prior:
+                prior_detail = json.loads(prior['details'])
+                pair = prior_detail.get('hermes_feedback_receipt')
+                if pair == identity or (not pair and prior_detail.get('hermes_preview_profile') == profile):
+                    _pair_preview(db, prior['id'], identity)
+                    row['witness'] = prior['witness']
+                    return
+        else:
+            detail['hermes_preview_profile'] = profile
+
+    tag = 'feedback' if linked or (row['skill'] and not clipped) else 'observation'
+    row['witness'] = tagged(tag, identity)
     detail['hermes_feedback_digest'] = sha256(note.encode()).hexdigest()
     row['details'] = json.dumps(detail, sort_keys=True)
 
 
+def _pair_preview(db, observation_id, identity):
+    # Keep the original ID, witness, queue entry and training fingerprint.
+    db.execute("""UPDATE observations SET details=json_set(details,'$.hermes_feedback_receipt',?)
+                  WHERE id=? AND json_extract(details,'$.hermes_feedback_receipt') IS NULL""",
+               (identity, observation_id))
+
+
+def with_hermes_note(db, row):
+    """Expand a clipped preview in memory only, before checking both holdout sets."""
+    if ('harness' not in row.keys() or row['harness'] != 'hermes' or 'kind' not in row.keys()
+            or row['kind'] != 'correction' or 'origin' in row.keys() or 'witness' not in row.keys() or not row['skill']
+            or len(row['excerpt']) != LEGACY_EXCERPT_LIMIT):
+        return row
+    for origin, key in evidence_witnesses(row):
+        if origin != 'session' or not key.startswith('hermes-import:'):
+            continue
+        receipt = db.execute("""SELECT note FROM evidence WHERE witness=? AND origin='session' AND harness='hermes'
+                                AND session=? AND turn=? AND skill=? AND version=? AND case_id IS ?
+                                AND kind='correction'""",
+                             (key, row['session'], row['turn'], row['skill'], row['version'], row['case_id'])).fetchone()
+        if receipt and receipt[0][:LEGACY_EXCERPT_LIMIT] == row['excerpt']:
+            return {**dict(row), '_preview': row['excerpt'], 'excerpt': sanitize(receipt[0])}
+    return row
+
+
 def import_observations(db, source, session, config=None, *, source_profile=None, imported_sessions=None):
     """Copy completed observations from an enrolled Hermes profile to its shared scope."""
+    from scripts.learning_journal_hermes import _profile
+
     rows = source.execute("""
         WITH native_artifact_turns AS (
             SELECT DISTINCT session, turn FROM observations
@@ -1220,6 +1257,7 @@ def import_observations(db, source, session, config=None, *, source_profile=None
     columns = ('witness', 'harness', 'session', 'turn', 'kind', 'topic', 'skill', 'version',
                'independent', 'excerpt', 'case_id', 'details')
     imported = 0
+    feedback_profile = _profile(source) or source_profile
     for row in rows:
         try:
             detail = json.loads(row['details'] or '{}')
@@ -1254,7 +1292,9 @@ def import_observations(db, source, session, config=None, *, source_profile=None
         values = dict(row)
         if (row['kind'] == 'correction' and isinstance(detail, dict) and detail.get('review_turn')
                 and not proof and not detail.get('history_import') and not detail.get('historical_context')):
-            _imported_correction(db, source, values, detail)
+            detail.pop('hermes_feedback_receipt', None)
+            detail.pop('hermes_preview_profile', None)
+            _imported_correction(db, source, values, detail, feedback_profile)
         if source_profile and (row['kind'] == 'turn_facts'
                                or row['scoped_artifact'] and (isinstance(proof, dict) or row['kind'] == 'tool')):
             try:

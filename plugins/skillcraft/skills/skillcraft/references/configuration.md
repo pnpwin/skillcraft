@@ -821,8 +821,9 @@ A replay or a copy of the same exchange adds no second correction. Distinct
 corrections keep separate receipts, including case-sensitive instructions.
 For a matching approved session receipt, Reflect and periodic review use
 the same sanitized correction (up to 1,200 characters), including the holdout
-check. Without that receipt only the observation preview is available (up to
-700 characters). Differences beyond the retained text cannot be distinguished.
+check. Only the 700-character preview is stored in the observation. The rest
+is read in memory from the approved journal receipt, even when it arrives
+later. Differences beyond the retained text cannot be distinguished.
 Existing receipts and their processing status stay in place.
 With current project and profile enrollment and `ab_before_apply: false`,
 completed local tasks also wake scheduled Reflect in the active profile.

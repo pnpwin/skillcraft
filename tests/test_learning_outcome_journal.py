@@ -748,11 +748,12 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(periodic._evidence(db, self.config, 'one', version), evidence[:1])
 
     def test_hermes_replay_confirms_consumed_legacy_receipt_with_matching_full_note(self):
-        from scripts import learning_periodic as periodic
+        from scripts import learning_periodic as periodic, learning_reflection as reflection
 
         version = self.loaded[0]['snapshot_hash']
         prefix = 'Correction: [skillcraft-case:status] ' + ('Column. ' * 87)
-        original = self.feedback_profile('long', prefix + 'first')
+        protected = 'Write a summary of the important regional traffic statistics for the month of May.'
+        original = self.feedback_profile('long', prefix + protected)
         other = self.feedback_profile('other', prefix + 'second')
         learning.import_hermes(self.project, original)
         legacy = learning.hermes_feedback_identity(['hermes', 'same', 'reply', 'task', 'one', 'correction'])
@@ -770,6 +771,9 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(len(observations), 2)
         with learning.connection(self.config) as db:
             remaining = periodic._evidence(db, self.config, 'one', version)
+            holdout = [{'id': 'protected', 'prompt': protected, 'expectations': ['Include a chart.']}]
+            approved = reflection._without_holdout(db, observations, holdout)
+            self.assertEqual([r['excerpt'] for r in approved], [prefix + 'second'])
         self.assertEqual([r['id'] for r in remaining], [f"observation:{observations[1]['id']}"])
 
     def test_hermes_reproduced_correction_keeps_the_same_training_note_on_both_paths(self):
@@ -786,6 +790,57 @@ class JournalTest(unittest.TestCase):
             rows = periodic._evidence(db, self.config, 'one', version)
         self.assertEqual([r['id'].split(':')[0] for r in rows], ['observation', 'evidence'])
         self.assertEqual([r['note'] for r in rows], [note, note])
+
+    def test_returning_to_the_approved_version_checks_the_newly_available_tail(self):
+        from scripts import learning_periodic as periodic, learning_reflection as reflection
+
+        protected = 'Write a summary of the important regional traffic statistics for the month of May.'
+        note = 'Correction: Always keep both columns. [skillcraft-case:status] ' + ('Column. ' * 87) + protected
+        profile = self.feedback_profile('long', note)
+        source = Path(self.loaded[0]['path'])
+        original = source.read_text()
+        source.write_text(original + 'Change.\n')
+        self.assertEqual(learning.import_hermes(self.project, profile)['skipped'], 1)
+        source.write_text(original)
+        self.assertEqual(learning.import_hermes(self.project, profile)['imported'], 1)
+        receipts, observations = self.imported_corrections()
+        self.assertEqual((len(receipts), len(observations)), (1, 1))
+        holdout = [{'id': 'protected', 'prompt': protected, 'expectations': ['Include a chart.']}]
+        with learning.connection(self.config) as db, patch.object(periodic, '_holdout_cases', return_value=holdout):
+            self.assertEqual(reflection._without_holdout(db, observations, holdout), [])
+            self.assertEqual(periodic._evidence(db, self.config, 'one', self.loaded[0]['snapshot_hash']), [])
+
+    def test_late_hermes_receipt_completes_only_its_own_preview_in_place(self):
+        from scripts import learning_periodic as periodic, learning_reflection as reflection
+
+        version = self.loaded[0]['snapshot_hash']
+        prefix = 'Correction: Always keep both columns. [skillcraft-case:status] ' + ('Column. ' * 87)
+        first = self.feedback_profile('late', prefix + 'first')
+        second = self.feedback_profile('different', prefix + 'second')
+        config = learning.config_for(self.project, hermes_home=first)
+        with learning.connection(config) as db:
+            row = db.execute("SELECT * FROM evidence WHERE origin='session'").fetchone()
+            db.execute("DELETE FROM evidence WHERE id=?", (row['id'],))
+        for profile in (first, second):
+            learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+        with learning.connection(config) as db:
+            learning.record(db, *(row[f] for f in ('witness', 'skill', 'version', 'origin', 'harness', 'session',
+                                                  'turn', 'independent', 'case_id', 'kind', 'note')))
+        for profile in (first, second, first, second):
+            learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+        receipts, observations = self.imported_corrections()
+        self.assertEqual((len(receipts), len(observations)), (2, 2))
+        self.assertEqual([len(r['excerpt']) for r in observations], [700, 700])
+        with learning.connection(self.config) as db:
+            periodic._ensure_review_state(db)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 2)
+            approved = reflection._without_holdout(db, observations, [])
+            self.assertEqual([reflection.early_evidence(r)['feedback'] for r in approved],
+                             [prefix + 'first', prefix + 'second'])
+            evidence = periodic._evidence(db, self.config, 'one', version)
+            periodic._finish_training(db, {'name': 'one', 'latest': {'after_hash': version}}, {'status': evidence[0]})
+            used = [(r['note'], r['consumed']) for r in db.execute("SELECT * FROM evidence ORDER BY id")]
+            self.assertEqual(used, [(prefix + 'second', 0), (prefix + 'first', 1)])
 
     def test_import_queues_distinct_case_sensitive_hermes_literals_once(self):
         for name, value in [('first', 'FLAG'), ('second', 'flag'), ('replay', 'FLAG')]:

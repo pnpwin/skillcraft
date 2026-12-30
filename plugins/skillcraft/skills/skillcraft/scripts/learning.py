@@ -2078,7 +2078,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             # rest of a correction beyond the observation preview.
             if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
                 from scripts.learning_batch import due
-                from scripts.learning_observations import import_observations
+                from scripts.learning_observations import import_observations, with_hermes_note
                 source_profile = sha256(str(source['state']).encode()).hexdigest()
                 counts['observations'] = import_observations(db, hermes, completed_session, target,
                                                             source_profile=source_profile,
@@ -2095,7 +2095,8 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     from scripts.learning_automation import options
 
                     triggers = options(target['automation'], 'after_turn')
-                    eligible = [r for r in imported_rows if triggers['on_correction'] or r['kind'] != 'correction']
+                    eligible = [with_hermes_note(db, r) for r in imported_rows
+                                if triggers['on_correction'] or r['kind'] != 'correction']
                     queued = (enqueue_observations(db, eligible, allowed_hermes_turns=allowed_turns)
                               if triggers['enabled'] else [])
                     if queued:
