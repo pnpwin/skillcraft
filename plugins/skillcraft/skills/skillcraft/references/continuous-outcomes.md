@@ -411,7 +411,10 @@ Such work still contributes ordinary observations where eligible.
 The shared journal records references and fingerprints. It does not keep a
 second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
-approval and the matching mirror. The status shows counts only.
+approval and the matching mirror. To detect a repeat of an earlier Hermes
+import, it checks the request fingerprint in the approved original profile.
+If it cannot establish independence, the task stays out of comparisons.
+The status shows counts only.
 
 - `reserved` counts provisional tasks withheld from training on capture.
 - `ready` counts tasks rechecked by the scheduler. One task can wait per

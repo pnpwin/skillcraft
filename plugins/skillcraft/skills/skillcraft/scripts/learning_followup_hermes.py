@@ -95,20 +95,53 @@ def _location(config, owner):
     return None
 
 
+def _scope(config, owner):
+    profile = owner and _location(config, owner)
+    scope = profile and learning_profile.profile_context(config['root'], profile)
+    return scope if scope and _digest(str(scope['state'])) == owner else None
+
+
+def independent_of_mirrors(db, config, sample):
+    """Check only the earlier project mirrors. Shared stubs intentionally have no prompt key."""
+    earlier = db.execute("""
+        SELECT DISTINCT t.profile_id,m.owner FROM outcome_attempts a
+        JOIN outcome_tasks t ON t.id=a.task JOIN outcome_mirrors m USING(scope_id,profile_id)
+        WHERE a.origin='hermes_mirror' AND a.user_seq<? AND t.profile_id<>?""",
+        (sample['user_seq'], sample['profile_id'])).fetchall()
+    for profile_id, owner in earlier:
+        scope = _scope(config, owner)
+        stamp = _stamp(scope, config)
+        if not stamp:
+            return False
+        with learning_profile.profile_database(scope, scan_only=True) as original:
+            source = Inspection(original, lambda: _stamp(scope, config) == stamp)
+            if _profile(source) != profile_id:
+                return False
+            matches = source.execute("""
+                SELECT a.id FROM messages u JOIN outcome_attempts a ON a.user_seq=u.seq
+                WHERE u.harness='hermes' AND u.role='user' AND u.case_key=?""", (sample['prompt_key'],))
+            for attempt, in matches:
+                if db.execute("""SELECT 1 FROM outcome_attempts
+                                 WHERE id=? AND origin='hermes_mirror' AND user_seq<?""",
+                              (attempt, sample['user_seq'])).fetchone():
+                    return False
+            source.check()
+    return True
+
+
 def original_request(db, config, sample, held):
     mirror = _turn(db, sample['attempt'])
     if not mirror or mirror['origin'] != 'hermes_mirror':
         return None
     owner = db.execute("SELECT owner FROM outcome_mirrors WHERE scope_id=? AND profile_id=?",
                        (mirror['scope_id'], mirror['profile_id'])).fetchone()
-    profile = owner and _location(config, owner[0])
-    scope = profile and learning_profile.profile_context(config['root'], profile)
-    if not scope or _digest(str(scope['state'])) != owner[0]:
+    scope = owner and _scope(config, owner[0])
+    if not scope:
         return None
 
     def approved():
-        return (_stamp(scope, config) == sample['profile_stamp']
-                and learning_profile.same_profile(scope, learning_profile.profile_context(config['root'], profile)))
+        return (_stamp(scope, config) == sample['profile_stamp'] and learning_profile.same_profile(
+            scope, learning_profile.profile_context(config['root'], scope['task_profile'])))
 
     if not approved():
         return None

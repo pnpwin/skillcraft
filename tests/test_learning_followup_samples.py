@@ -41,6 +41,42 @@ class SampleFixture(FollowupFixture):
 
 
 class SampleTests(SampleFixture):
+    def test_edit_to_selected_text_during_selection_cancels_the_transition(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_samples as samples
+
+        self.open_window()
+        self.send('ready')
+        original = samples.request
+
+        def edit(*args, **kwargs):
+            text = original(*args, **kwargs)
+            with learning.connection(self.config) as writer:
+                writer.execute("UPDATE messages SET excerpt='Changed' WHERE role='user'")
+                writer.commit()
+            return text
+
+        with patch.object(samples, 'request', side_effect=edit):
+            self.assess()
+        self.assertEqual(self.status()['ready'], 0)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_other_journal_activity_during_selection_does_not_cancel_a_valid_task(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_samples as samples
+
+        self.open_window()
+        self.send('ready')
+        original = samples.request
+
+        def append(*args, **kwargs):
+            text = original(*args, **kwargs)
+            learning.observe(self.project, 'codex', 'other', 'later', 'user', 'Unrelated activity.', [])
+            return text
+
+        with patch.object(samples, 'request', side_effect=append):
+            self.assertEqual(self.assess().get('ready'), 1)
+
     def test_instruction_referring_to_unavailable_inputs_is_not_a_text_task(self):
         self.open_window()
         missing = ['Sort the records in ledger.csv: ascending by amount.',
@@ -211,6 +247,30 @@ class SampleTests(SampleFixture):
 
 
 class ProfileSampleTests(SampleFixture):
+    def test_prior_auto_import_blocks_replay_in_codex(self):
+        self._prior_auto_import('codex_cli')
+
+    def test_prior_auto_import_blocks_replay_in_another_hermes_profile(self):
+        self._prior_auto_import('hermes')
+
+    def _prior_auto_import(self, client):
+        old, other = self.enroll(), self.enroll('other')
+        self.inventory = learning.source_inventory(self.config)
+        self.send('old', client='hermes', profile=old)
+        self.sync(old, session='old')
+        self.open_window()
+        self.send('copy', client=client, profile=other if client == 'hermes' else None)
+        if client == 'hermes':
+            self.sync(other, session='copy')
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('control', 'Sort these colors: white, red.', answer='red, white')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("""SELECT 1 FROM messages WHERE harness='hermes'
+                                           AND (excerpt IS NOT NULL OR case_key IS NOT NULL)""").fetchone())
+            self.assertEqual(db.execute("""SELECT count(*) FROM followup_samples
+                                            WHERE status='excluded'""").fetchone()[0], 1)
+
     def test_native_session_metadata_requires_active_project_approval(self):
         profile = self.enroll()
         local = learning.config_for(self.project, hermes_home=profile)

@@ -211,11 +211,16 @@ def _request(db, config, sample, row, held):
 
 def request(db, config, sample, held=None):
     """Rebuild from the approved original. Never reconstruct from mirrored message stubs."""
+    from scripts.learning_followup_hermes import independent_of_mirrors, original_request
+
     held = held or _protected_examples(config, db)
     if sample['profile_stamp']:
-        from scripts.learning_followup_hermes import original_request
-        return original_request(db, config, sample, held)
-    return _request(db, config, sample, _turn(db, sample['attempt']), held)
+        text = original_request(db, config, sample, held)
+    else:
+        text = _request(db, config, sample, _turn(db, sample['attempt']), held)
+    if text and learning.prompt_key(text) == sample['prompt_key'] and independent_of_mirrors(db, config, sample):
+        return text
+    return None
 
 
 def pending(db, identity):
@@ -256,7 +261,17 @@ def prepare(db, reader, config, identity, unchanged):
     reader.begin_immediate()
     try:
         if reader.execute("PRAGMA data_version").fetchone()[0] != revision:
-            raise InspectionStopped
+            # Clients can append unrelated activity during the pass. Check
+            # the selected references, not every write to the journal.
+            current = {row['attempt']: row for row in pending(reader, identity)}
+            for status, _, sample in updates:
+                if current.get(sample['attempt']) != sample:
+                    raise InspectionStopped
+                if status == 'ready' and not sample['profile_stamp']:
+                    row = _turn(reader, sample['attempt'])
+                    if (not row or _digest(row['prompt'], row['answer']) != sample['dialogue_hash']
+                            or _reason(reader, config, row, sample, sample['started_ms'])):
+                        raise InspectionStopped
         reader.require_at_commit(unchanged)
         for status, reason, sample in updates:
             reader.execute("""UPDATE followup_samples SET status=?,reason=?
