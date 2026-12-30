@@ -10,7 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 
 from scripts.grade import FIXTURE_MULTISET_CHECK, check_input_name, check_snapshot, validate_check_inputs
-from scripts.inputs import input_spec, recheck_input
+from scripts.inputs import input_spec, reading_fixtures, recheck_input
 from scripts.runtime import run_model, require_model_consent
 from scripts.utils import digest, parse_json_response, safe_id, tree_hash, write_json
 
@@ -82,6 +82,7 @@ def _snapshot_skill(root, *, recheck=recheck_input):
     return files
 
 
+@reading_fixtures()
 def _frozen_fixture(case, fixture_base):
     from scripts.learning import SECRET
 

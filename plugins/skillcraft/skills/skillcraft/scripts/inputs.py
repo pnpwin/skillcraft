@@ -27,6 +27,18 @@ class InputUnavailable(ValueError):
     """An input is missing, but the approved set can be retried unchanged."""
 
 
+@contextmanager
+def reading_fixtures():
+    """A missing staged input can be frozen again before the first request."""
+    try:
+        yield
+    except (OSError, InputUnavailable) as error:
+        if _input_check.get() is None:
+            raise
+        from scripts.learning_scheduler_registry import InspectionStopped
+        raise InspectionStopped from error
+
+
 def input_spec(item, base=None):
     base = Path(base or Path.cwd()).resolve()
     if isinstance(item, dict):
@@ -68,6 +80,7 @@ def input_specs(items, base=None):
     return specs
 
 
+@reading_fixtures()
 def copy_inputs(items, target, *, base=None, readonly=False, recheck=None):
     from scripts.utils import digest
     if recheck is None:

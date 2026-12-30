@@ -464,10 +464,45 @@ class PeriodicReviewTest(unittest.TestCase):
     def test_withdrawal_between_runner_fixture_copies_resumes_the_audit(self):
         self.interrupt_inputs('runner')
 
+    def test_interrupted_fixture_named_like_a_request_is_still_only_input(self):
+        self.interrupt_inputs('runner', destination='request.pending.json')
+
+    def test_missing_frozen_fixture_does_not_finish_the_selected_review(self):
+        self.interrupt_inputs('frozen-missing')
+
     def test_interrupted_launch_does_not_seal_an_incomplete_benchmark(self):
         self.interrupt_inputs('launch')
 
-    def interrupt_inputs(self, point):
+    def test_withdrawal_during_last_manifest_read_prevents_the_native_grant(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+        from scripts.runtime import model_consent
+
+        self.publish('Use the word correct.')
+        config = learning.config_for(self.project)
+        enabled = config['state'] / 'enabled'
+        reads, grants = [], []
+        read = Path.read_bytes
+
+        def capture(path):
+            data = read(path)
+            if path == self.project / 'holdout.json':
+                reads.append(path)
+                if len(reads) == 2:
+                    enabled.rename(enabled.with_name('withheld'))
+            return data
+
+        with learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True):
+            reader = periodic.review_reader(config, db)
+            worker = learning_dispatch.current()
+            with (model_consent(lambda: periodic._require_current(config, reader=reader)),
+                  patch.object(worker, 'demand', return_value=False), patch.object(Path, 'read_bytes', capture),
+                  self.assertRaises(InspectionStopped)):
+                worker.grant(lambda: grants.append(True))
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(grants, [])
+
+    def interrupt_inputs(self, point, *, destination=None):
         from scripts import learning_dispatch
         from scripts.learning_scheduler_registry import InspectionStopped
 
@@ -478,10 +513,10 @@ class PeriodicReviewTest(unittest.TestCase):
             self.policy['skills'] = auto.pop('cases')
         for split in ('train', 'holdout'):
             fixture = self.project / f'{split}.txt'
-            fixture.write_text(f'Synthetic {split} file.')
+            write_json(fixture, {'example': split})
             path = self.project / f'{split}.json'
             data = json.loads(path.read_text())
-            data['evals'][0]['files'] = [{'source': str(fixture), 'destination': fixture.name}]
+            data['evals'][0]['files'] = [{'source': str(fixture), 'destination': destination or fixture.name}]
             write_json(path, data)
         self.enroll()
         cohort = self.interrupt_audit(1)
@@ -491,6 +526,12 @@ class PeriodicReviewTest(unittest.TestCase):
         held = watched.with_name('withheld')
         after = []
         prepare, read, copy = periodic.review_inputs, Path.read_bytes, shutil.copy2
+        original_open = Path.open
+
+        def opening(path, *args, **kwargs):
+            if held.exists() and path.name == destination and 'snapshots' in path.parts:
+                after.append(path.name)
+            return original_open(path, *args, **kwargs)
 
         def observe(path):
             if held.exists() and path.name in {'holdout.json', 'train.txt', 'holdout.txt'}:
@@ -503,6 +544,8 @@ class PeriodicReviewTest(unittest.TestCase):
         def copying(src, dst, **kwargs):
             if held.exists():
                 after.append('copy')
+            if point == 'frozen-missing' and 'audit-codex' in dst.parts:
+                raise FileNotFoundError('Frozen input unavailable')
             result = copy(src, dst, **kwargs)
             if (point == 'copy' or point == 'runner' and 'audit-codex' in dst.parts) and watched.exists():
                 watched.rename(held)
@@ -532,19 +575,21 @@ class PeriodicReviewTest(unittest.TestCase):
 
         with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
               patch.object(periodic, 'review_inputs', side_effect=selected),
+              patch.object(Path, 'open', opening),
               patch.object(shutil, 'copy2', copying),
               patch('scripts.run_quality_eval.run_model', side_effect=before_launch) as launch,
               patch('scripts.learning_periodic_evaluation.render_quality_review'),
               self.assertRaises(InspectionStopped)):
             periodic.run_review(config, db, 1)
         self.assertEqual(launch.call_count, int(point == 'launch'))
-        self.assertTrue(held.exists())
+        self.assertEqual(held.exists(), point != 'frozen-missing')
         self.assertEqual(after, [])
         self.assertFalse(list(cohort.parent.rglob('benchmark.json')))
-        if point not in {'runner', 'launch'}:
+        if point not in {'runner', 'launch', 'frozen-missing'}:
             self.assertFalse(list(cohort.parent.rglob('evals.json')))
         self.assertEqual(frozen, cohort.read_bytes())
-        held.rename(watched)
+        if held.exists():
+            held.rename(watched)
         self.assertEqual('audited', self.review(1)['items'][0]['status'])
         self.assertEqual('empty', self.review(2)['status'])
         self.assertEqual(len(self.quality_calls), 1)

@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.quick_validate import REVISION, EXIT_CODES, validate_standard
+from scripts.inputs import recheck_input
 from scripts.utils import ROOT, EXCLUDED, digest, read_json, write_json
 from scripts.harness import HARNESSES, runtime_harness
 
@@ -47,6 +48,7 @@ def skill_hash(skill):
         files.extend(Path(directory) / n for n in names if n not in EXCLUDED and not n.endswith('.pyc'))
     h = hashlib.sha256()
     for p in sorted(files):
+        recheck_input()
         h.update(p.relative_to(root).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
     return h.hexdigest()
 
@@ -72,6 +74,7 @@ def result(status, code=None, message=None, **extra):
 
 
 def require_standard(skill):
+    recheck_input()
     check = validate_standard(skill)
     if check['status'] != 'PASS':
         raise ValueError('Agent Skills: ' + check['status'] + '; ' + '; '.join(i['field'] + ': ' + i['message'] for i in check['issues']))
@@ -195,6 +198,7 @@ def checked_run(path, skill, *, probe=False, harness=None):
 
 def assess(skill, run_dir=None, *, probe_dir=None, require_fresh=False, harness=None):
     harness = runtime_harness(harness)
+    recheck_input()
     standard = validate_standard(skill)
     runtime = result('NOT_RUN', 'no_execution', 'No compatibility execution supplied')
     selected = harness if harness in HARNESSES else 'opencode'

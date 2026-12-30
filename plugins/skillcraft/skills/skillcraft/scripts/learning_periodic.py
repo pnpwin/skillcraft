@@ -125,6 +125,7 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
     if publish and not (policy.get('improve') and policy.get('auto_apply') and review.get('mode') == 'improve'
                         and settings.get('auto_apply') is not False):
         raise ValueError('Periodic publication is outside the approved policy')
+    _check_reader(reader)
 
 
 def _snapshot(path, version, root, *, recheck=None):

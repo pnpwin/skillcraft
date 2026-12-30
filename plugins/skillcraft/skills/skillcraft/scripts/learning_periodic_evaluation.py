@@ -2,7 +2,7 @@
 from hashlib import sha256
 from pathlib import Path
 
-from scripts.inputs import input_specs, serial_inputs
+from scripts.inputs import input_specs, recheck_input, serial_inputs
 from scripts.learning import dataset_snapshot, local_path
 from scripts.learning_candidates import _check_matrix, _evaluation_hash, render_quality_review
 from scripts.learning_dispatch import validation_workspace
@@ -73,9 +73,9 @@ def review_inputs(config, db, name, live, version, directory):
 def evaluate(config, name, current, previous, cases, evals, workspace, harness, models, *, repeats, timeout,
              before_model=None):
     """Open or reuse a completed quality workspace, then verify every pair."""
-    expected_arms = {'with_skill': _evaluation_hash(current), 'without_skill': None}
+    expected_arms = {'with_skill': _evaluation_hash(current, recheck=recheck_input), 'without_skill': None}
     if previous:
-        expected_arms['previous_skill'] = _evaluation_hash(previous)
+        expected_arms['previous_skill'] = _evaluation_hash(previous, recheck=recheck_input)
     if workspace.exists():
         manifest = workspace / 'review-result.json'
         if not manifest.is_file():
@@ -88,7 +88,7 @@ def evaluate(config, name, current, previous, cases, evals, workspace, harness, 
         require_model_consent()
         if before_model:
             before_model()
-        with approved_runner(config, harness, models, skill_name=name), validation_workspace(workspace):
+        with approved_runner(config, harness, models, skill_name=name), validation_workspace(workspace, audit=True):
             report = run_quality(current, evals, workspace, models['model'], previous=previous, repeats=repeats,
                                  timeout=timeout, judge_model=models.get('judge_model'), harness=harness)
         if (workspace / 'benchmark.json').is_file():
@@ -151,7 +151,7 @@ def evaluate_static(config, name, versions, cases, workspace, harness, models, *
                   'report': str(report), 'report_hash': saved['report_hash'],
                   'harness': harness, 'model': models['model']}
     else:
-        with validation_workspace(workspace):
+        with validation_workspace(workspace, audit=True):
             result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
                                           repeats=repeats, timeout=timeout, fixture_base=fixture_base,
                                           before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)

@@ -48,9 +48,13 @@ def bounded_dispatch(jobs, execute, *, workers, threshold, persist):
                 try:
                     outcome = future.result()
                 except Exception as error:
-                    from scripts.learning_dispatch import VALIDATION_PAUSES
+                    from scripts.learning_dispatch import Deferred
+                    from scripts.learning_scheduler_registry import InspectionStopped
 
-                    if isinstance(error, VALIDATION_PAUSES):
+                    if isinstance(error, InspectionStopped):
+                        # Do not rewrite the frozen evaluation manifest on withdrawal.
+                        raise
+                    if isinstance(error, Deferred):
                         states[key] = {'status': 'planned'}
                         save()
                         raise
