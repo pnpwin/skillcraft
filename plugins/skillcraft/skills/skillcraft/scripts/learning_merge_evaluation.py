@@ -82,13 +82,15 @@ def _input_identity(roles):
     ])
 
 
-def guard_independent_inputs(config, roles, holdout_prompts):
-    protected = holdout_resource_guard(config)
+def guard_independent_inputs(config, roles, holdout_prompts, *, recheck=None):
+    protected = holdout_resource_guard(config, recheck=recheck)
     holdout_hashes = {value for role in roles for case in role['splits']['holdout']
                       for value in role['fixtures'][case['id']].values()}
     for role in roles:
         for case in role['splits']['train']:
             for fixture in case['files']:
+                if recheck is not None:
+                    recheck()
                 saved = read_regular(Path(fixture['source']), max_bytes=MAX_FIXTURE_FILE)
                 if saved is None:
                     raise ValueError('Training fixture exceeds the isolated evaluation limit')
@@ -97,6 +99,8 @@ def guard_independent_inputs(config, roles, holdout_prompts):
                         or any(f' {prompt} ' in contents for prompt in holdout_prompts if prompt)
                         or protected(None, saved[0])):
                     raise ValueError('Training fixtures overlap an approved holdout')
+        if recheck is not None:
+            recheck()
         for relative, content in _snapshot_skill(role['snapshot']).items():
             text = ' ' + re.sub(r'\W+', ' ', content.casefold()).strip() + ' '
             if (digest(role['snapshot'] / relative) in holdout_hashes

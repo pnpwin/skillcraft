@@ -777,7 +777,7 @@ def require_model_approval(config, *, name=None):
     return approval
 
 
-def approval_still_current(config, approval, *, name=None):
+def approval_still_current(config, approval, *, name=None, recheck=None):
     """Check only identities the owner approved; never hash newly referenced fixtures."""
     from scripts.approved_binary import describe
     from scripts.inputs import input_specs
@@ -798,6 +798,8 @@ def approval_still_current(config, approval, *, name=None):
         if not isinstance(expected, dict) or (automatic and not same_approved_source(settings, expected)):
             return False
         if needs_binary:
+            if recheck is not None:
+                recheck()
             try:
                 if describe(codex['binary']) != expected.get('binary'):
                     return False
@@ -810,6 +812,8 @@ def approval_still_current(config, approval, *, name=None):
                     for item in expected.get('fixtures', [])}
         seen = set()
         for split in ('train', 'holdout'):
+            if recheck is not None:
+                recheck()
             path = local_path(root, settings[split])
             dataset = expected.get('datasets', {}).get(split, {})
             raw, cases = dataset_snapshot(path)
@@ -831,6 +835,8 @@ def approval_still_current(config, approval, *, name=None):
                     relative = fixture_path.relative_to(root).as_posix()
                     if not approved_fixture or approved_fixture.get('path') != relative:
                         return False
+                    if recheck is not None:
+                        recheck()
                     if digest(fixture_path) != approved_fixture.get('sha256'):
                         return False
         if seen != set(fixtures):

@@ -446,6 +446,94 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual('publication_restored', self.review(2)['items'][0]['status'])
         self.assertEqual(previous, tree_hash(self.live))
 
+    def test_withdrawal_after_the_selected_train_manifest_stops_before_fixtures(self):
+        self.interrupt_inputs('manifest')
+
+    def test_withdrawal_in_skill_validation_stops_before_the_holdout(self):
+        self.interrupt_inputs('validation')
+
+    def test_withdrawal_after_the_first_fixture_copy_stops_before_hashing_it(self):
+        self.interrupt_inputs('copy')
+
+    def test_withdrawal_between_evidence_queries_stops_before_protected_cases(self):
+        self.interrupt_inputs('evidence')
+
+    def test_temporarily_missing_validation_fixture_keeps_the_same_review(self):
+        self.interrupt_inputs('missing')
+
+    def interrupt_inputs(self, point):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.publish('Use the word correct.')
+        auto = self.policy['automation']
+        auto.update(auto_apply=False, periodic_review={'mode': 'audit'})
+        if point in {'validation', 'missing'}:
+            self.policy['skills'] = auto.pop('cases')
+        for split in ('train', 'holdout'):
+            fixture = self.project / f'{split}.txt'
+            fixture.write_text(f'Synthetic {split} file.')
+            path = self.project / f'{split}.json'
+            data = json.loads(path.read_text())
+            data['evals'][0]['files'] = [{'source': str(fixture), 'destination': fixture.name}]
+            write_json(path, data)
+        self.enroll()
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        watched = self.project / 'train.txt' if point == 'missing' else config['state'] / 'enabled'
+        held = watched.with_name('withheld')
+        after = []
+        prepare, read, copy = periodic.review_inputs, Path.read_bytes, shutil.copy2
+
+        def observe(path):
+            if held.exists() and path.name in {'holdout.json', 'train.txt', 'holdout.txt'}:
+                after.append(path.name)
+            data = read(path)
+            if path.name == 'train.json' and point in {'manifest', 'validation'} and watched.exists():
+                watched.rename(held)
+            return data
+
+        def copying(src, dst, **kwargs):
+            if held.exists():
+                after.append('copy')
+            result = copy(src, dst, **kwargs)
+            if point == 'copy' and watched.exists():
+                watched.rename(held)
+            return result
+
+        def trace(sql):
+            if 'FROM evidence WHERE' in sql or 'FROM protected_session_cases' in sql:
+                if held.exists():
+                    after.append('query')
+                elif point == 'evidence':
+                    watched.rename(held)
+
+        def selected(*args):
+            if point == 'missing':
+                watched.rename(held)
+            db.set_trace_callback(trace)
+            try:
+                with patch.object(Path, 'read_bytes', observe), patch.object(shutil, 'copy2', copying):
+                    return prepare(*args)
+            finally:
+                db.set_trace_callback(None)
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(periodic, 'review_inputs', side_effect=selected),
+              patch('scripts.learning_periodic_evaluation.run_quality') as run,
+              self.assertRaises(InspectionStopped)):
+            periodic.run_review(config, db, 1)
+        run.assert_not_called()
+        self.assertTrue(held.exists())
+        self.assertEqual(after, [])
+        self.assertFalse(list(cohort.parent.rglob('evals.json')))
+        self.assertEqual(frozen, cohort.read_bytes())
+        held.rename(watched)
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(len(self.quality_calls), 1)
+
     def test_same_approval_resumes_after_temporary_loss(self):
         from scripts import learning_dispatch
 

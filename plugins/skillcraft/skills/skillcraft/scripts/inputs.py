@@ -4,6 +4,10 @@ import shutil
 import unicodedata
 
 
+class InputUnavailable(ValueError):
+    """An input is missing, but the approved set can be retried unchanged."""
+
+
 def input_spec(item, base=None):
     base = Path(base or Path.cwd()).resolve()
     if isinstance(item, dict):
@@ -15,7 +19,8 @@ def input_spec(item, base=None):
     source = Path(raw)
     source = source if source.is_absolute() else base / source
     if not source.is_file() or source.is_symlink():
-        raise ValueError(f'Invalid input file: {source}')
+        error = ValueError if source.exists() or source.is_symlink() else InputUnavailable
+        raise error(f'Invalid input file: {source}')
     # Base itself is a trusted, canonical caller-supplied root. Reject symlinks
     # below it, including directories, before resolving the final source.
     for parent in source.parents:
@@ -44,7 +49,7 @@ def input_specs(items, base=None):
     return specs
 
 
-def copy_inputs(items, target, *, base=None, readonly=False):
+def copy_inputs(items, target, *, base=None, readonly=False, recheck=None):
     from scripts.utils import digest
     specs = input_specs(items, base)
     target = Path(target).resolve()
@@ -61,9 +66,13 @@ def copy_inputs(items, target, *, base=None, readonly=False):
     for spec in specs:
         destination = target / spec['destination']
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if recheck is not None:
+            recheck()
         shutil.copy2(spec['source'], destination)
         if readonly:
             destination.chmod(0o444)
+        if recheck is not None:
+            recheck()
         result.append({**spec, 'copied': str(destination), 'sha256': digest(destination)})
     return result
 

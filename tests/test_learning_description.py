@@ -502,6 +502,55 @@ class SelectionTests(unittest.TestCase):
         self.optimizer.assert_not_called()
         self.assertEqual((self.live / 'SKILL.md').read_text(), 'Owner edit')
 
+    def test_description_stops_during_the_approved_validation_scan(self):
+        self.pause_selection('validation')
+
+    def test_description_rechecks_after_freezing_the_inputs(self):
+        self.pause_selection('frozen')
+
+    def pause_selection(self, point):
+        from scripts import learning_dispatch, learning_periodic_evaluation
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.approved_cases()
+        if point == 'validation':
+            self.policy['skills'] = self.auto.pop('cases')
+            self.fx.enroll()
+        self.failure = 'no_miss'
+        config = learning.config_for(self.fx.project)
+        marker = config['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        prepare = learning_periodic_evaluation.review_inputs
+        read = Path.read_bytes
+        later = []
+
+        def observe(path):
+            if held.exists() and path.name == 'holdout.json':
+                later.append(path.name)
+            data = read(path)
+            if point == 'validation' and path.name == 'train.json' and marker.exists():
+                marker.rename(held)
+            return data
+
+        def freeze(*args):
+            result = prepare(*args)
+            if point == 'frozen':
+                marker.rename(held)
+            return result
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(learning_periodic_evaluation, 'review_inputs', side_effect=freeze),
+              patch.object(Path, 'read_bytes', observe), self.assertRaises(InspectionStopped)):
+            learning_periodic.run_review(config, db, 1)
+        self.assertTrue(held.exists())
+        self.assertEqual(later, [])
+        self.runner.assert_not_called()
+        self.optimizer.assert_not_called()
+        held.rename(marker)
+        self.assertEqual(self.fx.review(1)['items'][0]['status'], 'selection_no_repeated_miss')
+        self.fx.review(2)
+        self.runner.assert_called_once()
+
     def test_edited_skill_dataset_blocks_use_of_prior_approval(self):
         self.approved_cases()
         self.auto.pop('cases')

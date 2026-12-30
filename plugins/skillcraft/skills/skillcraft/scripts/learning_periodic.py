@@ -45,11 +45,11 @@ def _same_review(config, current):
             and current.get('automation_inputs') == config.get('automation_inputs'))
 
 
-def review_policy(config):
+def review_policy(config, *, background=True):
     """Recheck a grant without scanning skill trees under a lock or on exit."""
     try:
         current = config_for(config['root'], trusted_internal=True, _clock_only=True)
-        if (_same_review(config, current) and permits(current, 'background')
+        if (_same_review(config, current) and (not background or permits(current, 'background'))
                 and current['root'] == config['root'] and current['state'] == config['state']):
             return current
     except (OSError, ValueError, EnrollmentUnavailable):
@@ -69,6 +69,32 @@ def review_reader(config, db):
 def _check_reader(reader):
     if isinstance(reader, Inspection):
         reader.check()
+
+
+@contextmanager
+def input_reader(config, db):
+    """Keep automatic input work resumable and explicit permission errors visible."""
+    from scripts import learning_dispatch
+    from scripts.inputs import InputUnavailable
+
+    automatic = learning_dispatch.current() is not None
+    reader = WorkerInspection(db, lambda: review_policy(config, background=automatic) is not None)
+    try:
+        reader.check()
+        yield reader
+        reader.check()
+    except InspectionStopped as error:
+        if automatic:
+            raise
+        raise ValueError('Periodic review approval changed; re-enable Learning') from error
+    except sqlite3.OperationalError as error:
+        if automatic and getattr(error, 'sqlite_errorcode', None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise InspectionStopped from error
+        raise
+    except (OSError, InputUnavailable) as error:
+        if automatic:
+            raise InspectionStopped from error
+        raise
 
 
 def _require_current(config, *, publish=False, reload_config=None, skill_name=None, reader=None):
@@ -914,10 +940,12 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     name = plan['name']
 
     def guard():
-        _require_current(config, reload_config=reload_config, skill_name=name)
+        with input_reader(config, db) as reader:
+            _require_current(config, reload_config=reload_config, skill_name=name, reader=reader)
 
     def publication_guard():
-        _require_current(config, publish=True, reload_config=reload_config, skill_name=name)
+        with input_reader(config, db) as reader:
+            _require_current(config, publish=True, reload_config=reload_config, skill_name=name, reader=reader)
 
     guard()
     if not permits(config, 'comparison'):
@@ -958,7 +986,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     if type(repeats) is not int or repeats < 1:
         raise ValueError('Periodic A/B requires at least one repeat')
     inputs_directory = Path(mkdtemp(prefix='approved-inputs-', dir=directory))
-    splits, fixtures = review_inputs(config, db, name, live, latest['after_hash'], inputs_directory)
+    with input_reader(config, db) as reader:
+        splits, fixtures = review_inputs(config, reader, name, live, latest['after_hash'], inputs_directory)
     cases = splits['train'] + splits['holdout']
     evals = inputs_directory / 'evals.json'
     write_json(evals, {'evals': cases})

@@ -210,14 +210,15 @@ def parse_json_response(text):
     return json.loads(text)
 
 
-def snapshot_fixtures(rows, skill, workspace):
+def snapshot_fixtures(rows, skill, workspace, *, recheck=None):
     """Freeze all fixture bytes before any workers or model calls are started."""
     from scripts.inputs import copy_inputs
     files, hashes = {}, {}
     for row in rows:
         files[row['id']], hashes[row['id']] = [], {}
         originals = row.get('files', [])
-        copied = copy_inputs(originals, Path(workspace) / 'snapshots' / 'fixtures' / row['id'], base=skill, readonly=True)
+        copied = copy_inputs(originals, Path(workspace) / 'snapshots' / 'fixtures' / row['id'],
+                             base=skill, readonly=True, recheck=recheck)
         for original, entry in zip(originals, copied):
             files[row['id']].append({'source': entry['copied'], 'destination': entry['destination'], 'role': entry['role']}
                                     if isinstance(original, dict) else Path(entry['copied']))

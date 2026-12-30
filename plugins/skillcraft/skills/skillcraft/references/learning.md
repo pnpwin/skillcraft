@@ -990,6 +990,15 @@ before updating the journal so resuming does not repeat the change.
 The preceding Learning result is kept.
 A forced review reports a planning approval error directly.
 
+After selection, quality and description comparisons recheck approval before
+opening the next dataset or fixture, copying a fixture, reading more evidence
+or retrying a SQLite read. A file operation already in progress can finish.
+If approval is withdrawn or an approved input becomes temporarily unavailable,
+the automatic worker pauses the same review. Restore the original input and
+approval to resume. Finished items stay complete. A forced review reports the
+problem on the selected item. The final consent check still runs before a model
+request.
+
 The saved selection includes a digest of the scope's validation and automation
 approvals. Selection checks holdouts across skills. Re-enabling with unchanged
 approvals lets a paused review continue, including a wait for OpenCode. If
