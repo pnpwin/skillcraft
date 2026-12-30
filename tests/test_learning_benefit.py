@@ -253,10 +253,11 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(row['observed_outcomes']['success'], 1)
         self.assertEqual(row['observed_outcomes']['corrected'], 0)
 
-    def checked_turn(self, session, value, *, case='count', client='codex_cli', task_check=False):
+    def checked_turn(self, session, value, *, case='count', client='codex_cli', normalized=None, kind='success'):
         from scripts import learning_journal as journal, learning_observations
 
-        self.turn('result', session=session, client=client, usage={'input_tokens': 10, 'output_tokens': 3})
+        answer = 'Approved 16, Pending 7.' if kind == 'failure' else 'Approved 8, Pending 7.'
+        self.turn('result', session=session, client=client, answer=answer, usage={'input_tokens': 10, 'output_tokens': 3})
         key = ('codex', session, 'result')
         with learning.connection(self.config) as db:
             attempt = journal._keys(db, self.config, key)[1]
@@ -264,9 +265,9 @@ class AssessmentTests(unittest.TestCase):
                 "SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
                 key).fetchone()[0])
             event = journal._digest(*key)
-            if task_check:
-                facts = {'family': case, 'input': journal._digest(value, session),
-                         'normalized_body': journal._digest(value), 'checks': ['totals']}
+            if normalized:
+                facts = {'family': case, 'input': journal._digest(value),
+                         'normalized_body': journal._digest(normalized), 'checks': ['totals']}
                 receipt = {'writer': event, 'events': [event], 'result': facts, 'bindings': bindings,
                            'tools': ['write']}
                 db.execute("INSERT INTO task_checks VALUES(?,?,?,?,?,'verified',?)",
@@ -277,10 +278,23 @@ class AssessmentTests(unittest.TestCase):
                          'skill': 'ledger', 'version': bindings['ledger'], 'tool_event_hashes': [event],
                          'artifacts': {'result': journal._digest('totals')}}
                 learning_observations.write_observation(
-                    db, *key, event, 'success', 'account', value, bindings=bindings, case_id=case,
+                    db, *key, event, kind, 'account', value, bindings=bindings, case_id=case,
                     details={'proof': proof})
                 observation = db.execute('SELECT last_insert_rowid()').fetchone()[0]
-                journal._event(db, attempt, event, 'verdict', 'artifact', 'success', observation_id=observation)
+                journal._event(db, attempt, event, 'verdict', 'artifact', kind, observation_id=observation)
+
+    def test_repair_needs_its_own_application(self):
+        self.opt_in()
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.checked_turn('bad', 'alpha', kind='failure')
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.checked_turn('repair', 'alpha', kind='correction')
+            before, = self.summary()['versions']
+            self.assertEqual((before['measured_tasks'], before['corrections']), (0, 0))
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            after, = self.summary()['versions']
+            self.assertEqual((after['measured_tasks'], after['corrections'], after['first_pass']), (1, 1, 0))
+            self.assertEqual(model.call_count, 2)
 
     def test_checked_replays_keep_usage_but_do_not_inflate_evidence(self):
         self.opt_in()
@@ -303,10 +317,10 @@ class AssessmentTests(unittest.TestCase):
         from scripts import learning_journal as journal
 
         self.opt_in()
-        for session in ('one', 'two'):
-            self.checked_turn(session, 'alpha', task_check=True)
+        for session, value, normalized in [('one', 'alpha', 'x'), ('two', 'beta', 'y'), ('three', 'beta', 'x')]:
+            self.checked_turn(session, value, normalized=normalized)
         with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
-            self.assertEqual(self.pending()['results'], {'judged': 2})
+            self.assertEqual(self.pending()['results'], {'judged': 3})
         before, = self.summary()['versions']
         self.assertEqual((before['first_pass'], before['measured_tasks']), (1, 1))
         with learning.connection(self.config) as db:

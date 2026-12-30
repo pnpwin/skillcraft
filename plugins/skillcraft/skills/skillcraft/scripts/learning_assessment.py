@@ -48,7 +48,7 @@ def attempts(db, config, *, focus=None):
             facts = check['result']
             alias = facts.get('normalized_body')
             value = alias if isinstance(alias, str) and alias else facts['input']
-            item['checked'] = (_digest('task_check', facts['family']), _digest(value))
+            item['checked'] = (_digest('task_check', facts['family']), _digest(facts['input']), _digest(value))
             item['checked_bindings'] = check['bindings']
         rows[row['id']] = item
         tasks[row['task']].append(item)
@@ -102,7 +102,7 @@ def _fact(a, receipt):
                     continue
                 family = _digest('approved_case', e['topic'], e['case_id'])
                 if e.get('checked_input'):
-                    checked.add((family, e['checked_input']))
+                    checked.add((family, e['checked_input'], e['checked_input']))
             native.add(e['status'])
         else:
             continue
@@ -240,9 +240,26 @@ def _task(group, receipt, client, reviews):
 
 def _independent(tasks):
     """Fold verified replays only inside one client, profile, source and snapshot."""
+    # As in task selection, a later check can connect a literal and a renamed
+    # copy. Join those aliases within their family before counting either.
+    aliases = {}
+
+    def representative(key):
+        while key in aliases:
+            key = aliases[key]
+        return key
+
+    for task in tasks:
+        if task['checked_input']:
+            family, value, normalized = task['checked_input']
+            literal = representative((family, value))
+            renamed = representative((family, normalized))
+            if literal != renamed:
+                aliases[renamed] = literal
     groups = defaultdict(list)
     for task in tasks:
-        groups[task['checked_input'] or task['task_id']].append(task)
+        key = representative(task['checked_input'][:2]) if task['checked_input'] else task['task_id']
+        groups[key].append(task)
     for copies in groups.values():
         if len(copies) == 1:
             yield copies[0]
@@ -250,13 +267,13 @@ def _independent(tasks):
         # A repeat cannot outvote a contrary observation or lend its application
         # to a different delivery. Keep all attempts for resource accounting.
         row = dict(max(copies, key=lambda t: t['last_seq']))
-        row['applied'] = any(t['applied'] for t in copies)
         row['methods'] = set().union(*(t['methods'] for t in copies))
         row['problem'] = any(t['problem'] for t in copies)
         row['conflict'] = any(t['conflict'] for t in copies)
         row['attempts'] = [a for t in copies for a in t['attempts']]
         repaired = (row['observed_outcome'] == 'corrected' and row['applied']
                     and not row['conflict'])
+        row['applied'] = any(t['applied'] for t in copies)
         for field in ('observed_outcome', 'task_outcome'):
             if len({t[field] for t in copies}) > 1 and not (repaired and row[field] == 'corrected'):
                 row[field] = 'unknown'

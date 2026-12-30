@@ -280,8 +280,10 @@ Missing history stays missing.
 Each row separates scope, profile, source, skill name, snapshot hash and
 client. Within a row, repeated verified inputs count once in the rates,
 outcome counts and comparisons. An approved artifact check identifies the
-case and input. Otherwise, a verified task check identifies the family and
-normalized input when available. Similar wording alone never merges tasks.
+case and input. Otherwise, a verified task check links the literal and
+normalized inputs within a family. Similar wording alone never merges tasks.
+Without that identity, including on legacy Hermes mirrors, distinct native
+tasks stay separate. Their count can exceed the number of independent inputs.
 Disagreements withhold credit. A later checked correction can establish a
 repair without restoring first-pass success. Resources still include every
 attempt, and recent decisions retain the individual task records.
