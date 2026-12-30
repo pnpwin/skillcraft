@@ -168,6 +168,111 @@ class LearningPromotion(unittest.TestCase):
                 promote(symlink, candidate, _tree_hash(candidate), root / 'state')
             self.assertEqual((source / 'SKILL.md').read_bytes(), b'old')
 
+    def test_cancelled_restore_removes_its_read_only_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp), Path(tmp) / 'state'
+            source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+            candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new', 'refs/note.md': b'note'})
+            (candidate / 'refs').chmod(0o555)
+            record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+            saved = set(state.rglob('note.md'))
+
+            def check():
+                if set(state.rglob('note.md')) != saved:
+                    raise RuntimeError('withdrawn')
+
+            with self.assertRaisesRegex(RuntimeError, 'withdrawn'):
+                rollback(source, record, state, require_directory_identity=True, recheck=check)
+            self.assertEqual(saved, set(state.rglob('note.md')))
+            self.assertEqual(tree_modes(source), record['after_modes'])
+            self.assertEqual(_tree_hash(source), record['after_hash'])
+
+    def test_cancelled_restore_only_removes_the_prepared_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp), Path(tmp) / 'state'
+            source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+            candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new'})
+            record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+            saved = set((state / 'snapshots').iterdir())
+            walk = os.fwalk
+            prepared = None
+
+            def check():
+                nonlocal prepared
+                pending = set((state / 'snapshots').iterdir()) - saved
+                if pending:
+                    prepared, = pending
+                    raise RuntimeError('withdrawn')
+
+            def changed_directory(*args, **kwargs):
+                prepared.rename(root / 'moved')
+                self.make_tree(prepared, {'owner.txt': b'keep'})
+                return walk(*args, **kwargs)
+
+            with (patch.object(os, 'fwalk', side_effect=changed_directory),
+                  self.assertRaisesRegex(RuntimeError, 'withdrawn')):
+                rollback(source, record, state, require_directory_identity=True, recheck=check)
+            self.assertTrue((prepared / 'owner.txt').is_file())
+            self.assertEqual(_tree_hash(source), record['after_hash'])
+
+    def test_guarded_restore_creates_exclusive_staging_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp), Path(tmp) / 'state'
+            source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+            candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new'})
+            record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+            copytree = learning_promotion.shutil.copytree
+            exclusive = []
+
+            def copy(src, dst, **kwargs):
+                exclusive.append(not Path(dst).exists() and not kwargs.get('dirs_exist_ok'))
+                return copytree(src, dst, **kwargs)
+
+            with patch.object(learning_promotion.shutil, 'copytree', side_effect=copy):
+                rollback(source, record, state, require_directory_identity=True, recheck=lambda: None)
+            self.assertEqual(exclusive, [True, True, True])
+            self.assertEqual(record['before_hash'], _tree_hash(source))
+
+    def test_cancelled_restore_preserves_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp), Path(tmp) / 'state'
+            source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+            candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new'})
+            record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+            saved = set((state / 'snapshots').iterdir())
+
+            def check():
+                for path in set((state / 'snapshots').iterdir()) - saved:
+                    if (path / 'SKILL.md').exists():
+                        (path / 'owner.txt').write_bytes(b'keep')
+                        raise RuntimeError('withdrawn')
+
+            with self.assertRaisesRegex(RuntimeError, 'withdrawn'):
+                rollback(source, record, state, require_directory_identity=True, recheck=check)
+            self.assertEqual([b'keep'], [p.read_bytes() for p in state.rglob('owner.txt')])
+            self.assertEqual(_tree_hash(source), record['after_hash'])
+
+    def test_restore_keeps_both_snapshots_only_if_the_exchange_may_have_happened(self):
+        exchange = learning_promotion._atomic_exchange
+        for exchanged in (False, True):
+            with self.subTest(exchanged=exchanged), tempfile.TemporaryDirectory() as tmp:
+                root, state = Path(tmp), Path(tmp) / 'state'
+                source = self.make_tree(root / 'source', {'SKILL.md': b'old'})
+                candidate = self.make_tree(root / 'candidate', {'SKILL.md': b'new'})
+                record = promote(source, candidate, _tree_hash(source), state, track_directory_identity=True)
+                saved = set(root.rglob('SKILL.md'))
+
+                def interrupted(first, second, *, swapped=exchanged):
+                    if swapped:
+                        exchange(first, second)
+                    raise OSError('exchange interrupted')
+
+                with (patch.object(learning_promotion, '_atomic_exchange', side_effect=interrupted),
+                      self.assertRaisesRegex(OSError, 'exchange interrupted')):
+                    rollback(source, record, state, require_directory_identity=True, recheck=lambda: None)
+                self.assertEqual(record['before_hash' if exchanged else 'after_hash'], _tree_hash(source))
+                self.assertEqual(len(set(root.rglob('SKILL.md')) - saved), 3 if exchanged else 0)
+
     def test_exchange_error_keeps_source_and_candidate_and_snapshots(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

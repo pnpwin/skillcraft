@@ -60,14 +60,10 @@ def _codex_descriptions_visible(config, settings, name):
     return matches[0][-1] == 'false'
 
 
-def opportunities(config, db, seen):
-    """Consider active enrolled packages, including ones not authored by SkillCraft."""
+def _description_targets(config, db):
     from scripts.learning_scheduler_registry import Inspection
 
-    if not enabled(config):
-        return {}
     approved = (config.get('automation_inputs') or {}).get('cases', {})
-    found = {}
     for name, settings in config['skills'].items():
         if name in config.get('excluded_skills', ()) or 'linked_target' in settings:
             continue
@@ -82,10 +78,57 @@ def opportunities(config, db, seen):
             version = tree_hash(live, recheck=db.check if isinstance(db, Inspection) else None)
         except (ValueError, OSError):
             continue
-        # Keep the event identity of previously approved comparisons.
-        key = fingerprint([str(live), version, config['fingerprint'], config['automation_inputs'], None])
-        event = 'description:' + key
-        if event in seen and seen[event]['completed']:
+        # A fresh selection must not repeat a finished comparison just because
+        # another skill's approved examples changed. Honor old receipts too.
+        subject = [str(live), version, config['fingerprint']]
+        validation = (config.get('approval') or {}).get(name)
+        per_skill = {'train', 'holdout'} <= settings.keys()
+        # A legacy scope-wide key attests only to automation.cases. It did
+        # not hash per-skill validation. A later marker cannot supply proof.
+        legacy = None
+        if not per_skill and not validation and name in approved:
+            legacy = 'description:' + fingerprint([*subject, config['automation_inputs'], None])
+        event = 'description:inputs:' + fingerprint([*subject, validation, None if per_skill else approved.get(name)])
+        yield name, live, version, event, legacy
+
+
+def _completed_descriptions(seen):
+    finished = {key for key, row in seen.items() if key.startswith('description:') and row['completed']}
+    # A migrated receipt has the scoped key and keeps its original identifier
+    # as provenance. Do not let the old key mask later per-skill input changes.
+    migrated = {seen[key]['evidence_hash'] for key in finished
+                if 'evidence_hash' in seen[key].keys() and seen[key]['evidence_hash'] != key}
+    return finished - migrated
+
+
+def preserve_completed_descriptions(config, db, previous):
+    """Translate legacy completion keys while the old approvals are still known."""
+    if (not previous or not previous.get('continuous_v1') or not isinstance(previous.get('automation'), dict)
+            or not isinstance(previous.get('validation'), dict)
+            or not isinstance(previous['automation'].get('cases'), dict)):
+        return
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(learning_periodic_seen)')}
+    if 'completed' not in columns:
+        return
+    rows = db.execute("SELECT * FROM learning_periodic_seen WHERE completed=1 AND event_id LIKE 'description:%'")
+    finished = _completed_descriptions({row['event_id']: row for row in rows})
+    if not any(key.count(':') == 1 for key in finished):
+        return
+    old = {**config, 'approval': previous.get('validation'), 'automation_inputs': previous['automation']}
+    for _, _, _, event, legacy in _description_targets(old, db):
+        if legacy in finished:
+            db.execute('INSERT OR IGNORE INTO learning_periodic_seen(event_id,evidence_hash,regressed,completed) '
+                       'VALUES (?,?,0,1)', (event, legacy))
+
+
+def opportunities(config, db, seen):
+    """Consider active enrolled packages, including ones not authored by SkillCraft."""
+    if not enabled(config):
+        return {}
+    found = {}
+    finished = _completed_descriptions(seen)
+    for name, live, version, event, legacy in _description_targets(config, db):
+        if event in finished or legacy in finished:
             continue
         found[name] = {'event_id': event, 'after_hash': version, 'target': str(live),
                        'name': name, 'approved_cases': True}

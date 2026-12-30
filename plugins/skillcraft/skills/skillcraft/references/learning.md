@@ -990,6 +990,30 @@ before updating the journal so resuming does not repeat the change.
 The preceding Learning result is kept.
 A forced review reports a planning approval error directly.
 
+The saved selection includes a digest of the scope's validation and automation
+approvals. Selection checks holdouts across skills. Re-enabling with unchanged
+approvals lets a paused review continue, including a wait for OpenCode. If
+the approved inputs change, or a selection from an older release has no
+digest, the worker closes the review as `stale_inputs` and keeps completed
+items and their results. The next scheduled or forced review selects pending
+work under a new ID. Editing a dataset does not approve it.
+If a rollback already finished on disk, the worker completes its journal
+entry without repeating the change. For an automatic revision interrupted
+before catalog confirmation, a stale selection cannot finish publication.
+The worker restores the exact predecessor only if the grant, original
+directory identity and both snapshots still match and the owner has not
+pinned or adopted the revision. Check an item marked `needs_review` manually.
+Updating another skill's data alone does not repeat a completed description
+comparison.
+
+Older description records identified the full `automation.cases` approval
+and omitted per-skill validation. On re-enrollment under the same policy,
+SkillCraft can link a completed comparison to its individual automation
+dataset while the previous approval is still available. If the approval
+is missing or cannot prove the original inputs, including per-skill
+validation, SkillCraft keeps the history without crediting a new dataset.
+A fresh review may compare the currently approved inputs once.
+
 Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles
 separately from the optimizer route and profile. Audit records the comparison

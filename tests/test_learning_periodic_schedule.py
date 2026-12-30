@@ -73,6 +73,19 @@ class LearningPeriodicScheduleTests(unittest.TestCase):
             self.assertEqual('pending', active_batch(self.db)['status'])
         self.assertEqual(first['id'], prepare(self.db, self.config, now=self.now)['id'])
 
+    def test_reapproval_wakes_an_obsolete_runner_wait(self):
+        self.config.update(fingerprint='same', approval={'skill': {'datasets': {'train': 'v1'}}})
+        first = prepare(self.db, self.config, now=self.now)
+        mark_handled(self.db, first['id'], self.config, {'status': 'opencode_unavailable'}, now=self.now)
+        with patch('scripts.scheduler_opencode.snapshot_ready', return_value=False):
+            self.assertIsNone(prepare(self.db, self.config, now=self.now))
+            self.config['approval']['skill']['datasets']['train'] = 'v2'
+            self.assertEqual(first['id'], prepare(self.db, self.config, now=self.now)['id'])
+            mark_handled(self.db, first['id'], self.config, {'status': 'stale_inputs'}, now=self.now)
+            self.assertIsNone(active_batch(self.db))
+            self.assertIsNone(prepare(self.db, self.config, now=self.now))
+            self.assertGreater(prepare(self.db, self.config, now=self.now + timedelta(days=7))['id'], first['id'])
+
     def test_handled_batch_advances_separate_deadline_and_new_turn_waits(self):
         enqueue_completed_turn(self.db, self.config, 'opencode', 's', 't', now=self.now)
         first = prepare(self.db, self.config, now=self.now)

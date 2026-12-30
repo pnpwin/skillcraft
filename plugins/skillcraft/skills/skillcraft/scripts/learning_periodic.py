@@ -16,6 +16,7 @@ from scripts.learning_candidates import (
 from scripts.learning_outcomes import continuous_controls, publication_outcomes
 from scripts.learning_timing_background import periodic_plan
 from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
+from scripts.learning_periodic_schedule import approval_hash
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
 from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
@@ -844,6 +845,8 @@ def _write_report(directory, report):
         tokens = 0
     usage = (f"<p>This window: {summary['model_runs']} model runs · "
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
+    if report.get('status') == 'stale_inputs':
+        sections.insert(0, '<p>Approved inputs changed or were not recorded. The next review selects again.</p>')
     curator = report.get('curator') or {}
     if curator:
         summary_text = (f"Curator · {len(curator.get('inventory', []))} skills · "
@@ -1151,6 +1154,73 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
     return False
 
 
+def _interrupted_revision(config, plan, directory, reader):
+    """Find only an unfinished publication belonging to this review item."""
+    from scripts.learning import staged_candidates
+
+    state = config['state']
+    recheck = reader.check if isinstance(reader, Inspection) else None
+    if plan.get('description'):
+        # Older selection receipts link back from the candidate, not vice versa.
+        if not any(directory.glob('selection-*/selection.json')):
+            return None
+        for item in staged_candidates(state, limit=None, recheck=recheck):
+            _check_reader(reader)
+            if (item['status'] != 'applying' or item['name'] != plan['name']
+                    or item['verification']['reason'] != 'native_selection_gain'):
+                continue
+            record, _ = load_candidate(candidate_id=item['id'], state_dir=state, recheck=recheck)
+            path = Path(record['verification']['report'])
+            if path.name == 'selection.json' and path.parent.parent == directory:
+                return record
+    else:
+        receipt = directory / 'qualification.json'
+        if receipt.is_file() and not receipt.is_symlink():
+            candidate_id = read_json(receipt)['candidate_id']
+            if isinstance(candidate_id, str) and candidate_id.startswith('periodic-'):
+                record, _ = load_candidate(candidate_id=candidate_id, state_dir=state, recheck=recheck)
+                if record['status'] == 'applying':
+                    return record
+    return None
+
+
+def _retire_exchange(config, plan, directory, reader, reload_config):
+    """A changed approval cannot finish a publication on the old evidence."""
+    from scripts.learning_candidates import rollback_candidate
+    from scripts.learning_curator import _mutation_lock, pinned_source
+    from scripts.learning_promotion import checking_rollback
+
+    record = _interrupted_revision(config, plan, directory, reader)
+    _check_reader(reader)
+    if not record:
+        return None
+    name = plan['name']
+    promotion = record.get('promotion') or {}
+    settings = config['skills'][name]
+    live, linked = source_identity(config, settings)
+    if (linked or str(live) != plan['target'] or record['name'] != name or record['kind'] != 'revision'
+            or record.get('source_path') != str(live) or record['target_path'] != str(live)
+            or record['project_root'] != str(config['root']) or record.get('lesson')
+            or record['source_hash'] != plan['latest']['after_hash'] or promotion.get('manual_adoption')
+            or promotion.get('source') != str(live) or promotion.get('before_hash') != record['source_hash']
+            or promotion.get('after_hash') != record['candidate_hash']):
+        raise ValueError('Interrupted publication requires owner review')
+
+    def guard():
+        _require_current(config, publish=True, skill_name=name, reader=reader, reload_config=reload_config)
+
+    with _mutation_lock(config['root'], source=live), checking_rollback(guard):
+        guard()
+        if pinned_source(config['root'], live):
+            raise ValueError('A pinned revision cannot be restored automatically')
+        # The normal rollback checks the revision, directory identity, modes
+        # and both trees again at the actual exchange. Never start a new apply.
+        rollback_candidate(candidate_id=record['id'], state_dir=config['state'], enrolled_source=live,
+                           expected_revision=record['record_revision'], require_directory_identity=True,
+                           recheck=reader.check if isinstance(reader, Inspection) else None)
+    return record['id']
+
+
 def run_review(config, db, review_id, *, reload_config=None, reader=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
     from scripts import learning_dispatch
@@ -1184,6 +1254,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         _check_reader(reader)
     else:
         frozen = {'plans': _plans(config, reader, policy), 'policy_hash': config['fingerprint'],
+                  'approval_hash': approval_hash(config),
                   'continuous_v1': bool(config.get('continuous_v1')),
                   'continuous_disabled': bool(config.get('continuous_disabled'))}
         check_plan()
@@ -1202,21 +1273,38 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         report['status'] = 'stale_policy'
         _write_report(directory, report)
         return report
+    # Re-enabling can approve different bytes under the same policy. Legacy
+    # cohorts cannot prove the original inputs. Preserve completed items and
+    # let the next review select pending work under its own ID.
+    stale_inputs = frozen.get('approval_hash') != approval_hash(config)
     waiting_for_node = False
     for index, plan in enumerate(plans):
         prior = report['items'][index] if index < len(report['items']) else {}
-        if prior.get('finished'):
+        if prior.get('finished') or (stale_inputs and prior.get('status') == 'needs_review'):
             continue
         _check_reader(reader)
         latest, start = plan['latest'], plan.get('start')
         item_directory = directory / sha256(plan['target'].encode()).hexdigest()[:16]
-        item_directory.mkdir(exist_ok=True, mode=0o700)
         entry = {'name': plan['name'], 'target': plan['target'],
                  'active_hash': plan.get('active_hash') or latest['after_hash'],
                  'previous_hash': start['before_hash'] if start and not plan.get('blocked_reason') else None,
                  'publications': [] if plan.get('description') else plan['events'],
                  'outcomes': plan.get('outcomes') or {},
                  'status': 'checking', 'audit': {}}
+        if stale_inputs and prior.get('status') != 'rolled_back':
+            if not item_directory.is_dir():
+                continue
+            entry.update(prior)
+            try:
+                restored = _retire_exchange(config, plan, item_directory, reader, reload_config)
+                if not restored:
+                    continue
+                entry.update(status='publication_restored', candidate_id=restored, finished=True)
+            except (OSError, KeyError, TypeError, ValueError):
+                entry.update(status='needs_review', reason='Check the interrupted publication before retrying.')
+            report['items'][index:index + 1] = [entry]
+            continue
+        item_directory.mkdir(exist_ok=True, mode=0o700)
         report['items'][index:index + 1] = [entry]
         pair = permits(config, 'comparison')
         static = plan.get('evidence_review') or plan.get('outcome_only') or not pair
@@ -1291,6 +1379,10 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         entry['finished'] = True
         _write_report(directory, report)
     _check_reader(reader)
+    if stale_inputs:
+        report['status'] = 'stale_inputs'
+        _write_report(directory, report)
+        return report
     continuous = continuous_controls(config)
     if continuous.get('curator') and 'curator' not in report:
         from scripts.learning_library import maintain

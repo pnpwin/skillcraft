@@ -1211,6 +1211,12 @@ class WorkerEnrollmentTest(unittest.TestCase):
             select.assert_called_once()
 
     def test_periodic_reopening_records_a_completed_rollback_without_repeating_it(self):
+        self.reopen_after_rollback(legacy=False)
+
+    def test_legacy_selection_finishes_rollback_accounting(self):
+        self.reopen_after_rollback(legacy=True)
+
+    def reopen_after_rollback(self, *, legacy):
         config, marker, directory = self.periodic_worker(
             ab_before_apply=True, periodic_review={'mode': 'improve'})
         held = marker.with_name('withheld')
@@ -1235,7 +1241,13 @@ class WorkerEnrollmentTest(unittest.TestCase):
                 self.assertEqual(self.batch.return_value, self.invoke(config))
             self.assert_review_pending(config)
             held.rename(marker)
+            if legacy:
+                cohort = directory / 'cohort.json'
+                frozen = read_json(cohort)
+                del frozen['approval_hash']
+                write_json(cohort, frozen)
             result = self.resume_review(config)
+            self.assertEqual('stale_inputs' if legacy else 'done', result['status'])
             select.assert_called_once()
             review.assert_called_once()
         item, = result['items']
