@@ -455,8 +455,9 @@ instructions for a revision. The model, limits and scoring rules stay fixed.
 The worker shuffles the runs. It gives a fresh grader the request and
 independently shuffled submissions under letter labels. It withholds the
 label key, the skill texts and the original response. A recognized copy of
-an instruction in a submission stops the comparison before grading. This
-check cannot detect every paraphrase. Tools and real actions are disabled.
+an instruction in a submission stops the comparison before grading. The
+check covers whole bodies, multiword lines and sentences. Short fragments
+and paraphrases can escape detection. Tools and real actions are disabled.
 OpenCode requires a catalog free of file-backed skills. The OpenCode server
 can retain its archived sessions under its own history policy.
 This tests the instructions when supplied. It cannot measure discovery.

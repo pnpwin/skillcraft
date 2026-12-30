@@ -72,7 +72,10 @@ def _instructions(reader, config, sample, event, request, held):
         # both versions, including individual steps with changed punctuation.
         if body:
             excerpts.add(body)
-        excerpts.update(line for line in text.splitlines() if len(re.findall(r'\w+', line)) > 1)
+        lines = text.splitlines()
+        sentences = re.split(r'(?<=[.!?;])\s+|\n\s*\n', body)
+        steps = re.split(r'(?<=[.!?;])\s+|\n+', text)
+        excerpts.update(s for s in (*lines, *sentences, *steps) if len(re.findall(r'\w+', s)) > 1)
         arms[arm] = text
     quoted = _protected([{'id': 'instruction', 'prompt': text} for text in excerpts])
     if quoted(request):

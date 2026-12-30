@@ -270,6 +270,19 @@ class ReplayTests(SampleFixture):
         self.assertEqual(self.scheduled()['exclusions']['quoted_instructions'], 1)
         self.assertFalse(self.calls)
 
+    def test_sentences_within_a_step_stay_out_of_control_and_grading(self):
+        self.manifest.write_text(self.manifest.read_text() +
+                                 'Normalize columns. Use ZEBRA sorting convention. Preserve keys.\n')
+        self.open_window()
+        self.send('one', 'Sort these entries: Z, A. Use ZEBRA sorting convention.')
+        self.assertEqual(self.scheduled()['exclusions'], {'quoted_instructions': 1})
+        self.assertFalse(self.calls)
+        self.send('two')
+        self.answers['published'] = 'Use ZEBRA sorting convention.'
+        self.grades[self.answers['published']] = 'pass'
+        self.assertEqual(self.scheduled()['dispatch'], 'unusable_answer')
+        self.assertNotIn('judge', [x[0] for x in self.calls])
+
     def test_oversized_request_never_starts(self):
         self.prepare()
         with patch('scripts.learning_followup_replay._MAX_BYTES', 10):
