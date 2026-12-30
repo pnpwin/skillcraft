@@ -146,7 +146,8 @@ def _snapshot(path, version, root, *, recheck=None):
 
 
 def _observation_receipt(row):
-    return fingerprint([row['skill'], row['version'], row['witness'], row['case_id'], row['excerpt']])
+    preview = row['_preview'] if '_preview' in row.keys() else row['excerpt']
+    return fingerprint([row['skill'], row['version'], row['witness'], row['case_id'], preview])
 
 
 def _same_finding(observation, receipt):
@@ -156,7 +157,19 @@ def _same_finding(observation, receipt):
     # retained by save_feedback, including any embedded null characters.
     return (receipt is not None
             and all(receipt[field] == observation[field] for field in ('case_id', 'kind', 'harness', 'session', 'turn'))
-            and (receipt['origin'] != 'session' or receipt['note'][:LEGACY_EXCERPT_LIMIT] == observation['excerpt']))
+            and (receipt['origin'] != 'session' or receipt['note'] == observation['excerpt']
+                 or receipt['note'][:LEGACY_EXCERPT_LIMIT] == observation['excerpt']))
+
+
+def _training_note(row):
+    observed = 'origin' not in row.keys()
+    note = sanitize(row['excerpt'] if observed else row['note'])
+    if row['harness'] == 'hermes' and row['kind'] == 'correction':
+        if observed and ('_preview' in row.keys() or json.loads(row['details']).get('hermes_feedback_digest')):
+            return note
+        if not observed and row['witness'].startswith('hermes-import:'):
+            return note
+    return note[:500]
 
 
 def _evidence(db, config, name, version, *, active_review=False, handled=None, turns=None):
@@ -193,7 +206,7 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None, t
         if evidence and (row['kind'] != 'success' or early_evidence(row)) and (
                 row['case_id'] or (active_review and early_evidence(row))):
             result.append({'id': f"observation:{row['id']}", 'case_id': row['case_id'],
-                           'note': sanitize(row['excerpt'])[:500]})
+                           'note': _training_note(row)})
     cases = db.execute(
         "SELECT * FROM evidence WHERE skill=? AND version=? AND reproducible=1 "
         "AND kind IN ('correction','failure') AND case_id IS NOT NULL AND origin IN ('session','ab') ORDER BY id",
@@ -207,7 +220,7 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None, t
             if handled is not None:
                 handled.add(row['case_id'])
             continue
-        result.append({'id': f"evidence:{row['id']}", 'case_id': row['case_id'], 'note': sanitize(row['note'])[:500]})
+        result.append({'id': f"evidence:{row['id']}", 'case_id': row['case_id'], 'note': _training_note(row)})
     return result[-24:]
 
 
@@ -248,7 +261,7 @@ def _training_signals(audits, train, evidence, repeats):
 
 def _finish_training(db, plan, selected):
     """Only finish the exact evidence selected by _training_signals, never an entire turn."""
-    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_observations import evidence_witnesses, with_hermes_note
 
     for case, item in selected.items():
         kind, _, key = item['id'].partition(':')
@@ -260,7 +273,7 @@ def _finish_training(db, plan, selected):
         elif kind == 'observation':
             row = db.execute("SELECT * FROM observations WHERE skill=? AND version=? AND case_id=? "
                              "AND id=? AND kind IN ('failure','correction')", (*scope, key)).fetchone()
-            if row and sanitize(row['excerpt'])[:500] == item['note']:
+            if row and _training_note(with_hermes_note(db, row)) == item['note']:
                 db.execute("INSERT OR REPLACE INTO learning_periodic_used VALUES (?,?)",
                            (row['id'], _observation_receipt(row)))
                 # The original correction can predate the successful reproduction.

@@ -128,6 +128,9 @@ def _key(row):
 
     key = [POLICY, row['topic'], row['skill'], row['version'], row['kind'], row['independent'],
            prompt_key(row['excerpt'])]
+    if row['kind'] == 'correction' and 'details' in row.keys() and row['harness'] == 'hermes':
+        preview = row['_preview'] if '_preview' in row.keys() else row['excerpt']
+        key[-1] = json.loads(row['details']).get('hermes_feedback_digest', prompt_key(preview))
     if row['kind'] == 'task' and 'details' in row.keys():
         details = json.loads(row['details'] or '{}')
         if 'outcome_key' in details:
@@ -200,6 +203,8 @@ def _evidence(row):
                 'answer': clean(answer)[:700], 'feedback': clean(row['excerpt'])[:700],
                 'skill': row['skill'], 'version': row['version'],
                 'ambiguous_use': detail.get('ambiguous_use') is True}
+    if authority == 'user_rule' and '_preview' in row.keys():
+        evidence['feedback'] = clean(row['excerpt'])
     case = detail.get('case')
     if authority == 'verified_result' and isinstance(case, dict):
         requirements = [item for item in case.get('expectations', [])[:8] if isinstance(item, str)]
@@ -580,8 +585,10 @@ def _without_holdout(db, observations, holdout, *, include_case_material=False, 
                      assessment=False):
     from scripts.learning import prompt_key
     from scripts.learning_followup_holdout import training_rows
+    from scripts.learning_observations import with_hermes_note
     from scripts.learning_worker import families
 
+    observations = [with_hermes_note(db, row) for row in observations]
     if not assessment:
         observations = training_rows(db, observations, config=config)
     if not holdout:

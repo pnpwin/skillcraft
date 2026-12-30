@@ -233,7 +233,9 @@ flowchart TD
     J -->|Yes, with shared enrollment| PROFILE_ID{"Copy of a journal already bound to another location?"}
     PROFILE_ID -->|Yes| SKIP_COPY["Skip this delivery and preserve any source deletions"]
     PROFILE_ID -->|No| L["Import feedback only when scope, source, skill version, and completed turn match"]
-    PROFILE_ID -->|No, both scopes use automation| U["Import completed observations with binding when available"]
+    PROFILE_ID -->|No, both scopes use automation| HERMES_NOTE{"Clipped version-bound correction missing a matching receipt?"}
+    HERMES_NOTE -->|Yes| K
+    HERMES_NOTE -->|No| U["Import completed observations and distinguish corrections by version, case and retained text"]
     U --> MIRROR["Reconcile approved profile receipts by original attempt ID"]
     MIRROR -->|Interrupted automatic sync| RETRY_PROFILE["Retry on resume of the same session"]
     U --> UQ{"Owner-approved deterministic case or proof?"}

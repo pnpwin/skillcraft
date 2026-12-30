@@ -528,6 +528,13 @@ completed turns when both scopes select the same skill source and the recorded
 version matches the current skill. New evidence queues a check under the existing evaluation
 and promotion requirements.
 
+Two enrolled profiles can use the same native message IDs. The shared
+journal compares the retained correction, skill version and case before
+counting a duplicate. For a version-bound reply at the 700-character
+preview limit, import waits for the matching session receipt. Repeat sync
+or import after the receipt becomes available. The approved text is checked
+against protected examples before it can teach a lesson.
+
 To recover feedback from one older local chat, select its session ID in the
 same Hermes profile and run:
 

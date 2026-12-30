@@ -815,6 +815,19 @@ The Hermes profile journals events from completed local chat turns. Version-boun
 feedback requires a verified skill read.
 Use `--auto-import` or `learning.py import-hermes` to forward that evidence to
 the shared Learning worker after enabling shared Learning for the same scope.
+When separately enrolled profiles reuse the same native message IDs, the
+importer also checks the skill version, case and retained correction text.
+A replay or a copy of the same exchange adds no second correction. Distinct
+corrections keep separate receipts, including case-sensitive instructions.
+For a matching approved session receipt, Reflect and periodic review use
+the same sanitized correction (up to 1,200 characters), including the holdout
+check. Only the 700-character preview is stored in the observation. The rest
+is read in memory from the approved journal receipt. When a version-bound
+reply reaches the preview limit without a matching receipt, it stays in the
+profile for a later sync. This avoids queuing a partial copy or exposing
+an unchecked example. Standalone rules can still use their preview.
+Differences beyond the retained text cannot be distinguished.
+Existing receipts and their processing status stay in place.
 With current project and profile enrollment and `ab_before_apply: false`,
 completed local tasks also wake scheduled Reflect in the active profile.
 Ordinary task evidence stays in that profile and model settings must be
