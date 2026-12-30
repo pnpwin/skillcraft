@@ -486,6 +486,28 @@ class ProfileSampleTests(SampleFixture):
         self.assertEqual(self.status()['ready'], 0)
         self.assertEqual(self.assess()['ready'], 0)
 
+    def test_restore_with_original_profile_identity_but_missing_attempt_cannot_prove_independence(self):
+        import sqlite3
+        from contextlib import closing
+
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('earlier', 'Sort these colors: white, red.', client='hermes', profile=profile, answer='red, white')
+        local = learning.config_for(self.project, hermes_home=profile)
+        snapshot = self.enterContext(closing(sqlite3.connect(':memory:')))
+        with learning.connection(local) as db:
+            db.backup(snapshot)
+        self._import_correction(profile, 'imported-', REQUEST, automatic=False)
+        self.open_window()
+        self.send('copy', REQUEST.upper())
+        with closing(sqlite3.connect(local['state'] / 'journal.sqlite')) as db:
+            snapshot.backup(db)
+            self.assertEqual(db.execute('SELECT count(*) FROM outcome_attempts').fetchone()[0], 1)
+        self.assertEqual(self.assess()['ready'], 0)
+        with learning.connection(self.config) as db:
+            total = db.execute("SELECT count(*) FROM outcome_attempts WHERE origin='hermes_mirror'").fetchone()[0]
+            self.assertEqual(total, 4)
+
     def test_prior_manual_import_before_publication_prevents_replay(self):
         self._prior_manual_import(inside=False)
 

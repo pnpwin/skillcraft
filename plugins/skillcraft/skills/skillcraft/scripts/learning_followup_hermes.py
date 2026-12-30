@@ -1,4 +1,6 @@
 """Bind a live Hermes example to its original auto-import approval, without mirroring its text."""
+from collections import defaultdict
+import json
 from pathlib import Path
 import sqlite3
 import time
@@ -135,27 +137,34 @@ def independent_of_mirrors(db, config, sample):
     # A later auto-import can add message sequences to an earlier manual
     # receipt. Treat earlier insertions as a reason to check for duplicates
     # as well. Never persist a rowid or use it to authorize a comparison.
-    earlier = """
+    earlier = defaultdict(list)
+    for attempt, profile_id, owner in db.execute("""
         SELECT a.id,t.profile_id,m.owner FROM outcome_attempts a
-        JOIN outcome_tasks t ON t.id=a.task JOIN outcome_mirrors m USING(scope_id,profile_id)
-        WHERE a.origin='hermes_mirror' AND t.profile_id<>?
-          AND (a.user_seq IS NULL OR a.user_seq<? OR a.rowid<(SELECT rowid FROM outcome_attempts WHERE id=?))"""
-    args = sample['profile_id'], sample['user_seq'], sample['attempt']
-    for profile_id, owner in db.execute(f"SELECT DISTINCT profile_id,owner FROM ({earlier})", args):
+        JOIN outcome_tasks t ON t.id=a.task LEFT JOIN outcome_mirrors m USING(scope_id,profile_id)
+        WHERE a.origin='hermes_mirror'
+          AND (a.user_seq IS NULL OR a.user_seq<? OR a.rowid<(SELECT rowid FROM outcome_attempts WHERE id=?))""",
+            (sample['user_seq'], sample['attempt'])):
+        earlier[profile_id, owner].append(attempt)
+    for (profile_id, owner), attempts in earlier.items():
         scope = _scope(config, owner)
         stamp = _stamp(scope, config)
         if not stamp:
             return False
         with learning_profile.profile_database(scope, scan_only=True) as original:
             source = _checked_source(db, original, scope, config, stamp)
+            original.execute('BEGIN')
             if _profile(source) != profile_id:
                 return False
-            matches = source.execute("""
-                SELECT a.id FROM messages u JOIN outcome_attempts a ON a.user_seq=u.seq
-                WHERE u.harness='hermes' AND u.role='user' AND u.case_key=?""", (sample['prompt_key'],))
-            for attempt, in matches:
-                if db.execute(f"SELECT 1 FROM ({earlier}) WHERE id=?", (*args, attempt)).fetchone():
-                    return False
+            # A restored journal can keep its identity while losing recent
+            # attempts. Compare only the imported receipts and require all of them.
+            found, repeated = source.execute("""
+                SELECT count(*),max(u.case_key=?) FROM outcome_attempts a
+                JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+                WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'
+                  AND u.harness='hermes' AND v.harness=u.harness AND u.role='user' AND v.role='assistant'
+                  AND u.session=v.session AND u.turn=v.turn""", (sample['prompt_key'], json.dumps(attempts))).fetchone()
+            if found != len(attempts) or repeated:
+                return False
             source.check()
     return True
 
