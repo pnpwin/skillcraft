@@ -9,7 +9,7 @@ from scripts.learning_followup import grant
 from scripts.learning_followup_samples import _exists, _reads, _request, _turn, reserve
 from scripts.learning_journal import _digest
 from scripts.learning_journal_hermes import _profile
-from scripts.learning_scheduler import timer_target
+from scripts.learning_scheduler import _journal_signature, timer_target
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped, WorkerInspection
 
 
@@ -101,6 +101,21 @@ def _scope(config, owner):
     return scope if scope and _digest(str(scope['state'])) == owner else None
 
 
+def _checked_source(db, original, scope, config, stamp):
+    """Keep every participating profile bound through the shared decision."""
+    path = scope['state'] / 'journal.sqlite'
+    signature = _journal_signature(path)
+
+    def approved():
+        return (_stamp(scope, config) == stamp and learning_profile.same_profile(
+            scope, learning_profile.profile_context(config['root'], scope['task_profile']))
+            and _journal_signature(path) == signature)
+
+    if isinstance(db, WorkerInspection):
+        db.require_at_commit(approved)
+    return Inspection(original, approved)
+
+
 def independent_of_mirrors(db, config, sample):
     """Check only the earlier project mirrors. Shared stubs intentionally have no prompt key."""
     earlier = db.execute("""
@@ -114,7 +129,7 @@ def independent_of_mirrors(db, config, sample):
         if not stamp:
             return False
         with learning_profile.profile_database(scope, scan_only=True) as original:
-            source = Inspection(original, lambda: _stamp(scope, config) == stamp)
+            source = _checked_source(db, original, scope, config, stamp)
             if _profile(source) != profile_id:
                 return False
             matches = source.execute("""
@@ -139,15 +154,11 @@ def original_request(db, config, sample, held):
     if not scope:
         return None
 
-    def approved():
-        return (_stamp(scope, config) == sample['profile_stamp'] and learning_profile.same_profile(
-            scope, learning_profile.profile_context(config['root'], scope['task_profile'])))
-
-    if not approved():
+    if _stamp(scope, config) != sample['profile_stamp']:
         return None
     with learning_profile.profile_database(scope, scan_only=True) as original:
         original.row_factory = sqlite3.Row
-        source = Inspection(original, approved)
+        source = _checked_source(db, original, scope, config, sample['profile_stamp'])
         original.execute('BEGIN')
         row = _turn(source, sample['attempt'])
         if (not row or _profile(source) != mirror['profile_id'] or row['task'] != mirror['task']
@@ -157,6 +168,5 @@ def original_request(db, config, sample, held):
                                       (row['user_seq'], sample['profile_stamp'], sample['started_ms'])).fetchone()):
             return None
         text = _request(source, config, sample, row, held)
-        if text and isinstance(db, WorkerInspection):
-            db.require_at_commit(approved)
-        return text if approved() else None
+        source.check()
+        return text

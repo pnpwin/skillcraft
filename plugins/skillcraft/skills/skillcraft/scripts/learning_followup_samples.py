@@ -234,11 +234,10 @@ def pending(db, identity):
           AND s.started_ms>p.opened_ms ORDER BY a.user_seq""", (identity,)).fetchall()
 
 
-def prepare(db, reader, config, identity, unchanged):
-    revision = reader.execute("PRAGMA data_version").fetchone()[0]
+def _decisions(reader, config, identity):
     samples = pending(reader, identity)
     if not samples:
-        return
+        return []
     held = _protected_examples(config, reader)
     updates = []
     selected = set()
@@ -256,22 +255,25 @@ def prepare(db, reader, config, identity, unchanged):
             status, reason = 'excluded', 'unavailable_or_protected'
         if status != sample['status']:
             updates.append((status, reason, sample))
-    if not updates:
-        return
-    reader.begin_immediate()
+    return updates
+
+
+def prepare(db, reader, config, identity, unchanged):
+    """Rebuild outside the write transaction if another commit overlaps selection."""
     try:
-        if reader.execute("PRAGMA data_version").fetchone()[0] != revision:
-            # Clients can append unrelated activity during the pass. Check
-            # the selected references, not every write to the journal.
-            current = {row['attempt']: row for row in pending(reader, identity)}
-            for status, _, sample in updates:
-                if current.get(sample['attempt']) != sample:
-                    raise InspectionStopped
-                if status == 'ready' and not sample['profile_stamp']:
-                    row = _turn(reader, sample['attempt'])
-                    if (not row or _digest(row['prompt'], row['answer']) != sample['dialogue_hash']
-                            or _reason(reader, config, row, sample, sample['started_ms'])):
-                        raise InspectionStopped
+        # A live client can finish two more journal transactions after its
+        # answer. Never commit across a change to the protected examples.
+        for _ in range(3):
+            revision = reader.execute("PRAGMA data_version").fetchone()[0]
+            updates = _decisions(reader, config, identity)
+            if not updates:
+                return True
+            reader.begin_immediate()
+            if reader.execute("PRAGMA data_version").fetchone()[0] == revision:
+                break
+            db.rollback()
+        else:
+            return False
         reader.require_at_commit(unchanged)
         for status, reason, sample in updates:
             reader.execute("""UPDATE followup_samples SET status=?,reason=?
@@ -282,6 +284,7 @@ def prepare(db, reader, config, identity, unchanged):
                                   prompt_words=NULL,answer_words=NULL,dialogue_hash=NULL
                                   WHERE attempt=? AND reason='already_selected'""", (sample['attempt'],))
         reader.commit()
+        return True
     finally:
         if db.in_transaction:
             db.rollback()

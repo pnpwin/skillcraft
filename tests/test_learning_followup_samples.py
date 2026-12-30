@@ -41,6 +41,27 @@ class SampleFixture(FollowupFixture):
 
 
 class SampleTests(SampleFixture):
+    def test_new_protected_case_during_selection_cancels_the_transition(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_samples as samples, learning_observations
+
+        self.open_window()
+        self.send('ready')
+        original = samples.request
+        case = dict(id='new', group='other', protect=True, prompt=REQUEST, checks=[], expectations=['Sorted.'])
+
+        def protect(*args, **kwargs):
+            text = original(*args, **kwargs)
+            with learning.connection(self.config) as writer:
+                learning_observations.save_protected_cases(writer, 'ledger', self.window['version'], [case])
+                writer.commit()
+            return text
+
+        with patch.object(samples, 'request', side_effect=protect):
+            self.assess()
+        self.assertEqual(self.status()['ready'], 0)
+        self.assertEqual(self.assess()['ready'], 0)
+
     def test_edit_to_selected_text_during_selection_cancels_the_transition(self):
         from unittest.mock import patch
         from scripts import learning_followup_samples as samples
@@ -62,20 +83,36 @@ class SampleTests(SampleFixture):
         self.assertEqual(self.assess()['ready'], 0)
 
     def test_other_journal_activity_during_selection_does_not_cancel_a_valid_task(self):
+        self._concurrent_activity(1)
+
+    def test_two_terminal_journal_commits_do_not_cancel_a_valid_task(self):
+        self._concurrent_activity(2)
+
+    def test_repeated_journal_changes_defer_until_a_stable_view(self):
+        self._concurrent_activity(3)
+
+    def _concurrent_activity(self, changes):
         from unittest.mock import patch
         from scripts import learning_followup_samples as samples
 
         self.open_window()
         self.send('ready')
         original = samples.request
+        writes = []
 
         def append(*args, **kwargs):
             text = original(*args, **kwargs)
-            learning.observe(self.project, 'codex', 'other', 'later', 'user', 'Unrelated activity.', [])
+            if len(writes) < changes:
+                writes.append(str(len(writes)))
+                learning.observe(self.project, 'codex', 'other', writes[-1], 'user', 'Unrelated activity.', [])
             return text
 
         with patch.object(samples, 'request', side_effect=append):
-            self.assertEqual(self.assess().get('ready'), 1)
+            report = self.assess()
+        self.assertEqual(len(writes), changes)
+        self.assertEqual(report['status'], 'deferred' if changes == 3 else 'observed')
+        self.assertEqual(self.status()['ready'], 0 if changes == 3 else 1)
+        self.assertEqual(self.assess()['ready'], 1)
 
     def test_instruction_referring_to_unavailable_inputs_is_not_a_text_task(self):
         self.open_window()
@@ -247,6 +284,52 @@ class SampleTests(SampleFixture):
 
 
 class ProfileSampleTests(SampleFixture):
+    def test_withdrawal_of_earlier_profile_prevents_independence_claim(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_hermes as hermes
+
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('old', client='hermes', profile=profile)
+        self.sync(profile, session='old')
+        self.open_window()
+        self.send('new', 'Sort these colors: white, red.', answer='red, white')
+        original = hermes.independent_of_mirrors
+
+        def withdraw(*args):
+            self.assertTrue(original(*args))
+            self.enroll(automatic=False)
+            return True
+
+        with patch.object(hermes, 'independent_of_mirrors', side_effect=withdraw) as read:
+            self.assess()
+            read.assert_called_once()
+        self.assertEqual(self.status()['ready'], 0)
+
+    def test_change_in_original_profile_before_shared_commit(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_hermes as hermes
+
+        profile = self.enroll()
+        self.open_window()
+        self.send('same', client='hermes', profile=profile)
+        self.sync(profile)
+        original = hermes.original_request
+
+        def edit(*args, **kwargs):
+            text = original(*args, **kwargs)
+            self.assertEqual(text, REQUEST)
+            with learning.connection(learning.config_for(self.project, hermes_home=profile)) as writer:
+                writer.execute("UPDATE messages SET excerpt='Changed' WHERE role='user'")
+                writer.commit()
+            return text
+
+        with patch.object(hermes, 'original_request', side_effect=edit) as read:
+            self.assess()
+            read.assert_called_once()
+        self.assertEqual(self.status()['ready'], 0)
+        self.assertEqual(self.assess()['ready'], 0)
+
     def test_prior_auto_import_blocks_replay_in_codex(self):
         self._prior_auto_import('codex_cli')
 
