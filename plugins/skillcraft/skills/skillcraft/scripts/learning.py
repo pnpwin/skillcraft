@@ -373,11 +373,13 @@ def has_project_boundary(directory, home):
     return False
 
 
-def read_regular(path, *, dir_fd=None, max_bytes=None):
+def read_regular(path, *, dir_fd=None, max_bytes=None, missing_ok=True):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
                      getattr(os, 'O_NONBLOCK', 0), dir_fd=dir_fd)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return None
     # Whole snapshots are read once. Keep buffering for bounded reads, where
     # one short raw read could hide bytes beyond the limit.

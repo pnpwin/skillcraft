@@ -164,6 +164,7 @@ class StaticScriptABTests(unittest.TestCase):
         with patch.object(ab, 'run_model', side_effect=self.fake_run) as model:
             with self.assertRaisesRegex(ValueError, 'unscored or mismatched'):
                 self.evaluate(cases=[bad])
+        model.assert_not_called()
 
     def test_refuses_sensitive_projection_before_model_call(self):
         marked = self.active / 'api-notes.txt'
@@ -178,6 +179,27 @@ class StaticScriptABTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Unsupported preparation'):
                 self.evaluate(cases=[{**self.case, 'preparation': [{'command': 'unsafe'}]}])
             (self.fixture_base / 'input.txt').write_bytes(b'\x00binary')
+            with self.assertRaisesRegex(ValueError, 'binary'):
+                self.evaluate()
+        model.assert_not_called()
+
+    def test_missing_frozen_input_after_path_check_pauses_before_static_comparison(self):
+        from scripts import learning
+        from scripts.inputs import checking_inputs
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        fixture = (self.fixture_base / 'input.txt').resolve()
+        original = learning.read_regular
+
+        def missing(path, **kwargs):
+            if path == fixture:
+                path.unlink()
+            return original(path, **kwargs)
+
+        with checking_inputs(lambda: None), patch.object(ab, 'run_model') as model:
+            with patch.object(learning, 'read_regular', side_effect=missing), self.assertRaises(InspectionStopped):
+                self.evaluate()
+            fixture.write_bytes(b'\x00binary')
             with self.assertRaisesRegex(ValueError, 'binary'):
                 self.evaluate()
         model.assert_not_called()

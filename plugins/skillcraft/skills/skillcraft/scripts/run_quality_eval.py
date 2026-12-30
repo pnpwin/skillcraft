@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.runtime import add_runtime_args, run_model, profile_settings
-from scripts.inputs import recheck_input
+from scripts.inputs import reading_fixtures, recheck_input
 from scripts.harness import harness_metadata, model_ref, parse_harness_args
 from scripts.compliance import require_standard, assess
 from scripts.utils import copy_tree, digest, load_evals, read_json, safe_id, snapshot_fixtures, tree_hash, write_json
@@ -32,8 +32,9 @@ def run_quality(skill, evals, workspace, model, *, repeats=3, workers=1, previou
     if repeats < 1 or workers < 1 or stop_threshold < 1:
         raise ValueError('repeats, workers and stop_threshold must be positive')
     workspace.mkdir(parents=True, exist_ok=False)
-    recheck_input()
-    rows = load_evals(evals)
+    with reading_fixtures():
+        recheck_input()
+        rows = load_evals(evals)
     pilot_ids = list(dict.fromkeys(pilot_ids or [rows[0]['id']]))
     if not set(pilot_ids) <= {row['id'] for row in rows}:
         raise ValueError('Unknown pilot case ID')

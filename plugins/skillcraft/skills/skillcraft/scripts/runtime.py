@@ -245,7 +245,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
         subprocess.run(['git', 'init', '--quiet', '--template=', str(directory)], env=git_env,
                        check=True, capture_output=True, timeout=15)
-    from scripts.inputs import copy_inputs, recheck_input
+    from scripts.inputs import copy_inputs, reading_fixtures, recheck_input
     input_manifest = copy_inputs(files, directory / 'inputs')
     fixture_hashes = {entry['destination']: entry['sha256'] for entry in input_manifest}
     write_json(output / 'input-manifest.json', {'schema_version': 1, 'transport_version': 2, 'files': input_manifest})
@@ -269,10 +269,11 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     from scripts.preparation import prepare_fixture
     try:
         preparation_evidence = prepare_fixture(directory, cli_state, preparation or [], output)
-        for name, expected in fixture_hashes.items():
-            recheck_input()
-            if digest(directory / 'inputs' / name) != expected:
-                raise ValueError('Preparation changed an input fixture')
+        with reading_fixtures():
+            for name, expected in fixture_hashes.items():
+                recheck_input()
+                if digest(directory / 'inputs' / name) != expected:
+                    raise ValueError('Preparation changed an input fixture')
     except (OSError, ValueError, TypeError, KeyError) as error:
         result = {'schema_version': 1, **selection, 'status': 'preparation_error', 'error': str(error), 'triggered': None,
                   'execution_directory': str(directory), 'fixtures': fixture_hashes, 'profile': settings}

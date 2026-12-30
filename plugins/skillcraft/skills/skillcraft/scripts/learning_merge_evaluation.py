@@ -91,7 +91,7 @@ def guard_independent_inputs(config, roles, holdout_prompts, *, recheck=None):
             for fixture in case['files']:
                 if recheck is not None:
                     recheck()
-                saved = read_regular(Path(fixture['source']), max_bytes=MAX_FIXTURE_FILE)
+                saved = read_regular(Path(fixture['source']), max_bytes=MAX_FIXTURE_FILE, missing_ok=recheck is None)
                 if saved is None:
                     raise ValueError('Training fixture exceeds the isolated evaluation limit')
                 contents = ' ' + re.sub(r'\W+', ' ', saved[0].decode('utf-8').casefold()).strip() + ' '

@@ -33,7 +33,7 @@ OUTPUT_SCHEMA = {
 def _read_text(path, limit, label):
     from scripts.learning import read_regular
 
-    saved = read_regular(Path(path), max_bytes=limit)
+    saved = read_regular(Path(path), max_bytes=limit, missing_ok=False)
     if saved is None or b'\0' in saved[0]:
         raise ValueError(f'{label} is missing, binary, or exceeds the text limit')
     try:
@@ -42,6 +42,7 @@ def _read_text(path, limit, label):
         raise ValueError(f'{label} is not UTF-8 text') from error
 
 
+@reading_fixtures()
 def _snapshot_skill(root, *, recheck=recheck_input):
     from scripts.learning import SECRET
 

@@ -470,6 +470,12 @@ class PeriodicReviewTest(unittest.TestCase):
     def test_missing_frozen_fixture_does_not_finish_the_selected_review(self):
         self.interrupt_inputs('frozen-missing')
 
+    def test_missing_evaluation_manifest_does_not_finish_the_selected_review(self):
+        self.interrupt_inputs('missing-evals')
+
+    def test_missing_approved_dataset_during_runner_consent_does_not_seal_a_result(self):
+        self.interrupt_inputs('missing-at-consent')
+
     def test_interrupted_launch_does_not_seal_an_incomplete_benchmark(self):
         self.interrupt_inputs('launch')
 
@@ -523,12 +529,16 @@ class PeriodicReviewTest(unittest.TestCase):
         frozen = cohort.read_bytes()
         config = learning.config_for(self.project)
         watched = self.project / 'train.txt' if point == 'missing' else config['state'] / 'enabled'
+        if point == 'missing-at-consent':
+            watched = self.project / 'train.json'
         held = watched.with_name('withheld')
         after = []
         prepare, read, copy = periodic.review_inputs, Path.read_bytes, shutil.copy2
         original_open = Path.open
 
         def opening(path, *args, **kwargs):
+            if point == 'missing-evals' and path.name == 'evals.json' and path.exists() and not args:
+                raise FileNotFoundError('Frozen manifest unavailable')
             if held.exists() and path.name == destination and 'snapshots' in path.parts:
                 after.append(path.name)
             return original_open(path, *args, **kwargs)
@@ -571,6 +581,8 @@ class PeriodicReviewTest(unittest.TestCase):
         def before_launch(*args, **kwargs):
             if watched.exists():
                 watched.rename(held)
+            if point == 'missing-at-consent':
+                periodic._require_current(config, reader=periodic.review_reader(config, db))
             raise InspectionStopped
 
         with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
@@ -578,14 +590,14 @@ class PeriodicReviewTest(unittest.TestCase):
               patch.object(Path, 'open', opening),
               patch.object(shutil, 'copy2', copying),
               patch('scripts.run_quality_eval.run_model', side_effect=before_launch) as launch,
-              patch('scripts.learning_periodic_evaluation.render_quality_review'),
+              patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=OSError),
               self.assertRaises(InspectionStopped)):
             periodic.run_review(config, db, 1)
-        self.assertEqual(launch.call_count, int(point == 'launch'))
-        self.assertEqual(held.exists(), point != 'frozen-missing')
+        self.assertEqual(launch.call_count, int(point in {'launch', 'missing-at-consent'}))
+        self.assertEqual(held.exists(), point not in {'frozen-missing', 'missing-evals'})
         self.assertEqual(after, [])
         self.assertFalse(list(cohort.parent.rglob('benchmark.json')))
-        if point not in {'runner', 'launch', 'frozen-missing'}:
+        if point in {'evidence', 'manifest', 'missing', 'copy', 'validation'}:
             self.assertFalse(list(cohort.parent.rglob('evals.json')))
         self.assertEqual(frozen, cohort.read_bytes())
         if held.exists():

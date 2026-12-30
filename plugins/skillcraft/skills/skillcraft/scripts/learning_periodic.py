@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 from tempfile import mkdtemp
 
-from scripts.inputs import checking_inputs
+from scripts.inputs import InputUnavailable, checking_inputs
 from scripts.learning import config_for, sanitize
 from scripts.learning_automation import automation_approval, permits
 from scripts.learning_candidates import (
@@ -76,7 +76,6 @@ def _check_reader(reader):
 def input_reader(config, db):
     """Keep automatic input work resumable and explicit permission errors visible."""
     from scripts import learning_dispatch
-    from scripts.inputs import InputUnavailable
 
     automatic = learning_dispatch.current() is not None
     reader = WorkerInspection(db, lambda: review_policy(config, background=automatic) is not None)
@@ -111,7 +110,13 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
         if recheck is not None:
             raise InspectionStopped
         raise ValueError('Periodic review approval changed; re-enable Learning')
-    if automation_approval(current, recheck=recheck) != config.get('automation_inputs'):
+    try:
+        approved = automation_approval(current, recheck=recheck)
+    except (OSError, InputUnavailable) as error:
+        if recheck is not None:
+            raise InspectionStopped from error
+        raise
+    if approved != config.get('automation_inputs'):
         raise ValueError('Periodic review approval changed; re-enable Learning')
     policy = current['automation']
     review = policy['periodic_review']
