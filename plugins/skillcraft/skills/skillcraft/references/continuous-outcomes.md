@@ -454,8 +454,11 @@ no skill, one gets the published instructions, and one gets the previous
 instructions for a revision. The model, limits and scoring rules stay fixed.
 The worker shuffles the runs. It gives a fresh grader the request and
 independently shuffled submissions under letter labels. It withholds the
-label key, the skill texts and the original response. Tools and real actions
-are disabled. OpenCode requires a catalog free of file-backed skills.
+label key, the skill texts and the original response. A recognized copy of
+an instruction in a submission stops the comparison before grading. This
+check cannot detect every paraphrase. Tools and real actions are disabled.
+OpenCode requires a catalog free of file-backed skills. The OpenCode server
+can retain its archived sessions under its own history policy.
 This tests the instructions when supplied. It cannot measure discovery.
 
 Read `current_assessment.followup_comparisons` in `status`.

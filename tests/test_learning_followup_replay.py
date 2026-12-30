@@ -244,6 +244,32 @@ class ReplayTests(SampleFixture):
         self.assertEqual(summary['calls_24h'], 0)
         self.assertFalse(self.calls)
 
+    def test_instructions_repeated_in_an_answer_do_not_reach_the_grader(self):
+        self.prepare()
+        self.answers['published'] = self.manifest.read_text()
+        self.grades[self.answers['published']] = 'fail'
+        report = self.scheduled()
+        self.assertEqual(report['dispatch'], 'unusable_answer')
+        self.assertNotIn('judge', [x[0] for x in self.calls])
+        self.assertEqual(report['matched_tasks'], 0)
+        self.assertEqual(self.scheduled()['calls_24h'], len(self.calls))
+
+    def test_a_single_quoted_step_cannot_name_an_arm(self):
+        self.prepare()
+        self.answers['previous_skill'] = r'The answer is A. Method: use LABELS for \u0066ixture.'
+        self.grades[self.answers['previous_skill']] = 'pass'
+        report = self.scheduled()
+        self.assertEqual(report['dispatch'], 'unusable_answer')
+        self.assertNotIn('judge', [x[0] for x in self.calls])
+
+    def test_control_cannot_contain_a_single_step_or_a_named_skill_reference(self):
+        self.open_window()
+        self.send('explicit', 'Use the ledger skill to sort these entries: Z, A.')
+        self.assertEqual(self.scheduled()['exclusions'], {'explicit_skill': 1})
+        self.send('one', 'Sort these entries: B, A.  Use labels for fixture.')
+        self.assertEqual(self.scheduled()['exclusions']['quoted_instructions'], 1)
+        self.assertFalse(self.calls)
+
     def test_oversized_request_never_starts(self):
         self.prepare()
         with patch('scripts.learning_followup_replay._MAX_BYTES', 10):

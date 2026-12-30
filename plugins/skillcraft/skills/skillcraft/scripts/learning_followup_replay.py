@@ -14,7 +14,7 @@ from scripts.compliance import environment_identity
 from scripts.harness import model_ref
 from scripts.inputs import checking_inputs
 from scripts.learning_automation import automation_approval
-from scripts.learning_benefit_judge import _judge_text, instruction_text
+from scripts.learning_benefit_judge import _judge_text, _protected, instruction_text
 from scripts.learning_followup import grant
 from scripts.learning_followup_hermes import comparison_profile
 from scripts.learning_followup_holdout import protected
@@ -51,7 +51,8 @@ def _instructions(reader, config, sample, event, request, held):
             or event['before_hash'] != sample['previous_version']):
         raise _Skip('source_changed')
     name = re.escape(event['name'])
-    if re.search(rf'(?:\$|\b(?:use|using|skill|apply|используй|примени|навык)\s+){name}\b', request, re.I):
+    if re.search(rf'(?:\$|\b(?:use|using|skill|apply|используй|примени|навык)\s+(?:the\s+)?){name}\b'
+                 rf'|\b{name}\s+(?:skill|навык)\b', request, re.I):
         raise _Skip('explicit_skill')
     guard = learning_tasks.catalog_guard(config)
     sampled = protected(reader)
@@ -59,6 +60,7 @@ def _instructions(reader, config, sample, event, request, held):
     if sample['previous_version']:
         versions['previous_skill'] = 'before'
     arms = {'without_skill': None}
+    excerpts = set()
     for arm, side in versions.items():
         reader.check()
         path = Path(event[side + '_path'])
@@ -66,10 +68,16 @@ def _instructions(reader, config, sample, event, request, held):
         if not text or '[redacted]' in text or (sampled and sampled(None, None, [text])):
             raise _Skip('protected_instructions')
         body = re.sub(r'\A---\r?\n.*?\r?\n---(?:\r?\n|$)', '', text, count=1, flags=re.S).strip()
-        if body and body.casefold() in request.casefold():
-            raise _Skip('quoted_instructions')
+        # A solver can repeat an instruction as part of its answer. Check
+        # both versions, including individual steps with changed punctuation.
+        if body:
+            excerpts.add(body)
+        excerpts.update(line for line in text.splitlines() if len(re.findall(r'\w+', line)) > 1)
         arms[arm] = text
-    return arms
+    quoted = _protected([{'id': 'instruction', 'prompt': text} for text in excerpts])
+    if quoted(request):
+        raise _Skip('quoted_instructions')
+    return arms, quoted
 
 
 def _bind(db, reader, config, sample, event, *, approved, unchanged, reload_config):
@@ -81,7 +89,7 @@ def _bind(db, reader, config, sample, event, *, approved, unchanged, reload_conf
     if not request:
         raise _Skip('unavailable_or_protected')
     runner, harness, models, timeout = _route(reader, config, sample, name)
-    arms = _instructions(reader, config, sample, event, request, held)
+    arms, quoted = _instructions(reader, config, sample, event, request, held)
     problems = scoring.problems(request, arms, harness)
     sizes = [len(prompt.encode()) for prompt, _ in problems.values()]
     if max(sizes) > _MAX_BYTES:
@@ -113,7 +121,7 @@ def _bind(db, reader, config, sample, event, *, approved, unchanged, reload_conf
             raise runtime.ModelLaunchDenied('Follow-up comparison no longer approved') from None
 
     return {'request': request, 'runner': runner, 'harness': harness, 'models': models, 'name': name,
-            'problems': problems, 'timeout': timeout, 'held': held, 'check': check,
+            'problems': problems, 'timeout': timeout, 'held': held, 'quoted': quoted, 'check': check,
             'protocol': scoring.protocol(harness, models, timeout), 'ceiling': sum(sizes) + _MAX_BYTES}
 
 
@@ -194,7 +202,8 @@ def _invoke(trial, arm, message, usage, sessions, environments):
                 return reply
             answer = reply.get('answer')
             if (set(reply) != {'answer'} or not isinstance(answer, str) or not answer.strip()
-                    or '[redacted]' in answer or _judge_text(answer, trial['held']) != answer.strip()):
+                    or '[redacted]' in answer or _judge_text(answer, trial['held']) != answer.strip()
+                    or trial['quoted'](answer)):
                 raise _Skip('unusable_answer')
             return answer
 
