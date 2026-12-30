@@ -747,6 +747,12 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(db.execute('PRAGMA quick_check').fetchone()[0], 'ok')
 
     def test_changed_receipt_is_not_valid_for_the_original_turn(self):
+        self.expire_changed_receipts(paused=False)
+
+    def test_paused_mirror_rechecks_only_previously_admitted_receipts(self):
+        self.expire_changed_receipts(paused=True)
+
+    def expire_changed_receipts(self, *, paused):
         profile = self.profile('first')
         source = self.checked_profile_turn(profile, 's', 'first', task=True)
         self.checked_profile_turn(profile, 't', 'first')
@@ -754,11 +760,35 @@ class JournalTest(unittest.TestCase):
         with learning.connection(source) as db:
             db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.bindings.one',?)", ('f' * 64,))
             db.execute("UPDATE observations SET details='{}' WHERE kind='success'")
+        if paused:
+            self.checked_profile_turn(profile, 'deferred', 'new')
+            self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+            self.enable()
+            self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
         learning.import_hermes(self.project, profile)
         with learning.connection(self.config) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_mirror_inputs').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 2)
+
+    def test_paused_mirror_keeps_an_unchanged_receipt_without_learning_a_replacement(self):
+        profile = self.profile('first')
+        for value in ('unchanged', 'changed'):
+            source = self.checked_profile_turn(profile, value, value, task=True)
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_inputs'").fetchone())
+            retained = db.execute("SELECT * FROM outcome_mirror_inputs ORDER BY event_seq").fetchall()
+            self.assertEqual(len(retained), 2)
+        with learning.connection(source) as db:
+            db.execute("""UPDATE task_checks SET receipt=json_set(receipt,'$.result.input','replacement')
+                          WHERE session='changed'""")
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(list(db.execute('SELECT * FROM outcome_mirror_inputs')), retained[:1])
 
     def test_manual_mirror_later_binds_feedback_and_does_not_merge_profile_lifetimes(self):
         first, second = self.profile('first'), self.profile('second')
