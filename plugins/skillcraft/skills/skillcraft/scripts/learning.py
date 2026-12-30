@@ -2025,6 +2025,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
                                      if has_observations else 0)
             imported_sessions = set()
+            corrections = {}
             for entry in rows:
                 try:
                     witness = json.loads(entry['witness'])
@@ -2065,6 +2066,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         (name, version, entry['case_id']),
                     ).fetchone()
                 identity = hermes_import_identity(db, witness, version, entry['case_id'], entry['note'])
+                if learns_unbound and kind == 'correction':
+                    key = (entry['session'], entry['turn'], witness[2], name, version, entry['case_id'])
+                    corrections[key] = (identity, sanitize(entry['note']))
                 imported_sessions.add(entry['session'])
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],
@@ -2082,6 +2086,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                 source_profile = sha256(str(source['state']).encode()).hexdigest()
                 counts['observations'] = import_observations(db, hermes, completed_session, target,
                                                             source_profile=source_profile,
+                                                            corrections=corrections,
                                                             imported_sessions=imported_sessions)
                 if not activity_enabled:
                     checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])

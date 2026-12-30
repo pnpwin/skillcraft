@@ -810,37 +810,46 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(reflection._without_holdout(db, observations, holdout), [])
             self.assertEqual(periodic._evidence(db, self.config, 'one', self.loaded[0]['snapshot_hash']), [])
 
-    def test_late_hermes_receipt_completes_only_its_own_preview_in_place(self):
+    def test_late_hermes_receipt_distinguishes_different_tails(self):
+        self.check_late_hermes_receipt('second')
+
+    def test_late_hermes_receipt_does_not_duplicate_a_confirmed_copy(self):
+        self.check_late_hermes_receipt('first')
+
+    def check_late_hermes_receipt(self, other):
         from scripts import learning_periodic as periodic, learning_reflection as reflection
 
         version = self.loaded[0]['snapshot_hash']
         prefix = 'Correction: Always keep both columns. [skillcraft-case:status] ' + ('Column. ' * 87)
         first = self.feedback_profile('late', prefix + 'first')
-        second = self.feedback_profile('different', prefix + 'second')
+        second = self.feedback_profile('another', prefix + other)
+        expected = list(dict.fromkeys([prefix + other, prefix + 'first']))
         config = learning.config_for(self.project, hermes_home=first)
         with learning.connection(config) as db:
             row = db.execute("SELECT * FROM evidence WHERE origin='session'").fetchone()
             db.execute("DELETE FROM evidence WHERE id=?", (row['id'],))
-        for profile in (first, second):
-            learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+        partial = learning.import_hermes(self.project, first, completed_session='same', automatic=True)
+        self.assertEqual(partial['observations'], 0)
+        learning.import_hermes(self.project, second, completed_session='same', automatic=True)
         with learning.connection(config) as db:
             learning.record(db, *(row[f] for f in ('witness', 'skill', 'version', 'origin', 'harness', 'session',
                                                   'turn', 'independent', 'case_id', 'kind', 'note')))
         for profile in (first, second, first, second):
             learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
         receipts, observations = self.imported_corrections()
-        self.assertEqual((len(receipts), len(observations)), (2, 2))
-        self.assertEqual([len(r['excerpt']) for r in observations], [700, 700])
+        self.assertEqual([r['note'] for r in receipts], expected)
+        self.assertEqual([len(r['excerpt']) for r in observations], [700] * len(expected))
         with learning.connection(self.config) as db:
             periodic._ensure_review_state(db)
-            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM after_turn_queue').fetchone()[0], len(expected))
             approved = reflection._without_holdout(db, observations, [])
-            self.assertEqual([reflection.early_evidence(r)['feedback'] for r in approved],
-                             [prefix + 'first', prefix + 'second'])
+            self.assertEqual([reflection.early_evidence(r)['feedback'] for r in approved], expected)
+            self.assertEqual(len({reflection._key(r) for r in approved}), len(expected))
             evidence = periodic._evidence(db, self.config, 'one', version)
+            self.assertEqual([item['note'] for item in evidence], expected)
             periodic._finish_training(db, {'name': 'one', 'latest': {'after_hash': version}}, {'status': evidence[0]})
             used = [(r['note'], r['consumed']) for r in db.execute("SELECT * FROM evidence ORDER BY id")]
-            self.assertEqual(used, [(prefix + 'second', 0), (prefix + 'first', 1)])
+            self.assertEqual(used, [(text, int(i == 0)) for i, text in enumerate(expected)])
 
     def test_import_queues_distinct_case_sensitive_hermes_literals_once(self):
         for name, value in [('first', 'FLAG'), ('second', 'flag'), ('replay', 'FLAG')]:
