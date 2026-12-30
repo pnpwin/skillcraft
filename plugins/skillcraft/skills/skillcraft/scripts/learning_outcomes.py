@@ -66,7 +66,7 @@ def input_representatives(checks):
     return representative
 
 
-def _reconcile_attempts(db, attempts, *, sources=None):
+def _reconcile_attempts(db, attempts, *, sources=None, turns=None):
     """Late feedback may invalidate an old pass. It never grants new positive evidence."""
     from scripts.learning_journal import CLIENTS
 
@@ -92,6 +92,11 @@ def _reconcile_attempts(db, attempts, *, sources=None):
         if row['source_id']:
             versions[task].add((row['skill'], row['source_id'], row['version']))
         if sources is not None and row['source_id']:
+            eligible = turns.get((row['skill'], row['version'])) if turns else None
+            if eligible is not None and not eligible.get(key):
+                ambiguous.add(task)
+                if key not in eligible:
+                    continue
             owner = row['scope_id'], row['profile_id'], row['source_id'], row['client']
             clients[task].add(row['client'])
             if (row['basis'] in ('bound', 'snapshot') and VERSION.fullmatch(row['version'] or '')
@@ -145,7 +150,7 @@ def _reconcile_attempts(db, attempts, *, sources=None):
     return Counter((name, version) for _, name, version in loads)
 
 
-def _attempts(db, config, *, sources=None):
+def _attempts(db, config, *, sources=None, turns=None):
     """Use normalized capture and point-in-time receipts, never assistant self-reports."""
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {'messages', 'observations'} <= tables:
@@ -213,7 +218,7 @@ def _attempts(db, config, *, sources=None):
             attempt['verified'] = True
             attempt['verdicts'].add('correction' if receipt.get('corrected') else 'success')
     if (attempts or sources) and {'outcome_attempts', 'outcome_reads', 'outcome_events', 'outcome_tasks'} <= tables:
-        bound = _reconcile_attempts(db, attempts, sources=sources)
+        bound = _reconcile_attempts(db, attempts, sources=sources, turns=turns)
     else:
         bound = Counter()
     if sources is not None:
@@ -262,8 +267,8 @@ def _ratio(numerator, denominator):
     return round(numerator / denominator, 4) if denominator else None
 
 
-def _summarize(db, config, *, sources=None):
-    attempts, reads, coverage = _attempts(db, config, sources=sources)
+def _summarize(db, config, *, sources=None, turns=None):
+    attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns)
     versions = defaultdict(_stats)
     families = defaultdict(set)
     measured = defaultdict(dict)
@@ -348,7 +353,72 @@ def _matched_rate(rows):
     return _ratio(fsum(passed[k] / n for k, n in counts.items()), len(counts))
 
 
-def publication_outcomes(db, config):
+def publication_turns(db, config, *, recheck=None):
+    """Map dated reads to whether their entire task belongs to the same period."""
+    from itertools import groupby
+    from scripts.learning import skill_source, staged_candidates
+    from scripts.learning_assessment import _periods, in_period, revision_groups
+    from scripts.learning_journal import _digest
+
+    if not config.get('state'):
+        return {}
+    candidates = staged_candidates(config['state'], limit=None, publication_times=True, recheck=recheck)
+    windows = {}
+    allowed = {}
+    for (source, name), rows in revision_groups(candidates).items():
+        settings = config.get('skills', {}).get(name)
+        if not settings or name in config.get('excluded_skills', ()):
+            continue
+        try:
+            if source != _digest(str(skill_source(config, settings))):
+                continue
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            continue
+        path = _periods(rows)
+        if len(rows) == 1 and path:
+            continue  # A single publication has no competing occurrence.
+        for row in rows:
+            for field in ('source_hash', 'candidate_hash'):
+                allowed[name, row.get(field)] = {}
+        # A broken chain must not fall back to the full snapshot history.
+        for row, before, after in path.values():
+            if after and after[1] == float('inf'):
+                windows[source, name, row['source_hash']] = before
+                windows[source, name, row['candidate_hash']] = after
+    if not windows or not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_attempts'").fetchone():
+        return allowed
+
+    scope = _digest(config.get('scope'), str(config.get('root')))
+    # A linked reply with no read can correct the earlier result. Its own
+    # delivery time does not extend the period in which the skill was used.
+    attempts = db.execute("""
+        SELECT a.task,a.started_at_ms,a.finished_at_ms,m.harness,m.session,m.turn,m.bindings,
+               r.source_id,r.skill,r.version,r.basis
+        FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
+        JOIN messages m ON m.seq=a.answer_seq JOIN outcome_reads r ON r.attempt=a.id
+        WHERE t.scope_id=? AND a.state='completed' AND a.origin='live'
+        ORDER BY a.task,a.ordinal""", (scope,))
+    for _, task in groupby(attempts, key=lambda a: a['task']):
+        rows = list(task)
+        complete = {}
+        for row in rows:
+            name, version = row['skill'], row['version']
+            period = windows.get((row['source_id'], name, version))
+            if (period and row['basis'] in ('bound', 'snapshot')
+                    and _mapping(row['bindings']).get(name) == version and in_period((row,), period)):
+                # Across an exchange only an independent failure on this read
+                # can stand alone. Never borrow the verdict of another attempt.
+                if period not in complete:
+                    complete[period] = in_period(rows, period)
+                allowed[name, version][_key(row)] = complete[period]
+    return allowed
+
+
+def period_rows(rows, turns):
+    return rows if turns is None else [row for row in rows if turns.get(_key(row))]
+
+
+def publication_outcomes(db, config, *, turns=None):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)
     if not policy or not policy.get('track_reuse_after_patch', True):
@@ -365,7 +435,9 @@ def publication_outcomes(db, config):
             sources.add((scope, name, _digest(str(skill_source(config, settings)))))
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             continue
-    versions, measured, _ = _summarize(db, config, sources=sources)
+    if turns is None:
+        turns = publication_turns(db, config)
+    versions, measured, _ = _summarize(db, config, sources=sources, turns=turns)
 
     def compare(name, current, previous):
         active = measured.get((name, current), {})

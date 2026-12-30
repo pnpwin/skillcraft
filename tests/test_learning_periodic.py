@@ -729,12 +729,14 @@ class PeriodicReviewTest(unittest.TestCase):
         })
 
         with (learning.connection(config) as db,
-              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]),
+              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]) as publications,
               patch('scripts.learning_periodic._evidence') as evidence):
             periodic._ensure_review_state(db)
             self.assertEqual([], periodic._plans(config, db, config['automation']['periodic_review']))
             evidence.assert_not_called()
+            publications.reset_mock()
             report = periodic.run_review(config, db, 8)
+            publications.assert_not_called()
 
         self.assertEqual('blocked', report['items'][0]['status'])
         self.assertIn('excluded', report['items'][0]['reason'])
@@ -1671,6 +1673,24 @@ class PeriodicReviewTest(unittest.TestCase):
 
         self.assertEqual(self.review(4)['status'], 'empty')
         self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_saved_audit_does_not_run_on_a_later_publication_of_the_same_content(self):
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        self.skill(self.live, 'Start with fixture A.')
+        first = self.publish('Use the word correct.')
+        self.interrupt_audit(1)
+        self.publish('Review fixture C.')
+        latest = self.publish('Use the word correct.')
+        self.assertEqual(first['candidate_hash'], latest['candidate_hash'])
+        self.assertNotEqual(first['id'], latest['id'])
+
+        item = self.review(1)['items'][0]
+        self.assertEqual(self.quality_calls, [])
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('publication', item['reason'])
+        self.assertEqual(self.review(2)['items'][0]['status'], 'audited')
+        self.assertEqual(len(self.quality_calls), 1)
 
     def test_multiple_publications_compare_the_entire_window(self):
         older = self.publish('Use the word correct.')

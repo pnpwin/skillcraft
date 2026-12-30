@@ -76,6 +76,143 @@ class OutcomesTests(JournalFixture):
                                 facts={'journal': {'client': client, 'task_id': task}})
         return pair
 
+    def revisited(self):
+        state = self.source.parent / 'state'
+        self.config['state'] = state
+        target = str(self.source)
+        for key, before, after, stamp in [('one', OLD, NEW, 10), ('two', NEW, OLD, 20), ('three', OLD, NEW, 30)]:
+            write_json(state / 'candidates' / key / 'candidate.json', {
+                'id': key, 'name': 'fixture', 'kind': 'revision', 'status': 'applied_manual',
+                'candidate_hash': after, 'source_hash': before, 'source_path': target, 'target_path': target,
+                'catalog': {'verified': True, 'target_hash': after},
+                'publication': {'active': True, 'event_id': f'{key}:{after}', 'name': 'fixture',
+                                'before_hash': before, 'after_hash': after, 'created_at': stamp,
+                                'confirmed_at': stamp + 1},
+                'promotion': {'timestamp': stamp, 'source': target, 'before_hash': before, 'after_hash': after},
+            })
+
+    def dated(self, session, version, start, end=None, **options):
+        pair = self.turn(session, version, **options)
+        self.db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq=(
+            SELECT seq FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant')""",
+                        (start, start if end is None else end, *pair))
+        return pair
+
+    def test_returning_version_separates_both_periods_before_counting(self):
+        self.revisited()
+        for session, version, at, kind in [
+                ('prior-b', NEW, 12000, 'failure'), ('prior-b2', NEW, 15000, 'failure'),
+                ('prior-a', OLD, 9000, 'failure'), ('current-a', OLD, 22000, 'success')]:
+            self.feedback(self.dated(session, version, at), version, kind)
+        with patch.object(learning, '_published_comparison', side_effect=AssertionError('status only')):
+            before = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual((before['active']['loaded_turns'], before['previous']['loaded_turns']), (0, 1))
+        self.assertFalse(before['risk'])
+        self.feedback(self.dated('current-b', NEW, 32000), NEW, 'success')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_measured_tasks'], {'active': 1, 'previous': 1})
+        self.assertEqual(result['observed_trend'], 'same_observed_first_pass')
+        self.assertEqual(sum(v['loaded_turns'] for v in status(self.db, self.config)['versions']), 5)
+
+    def test_earlier_copy_cannot_invalidate_checked_success(self):
+        self.revisited()
+        first = self.dated('early', NEW, 14000)
+        self.checked(first, NEW, corrected=True)
+        self.checked(self.dated('baseline', OLD, 23000), OLD)
+        self.checked(self.dated('latest', NEW, 33000), NEW)
+        self.feedback(first, NEW, 'correction')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_first_pass_rate'], {'active': 1, 'previous': 1})
+        self.assertFalse(result['signals'])
+
+    def test_exchange_times_unknown_and_overlap_do_not_assign_failures(self):
+        self.revisited()
+        self.feedback(self.dated('a', OLD, 22000), OLD, 'success')
+        for index, (start, end) in enumerate([(None, None), (30000, 30000), (31000, 32000), (29000, 34000)]):
+            self.feedback(self.dated(f'cross-{index}', NEW, start, end), NEW, 'failure')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['active']['loaded_turns'], 0)
+        self.assertFalse(result['risk'])
+
+    def test_new_independent_failures_still_raise_a_risk_after_return(self):
+        self.revisited()
+        self.feedback(self.dated('good', OLD, 25000), OLD, 'success')
+        for source in ('task1', 'task2'):
+            self.feedback(self.dated(source, NEW, 35000), NEW, 'correction')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertTrue(result['risk'])
+        self.assertEqual(result['matched_measured_tasks'], {'active': 2, 'previous': 1})
+
+    def test_conflicting_confirmation_is_not_an_undated_legacy_publication(self):
+        self.revisited()
+        path = self.config['state'] / 'candidates' / 'two' / 'candidate.json'
+        record = json.loads(path.read_text())
+        record['publication']['confirmed_at'] = 35
+        write_json(path, record)
+        self.feedback(self.dated('good', OLD, 25000), OLD, 'success')
+        for source in ('task1', 'task2'):
+            self.feedback(self.dated(source, NEW, 37000), NEW, 'failure')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_families'], 0)
+        self.assertFalse(result['risk'])
+
+    def test_planner_does_not_send_old_evidence_when_the_same_hash_returns(self):
+        self.revisited()
+        self.config.update(fingerprint='policy')
+        self.config['automation'].update(improve=True, ab_before_apply=False)
+        policy = {'mode': 'improve', 'include_existing': True, 'max_skills_per_batch': 1}
+        learning_periodic._ensure_review_state(self.db)
+        active = {'fixture': (str(self.source), NEW)}
+        with patch.object(learning_periodic, '_active_sources', return_value=active):
+            for session, start in [('old', 14000), ('new', 34000)]:
+                pair = self.dated(session, NEW, start)
+                self.feedback(pair, NEW, 'correction')
+                self.db.execute("""UPDATE observations SET details=?,case_id='example' WHERE session=?""",
+                                (json.dumps({'prompt': 'Build a numeric table.', 'answer': 'Table',
+                                             'review_turn': 'feedback'}), session))
+                learning.record(self.db, session, 'fixture', NEW, 'session', *pair, session, 'example',
+                                'correction', 'Verified correction for this table.', True)
+                planned, = learning_periodic._plans(self.config, self.db, policy)
+                ids = {row['id'] for row in planned['evidence']}
+                self.assertEqual(ids, set() if session == 'old' else {'observation:2', 'evidence:2'})
+        for table in ('observations', 'evidence'):
+            self.assertEqual(self.db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 2)
+
+    def test_retry_spanning_publications_cannot_supply_a_new_first_pass(self):
+        self.revisited()
+        self.checked(self.dated('a', OLD, 22000), OLD)
+        self.dated('same', NEW, 15000, task='revisited-task')
+        self.checked(self.dated('same', NEW, 35000, turn='retry', task='revisited-task'), NEW)
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['active']['measured_tasks'], 0)
+        self.assertFalse(result['signals'])
+
+    def test_exact_failure_in_latest_period_survives_a_retry_from_an_older_period(self):
+        self.revisited()
+        self.dated('earlier', OLD, 22000)
+        self.direct_failure('latest')
+        self.db.execute("""UPDATE outcome_attempts SET ordinal=2,started_at_ms=32000,finished_at_ms=33000,
+                        task=(SELECT task FROM outcome_attempts JOIN messages ON seq=answer_seq WHERE session='earlier')
+                        WHERE answer_seq=(SELECT seq FROM messages WHERE session='latest' AND role='assistant')""")
+        outcome = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(outcome['signals'], ['independently_checked_failure'])
+        self.assertTrue(outcome['risk'])
+        self.assertEqual(outcome['matched_families'], 0)
+
+    def test_followup_without_a_read_preserves_the_original_period(self):
+        self.revisited()
+        self.feedback(self.dated('previous', OLD, 22000), OLD, 'success')
+        self.feedback(self.dated('current', NEW, 33000), NEW, 'success')
+        followup = super().turn('previous', OLD, bindings={}, turn='followup')
+        user = self.db.execute("""SELECT seq FROM messages WHERE harness=? AND session=? AND turn=?
+                                AND role='user'""", followup).fetchone()[0]
+        learning_journal.pending_link(self.db, self.config, followup, user, 'first', 'correction')
+        learning_journal.record(self.db, self.config, followup, facts={'journal': {
+            'client': 'codex_cli', 'started_at_ms': 34000, 'finished_at_ms': 34100}})
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['previous']['corrections'], 1)
+        self.assertEqual(result['matched_first_pass_rate'], {'active': 1, 'previous': 0})
+
     def test_existing_reflect_policy_gets_observation_defaults_without_mutation_permissions(self):
         config = {'automation': {'reflect': True}}
         actual = continuous_controls(config)

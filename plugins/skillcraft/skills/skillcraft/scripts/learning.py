@@ -2806,7 +2806,7 @@ def _published_comparison(config, state, record):
     return publication_comparison(state, record)
 
 
-def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
+def staged_candidates(state, *, limit=20, assessment=None, recheck=None, publication_times=False):
     root = state / 'candidates'
     if not root.is_dir() or root.is_symlink():
         return []
@@ -2846,7 +2846,8 @@ def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
                                        ('trusted_pass', 'reason', 'workspace')}
             if assessment and (comparison := _published_comparison(assessment, state, record)):
                 details['publication_comparison'] = comparison
-            if assessment and (record.get('publication') is not None or record.get('promotion') is not None):
+            if (assessment or publication_times) and (record.get('publication') is not None
+                                                       or record.get('promotion') is not None):
                 from scripts.learning_publications import publication_window_ms
 
                 details['publication_ms'] = publication_window_ms(record)

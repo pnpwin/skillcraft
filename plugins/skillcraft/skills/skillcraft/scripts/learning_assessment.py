@@ -374,13 +374,11 @@ def _periods(revisions):
             if not skip or i > 0}
 
 
-def _in_period(task, period):
-    if task['ambiguous']:
-        return False
+def in_period(attempts, period):
     if period is None:
         return True
     lower, upper, require_times = period
-    for attempt in task['attempts']:
+    for attempt in attempts:
         start, end = attempt['started_at_ms'], attempt['finished_at_ms']
         if require_times and (start is None or end is None):
             return False
@@ -389,7 +387,7 @@ def _in_period(task, period):
     return True
 
 
-def _comparisons(groups, candidates, gaps):
+def revision_groups(candidates):
     # Publication time is not staging time, and journal order is not release
     # order. A rollback, broken chain or tie cannot identify a unique period.
     staged = defaultdict(list)
@@ -399,7 +397,11 @@ def _comparisons(groups, candidates, gaps):
                                                              'applied_manual', 'applied_manual_unverified',
                                                              'applying', 'rolled_back')):
             staged[c.get('source_id'), c['name']].append(c)
-    periods = {key: _periods(rows) for key, rows in staged.items()}
+    return staged
+
+
+def _comparisons(groups, candidates, gaps):
+    periods = {key: _periods(rows) for key, rows in revision_groups(candidates).items()}
     successors = defaultdict(set)
     for (source, name), path in periods.items():
         for version, (record, _, _) in path.items():
@@ -429,7 +431,8 @@ def _comparisons(groups, candidates, gaps):
             continue
         # Split before folding repeated inputs. The aggregate snapshot history
         # retains all deliveries, including ones crossing a publication.
-        previous, current = [list(_independent([t for t in rows if _in_period(t, period)]))
+        previous, current = [list(_independent([t for t in rows if not t['ambiguous']
+                                               and in_period(t['attempts'], period)]))
                              for rows, period in ((previous, before), (groups[key], after))]
         if not previous or not current:
             gaps.append({**dict(zip(KEY, key)), 'reason': 'unbound_period'})
