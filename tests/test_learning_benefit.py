@@ -739,7 +739,7 @@ class AssessmentTests(unittest.TestCase):
                     'source_hash': hashes[-2], 'candidate_hash': version,
                     'catalog': {'verified': True, 'target_hash': version},
                     'publication': dict(pair, event_id=f'{key}:{version}', name='ledger',
-                                        active=True, created_at=i),
+                                        active=True, created_at=i, confirmed_at=i + .05),
                     'promotion': dict(pair, timestamp=i, source=source),
                 }
                 write_json(path, record)
@@ -785,11 +785,22 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual({g['reason'] for g in result['comparison_gaps']}, {'unbound_period'})
         self.assertEqual(len(result['versions']), 3)
 
+    def test_confirmed_periods_can_resume_after_legacy_publication(self):
+        (_, b, c, _), paths = self.republication()
+        first = json.loads(paths[0].read_text())
+        del first['publication']['confirmed_at']
+        write_json(paths[0], first)
+        current = self.cli('status')['current_assessment']
+        pair, = current['comparisons']
+        self.assertEqual((pair['version'], pair['previous_version']), (b, c))
+        self.assertEqual(pair['observed_change_per_loaded_task']['tokens'], 60)
+
     def test_unordered_changed_or_reverted_publications_do_not_guess_a_period(self):
         _, paths = self.republication()
         original = json.loads(paths[-1].read_text())
         for problem in ('missing', 'tied', 'rolled_back', 'manual_change', 'wrong_target', 'unconfirmed',
-                        'wrong_event', 'different_stamp', 'applying', 'source_hash', 'candidate_hash', 'status'):
+                        'wrong_event', 'different_stamp', 'applying', 'source_hash', 'candidate_hash', 'status',
+                        'unfinished_clock', 'older_receipt'):
             with self.subTest(problem=problem):
                 changed = json.loads(json.dumps(original))
                 if problem == 'missing':
@@ -811,6 +822,10 @@ class AssessmentTests(unittest.TestCase):
                 elif problem == 'applying':
                     changed['status'] = 'applying'
                     del changed['publication']
+                elif problem == 'unfinished_clock':
+                    changed['publication']['confirmed_at'] = 1
+                elif problem == 'older_receipt':
+                    del changed['publication']['confirmed_at']
                 elif problem in ('source_hash', 'candidate_hash', 'status'):
                     del changed[problem]
                 else:
@@ -823,11 +838,30 @@ class AssessmentTests(unittest.TestCase):
     def test_task_crossing_publication_cannot_enter_either_period(self):
         (_, b, c, _), _paths = self.republication()
         with learning.connection(self.config) as db:
-            db.execute('UPDATE outcome_attempts SET started_at_ms=2900 WHERE started_at_ms=3100')
+            db.execute('UPDATE outcome_attempts SET started_at_ms=3020 WHERE started_at_ms=3100')
         current = self.cli('status')['current_assessment']
         self.assertEqual([pair['version'] for pair in current['comparisons']], [c])
         self.assertEqual([gap['version'] for gap in current['comparison_gaps']], [b])
         self.assertEqual(current['comparison_gaps'][0]['reason'], 'unbound_period')
+
+    def test_middle_period_also_needs_a_complete_interval(self):
+        self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE outcome_attempts SET finished_at_ms=NULL WHERE started_at_ms=2100')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual(len(current['comparison_gaps']), 2)
+
+    def test_same_task_on_two_snapshots_keeps_cost_outside_adjacent_pairs(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('''UPDATE outcome_attempts SET ordinal=2,
+                          task=(SELECT task FROM outcome_attempts WHERE started_at_ms=2100)
+                          WHERE started_at_ms=3100''')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual({gap['version'] for gap in current['comparison_gaps']}, {b, c})
+        self.assertEqual(sum(v['resources']['tokens']['total'] for v in current['versions']), 390)
 
     def test_missing_predecessor_cannot_reuse_an_older_period(self):
         (_, b, _, _), _paths = self.republication()

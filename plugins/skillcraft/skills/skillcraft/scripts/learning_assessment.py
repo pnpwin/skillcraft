@@ -356,36 +356,47 @@ def _version(key, tasks, as_of, deliveries):
 
 def _periods(revisions):
     """Last transition into each version, and the two adjacent exposure intervals."""
-    if any(c.get('status') not in ('applied_checked', 'applied_verified', 'applied_manual')
-           or not c.get('source_hash') or not c.get('candidate_hash') for c in revisions):
+    published = {'applied_checked', 'applied_verified', 'applied_manual'}
+    if any(c.get('status') not in published | {'rolled_back'} or not c.get('source_hash')
+           or not c.get('candidate_hash') for c in revisions):
         return {}
-    if len(revisions) == 1 and 'publication_ms' not in revisions[0]:
+    if len(revisions) == 1 and revisions[0]['status'] in published:
         # A single legacy edge has no competing occurrence. A present but
         # inconsistent receipt must never fall back to this compatibility path.
-        return {revisions[0]['candidate_hash']: (revisions[0], None, None)}
-    if any(type(c.get('publication_ms')) is not int for c in revisions):
+        row = revisions[0]
+        if 'publication_ms' not in row or (row['publication_ms'] and row['publication_ms'][1] is None):
+            return {row['candidate_hash']: (row, None, None)}
+    if any(not c.get('publication_ms') for c in revisions):
         return {}
     ordered = []
-    for row in sorted(revisions, key=lambda c: c['publication_ms']):
+    for row in sorted(revisions, key=lambda c: c['publication_ms'][0]):
         if not ordered or row != ordered[-1]:
             ordered.append(row)
-    if any(a['publication_ms'] == b['publication_ms'] or a['candidate_hash'] != b['source_hash']
+    if any((a['publication_ms'][1] or a['publication_ms'][0]) >= b['publication_ms'][0]
            for a, b in zip(ordered, ordered[1:])):
         return {}
-    versions = [ordered[0]['source_hash'], *(c['candidate_hash'] for c in ordered)]
-    counts = Counter(versions)
-    bounds = [-1, *(c['publication_ms'] for c in ordered), float('inf')]
-    periods = [(bounds[i], bounds[i + 1], counts[v] > 1) for i, v in enumerate(versions)]
-    return {c['candidate_hash']: (c, periods[i], periods[i + 1]) for i, c in enumerate(ordered)}
+    # Do not let a dated rollback or a legacy receipt erase future evidence.
+    # After such a break only two fully confirmed, adjacent periods can pair.
+    skip = max((i + 1 for i, c in enumerate(ordered) if c['publication_ms'][1] is None), default=0)
+    ordered = ordered[skip:]
+    if any(a['candidate_hash'] != b['source_hash'] for a, b in zip(ordered, ordered[1:])):
+        return {}
+    starts = [-1, *(c['publication_ms'][1] for c in ordered)]
+    ends = [*(c['publication_ms'][0] for c in ordered), float('inf')]
+    periods = [(lower, upper, len(ordered) > 1) for lower, upper in zip(starts, ends)]
+    return {c['candidate_hash']: (c, periods[i], periods[i + 1]) for i, c in enumerate(ordered)
+            if not skip or i > 0}
 
 
 def _in_period(task, period):
+    if task['ambiguous']:
+        return False
     if period is None:
         return True
-    lower, upper, repeated = period
+    lower, upper, require_times = period
     for attempt in task['attempts']:
         start, end = attempt['started_at_ms'], attempt['finished_at_ms']
-        if repeated and (start is None or end is None):
+        if require_times and (start is None or end is None):
             return False
         if any(t is not None and not lower < t < upper for t in (start, end)):
             return False

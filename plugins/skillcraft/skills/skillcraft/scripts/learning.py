@@ -2847,9 +2847,9 @@ def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
             if assessment and (comparison := _published_comparison(assessment, state, record)):
                 details['publication_comparison'] = comparison
             if assessment and (record.get('publication') is not None or record.get('promotion') is not None):
-                from scripts.learning_publications import publication_ms
+                from scripts.learning_publications import publication_window_ms
 
-                details['publication_ms'] = publication_ms(record)
+                details['publication_ms'] = publication_window_ms(record)
             records.append(details)
         except (OSError, TypeError, ValueError):
             continue

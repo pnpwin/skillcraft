@@ -376,14 +376,17 @@ The aggregate `versions` history still contains both occurrences of B.
 Use publication receipts for ordering. A candidate's staging time and
 the order in which sessions arrived do not establish publication order.
 
-Separate the two periods before counting repeated inputs. Reused content
-requires start and finish times for every attempt within the same period.
-Exclude tasks crossing a boundary. A single legacy revision without a
+Separate the two periods before counting repeated inputs. For successive
+revisions every attempt needs a start and finish within the same period.
+Exclude tasks that mix versions or overlap the interval from the promotion
+intent to confirmation of the installed snapshot. A single legacy revision without a
 publication receipt can still identify a unique pair of snapshots.
 `comparison_gaps` records `unconfirmed_lineage` for conflicting, reverted
 or incomplete publication history and `unbound_period` when one side has
 no tasks that can be placed in its period. In either case no delta is
 reported for that pair.
+After a dated rollback or an older receipt without a confirmation time,
+two subsequent confirmed publications can establish a fresh pair.
 
 Inspect sample sizes,
 model mix and missing observations on each side before interpreting

@@ -136,6 +136,12 @@ def record_publication(state_dir: Path, record: dict, *, origin: str) -> dict:
     existing = record.get("publication")
     if isinstance(existing, dict) and existing.get("event_id") == event_id:
         event["created_at"] = existing.get("created_at") or event["created_at"]
+        if "confirmed_at" in existing:
+            event["confirmed_at"] = existing["confirmed_at"]
+    else:
+        # The intent precedes the directory exchange. Only now have we
+        # observed the installed tree and saved its snapshot.
+        event["confirmed_at"] = time.time()
     record["publication"] = event
     return event
 
@@ -169,8 +175,17 @@ def _matches_publication(record, event, candidate_id):
                      and record.get("source_path") == target)))
 
 
-def publication_ms(record):
-    """Observational boundary only. Manual adoption cannot start a follow-up."""
+def publication_window_ms(record):
+    """Bounds of the exchange for observation only. Never authorize a follow-up."""
+    rollback = record.get("rollback")
+    if record.get("status") == "rolled_back" and isinstance(rollback, dict):
+        stamp = rollback.get("timestamp")
+        if (rollback.get("source") == record.get("target_path") == record.get("source_path")
+                and rollback.get("before_hash") == record.get("candidate_hash")
+                and rollback.get("after_hash") == record.get("source_hash")
+                and type(stamp) in (float, int) and 0 < stamp < 2**53):
+            return int(stamp * 1000), None
+        return None
     event = record.get("publication")
     catalog = record.get("catalog")
     if not (_catalog_matches(catalog, record.get("candidate_hash"))
@@ -181,11 +196,16 @@ def publication_ms(record):
         return None
     promotion = record["promotion"]
     stamp = promotion.get("timestamp")
-    if (promotion.get("source") == record.get("target_path")
-            and type(stamp) in (float, int) and 0 < stamp < 2**53
-            and stamp == event.get("created_at")):
-        return int(stamp * 1000)
-    return None
+    if (promotion.get("source") != record.get("target_path")
+            or type(stamp) not in (float, int) or not 0 < stamp < 2**53
+            or stamp != event.get("created_at")):
+        return None
+    if "confirmed_at" not in event:
+        return int(stamp * 1000), None
+    end = event["confirmed_at"]
+    if type(end) not in (float, int) or not stamp <= end < 2**53:
+        return None
+    return int(stamp * 1000), int(end * 1000)
 
 
 def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[str] = (),
