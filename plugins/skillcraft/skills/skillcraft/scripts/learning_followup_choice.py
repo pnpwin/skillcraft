@@ -82,11 +82,19 @@ def decisions(db, identity, groups, active):
     # Erasure deliberately removes every publication link. No surviving
     # series in the same journal can prove it did not lose that result.
     erased = db.execute("SELECT max(updated) FROM followup_runs WHERE attempt IS NULL").fetchone()[0]
+    # A late mirror gets a new journal sequence even for an old task.
+    # Prefer the original attempt start. A fresh session can also prove
+    # a lower bound. Only live local capture can rely on sequence alone.
     regressions = {r[0] for r in db.execute("""
         SELECT DISTINCT p.source_id FROM followup_publications p
         JOIN outcome_reads r USING(source_id,version)
         JOIN outcome_attempts a ON a.id=r.attempt JOIN outcome_events e ON e.attempt=a.id
+        LEFT JOIN followup_samples s ON s.attempt=a.id AND s.source_id=p.source_id
+          AND s.publication_id=p.publication_id AND s.grant_id=p.grant_id
         WHERE p.grant_id=? AND a.user_seq>p.after_seq AND e.kind='verdict'
+          AND (a.finished_at_ms IS NULL OR a.finished_at_ms>p.opened_ms)
+          AND (a.started_at_ms>p.opened_ms OR (a.started_at_ms IS NULL AND
+               (s.started_ms>p.opened_ms OR (s.started_ms IS NULL AND a.origin='live'))))
           AND e.origin IN ('feedback','task_check','artifact') AND e.status IN ('failure','correction')
         """, (identity,))}
     current = active()

@@ -546,7 +546,9 @@ The report also abstains on repeated inputs or sessions, a stale publication,
 or lost history. An expired trial loses its publication link, so its loss
 affects all sampling windows open in that journal at the time of the trial.
 Observed corrections or failures on the published version in its window
-veto a recommendation to keep it.
+veto a recommendation to keep it. A late Hermes import needs evidence
+that the original attempt or session started in that window. Import order
+alone cannot date a correction.
 
 Each client, profile and protocol must independently support the same
 choice. A variant must pass whenever any competitor passes. Let `w`

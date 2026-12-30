@@ -135,6 +135,31 @@ class ChoiceTests(ReplayFixture):
         self.choice('abstain', 'observed_regression')
         self.assertEqual(len(self.calls), 28)
 
+    def test_late_hermes_correction_uses_the_original_attempt_time(self):
+        from tests import test_learning_followup_samples as samples
+
+        profile = samples.ProfileSampleTests.enroll(self)
+        self.series(['+--'] * 7)
+        opened = self.window['opened_ms']
+        for session, start, choice in [('past', opened - 50, 'published'),
+                                       ('current', time.time_ns() // 1_000_000, 'abstain')]:
+            key = self.project, 'hermes', session, 'first'
+            learning.observe(*key, 'user', f'Sort these values: {session}, red, ivory.', [],
+                             hermes_home=profile, defer_feedback=True)
+            facts = dict(client='hermes', reads=self.inventory, fresh_session_ms=opened - 100,
+                         started_at_ms=start, finished_at_ms=start + 1)
+            learning.observe(*key, 'assistant', f'red, ivory, {session}', self.inventory, hermes_home=profile,
+                             capture_facts={'journal': facts})
+            self.send(session, 'Correction: the first two labels belong in reverse order.', turn='reply',
+                      target='first', start=None, client='hermes', profile=profile, answer='Done.')
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+            with learning.connection(self.config) as db:
+                self.assertTrue(db.execute("""SELECT 1 FROM outcome_attempts a
+                    JOIN outcome_events e ON a.id=e.attempt WHERE a.origin='hermes_mirror'
+                    AND a.started_at_ms=? AND e.origin='feedback' AND e.status='correction'""", (start,)).fetchone())
+            self.choice(choice, 'observed_regression' if choice == 'abstain' else 'consistent_wins')
+        self.assertEqual(len(self.calls), 28)
+
     def test_a_loss_cannot_be_removed_to_start_a_new_winning_series(self):
         self.series(['-++'] + ['+--'] * 7)
         self.choice('abstain', 'conflicting_results')
