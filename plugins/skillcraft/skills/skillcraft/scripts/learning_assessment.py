@@ -228,7 +228,9 @@ def _task(group, receipt, client, reviews):
     families = {key[0] for key in inputs}
     if not ambiguous and len(families) == 1:
         family, = families
+    result_applied = any(review['applied'] for review in reviews.get((group[-1]['id'], *receipt), ()))
     return {'task_id': group[0]['task'], 'applied': applied, 'ambiguous': ambiguous, 'conflict': conflict,
+            'result_applied': result_applied,
             'checked_inputs': set() if ambiguous else inputs,
             'observed_outcome': observed,
             'task_outcome': result, 'instruction_effect': effect, 'controlled_delta': None,
@@ -260,6 +262,12 @@ def _independent(tasks):
     groups = defaultdict(list)
     for task in tasks:
         identities = {representative(check[:2]) for check in task['checked_inputs']}
+        if len(identities) > 1:
+            # A joint result cannot provide a third measurement of two inputs.
+            # Retain this native load and its cost outside matched families.
+            yield dict(task, ambiguous=True, family=None, result_applied=False, applied=False,
+                       task_outcome='unknown', observed_outcome='unknown', instruction_effect='unknown')
+            continue
         key = identities.pop() if len(identities) == 1 else task['task_id']
         groups[key].append(task)
     for copies in groups.values():
@@ -273,9 +281,10 @@ def _independent(tasks):
         row['problem'] = any(t['problem'] for t in copies)
         row['conflict'] = any(t['conflict'] for t in copies)
         row['attempts'] = [a for t in copies for a in t['attempts']]
-        repaired = (row['observed_outcome'] == 'corrected' and row['applied']
+        repaired = (row['observed_outcome'] == 'corrected' and row['result_applied']
                     and not row['conflict'])
         row['applied'] = any(t['applied'] for t in copies)
+        row['result_applied'] = any(t['result_applied'] for t in copies)
         for field in ('observed_outcome', 'task_outcome'):
             if len({t[field] for t in copies}) > 1 and not (repaired and row[field] == 'corrected'):
                 row[field] = 'unknown'
@@ -287,7 +296,7 @@ def _independent(tasks):
 
 def _cohort(tasks):
     attempts = [a for task in tasks for a in task['attempts']]
-    measured = [t for t in tasks if t['applied'] and t['task_outcome'] != 'unknown']
+    measured = [t for t in tasks if t['result_applied'] and t['task_outcome'] != 'unknown']
     outcomes = Counter(t['task_outcome'] for t in measured)
     n = len(measured)
     resources = {
@@ -312,7 +321,7 @@ def _follow_up(tasks):
     if any(t['problem'] or t['conflict'] or t['instruction_effect'] == 'harmed'
            or t['task_outcome'] in ('failure', 'corrected') for t in tasks):
         return 'monitor'
-    if any(t['applied'] and t['observed_outcome'] == 'success'
+    if any(t['result_applied'] and t['observed_outcome'] == 'success'
            and t['instruction_effect'] == 'helped' for t in tasks):
         return 'keep'
     return 'monitor'

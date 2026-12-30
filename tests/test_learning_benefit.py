@@ -344,6 +344,28 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(len(row['recent']), 2)
         self.assertEqual(row['resources']['tokens']['total'], 39)
 
+    def test_mixed_inputs_are_not_an_additional_measurement(self):
+        self.opt_in()
+        for value in ('alpha', 'beta'):
+            self.checked_turn('mixed', value, turn=value, task='both')
+            self.checked_turn(value, value)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.pending()
+        row, = self.summary()['versions']
+        self.assertEqual((row['first_pass'], row['measured_tasks'], row['ambiguous_tasks']), (2, 2, 1))
+        self.assertEqual(row['resources']['tokens']['total'], 52)
+
+    def test_linked_retry_does_not_transfer_an_earlier_application(self):
+        self.opt_in()
+        self.checked_turn('one', 'alpha', kind='failure')
+        self.checked_turn('two', 'alpha', kind='failure', task='copy')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.pending()
+        self.checked_turn('two', 'alpha', kind='correction', task='copy', turn='again')
+        row, = self.summary()['versions']
+        self.assertEqual((row['applied_tasks'], row['measured_tasks'], row['corrections']), (1, 0, 0))
+        self.assertEqual(row['resources']['tokens']['total'], 39)
+
     def test_mirror_requires_the_same_cited_events_in_both_journals(self):
         from scripts import learning_profile
 
