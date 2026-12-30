@@ -1,6 +1,7 @@
 """Prospective comparisons. Only a scheduled worker can open a sampling window."""
 import re
 import sqlite3
+import stat
 import time
 
 from scripts import learning
@@ -45,7 +46,7 @@ def status(db, config):
     return result
 
 
-def active_publications(config, recheck):
+def active_publications(config, recheck, *, observe=None):
     """Reuse the recorded snapshots. Do not recover or create archives here."""
     targets = {}
     for name, settings in config['skills'].items():
@@ -55,7 +56,7 @@ def active_publications(config, recheck):
         target = learning.skill_source(config, settings)
         if (target / 'SKILL.md').is_file():
             targets[str(target)] = name
-    groups = list_pending_publications(config['state'], verified_targets=targets, recheck=recheck)
+    groups = list_pending_publications(config['state'], verified_targets=targets, recheck=recheck, observe=observe)
     for group in groups:
         event = group['events'][-1]
         yield _digest(group['target']), event
@@ -98,6 +99,24 @@ def refresh(config, db, *, reload_config):
         return identity == grant(learning.config_for(config['root'], trusted_internal=True, _clock_only=True))
 
     reader = WorkerInspection(db, approved)
+    stamps = {}
+
+    def stamp(path):
+        info = path.lstat()
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def observe(path):
+        # Track the inputs before hashing. Directory stamps cover new or
+        # removed members. Never reread whole packages under a journal lock.
+        reader.check()
+        first = stamps.setdefault(path, stamp(path))
+        if stat.S_ISDIR(first[2]):
+            for item in path.rglob('*'):
+                stamps.setdefault(item, stamp(item))
+
+    def unchanged():
+        return all(stamp(path) == old for path, old in stamps.items()) and approved()
+
     try:
         reader.check()
         current = reload_config()
@@ -108,7 +127,8 @@ def refresh(config, db, *, reload_config):
                     or not learning.approval_still_current(current, learning.require_model_approval(current),
                                                            recheck=reader.check)):
                 raise InspectionStopped
-            events = dict(active_publications(current, reader.check))
+            events = dict(active_publications(current, reader.check, observe=observe))
+        reader.require_at_commit(unchanged)
         _save(db, reader, identity, events)
         return status(reader, current)
     except (InspectionStopped, EnrollmentUnavailable, OSError, sqlite3.Error, ValueError, TypeError, KeyError):

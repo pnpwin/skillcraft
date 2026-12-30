@@ -1,9 +1,11 @@
 """Permission and version boundaries for independent post-publication tasks."""
 from copy import deepcopy
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -211,3 +213,29 @@ class FollowupWindowTests(FollowupFixture):
             self.assertEqual(self.assess()['status'], 'unavailable')
         self.assertFalse(marker.exists())
         self.assertEqual(self.opened(), [])
+
+    def test_edit_while_waiting_for_a_writer_or_commit_cancels_the_window(self):
+        from scripts import learning_followup
+
+        event = self.publish()['publication']
+        for lock, root in (('BEGIN IMMEDIATE', self.skill), ('BEGIN', Path(event['before_path']))):
+            file = root / 'SKILL.md'
+            original = file.read_bytes()
+            with (self.subTest(lock=lock), learning.connection(self.config) as db,
+                  closing(sqlite3.connect(self.state / 'journal.sqlite')) as other):
+                db.execute('PRAGMA journal_mode=DELETE')
+                other.execute(lock)
+                other.execute('SELECT count(*) FROM messages').fetchone()
+
+                def release(_delay):
+                    file.write_bytes(original + b'new content')
+                    other.rollback()
+
+                with patch('scripts.learning_scheduler_registry.time.sleep', side_effect=release) as waited:
+                    result = learning_followup.refresh(self.config, db, reload_config=lambda: self.config)
+                waited.assert_called_once()
+                self.assertEqual(result['status'], 'unavailable')
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(self.opened(), [])
+                file.write_bytes(original)
+        self.assertEqual(self.assess()['publications'], 1)
