@@ -81,6 +81,7 @@ def attempts(db, config, *, focus=None):
             if key in relevant:
                 sample = timing._decode(raw) or {}
                 if model := sample.get('model'):
+                    rows[key]['model_id'] = model
                     sample['model'] = labels.setdefault(model, f'model_{len(labels) + 1}')
                 rows[key]['sample'] = sample
     return [group for group in tasks.values() if group[0]['id'] in relevant]
@@ -326,6 +327,10 @@ def _follow_up(tasks):
 
 def _version(key, tasks, as_of, deliveries):
     summary = _cohort(tasks)
+    # Labels are local to the report. Bind each attempt to its validated
+    # opaque timing tag so unrelated expiry cannot renumber the estimate.
+    models = {a['id']: a['model_id'] for t in deliveries for a in t['attempts'] if 'model_id' in a}
+    identity = dict(summary, models=models) if models else summary
     outcomes = Counter(t['task_outcome'] for t in tasks)
     observed = Counter(t['observed_outcome'] for t in tasks)
     effects = Counter(t['instruction_effect'] for t in tasks)
@@ -336,7 +341,7 @@ def _version(key, tasks, as_of, deliveries):
     recent = sorted(deliveries, key=lambda x: x['last_seq'], reverse=True)[:20]
     return {**dict(zip(KEY, key)), **summary, 'controlled_delta': None,
             'follow_up': _follow_up(tasks),
-            'data_version': _digest(key, [t['data_version'] for t in deliveries], summary),
+            'data_version': _digest(key, [t['data_version'] for t in deliveries], identity),
             'observed_problems': sum(bool(t['problem']) for t in tasks),
             'methods': dict(Counter(m for t in tasks for m in t['methods'])),
             'ambiguous_tasks': sum(t['ambiguous'] for t in tasks),
