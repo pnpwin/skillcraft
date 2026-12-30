@@ -1,5 +1,67 @@
 # SkillCraft releases
 
+## SkillCraft 0.2.8
+
+Learning now reports what happened after a specific version of a skill
+was published. Existing enrollments need no new settings. Two optional
+features can make additional model calls. Both are off by default.
+
+### Check the effect of a change
+
+- Run `learning.py status PROJECT` and look for
+  [current_assessment](https://github.com/pnpwin/skillcraft/blob/v0.2.8/plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#current-assessment).
+  Compare the version, client and scope. The report separates loading a
+  skill, applying an instruction, completing the task and later corrections.
+  It recomputes the view locally. Reading it makes no model calls.
+- [Publication comparisons](https://github.com/pnpwin/skillcraft/blob/v0.2.8/plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#publication-comparisons)
+  keep the original verification results separate from later observations.
+  Missing measurements stay unknown. A correction can change the current
+  estimate without rewriting the publication record.
+- [Periodic reviews](https://github.com/pnpwin/skillcraft/pull/296) can
+  prioritize new evidence and skip redundant work. A model's opinion
+  alone cannot publish a revision or roll it back. [Curator](https://github.com/pnpwin/skillcraft/pull/294)
+  checks pins before replacing or rolling back a skill.
+
+### Optional checks
+
+- The [benefit judge](https://github.com/pnpwin/skillcraft/blob/v0.2.8/plugins/skillcraft/skills/skillcraft/references/configuration.md#optional-benefit-judge)
+  assesses completed tasks under separate call and input budgets.
+  When a tool reports one clear measurement, a local check can tell the
+  judge whether that value occurs in the answer. The check omits raw
+  tool output. A matching number alone cannot verify the result.
+- [Follow-up comparisons](https://github.com/pnpwin/skillcraft/blob/v0.2.8/plugins/skillcraft/skills/skillcraft/references/configuration.md#follow-up-comparisons)
+  require separate approval and re-enrollment, even if A/B is already
+  enabled. Eligible future tasks stay out of training. A blind text-only
+  comparison includes a control without the skill and, for revisions,
+  the previous version. The limit per journal is four calls and 512,000
+  input bytes over a rolling 24 hours. Provider charges can vary.
+
+### Capture and recovery
+
+- Codex can recover [eligible timed-out CLI turns](https://github.com/pnpwin/skillcraft/pull/288)
+  and preserve the [original Goal client](https://github.com/pnpwin/skillcraft/pull/284).
+  Text-only checks omit tool declarations. Reflect can revisit a missed
+  [skill name](https://github.com/pnpwin/skillcraft/pull/313) and check
+  [outcome evidence](https://github.com/pnpwin/skillcraft/pull/317) before drafting.
+- A [change to approved examples](https://github.com/pnpwin/skillcraft/pull/298)
+  retires the previous selection. The worker [rechecks permission](https://github.com/pnpwin/skillcraft/pull/302)
+  before continuing. On macOS, the CPU limit check now uses the
+  [system timebase](https://github.com/pnpwin/skillcraft/pull/318).
+
+### Evidence and upgrade
+
+On 12 synthetic tasks, the control without a skill passed 12, and the
+previous and published versions each passed 11. The pilot did not
+establish an overall quality gain or lower costs. [Hermes priority](https://github.com/pnpwin/skillcraft/issues/292)
+and [corrections across profiles with matching IDs](https://github.com/pnpwin/skillcraft/issues/297)
+have known limits.
+
+Let active work finish before updating. An interrupted [description
+publication](https://github.com/pnpwin/skillcraft/issues/299) can remain
+pending. Follow the [installation instructions](https://github.com/pnpwin/skillcraft/blob/v0.2.8/README.md#install-and-configure)
+for your client and start a fresh session. In Codex, review the five
+SkillCraft hooks. If you use the optional macOS job, [check its active version](https://github.com/pnpwin/skillcraft/blob/v0.2.8/plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login).
+
 ## SkillCraft 0.2.7
 
 This release combines the eleven Phase 3 changes to automatic Learning.
