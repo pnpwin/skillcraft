@@ -123,8 +123,10 @@ def _reconcile_attempts(db, attempts, *, sources=None):
                 client = owner[-1] if owner else None
                 known = client in CLIENTS.get(key[0], ()) and client != 'codex'
                 family = current['family']
-                current['family'] = (owner, family) if owner and family else None
                 current['matchable'] = known and not mixed and len(clients[task]) == 1
+                # Keep the independent-only pool separate even when its
+                # literal input or a normalized alias also has a clean reading.
+                current['family'] = (owner, family, current['matchable']) if owner and family else None
             if mixed:
                 current['verdicts'].clear()
                 # A later retry on another snapshot cannot invalidate an

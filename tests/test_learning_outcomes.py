@@ -32,8 +32,8 @@ class JournalFixture(unittest.TestCase):
         self.policy = {'track_reuse_after_patch': True, 'detect_regressions': True}
         self.config = {'automation': {'continuous_learning': self.policy}}
 
-    def turn(self, session, version, name='fixture', *, bindings=None, key='same-prompt'):
-        pair = ('codex', session, 'first')
+    def turn(self, session, version, name='fixture', *, bindings=None, key='same-prompt', turn='first'):
+        pair = ('codex', session, turn)
         self.db.executemany(
             'INSERT INTO messages(harness,session,turn,role,bindings,case_key) VALUES (?,?,?,?,?,?)',
             [(*pair, 'user', '{}', key),
@@ -64,15 +64,16 @@ class OutcomesTests(JournalFixture):
                            sources=['sessions'])
         learning_journal_schema.ensure(self.db, self.config)
 
-    def turn(self, session, version, name='fixture', *, bindings=None, key='same-prompt', client='codex_cli'):
-        pair = super().turn(session, version, name, bindings=bindings, key=key)
+    def turn(self, session, version, name='fixture', *, bindings=None, key='same-prompt',
+             client='codex_cli', turn='first', task=None):
+        pair = super().turn(session, version, name, bindings=bindings, key=key, turn=turn)
         if client == 'opencode':
             self.db.execute("UPDATE messages SET harness='opencode' WHERE session=?", (session,))
             pair = ('opencode', *pair[1:])
         learning_journal.record(self.db, self.config, pair,
                                 loaded=[{'path': str(self.source / 'SKILL.md'), 'snapshot_hash': version,
                                          'hash': 'c' * 64}], bindings=bindings or {name: version},
-                                facts={'journal': {'client': client}})
+                                facts={'journal': {'client': client, 'task_id': task}})
         return pair
 
     def test_existing_reflect_policy_gets_observation_defaults_without_mutation_permissions(self):
@@ -236,6 +237,26 @@ class OutcomesTests(JournalFixture):
         result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
         self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 1})
         self.assertFalse(result['risk'])
+
+    def test_mixed_and_comparable_copies_cannot_transfer_verdicts_in_either_order(self):
+        for mixed_first in (True, False):
+            with self.subTest(mixed_first=mixed_first):
+                self.db.execute('SAVEPOINT copy')
+                self.checked(self.turn('prior', OLD), OLD)
+                for mixed in (mixed_first, not mixed_first):
+                    if mixed:
+                        request = self.turn('joint', NEW, task='both')
+                        self.checked(request, NEW, value='shared', corrected=True)
+                        self.turn('joint', NEW, client='codex_desktop', task='both', turn='second')
+                    else:
+                        self.checked(self.turn('separate', NEW), NEW, value='shared')
+                self.checked(self.turn('another', NEW), NEW, value='other', corrected=True)
+                result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+                self.db.execute('ROLLBACK TO copy')
+                self.db.execute('RELEASE copy')
+                self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 2})
+                self.assertEqual(result['matched_first_pass_rate']['active'], .5)
+                self.assertFalse(result['risk'])
 
     def test_checked_failure_needs_its_own_source_but_no_previous_client(self):
         self.direct_failure('direct', 'codex')

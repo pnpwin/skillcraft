@@ -557,6 +557,9 @@ these combinations and `matched_measured_tasks` retains their sample sizes.
 Repeated problems must occur in the same previously passing combination.
 A directly checked failure for the enrolled snapshot can independently
 prioritize a review even with an unknown client or no predecessor.
+For repeated inputs, join both literal and normalized checks within the
+same group. A failure from a task spanning versions retains its own
+direct signal without lending a verdict to a comparable copy.
 Existing separately configured audits run according
 to their approved policy. Managed reviews otherwise use the local evidence report
 and can pass eligible corrections to the Reflect queue. A/B stages use the existing
