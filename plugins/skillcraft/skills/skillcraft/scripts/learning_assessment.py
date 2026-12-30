@@ -354,17 +354,79 @@ def _version(key, tasks, as_of, deliveries):
                             as_of=as_of) for t in recent]}
 
 
-def _comparisons(groups, candidates):
-    # Compare only an explicitly linked source and published revision. A
-    # read date is not a release order. Never pool clients or profile owners.
-    pairs = {(c.get('source_id'), c['name'], c['candidate_hash']): c['source_hash'] for c in candidates
-             if c.get('status') in ('applied_checked', 'applied_verified', 'applied_manual', 'rolled_back')
-             and c.get('kind') == 'revision' and c.get('source_hash') and c.get('candidate_hash')}
-    for key, current in groups.items():
+def _periods(revisions):
+    """Last transition into each version, and the two adjacent exposure intervals."""
+    if any(c.get('status') not in ('applied_checked', 'applied_verified', 'applied_manual')
+           or not c.get('source_hash') or not c.get('candidate_hash') for c in revisions):
+        return {}
+    if len(revisions) == 1 and 'publication_ms' not in revisions[0]:
+        # A single legacy edge has no competing occurrence. A present but
+        # inconsistent receipt must never fall back to this compatibility path.
+        return {revisions[0]['candidate_hash']: (revisions[0], None, None)}
+    if any(type(c.get('publication_ms')) is not int for c in revisions):
+        return {}
+    ordered = []
+    for row in sorted(revisions, key=lambda c: c['publication_ms']):
+        if not ordered or row != ordered[-1]:
+            ordered.append(row)
+    if any(a['publication_ms'] == b['publication_ms'] or a['candidate_hash'] != b['source_hash']
+           for a, b in zip(ordered, ordered[1:])):
+        return {}
+    versions = [ordered[0]['source_hash'], *(c['candidate_hash'] for c in ordered)]
+    counts = Counter(versions)
+    bounds = [-1, *(c['publication_ms'] for c in ordered), float('inf')]
+    periods = [(bounds[i], bounds[i + 1], counts[v] > 1) for i, v in enumerate(versions)]
+    return {c['candidate_hash']: (c, periods[i], periods[i + 1]) for i, c in enumerate(ordered)}
+
+
+def _in_period(task, period):
+    if period is None:
+        return True
+    lower, upper, repeated = period
+    for attempt in task['attempts']:
+        start, end = attempt['started_at_ms'], attempt['finished_at_ms']
+        if repeated and (start is None or end is None):
+            return False
+        if any(t is not None and not lower < t < upper for t in (start, end)):
+            return False
+    return True
+
+
+def _comparisons(groups, candidates, gaps):
+    # Publication time is not staging time, and journal order is not release
+    # order. A rollback, broken chain or tie cannot identify a unique period.
+    staged = defaultdict(list)
+    for c in candidates:
+        if c.get('kind') == 'revision' and (
+                'publication_ms' in c or c.get('status') in ('applied_checked', 'applied_verified',
+                                                             'applied_manual', 'applied_manual_unverified',
+                                                             'applying', 'rolled_back')):
+            staged[c.get('source_id'), c['name']].append(c)
+    periods = {key: _periods(rows) for key, rows in staged.items()}
+    for key in sorted(groups):
         scope, profile, source, name, version, client = key
-        prior = pairs.get((source, name, version))
+        path = periods.get((source, name))
+        if path is None:
+            continue
+        if not path:
+            gaps.append({**dict(zip(KEY, key)), 'reason': 'unconfirmed_lineage'})
+            continue
+        if version not in path:
+            continue
+        record, before, after = path[version]
+        prior = record['source_hash']
         previous = groups.get((scope, profile, source, name, prior, client))
-        if not previous or prior == version:
+        if prior == version:
+            continue
+        if not previous:
+            gaps.append({**dict(zip(KEY, key)), 'reason': 'unbound_period'})
+            continue
+        # Split before folding repeated inputs. The aggregate snapshot history
+        # retains all deliveries, including ones crossing a publication.
+        previous, current = [list(_independent([t for t in rows if _in_period(t, period)]))
+                             for rows, period in ((previous, before), (groups[key], after))]
+        if not previous or not current:
+            gaps.append({**dict(zip(KEY, key)), 'reason': 'unbound_period'})
             continue
         families = ({t['family'] for t in previous} & {t['family'] for t in current}) - {None}
         if families:
@@ -376,7 +438,7 @@ def _comparisons(groups, candidates):
                 delta[metric] = (new / right['loaded_tasks'] - old / left['loaded_tasks']
                                  if old is not None and new is not None else None)
             yield {**dict(zip(KEY, key)), 'kind': 'observational', 'previous_version': prior,
-                   'matched_families': len(families), 'controlled_delta': None,
+                   'candidate_id': record.get('id'), 'matched_families': len(families), 'controlled_delta': None,
                    'previous': left, 'current': right, 'observed_change_per_loaded_task': delta}
 
 
@@ -384,7 +446,7 @@ def current_assessment(db, config, *, candidates=()):
     """No model, dispatch, migration or mutation is allowed on the status path."""
     as_of = datetime.now(timezone.utc).isoformat(timespec='seconds')
     result = {'schema_version': 1, 'as_of': as_of, 'versions': [], 'comparisons': [], 'publication_comparisons': [],
-              'controlled_comparison': 'not_measured', 'interval': 'wilson_95'}
+              'comparison_gaps': [], 'controlled_comparison': 'not_measured', 'interval': 'wilson_95'}
     if not enabled(config) or not installed(db):
         return dict(result, status='disabled' if not enabled(config) else 'unavailable')
     from scripts import learning_benefit_store, learning_followup
@@ -408,7 +470,7 @@ def current_assessment(db, config, *, candidates=()):
             groups[key].append(_task(group, receipt, client, reviews))
     samples = {k: list(_independent(v)) for k, v in groups.items()}
     result['versions'] = [_version(k, samples[k], as_of, groups[k]) for k in sorted(groups)]
-    result['comparisons'] = list(_comparisons(samples, candidates))
+    result['comparisons'] = list(_comparisons(groups, candidates, result['comparison_gaps']))
     result['publication_comparisons'] = [
         {'name': c['name'], 'source_id': c['source_id'], 'version': c['candidate_hash'],
          'previous_version': c['source_hash'], 'candidate_id': c['id'], **c['publication_comparison']}

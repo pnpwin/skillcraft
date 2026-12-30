@@ -147,13 +147,18 @@ def _catalog_matches(catalog, after):
 
 def _confirmed(record, event, candidate_id, targets):
     """Only explicit, finished publications can start a prospective comparison."""
+    target, name = record.get("target_path"), record.get("name")
+    return (isinstance(target, str) and name and targets.get(target) == name
+            and record.get("status") in ("applied_verified", "applied_checked")
+            and _catalog_matches(record.get("catalog"), record.get("candidate_hash"))
+            and _matches_publication(record, event, candidate_id))
+
+
+def _matches_publication(record, event, candidate_id):
     promotion = record.get("promotion")
     target, name = record.get("target_path"), record.get("name")
     after, before = record.get("candidate_hash"), record.get("source_hash")
-    return (isinstance(target, str) and name and targets.get(target) == name
-            and record.get("id") == candidate_id
-            and record.get("status") in ("applied_verified", "applied_checked")
-            and _catalog_matches(record.get("catalog"), after)
+    return (record.get("id") == candidate_id
             and isinstance(event, dict) and event.get("active") is True
             and event.get("name") == name and event.get("event_id") == f"{candidate_id}:{after}"
             and isinstance(promotion, dict) and promotion.get("pending", False) is False
@@ -162,6 +167,25 @@ def _confirmed(record, event, candidate_id, targets):
             and ((record.get("kind") == "new" and before is None and not event.get("before_path"))
                  or (record.get("kind") == "revision" and before and before != after
                      and record.get("source_path") == target)))
+
+
+def publication_ms(record):
+    """Observational boundary only. Manual adoption cannot start a follow-up."""
+    event = record.get("publication")
+    catalog = record.get("catalog")
+    if not (_catalog_matches(catalog, record.get("candidate_hash"))
+            or (record.get("status") == "applied_verified"
+                and catalog == {"verified": False, "reason": "native_catalog_probe_unavailable"})):
+        return None
+    if not _matches_publication(record, event, record.get("id")):
+        return None
+    promotion = record["promotion"]
+    stamp = promotion.get("timestamp")
+    if (promotion.get("source") == record.get("target_path")
+            and type(stamp) in (float, int) and 0 < stamp < 2**53
+            and stamp == event.get("created_at")):
+        return int(stamp * 1000)
+    return None
 
 
 def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[str] = (),
