@@ -113,6 +113,96 @@ class DeliverableTests(unittest.TestCase):
         self.assertIn('both counts', (self.skill / 'SKILL.md').read_text())
         self.assertEqual(self.batch(3)['items'], [])
 
+        # A later comparison must not inherit this fixture's proposal responder.
+        from scripts import learning_history_repeated, runtime
+        self.assertIsNot(learning_history_repeated.run_model, runtime.run_model)
+
+    def test_only_the_delivered_independent_review_applies_to_the_read_version(self):
+        from scripts.learning_outcomes import current_assessment
+
+        self.current_instruction = self.old
+        self.enable(existing=True, native=False)
+        original = tree_hash(self.skill)
+        self.capture()
+        self.batch()
+        candidate, = learning.staged_candidates(self.config['state'])
+        self.assertNotEqual(candidate['candidate_hash'], original)
+
+        def result():
+            row, = current_assessment(self.db, self.config, candidates=[candidate])['versions']
+            self.assertEqual(row['version'], original)
+            self.assertEqual(row['instruction_effects']['unknown'], 1)
+            return row['task_outcomes']['success']
+
+        self.assertEqual(result(), 1)
+        checks = candidate['basic_checks']
+        saved = checks.pop('dialogue_review')
+        self.assertEqual(result(), 0)  # A passed patch review alone proves nothing about the answer.
+        checks['dialogue_review'] = saved
+        self.db.execute("UPDATE messages SET excerpt='Another answer' WHERE role='assistant'")
+        self.assertEqual(result(), 0)
+
+    def _checked_delivery(self, verdict):
+        from scripts import learning_benefit_judge as judge, learning_outcomes
+
+        self.old = self.current_instruction = 'Show accepted and total as a fraction.'
+        self.policy['automation']['benefit_judge'] = {
+            'enabled': True, 'max_calls_24h': 2, 'max_input_bytes_24h': 64000}
+        self.enable(existing=True, native=False)
+        key = self.project, 'codex', 'session', 'delivery'
+        learning.observe(*key, 'user', self.request, [])
+        learning.observe(*key, 'assistant', self.answer, learning.source_inventory(self.config),
+                         capture_facts={'journal': {'client': 'codex_cli'}})
+
+        def evaluate(prompt, output, model, **kwargs):
+            output.mkdir()
+            write_json(output / 'response.txt', {
+                'applied': True, 'task_outcome': verdict,
+                'instruction_effect': 'harmed' if verdict == 'failure' else 'helped',
+                'instruction': self.old, 'requirement': self.request, 'result': self.answer,
+                'check': 'Compare the labelled fraction with the input.',
+                'alternative': 'The task also asked for a denominator.', 'avoidable_work': 'unknown',
+                'possible_error': 'unknown', 'improvement': 'none',
+                'references': ['request', 'answer', 'instructions']})
+            return {'status': 'completed'}
+
+        def assess():
+            judge.run_pending(self.config, self.db, reload_config=lambda: learning.config_for(self.project))
+            candidates = learning.staged_candidates(self.config['state'])
+            row, = learning_outcomes.current_assessment(self.db, self.config, candidates=candidates)['versions']
+            return row
+
+        with patch.object(judge, 'run_model', side_effect=evaluate) as model:
+            if verdict:
+                before = assess()
+                self.assertEqual(before['task_outcomes'][verdict], 1)
+            self.batch()
+            after = assess()
+            self.assertEqual(after['data_version'], assess()['data_version'])
+            self.assertEqual(model.call_count, int(bool(verdict)))
+        if verdict:
+            self.assertEqual(after['methods'], {'judge': 1, 'reflect_review': 1})
+            self.assertEqual((after['loaded_tasks'], after['applied_tasks']), (1, 1))
+            self.assertLess(set(before['recent'][0]['event_ids']), set(after['recent'][0]['event_ids']))
+        return after
+
+    def test_reflect_after_conflicting_judge_preserves_both_checks_without_success(self):
+        row = self._checked_delivery('failure')
+        self.assertEqual((row['conflicts'], row['measured_tasks'], row['first_pass']), (1, 0, 0))
+        self.assertEqual(row['task_outcomes']['unknown'], 1)
+        self.assertEqual(row['instruction_effects']['unknown'], 1)
+        checks = row['recent'][0]['independent_checks']
+        self.assertEqual({c['method']: c['task_outcome'] for c in checks},
+                         {'judge': 'failure', 'reflect_review': 'success'})
+
+    def test_reflect_after_agreeing_judge_retains_attribution_without_double_counting(self):
+        row = self._checked_delivery('success')
+        self.assertEqual((row['conflicts'], row['measured_tasks'], row['first_pass']), (0, 1, 1))
+        self.assertEqual(row['instruction_effects']['helped'], 1)
+
+    def test_existing_reflect_verdict_needs_no_additional_judgment(self):
+        self.assertEqual(self._checked_delivery(None)['methods'], {'reflect_review': 1})
+
     def incomplete(self, *, existing=True, twice=False, duplicate=False, **fields):
         self.current_instruction = self.old
         self.enable(existing=existing, native=False)
@@ -152,6 +242,28 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(latest['candidate_status'], 'applied_checked')
         self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review', 'catalog'])
         self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def check_recovered_draft_stays_private(self, expected_calls):
+        first = self.incomplete()
+        before = tree_hash(self.skill)
+        learning_worker.work(self.config)
+        self.assertEqual(self.calls, expected_calls)
+        latest, original = learning_reflection.lesson_view(self.config, self.db)
+        self.assertEqual(original, first)
+        self.assertEqual(latest['retry_of'], first['lesson_id'])
+        self.assertEqual(latest['candidate_status'], 'staged')
+        self.assertEqual(latest['verification_status'], 'needs_review')
+        self.assertNotIn('applied_version', latest)
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_recovered_examples_still_require_a_supported_outcome(self):
+        self.supported = False
+        self.check_recovered_draft_stays_private(['reflect', 'reflect', 'outcome'])
+
+    def test_recovered_examples_still_require_an_approved_edit(self):
+        self.verdict = 'reject'
+        self.check_recovered_draft_stays_private(['reflect', 'reflect', 'outcome', 'review'])
 
     def test_empty_examples_twice_leave_no_candidate_or_third_attempt(self):
         self.incomplete(existing=False, twice=True)

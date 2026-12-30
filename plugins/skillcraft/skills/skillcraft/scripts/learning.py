@@ -373,11 +373,13 @@ def has_project_boundary(directory, home):
     return False
 
 
-def read_regular(path, *, dir_fd=None, max_bytes=None):
+def read_regular(path, *, dir_fd=None, max_bytes=None, missing_ok=True):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
                      getattr(os, 'O_NONBLOCK', 0), dir_fd=dir_fd)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return None
     # Whole snapshots are read once. Keep buffering for bounded reads, where
     # one short raw read could hide bytes beyond the limit.
@@ -510,6 +512,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         automation_inputs = None
         activity_v1 = None
         continuous_v1 = False
+        followup_grant = None
         linked_publication_approval = None
         auto_import = False
         if managed:
@@ -553,6 +556,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 return None
             approval = marker.get('validation')
             automation_inputs = marker.get('automation')
+            followup_grant = marker.get('followup_grant')
             linked_publication_approval = marker.get('linked_publication')
             continuous_v1 = marker.get('continuous_v1') is True
             activity_v1 = True if marker.get('activity_v1') is True else None
@@ -610,6 +614,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 '_project_identity': project_id,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
+                'followup_grant': followup_grant,
                 'linked_publication_approval': linked_publication_approval,
                 'authored_fingerprint': authored_hash if not managed else None,
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
@@ -684,7 +689,7 @@ def _reject_out_of_project_fixtures(items, base, root):
             raise ValueError(f'Fixture source must be inside the approved project: {resolved}')
 
 
-def approval_record(config):
+def approval_record(config, *, previous=None):
     from scripts.learning_linked_publication import source_grant
 
     record = {'config_sha256': config['fingerprint'], 'validation': approval_inputs(config),
@@ -696,9 +701,20 @@ def approval_record(config):
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
+        if config['automation'].get('followup_comparisons') is True:
+            # A fresh approval of the same policy starts a new prospective window.
+            record['followup_grant'] = secrets.token_hex(16)
         if config['automation'].get('reflect') is True:
             with connection(config) as db:
                 db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')
+                if previous and config['automation'].get('ab_before_apply') is True:
+                    from scripts.learning_description import preserve_completed_descriptions
+
+                    try:
+                        old = matching_marker(previous, config['fingerprint'])
+                    except UnicodeError:
+                        old = None
+                    preserve_completed_descriptions(config, db, old)
             record['activity_v1'] = True
             record['continuous_v1'] = True
     return record
@@ -769,7 +785,7 @@ def require_model_approval(config, *, name=None):
     return approval
 
 
-def approval_still_current(config, approval, *, name=None):
+def approval_still_current(config, approval, *, name=None, recheck=None):
     """Check only identities the owner approved; never hash newly referenced fixtures."""
     from scripts.approved_binary import describe
     from scripts.inputs import input_specs
@@ -790,6 +806,8 @@ def approval_still_current(config, approval, *, name=None):
         if not isinstance(expected, dict) or (automatic and not same_approved_source(settings, expected)):
             return False
         if needs_binary:
+            if recheck is not None:
+                recheck()
             try:
                 if describe(codex['binary']) != expected.get('binary'):
                     return False
@@ -802,6 +820,8 @@ def approval_still_current(config, approval, *, name=None):
                     for item in expected.get('fixtures', [])}
         seen = set()
         for split in ('train', 'holdout'):
+            if recheck is not None:
+                recheck()
             path = local_path(root, settings[split])
             dataset = expected.get('datasets', {}).get(split, {})
             raw, cases = dataset_snapshot(path)
@@ -823,6 +843,8 @@ def approval_still_current(config, approval, *, name=None):
                     relative = fixture_path.relative_to(root).as_posix()
                     if not approved_fixture or approved_fixture.get('path') != relative:
                         return False
+                    if recheck is not None:
+                        recheck()
                     if digest(fixture_path) != approved_fixture.get('sha256'):
                         return False
         if seen != set(fixtures):
@@ -1517,6 +1539,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                  case_key, excerpt),
             )
         inserted = message.rowcount
+        sample = auto and config['automation'].get('followup_comparisons') is True
+        if inserted and role == 'user' and hermes_home is not None and sample:
+            from scripts.learning_followup_samples import capture as followup_capture
+            followup_capture(db, config, (harness, session, turn), message.lastrowid, role, capture_facts, hermes_home)
         if inserted and auto and labels and role == 'assistant' and hermes_home is None:
             from scripts.history_sources import record_binding_profile
 
@@ -1611,6 +1637,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             journal.record(db, config, (harness, session, turn), loaded=loaded, bindings=labels,
                            facts=capture_facts, normalized=normalized if isinstance(tool_events, list) else None,
                            feedback=not home_feedback, joint=joint)
+            if paired and sample:
+                from scripts.learning_followup_samples import capture as followup_capture
+                followup_capture(db, config, (harness, session, turn), message.lastrowid, role, capture_facts, hermes_home)
             if paired:
                 # A standalone teaching turn may have no previous turn to target.
                 keep = (retain_task_text and not feedback and user['excerpt']
@@ -1903,6 +1932,11 @@ def ingest_feedback(workspace, feedback_path, *, project=None, selection=None):
     return result
 
 
+def hermes_feedback_identity(witness):
+    """Keep the original native session and turn identity across profile moves."""
+    return sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
+
+
 def import_hermes(project, profile, *, completed_session=None, automatic=False):
     """Import current-version conversation evidence from an enrolled Hermes profile."""
     project = Path(project).resolve()
@@ -1976,12 +2010,14 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                                                "AND name='observations'").fetchone())
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
                                      if has_observations else 0)
+            imported_sessions = set()
             if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
                 from scripts.learning_batch import due
                 from scripts.learning_observations import import_observations
                 source_profile = sha256(str(source['state']).encode()).hexdigest()
                 counts['observations'] = import_observations(db, hermes, completed_session, target,
-                                                            source_profile=source_profile)
+                                                            source_profile=source_profile,
+                                                            imported_sessions=imported_sessions)
                 if not activity_enabled:
                     checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
                 if activity_enabled:
@@ -2048,8 +2084,8 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                            AND origin='ab' AND kind='failure' AND reproducible=1 ORDER BY id LIMIT 1""",
                         (name, version, entry['case_id']),
                     ).fetchone()
-                # The native session/turn witness survives profile moves and copies.
-                identity = sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
+                identity = hermes_feedback_identity(witness)
+                imported_sessions.add(entry['session'])
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],
                           reproduction['independent'] if reproduction else entry['independent'],
@@ -2120,6 +2156,15 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
 
                     checkpoint |= due(db, target['automation'], include_catchup=True)
             mirror(db, hermes, source, target, completed_session, destination)
+            if automatic and 'followup_starts' in source_tables:
+                from scripts.learning_followup_hermes import sync as sync_followup
+                sync_followup(db, target, hermes, profile, completed_session)
+            if imported_sessions:
+                from scripts.learning_followup_holdout import link_imported_sessions
+                link_imported_sessions(db, hermes, imported_sessions)
+                if counts['imported'] or counts.get('observations'):
+                    from scripts.learning_followup_hermes import mark_import
+                    mark_import(db, target)
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s
@@ -2591,7 +2636,8 @@ def enable_learning(args, home):
 
         marker = config['state'] / 'enabled'
         if home is None or refresh_profile:
-            approval = approval_record(shared_config if refresh_profile else config)
+            approval = approval_record(shared_config if refresh_profile else config,
+                                       previous=shared_original if refresh_profile else profile_original)
             if refresh_profile:
                 changes.append((shared_path, shared_original,
                                 (json.dumps(approval, ensure_ascii=False) + '\n').encode()))
@@ -2740,21 +2786,50 @@ def verify_artifact(project, harness=None, session=None, turn=None, *, topic=Non
         return verify_standalone_artifact(db, config, topic, case_id)
 
 
-def staged_candidates(state, *, limit=20):
+def _published_comparison(config, state, record):
+    """Only status can read sealed pairs for this enrolled publication."""
+    from scripts.learning_controlled import publication_comparison
+
+    name = record.get('name')
+    if (record.get('status') not in ('applied_checked', 'applied_verified')
+            or not isinstance(name, str) or name in config.get('excluded_skills', ())):
+        return None
+    settings = config.get('skills', {}).get(name)
+    if not settings or 'linked_target' in settings:
+        return None
+    try:
+        path = str(skill_source(config, settings))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return None
+    if record.get('target_path') != path or (record.get('kind') == 'revision' and record.get('source_path') != path):
+        return None
+    return publication_comparison(state, record)
+
+
+def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
     root = state / 'candidates'
     if not root.is_dir() or root.is_symlink():
         return []
     records = []
     for directory in root.iterdir():
+        if recheck is not None:
+            recheck()
         if not directory.is_dir() or directory.is_symlink():
             continue
         try:
             snapshot = read_regular(directory / 'candidate.json')
+            if recheck is not None:
+                recheck()
             record = json.loads(snapshot[0]) if snapshot else {}
             if not isinstance(record, dict) or record.get('id') != directory.name:
                 continue
             details = {key: record.get(key) for key in
                        ('id', 'name', 'kind', 'status', 'candidate_hash', 'source_hash', 'created_at', 'catalog')}
+            source = record.get('source_path') or record.get('target_path')
+            if isinstance(source, str):
+                from scripts.learning_journal import _digest
+
+                details['source_id'] = _digest(source)
             if record.get('basic_checks'):
                 details['basic_checks'] = record['basic_checks']
             if record.get('code_verification'):
@@ -2769,6 +2844,8 @@ def staged_candidates(state, *, limit=20):
             verification = record.get('verification') or {}
             details['verification'] = {key: verification.get(key) for key in
                                        ('trusted_pass', 'reason', 'workspace')}
+            if assessment and (comparison := _published_comparison(assessment, state, record)):
+                details['publication_comparison'] = comparison
             records.append(details)
         except (OSError, TypeError, ValueError):
             continue
@@ -2832,6 +2909,11 @@ def _record_hermes_view_receipts(db, session, events):
 def _hermes_view_inventory(config, home, session):
     if home is None or not session or len(session) > 256:
         return {}
+    sampling = {}
+    if config.get('auto_import') and (config.get('automation') or {}).get('followup_comparisons') is True:
+        from scripts.learning_followup_hermes import session_metadata_allowed
+        if session_metadata_allowed(config, home):
+            sampling['followup_comparisons'] = True
     journal = config['state'] / 'journal.sqlite'
     if journal.is_file() and journal.resolve() == journal:
         try:
@@ -2843,11 +2925,11 @@ def _hermes_view_inventory(config, home, session):
                     (session,),
                 )
                 views = {'skill_view_receipts': dict(rows)}
-                return {**views, **pending(db, config, session)}
+                return {**sampling, **views, **pending(db, config, session)}
         except sqlite3.OperationalError:
             # A fresh, old, or briefly unavailable journal has no reusable proof.
             pass
-    return {}
+    return sampling
 
 
 HISTORY_IMPORT_WARNING = (
@@ -3443,13 +3525,24 @@ def main(argv=None):
                         'status': 'ready' if rules['harnesses'] else 'waiting_for_native_model',
                         'cost': 'Reflect and review can use model quota. A/B adds separate model calls.',
                     }
+                assessment = None
+                if args.command == 'status':
+                    from scripts import learning_journal_schema
+
+                    if learning_journal_schema.enabled(config) and learning_journal_schema.installed(db):
+                        assessment = config
+                records = (staged_candidates(config['state'], limit=None, assessment=assessment)
+                           if home is None or args.command == 'status' else [])
                 if args.command == 'status':
                     from scripts.learning_journal import status as turn_status
-
+                    from scripts.learning_outcomes import current_assessment
                     from scripts.learning_timing_store import status as timing_status
 
                     summary['turn_capture'] = turn_status(db, config)
                     summary['request_timing'] = timing_status(db)
+                    summary['current_assessment'] = current_assessment(db, config, candidates=records)
+                    for record in records:
+                        record.pop('publication_comparison', None)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':
@@ -3485,7 +3578,6 @@ def main(argv=None):
                     capture_diagnostics = codex_diagnostics(config['root'])
                     if capture_diagnostics:
                         summary['codex_capture'] = {'recent': capture_diagnostics}
-                records = staged_candidates(config['state'], limit=None)
                 summary['candidates'] = records[:20]
                 publication_states = {'applied_checked', 'applied_verified', 'applied_manual',
                                       'applied_manual_unverified', 'rolled_back'}

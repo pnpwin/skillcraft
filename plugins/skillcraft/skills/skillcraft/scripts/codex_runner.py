@@ -35,6 +35,8 @@ _CONTROLLED_FEATURES = ("apps", "omit_skill_descriptions", "plugins")
 MAX_COMMAND_OUTPUT_CHARS = 16_000
 _OUTPUT_TRUNCATION = "\n[... command output truncated ...]\n"
 _TIMING_METHODS = {"item/agentMessage/delta", "turn/completed", "error"}
+_TOOL_ITEMS = {"commandExecution", "fileChange", "functionCallOutput", "mcpToolCall", "dynamicToolCall",
+               "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep"}
 _TURN_OUTCOMES = {"completed": "completed", "interrupted": "cancelled", "failed": "error"}
 _MAX_TIMING_FRAGMENTS = 4096
 _TERMINAL_CONTROLS = re.compile(
@@ -287,6 +289,7 @@ class _Rpc:
         self.stderr_chunks: list[str] = []
         self.notifications: list[dict] = []
         self.notification_receipts: list[tuple[int, dict]] = []
+        self.stdout_drained = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         self.stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
@@ -326,6 +329,7 @@ class _Rpc:
                         target.put({"notification": obj})
             else:
                 self.inbox.put(obj)
+        self.stdout_drained.set()
 
     def request(self, method: str, params: dict | None = None, timeout=SERVER_TIMEOUT):
         reqid = str(self.next_id)
@@ -575,6 +579,7 @@ def _environment(candidate, skills, controlled, version, mode="quality", *, cata
     evidence = {}
     if text_only:
         profile.update(features=dict.fromkeys(_TEXT_FEATURES, False), mcp_servers=[])
+        profile["isolated_dynamic_tools"] = evidence["isolated_dynamic_tools"] = True
     if descriptions_visible:
         profile.update(features=dict.fromkeys(_CONTROLLED_FEATURES, False), mcp_servers=[])
         evidence["skill_descriptions"] = "visible"
@@ -657,6 +662,14 @@ def _validate_request(r):
     if float(r.get("timeout_seconds", 180)) <= 0:
         raise ValueError("timeout_seconds must be positive")
     skill_path = r.get("skill_path")
+    if (type(r.get("text_only", False)) is not bool
+            or r.get("text_only") and (r["mode"] not in {"optimizer", "judge"}
+                                       or r.get("operation", "run") != "run" or skill_path
+                                       or r.get("output_schema") is None)):
+        raise ValueError("A text-only Codex request requires a structured judge or optimizer baseline")
+    if r.get("isolated_judge") and (r.get("text_only") is not True or r["mode"] != "judge"
+                                   or r.get("operation", "run") != "run" or skill_path):
+        raise ValueError("An isolated judge requires a text-only baseline")
     if skill_path and not Path(skill_path).is_absolute():
         raise ValueError("skill_path must be absolute")
     if "trigger_context" in r:
@@ -674,6 +687,29 @@ def _history_items(context):
     return [{"type": "message", "role": role, "content": [
         {"type": "input_text" if role == "user" else "output_text", "text": text}]}
         for role, text in selection_history(context)]
+
+
+def _tool_activity(events, thread_id, turn_id):
+    """A tool may be visible only at startup, in progress or in the terminal snapshot."""
+    for event in events:
+        params = event.get("params") or {}
+        if params.get("threadId", thread_id) != thread_id:
+            continue
+        method = event.get("method", "")
+        if method == "turn/completed":
+            turn = params.get("turn") or {}
+            if turn.get("id") != turn_id:
+                continue
+            items = turn.get("items") or []
+        elif params.get("turnId") == turn_id:
+            if method.startswith(("item/commandExecution/", "item/fileChange/", "item/mcpToolCall/", "item/tool/")):
+                return True
+            items = (params.get("item"),)
+        else:
+            continue
+        if any(isinstance(item, dict) and item.get("type") in _TOOL_ITEMS for item in items):
+            return True
+    return False
 
 
 def _messages(r, items, thread_id, turn_id):
@@ -792,6 +828,28 @@ def _trigger_result(telemetry, skill_id):
     if hits:
         return True
     return False if telemetry.get("transport_health") else None
+
+
+def _start_thread(rpc, params, *, text_only=False, isolated_judge=False):
+    if not (text_only or isolated_judge):
+        return rpc.request("thread/start", params)
+    instruction = ("Independently judge the supplied text." if isolated_judge else "Use only the supplied text.")
+    params = {**params, "isolatedDynamicTools": True, "dynamicTools": [], "environments": [],
+              "baseInstructions": instruction + " Never use tools."}
+    role = "isolated judge" if isolated_judge else "text-only"
+    hint = f"Codex requires {role} isolation. Use an App Server that confirms isolatedDynamicTools."
+    try:
+        reply = rpc.request("thread/start", params)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}. {hint}") from exc
+    # Older App Servers may ignore an unfamiliar field. Require positive
+    # confirmation before admitting the turn or sending any task text.
+    thread = reply.get("thread") if isinstance(reply, dict) else None
+    if (not isinstance(thread, dict) or reply.get("isolatedDynamicTools") is not True
+            or reply.get("instructionSources") != [] or thread.get("ephemeral") is not True
+            or thread.get("environments") != [] or thread.get("turns") != []):
+        raise RuntimeError(hint)
+    return reply
 
 
 def run_request(r, *, dispatch=None):
@@ -915,7 +973,8 @@ def run_request(r, *, dispatch=None):
                             "permissions": "skillcraft", "approvalPolicy": "never",
                             "runtimeWorkspaceRoots": [r["directory"]], "serviceName": "skillcraft",
                             "developerInstructions": r.get("instructions")}
-            thread = rpc.request("thread/start", start_params)
+            thread = _start_thread(rpc, start_params, text_only=r.get("text_only", False),
+                                   isolated_judge=r.get("isolated_judge", False))
             thread_obj = thread.get("thread", thread) if isinstance(thread, dict) else {}
             thread_id = thread_obj.get("id")
             if not thread_id:
@@ -962,8 +1021,10 @@ def run_request(r, *, dispatch=None):
                     raise RuntimeError("Codex app-server exited during the turn")
                 for event in rpc.notifications[seen_notifications:]:
                     seen_notifications += 1
-                    if event.get("method") == "item/completed" and (event.get("params") or {}).get("turnId") == turn_id:
-                        item = event["params"].get("item")
+                    params = event.get("params") or {}
+                    if (event.get("method") == "item/completed" and params.get("turnId") == turn_id
+                            and params.get("threadId", thread_id) == thread_id):
+                        item = params.get("item")
                         if isinstance(item, dict) and item.get("id") not in seen_items:
                             seen_items.add(item.get("id"))
                             items.append(item)
@@ -998,17 +1059,12 @@ def run_request(r, *, dispatch=None):
             else:
                 status = done.get("status") or "turn_error"
                 error = "Codex turn did not complete successfully"
-            observed = _messages(r, items, thread_id, turn_id)
             if error_code == "blank_output":
-                # Check the tool policy without copying the interrupted
-                # payload into messages, the response or the transcript.
+                # Never copy interrupted output into the transcript.
                 items.clear()
                 prompt = ""
-            else:
-                messages = observed
-            if r.get("text_only") and any(part.get("type") == "tool"
-                                          for message in observed for part in message["content"]):
-                raise ValueError("Text-only Codex turn emitted a tool call")
+            elif not r.get("text_only"):
+                messages = _messages(r, items, thread_id, turn_id)
             if r.get("attach_skill"):
                 durable = []
                 for event in rpc.notifications:
@@ -1040,6 +1096,16 @@ def run_request(r, *, dispatch=None):
                 process.terminate()
                 process.wait(timeout=3)
             time.sleep(0.15)
+            if r.get("text_only"):
+                # The process can exit before the reader reaches the end of the pipe.
+                if status == "completed" and not rpc.stdout_drained.wait(timeout=3):
+                    raise RuntimeError("Could not finish reading Codex events for the text-only turn")
+                if _tool_activity(rpc.notifications, thread_id, turn_id):
+                    if status == "completed":
+                        status = "turn_error"
+                    raise ValueError("Text-only Codex turn emitted a tool call")
+                if error_code != "blank_output":
+                    messages = _messages(r, items, thread_id, turn_id)
             relevant = [x for x in collector.records
                         if x.get("turn_id") == turn_id or
                         (x.get("kind") == "transport_health" and x.get("conversation_scoped"))]
@@ -1088,7 +1154,7 @@ def run_request(r, *, dispatch=None):
             error_code = "authorization_required"
         elif isinstance(exc, VersionCheckInterrupted):
             error_code = "service_unavailable"
-        if status == "running":
+        if status == "running" or (r.get("text_only") and status == "completed"):
             status = "transport_error"
         if not (output / "environment.json").exists():
             _json(output / "environment.json", {"kind": "codex-app-server", "harness": "codex", "server_version": version,

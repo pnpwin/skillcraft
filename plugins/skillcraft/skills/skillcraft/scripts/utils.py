@@ -119,7 +119,7 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def tree_hash(path, *, recheck=None):
+def tree_hash(path, *, recheck=None, read_file=None):
     h = hashlib.sha256()
     if Path(path).is_symlink():
         raise ValueError(f'Symlink in snapshot: {path}')
@@ -129,11 +129,12 @@ def tree_hash(path, *, recheck=None):
         if p.is_file():
             if recheck is not None:
                 recheck()
-            h.update(p.relative_to(path).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+            content = p.read_bytes() if read_file is None else read_file(p)
+            h.update(p.relative_to(path).as_posix().encode() + b'\0' + content + b'\0')
     return h.hexdigest()
 
 
-def copy_tree(source, target, *, skill=False, readonly=False):
+def copy_tree(source, target, *, skill=False, readonly=False, recheck=None):
     source, target = Path(source).resolve(), Path(target).resolve()
     if target == source or source in target.parents:
         raise ValueError('Copy destination cannot be inside source')
@@ -151,10 +152,12 @@ def copy_tree(source, target, *, skill=False, readonly=False):
                 continue
             src, dst = Path(directory) / name, target / rel / name
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if recheck is not None:
+                recheck()
             shutil.copy2(src, dst)
             if readonly:
                 dst.chmod(0o555 if os.access(src, os.X_OK) else 0o444)
-    return tree_hash(target)
+    return tree_hash(target, recheck=recheck)
 
 
 def safe_id(value):
@@ -209,14 +212,15 @@ def parse_json_response(text):
     return json.loads(text)
 
 
-def snapshot_fixtures(rows, skill, workspace):
+def snapshot_fixtures(rows, skill, workspace, *, recheck=None):
     """Freeze all fixture bytes before any workers or model calls are started."""
     from scripts.inputs import copy_inputs
     files, hashes = {}, {}
     for row in rows:
         files[row['id']], hashes[row['id']] = [], {}
         originals = row.get('files', [])
-        copied = copy_inputs(originals, Path(workspace) / 'snapshots' / 'fixtures' / row['id'], base=skill, readonly=True)
+        copied = copy_inputs(originals, Path(workspace) / 'snapshots' / 'fixtures' / row['id'],
+                             base=skill, readonly=True, recheck=recheck)
         for original, entry in zip(originals, copied):
             files[row['id']].append({'source': entry['copied'], 'destination': entry['destination'], 'role': entry['role']}
                                     if isinstance(original, dict) else Path(entry['copied']))

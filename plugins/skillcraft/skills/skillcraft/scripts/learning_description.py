@@ -60,14 +60,10 @@ def _codex_descriptions_visible(config, settings, name):
     return matches[0][-1] == 'false'
 
 
-def opportunities(config, db, seen):
-    """Consider active enrolled packages, including ones not authored by SkillCraft."""
+def _description_targets(config, db):
     from scripts.learning_scheduler_registry import Inspection
 
-    if not enabled(config):
-        return {}
     approved = (config.get('automation_inputs') or {}).get('cases', {})
-    found = {}
     for name, settings in config['skills'].items():
         if name in config.get('excluded_skills', ()) or 'linked_target' in settings:
             continue
@@ -82,10 +78,57 @@ def opportunities(config, db, seen):
             version = tree_hash(live, recheck=db.check if isinstance(db, Inspection) else None)
         except (ValueError, OSError):
             continue
-        # Keep the event identity of previously approved comparisons.
-        key = fingerprint([str(live), version, config['fingerprint'], config['automation_inputs'], None])
-        event = 'description:' + key
-        if event in seen and seen[event]['completed']:
+        # A fresh selection must not repeat a finished comparison just because
+        # another skill's approved examples changed. Honor old receipts too.
+        subject = [str(live), version, config['fingerprint']]
+        validation = (config.get('approval') or {}).get(name)
+        per_skill = {'train', 'holdout'} <= settings.keys()
+        # A legacy scope-wide key attests only to automation.cases. It did
+        # not hash per-skill validation. A later marker cannot supply proof.
+        legacy = None
+        if not per_skill and not validation and name in approved:
+            legacy = 'description:' + fingerprint([*subject, config['automation_inputs'], None])
+        event = 'description:inputs:' + fingerprint([*subject, validation, None if per_skill else approved.get(name)])
+        yield name, live, version, event, legacy
+
+
+def _completed_descriptions(seen):
+    finished = {key for key, row in seen.items() if key.startswith('description:') and row['completed']}
+    # A migrated receipt has the scoped key and keeps its original identifier
+    # as provenance. Do not let the old key mask later per-skill input changes.
+    migrated = {seen[key]['evidence_hash'] for key in finished
+                if 'evidence_hash' in seen[key].keys() and seen[key]['evidence_hash'] != key}
+    return finished - migrated
+
+
+def preserve_completed_descriptions(config, db, previous):
+    """Translate legacy completion keys while the old approvals are still known."""
+    if (not previous or not previous.get('continuous_v1') or not isinstance(previous.get('automation'), dict)
+            or not isinstance(previous.get('validation'), dict)
+            or not isinstance(previous['automation'].get('cases'), dict)):
+        return
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(learning_periodic_seen)')}
+    if 'completed' not in columns:
+        return
+    rows = db.execute("SELECT * FROM learning_periodic_seen WHERE completed=1 AND event_id LIKE 'description:%'")
+    finished = _completed_descriptions({row['event_id']: row for row in rows})
+    if not any(key.count(':') == 1 for key in finished):
+        return
+    old = {**config, 'approval': previous.get('validation'), 'automation_inputs': previous['automation']}
+    for _, _, _, event, legacy in _description_targets(old, db):
+        if legacy in finished:
+            db.execute('INSERT OR IGNORE INTO learning_periodic_seen(event_id,evidence_hash,regressed,completed) '
+                       'VALUES (?,?,0,1)', (event, legacy))
+
+
+def opportunities(config, db, seen):
+    """Consider active enrolled packages, including ones not authored by SkillCraft."""
+    if not enabled(config):
+        return {}
+    found = {}
+    finished = _completed_descriptions(seen)
+    for name, live, version, event, legacy in _description_targets(config, db):
+        if event in finished or legacy in finished:
             continue
         found[name] = {'event_id': event, 'after_hash': version, 'target': str(live),
                        'name': name, 'approved_cases': True}
@@ -215,12 +258,13 @@ def _probes(splits, name, *, generated=False):
 
 
 def _measure(config, name, skill, rows, workspace, harness, models, repeats, timeout, guard, fixtures):
+    from scripts.inputs import recheck_input
     from scripts.learning_candidates import _evaluation_hash
     from scripts.run_eval import run_eval
 
     require_model_consent()
     guard()
-    version = _evaluation_hash(skill)
+    version = _evaluation_hash(skill, recheck=recheck_input)
     with approved_runner(config, harness, models, skill_name=name):
         contexts = {row['id']: row['_context'] for row in rows if '_context' in row}
         batch = [{k: v for k, v in row.items() if k != '_context'} for row in rows]
@@ -236,7 +280,7 @@ def _measure(config, name, skill, rows, workspace, harness, models, repeats, tim
         raise ValueError('Selection follow-up context changed')
     manifest = read_json(workspace / 'manifest.json')
     if (summary.get('controlled') is not True or summary.get('errors') != 0
-            or summary.get('valid') != repeats * len(rows) or _evaluation_hash(skill) != version
+            or summary.get('valid') != repeats * len(rows) or _evaluation_hash(skill, recheck=recheck_input) != version
             or manifest['snapshot_hash'] != version or manifest.get('fixture_hashes') != fixtures
             or not manifest.get('selection_entry_hash')):
         raise ValueError('Incomplete or uncontrolled native selection comparison')
@@ -315,9 +359,11 @@ def _checkpoint_holdout(db, name, version, splits, identities):
     db.commit()
 
 
-def _check_probes(config, db, name, skill, probes):
-    protected = holdout_resource_guard(config)
+def _check_probes(config, db, name, skill, probes, *, recheck=None):
+    protected = holdout_resource_guard(config, recheck=recheck)
     matched, _ = _holdout_text_matches(_holdout_cases(config, db), task_text=True)
+    if recheck is not None:
+        recheck()
     text = (skill / 'SKILL.md').read_text(encoding='utf-8')
     if matched(text) or SECRET.search(text):
         raise ValueError('Description input contains protected material')
@@ -336,7 +382,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     from scripts.learning_curator import _manifest
     from scripts.learning_merge_evaluation import guard_independent_inputs
     from scripts.learning_worker import families
-    from scripts.learning_periodic import _optimizer, _require_current
+    from scripts.learning_periodic import _optimizer, _require_current, check_changed_source, input_reader
     from scripts.learning_periodic_evaluation import review_inputs
     from scripts.learning_profile import reload_policy
 
@@ -355,17 +401,23 @@ def review(config, db, plan, entry, directory, policy, reload_config):
         raise ValueError('Description optimization requires approved runners')
 
     def guard(publish=False, expected=version):
-        _require_current(config, publish=publish, reload_config=reload_config, skill_name=name)
-        latest = reload_config() if reload_config else reload_policy(config)
-        if (not latest or not enabled(latest) or latest['skills'].get(name) != settings
-                or latest.get('approval') != config.get('approval')
-                or not approval_still_current(latest, require_model_approval(latest, name=name), name=name)
-                or source_identity(latest, settings) != (live, False) or tree_hash(live) != expected):
-            raise ValueError('Selection target or policy changed')
-        if config.get('scope') == 'project':
-            _, manifest = _manifest(config['root'])
-            if manifest['pins'].get(name) == live.relative_to(config['root']).as_posix():
-                raise ValueError('A pinned skill cannot be optimized automatically')
+        with input_reader(config, db) as reader:
+            _require_current(config, publish=publish, reload_config=reload_config, skill_name=name, reader=reader)
+            latest = reload_config() if reload_config else reload_policy(config)
+            if (not latest or not enabled(latest) or latest['skills'].get(name) != settings
+                    or latest.get('approval') != config.get('approval')
+                    or not approval_still_current(latest, require_model_approval(latest, name=name), name=name,
+                                                  recheck=reader.check)
+                    or source_identity(latest, settings) != (live, False)):
+                raise ValueError('Selection target or policy changed')
+            if tree_hash(live, recheck=reader.check) != expected:
+                check_changed_source(config, name, live, reader, reload_config)
+                raise ValueError('Selection target or policy changed')
+            if config.get('scope') == 'project':
+                reader.check()
+                _, manifest = _manifest(config['root'])
+                if manifest['pins'].get(name) == live.relative_to(config['root']).as_posix():
+                    raise ValueError('A pinned skill cannot be optimized automatically')
 
     guard()
     guard_model_input(lambda _: guard())
@@ -378,9 +430,11 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     state = config['state']
     directory = Path(mkdtemp(prefix='selection-', dir=directory))
     current = directory / 'source' / name
-    if copy_tree(live, current) != version:
-        raise ValueError('Selection source changed during snapshot')
-    protected = holdout_resource_guard(config)
+    with input_reader(config, db) as reader:
+        if copy_tree(live, current, recheck=reader.check) != version:
+            check_changed_source(config, name, live, reader, reload_config)
+            raise ValueError('Selection source changed during snapshot')
+        protected = holdout_resource_guard(config, recheck=reader.check)
     patterns = settings.get('editable', EDITABLE)
     text = selected_files(current, patterns, (), limits=['SKILL.md'], owner_source=live,
                           protected=protected).get('SKILL.md')
@@ -390,12 +444,13 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     repeats, timeout = max(3, settings.get('repeats', 3)), settings.get('timeout', 180)
     selection = entry['selection'] = {'repeats': repeats, 'reports': {}, 'source_hash': version,
                                       'cases': 'approved'}
-    splits, fixtures = review_inputs(config, db, name, live, version, directory)
-    probes = _probes(splits, name)
-    held_out = {value for kind, value in families(probes['holdout']) if kind == 'prompt'}
-    guard_independent_inputs(config, [{'live': live, 'snapshot': current, 'splits': splits,
-                                       'fixtures': fixtures}], held_out)
-    _check_probes(config, db, name, current, probes)
+    with input_reader(config, db) as reader:
+        splits, fixtures = review_inputs(config, reader, name, live, version, directory)
+        probes = _probes(splits, name)
+        held_out = {value for kind, value in families(probes['holdout']) if kind == 'prompt'}
+        guard_independent_inputs(config, [{'live': live, 'snapshot': current, 'splits': splits,
+                                           'fixtures': fixtures}], held_out, recheck=reader.check)
+        _check_probes(config, reader, name, current, probes, recheck=reader.check)
     write_json(directory / 'probes.json', probes)
     files = {directory / 'probes.json': digest(directory / 'probes.json')}
     signatures = {}
@@ -443,7 +498,8 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                                    allow_description=True, protected=protected, owner_source=live)
         if not patch or frontmatter(content / 'SKILL.md')[1] != frontmatter(current / 'SKILL.md')[1]:
             raise ValueError('Description changed the procedure')
-        _check_probes(config, db, name, content, probes)
+        with input_reader(config, db) as reader:
+            _check_probes(config, reader, name, content, probes, recheck=reader.check)
         (attempt_dir / 'candidate.diff').write_text(patch, encoding='utf-8')
         roots = collision_roots(config)
         check_automatic_draft(content, project_root=config['root'], collision_roots=roots, target=live, source=live,

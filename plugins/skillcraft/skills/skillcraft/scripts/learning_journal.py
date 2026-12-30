@@ -318,7 +318,7 @@ def record(db, config, key, *, loaded=(), bindings=None, facts=None, normalized=
         end = None
     usage = meta.get('usage') if isinstance(meta.get('usage'), dict) else {}
     versions, missing = _versions(config, loaded, facts, bindings or {})
-    reason = ('missing_pair' if state == 'unpaired' else 'text_only' if origin == 'desktop_text' else
+    reason = ('missing_pair' if state == 'unpaired' else 'text_only' if origin in ('desktop_text', 'cli_text') else
               missing)
     db.execute("""INSERT INTO outcome_attempts
         (id,task,ordinal,user_seq,answer_seq,turn_id,client,origin,state,reason,started_at_ms,finished_at_ms,
@@ -347,6 +347,26 @@ def cancelled(db, key):
     """, key).fetchone() is not None
 
 
+def _matches_answer(db, config, seq, preview, answer):
+    from scripts.learning import retain_task_content
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+    if not preview or preview != answer[:LEGACY_EXCERPT_LIMIT]:
+        return False
+    # History also masks custom sshpass prompts. A standalone [prompt]
+    # placeholder in an ordinary template is still meaningful text.
+    if '[redacted]' in answer or re.search(r'-v*P \[prompt\]', answer):
+        return False
+    if len(preview) < LEGACY_EXCERPT_LIMIT:
+        return True
+    # A reply exactly at the preview limit could still be a prefix.
+    if not retain_task_content(config['automation']) or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_answers'").fetchone():
+        return False
+    full = db.execute('SELECT excerpt FROM task_answers WHERE seq=? AND complete=1', (seq,)).fetchone()
+    return full is not None and full[0] == answer
+
+
 def duplicate(db, config, key, answer, loaded, bindings, facts, tools):
     if not enabled(config) or not installed(db):
         return
@@ -356,10 +376,26 @@ def duplicate(db, config, key, answer, loaded, bindings, facts, tools):
         return
     # Recovery can beat Stop. A matching direct receipt may add actions and
     # reads to that exact text-only record, never replay a verdict or a wake.
-    if not db.execute("""SELECT 1 FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
-                         WHERE a.id=? AND a.origin='desktop_text' AND m.excerpt=?""", (attempt, answer)).fetchone():
+    recovered = db.execute("""SELECT a.client,m.seq,m.excerpt
+                              FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
+                              WHERE a.id=? AND a.state='completed'
+                              AND (a.client,a.origin) IN (('codex_desktop','desktop_text'),('codex_cli','cli_text'))
+                              AND m.role='assistant' AND (m.harness,m.session,m.turn)=(?,?,?)""",
+                           (attempt, *key)).fetchone()
+    if not recovered:
         return
-    from scripts.learning_observations import normalize_events
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, normalize_events
+
+    recorded, seq, preview = recovered
+    client = _metadata(facts).get('client')
+    if recorded == 'codex_cli' or len(answer) >= LEGACY_EXCERPT_LIMIT:
+        if client != recorded:
+            return
+    elif client not in (None, 'codex', 'codex_desktop'):
+        # Preserve older Desktop receipts for short answers only.
+        return
+    if not _matches_answer(db, config, seq, preview, answer):
+        return
 
     versions, reason = _versions(config, loaded, facts, bindings)
     events, _, skipped = normalize_events('codex', tools)
@@ -369,8 +405,9 @@ def duplicate(db, config, key, answer, loaded, bindings, facts, tools):
                    ((attempt, *entry) for entry in versions))
     _actions(db, attempt, events)
     calls = sum(real_call(event) for event in events) if isinstance(tools, list) else None
-    db.execute("""UPDATE outcome_attempts SET origin='desktop_enriched',reason=?,tool_calls=?,skipped=?
-                  WHERE id=?""", (reason, calls, skipped, attempt))
+    origin = 'cli_enriched' if recorded == 'codex_cli' else 'desktop_enriched'
+    db.execute("""UPDATE outcome_attempts SET origin=?,reason=?,tool_calls=?,skipped=?
+                  WHERE id=?""", (origin, reason, calls, skipped, attempt))
 
 
 def cursor(project, session):

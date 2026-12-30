@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { packagedPythonMinimum } from '../../plugins/skillcraft/src/opencode/learning.js';
 import { completedModelSteps, completedToolEvents, confirmedNewUserTurn, confirmedSkillRead, homeLearningModel, homeSkillcraftPackage, initialCursor, inventoryBeforeCompletion, learningEventPhase, learningEventTypes, localServiceEndpoint, projectionAnchor, reconcileProjection } from '../../plugins/skillcraft/src/opencode/learning.js';
@@ -386,6 +386,53 @@ test('records read hooks in native part order and uses the projected ID for each
   const result = capture.observed.find(({ role }) => role === 'assistant');
   assert.deepEqual(result.capture_facts.journal.reads.map(({ id }) => id), ['first', 'second']);
   assert.deepEqual(result.loaded, [enrolled]);
+});
+
+test('reports the creation time only for a newly created live root session', async (t) => {
+  const { capture, enrolled } = await openCaptureFixture(t);
+  const now = 1796824800000;
+  for (const kind of ['new', 'decoded', 'queued', 'creation-replayed', 'start-replayed', 'finish-replayed', 'missing',
+    'revert', 'prior', 'fork', 'creation-mismatch']) {
+    capture.sessionID = `session-${kind}`;
+    const time = (ms) => kind === 'decoded' ? { _tag: 'Utc', epochMilliseconds: ms } : ms;
+    capture.session = {
+      time: { created: time(now - Number(kind === 'creation-mismatch')) },
+      ...(kind === 'fork' ? { fork: { sessionID: 'parent' } } : {}),
+    };
+    const user = { ...userTurn(`user-${kind}`), time: { created: time(now + 30) } };
+    const final = {
+      ...assistantTurn(`answer-${kind}`, [{ type: 'text', text: 'Answer' }]),
+      time: { created: time(now + 31), completed: time(now + 40) },
+    };
+    const emit = (type, time, data, live = true) => capture.emit({
+      type, id: `${type}-${kind}`, created: now + time,
+      durable: { aggregateID: capture.sessionID, seq: time, version: 1 },
+      data: { sessionID: capture.sessionID, ...data },
+    }, undefined, live);
+    capture.messages = [];
+    if (kind !== 'missing') {
+      await emit('session.created', 0, {
+        location: { directory: dirname(enrolled.path) },
+      }, kind !== 'creation-replayed');
+    }
+    if (kind === 'revert') await emit('session.revert.committed', 12);
+    if (kind === 'prior') {
+      capture.messages = [{ ...userTurn('prior'), time: { created: now + 1 } },
+        { ...assistantTurn('prior-answer', []), time: { completed: now + 2 } }];
+    }
+    capture.messages.push(user);
+    await emit('session.inbox.enqueued', 30, { inboxID: user.id, item: { type: 'user' } }, kind !== 'start-replayed');
+    capture.messages.push(final);
+    if (kind === 'queued') capture.messages.push({ ...userTurn('queued-next'), time: { created: now + 42 } });
+    await emit('session.execution.succeeded', 41, {}, kind !== 'finish-replayed');
+    const observed = capture.observed.filter(({ session }) => session === capture.sessionID);
+    const started = observed.find(({ role, turn }) => role === 'user' && turn === user.id);
+    const answer = observed.find(({ role, turn }) => role === 'assistant' && turn === user.id);
+    assert.ok(started && answer, kind);
+    assert.equal(started.capture_facts?.journal.fresh_session_ms, undefined, kind);
+    assert.equal(answer.capture_facts.journal.fresh_session_ms,
+      ['new', 'decoded', 'queued'].includes(kind) ? now : undefined, kind);
+  }
 });
 
 test('an excluded cancelled turn closes once and leaves the queued turn unassociated', async (t) => {

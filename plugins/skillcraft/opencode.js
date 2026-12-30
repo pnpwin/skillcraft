@@ -22,6 +22,9 @@ const learningPath = fileURLToPath(new URL('./skills/skillcraft/scripts/learning
 const lifecyclePath = fileURLToPath(new URL('./skills/skillcraft/scripts/learning_agent_lifecycle.py', import.meta.url));
 const runtimeManifest = new URL('./.env', import.meta.url);
 const pythonVersionProbe = "import sys; v = sys.version_info; print(f'{v.major}.{v.minor}.{v.micro} {v.releaselevel} {v.serial}')";
+const freshSessionInvalidations = new Set([
+  'session.forked', 'session.revert.staged', 'session.revert.cleared', 'session.revert.committed',
+]);
 let requiredPython;
 let manifestRetry = Infinity;
 let pythonProbe;
@@ -373,6 +376,24 @@ function journalFacts(turn, { reads, excludeCandidates }, timeline, state, termi
   };
 }
 
+function positiveWallTime(value) {
+  const ms = value?._tag === 'Utc' ? value.epochMilliseconds : value;
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+}
+
+function freshSessionMs(session, messages, turn, state, freshTerminal) {
+  if (!freshTerminal || session.fork || session.revert || session.time?.archived
+      || messages[0] !== turn.user || freshTerminal.userID !== turn.user.id
+      || turn.segment.some(({ type }) => type === 'synthetic')) return;
+  const created = positiveWallTime(session.time?.created);
+  const userTime = positiveWallTime(turn.user.time?.created);
+  const finalTime = positiveWallTime(turn.final.time?.completed);
+  const admission = state.timingAdmissions.get(turn.user.id);
+  if (created !== undefined && created === freshTerminal.created
+      && admission?.time >= created && admission.time <= freshTerminal.finished
+      && userTime >= created && finalTime >= userTime && finalTime <= freshTerminal.finished) return created;
+}
+
 function forgetTurn(state, userID, timeline = []) {
   state.baselines.delete(userID);
   state.abandonReasons.delete(userID);
@@ -406,7 +427,7 @@ function captureProjection(ctx, projection, state, options) {
 }
 
 async function captureTurns(ctx, { session, messages }, state,
-                                 { terminal = false, terminalTiming, scopeRoot } = {}) {
+                                 { terminal = false, terminalTiming, scopeRoot, freshTerminal } = {}) {
   const sessionID = session.id;
   const project = session.location.directory;
   await reconcileProjection(messages, state, async (turn) => {
@@ -462,16 +483,21 @@ async function captureTurns(ctx, { session, messages }, state,
       }
     }
     const toolEvents = completedToolEvents(nativeTimeline, project);
+    const text = messageText(turn.final);
+    const fresh = text ? freshSessionMs(session, messages, turn, state, freshTerminal) : undefined;
     const receipt = await observeReceipt(withScopeRoot({
       project, harness: 'opencode', session: sessionID, turn: turn.user.id, role: 'assistant',
-      text: messageText(turn.final), loaded, diagnostic,
+      text, loaded, diagnostic,
       tool_events: toolEvents,
       capture_facts: {
         available: (bound ?? []).slice(0, 128).map((entry) => basename(dirname(entry.path))),
         ...(turn.user.skills?.length || nativeTimeline.some((message) => message.type === 'skill')
           ? { explicit_selection: true } : {}),
         ...(!now || stable.length !== bound?.length ? { selection_uncertain: true } : {}),
-        journal: journalFacts(turn, evidence, nativeTimeline, state, terminalTiming),
+        journal: {
+          ...journalFacts(turn, evidence, nativeTimeline, state, terminalTiming),
+          ...(fresh !== undefined ? { fresh_session_ms: fresh } : {}),
+        },
       },
       model_steps: completedModelSteps(nativeTimeline),
     }, scopeRoot));
@@ -525,6 +551,7 @@ export default Plugin.define({
     const internalRuntime = process.env.SKILLCRAFT_LEARNING_INTERNAL === '1';
     const abort = new AbortController();
     const sessions = new Map();
+    const creationTimes = new Map();
     const initializing = new Map();
     const confirmedTurns = new Map();
     const modelsByTurn = new Map();
@@ -783,6 +810,7 @@ export default Plugin.define({
       }
     });
     const reconcileAll = async () => {
+      creationTimes.clear();
       for (const state of sessions.values()) {
         state.timingAdmissions.clear();
         state.timingUsers.clear();
@@ -801,10 +829,28 @@ export default Plugin.define({
       }
     };
     void consumeWithReconnect(
-      (signal) => ctx.event.subscribe({ types: learningEventTypes, signal }),
+      (signal) => ctx.event.subscribe({
+        types: [...learningEventTypes, 'session.created', ...freshSessionInvalidations], signal,
+      }),
       async (event, arrival, currentEvent) => {
         const sessionID = event.data.sessionID;
+        if (event.type === 'session.created') {
+          const created = positiveWallTime(event.created);
+          if (currentEvent && !event.data.parentID && event.data.metadata?.skillcraft !== true
+              && event.durable?.aggregateID === sessionID && created !== undefined
+              && typeof event.data.location?.directory === 'string'
+              && resolve(event.data.location.directory) === resolve(ctx.location.directory)) {
+            creationTimes.set(sessionID, created);
+            if (creationTimes.size > 128) creationTimes.delete(creationTimes.keys().next().value);
+          }
+          return;
+        }
+        if (freshSessionInvalidations.has(event.type)) {
+          creationTimes.delete(sessionID);
+          return;
+        }
         if (event.type === 'session.deleted') {
+          creationTimes.delete(sessionID);
           noticeAdmissions.delete(sessionID);
           noticeRequests.delete(sessionID);
           sentNotices.delete(sessionID);
@@ -835,6 +881,7 @@ export default Plugin.define({
         const terminalTiming = phase === 'start' ? undefined
           : nativeTerminalTiming(state, turnsAfter(projection.messages, state.cursor), event, arrival);
         if (phase === 'abandon') {
+          creationTimes.delete(sessionID);
           // A persisted final answer or an older, already reconciled turn
           // cannot be abandoned by a late terminal event.
           const confirmed = confirmedTurns.get(sessionID);
@@ -892,9 +939,18 @@ export default Plugin.define({
             modelsByTurn.delete(turnKey);
             bootstrapAttempted.delete(turnKey);
           }
+          const created = creationTimes.get(sessionID);
+          const finished = positiveWallTime(event.created);
+          const current = created !== undefined && terminalTiming?.outcome !== 'completed'
+            ? selectTurn(projection.messages) : null;
+          const completedUser = terminalTiming?.outcome === 'completed' ? terminalTiming.userID
+            : current?.final ? current.user.id : undefined;
+          if (completedUser) creationTimes.delete(sessionID);
           await captureProjection(ctx, projection, state, {
             terminal: true,
             terminalTiming,
+            freshTerminal: created !== undefined && completedUser && currentEvent && finished !== undefined
+              ? { created, finished, userID: completedUser } : undefined,
             scopeRoot: scopeRoots.get(resolve(projection.session.location.directory)),
           });
         }
@@ -910,6 +966,7 @@ export default Plugin.define({
       void modelRegistration.dispose();
       void beforeRead.dispose();
       void afterRead.dispose();
+      creationTimes.clear();
       confirmedTurns.clear();
       modelsByTurn.clear();
       noticeAdmissions.clear();

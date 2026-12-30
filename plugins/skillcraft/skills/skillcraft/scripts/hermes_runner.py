@@ -100,10 +100,7 @@ def check_requests(rows, request, session, home, *, block):
     natural = request.get('mode') == 'trigger' and not request.get('attach_skill')
     if request.get('mode') == 'trigger' and not natural:
         raise ValueError('Hermes trigger evaluation must use natural skill selection')
-    text_only = request.get('text_only')
-    allowed_tools = (worker.FILE_TOOLS if text_only else worker.ADVERTISED_TOOLS if natural else
-                     worker.ADVERTISED_TOOLS - worker.NATURAL_SKILL_TOOLS - worker.BLOCKED_SKILL_TOOLS)
-    required_tools = {'read_file', 'write_file'} if text_only else {'read_file', 'write_file', 'terminal'}
+    required_tools, allowed_tools = worker.tool_contract(request)
     if natural and not skill:
         raise ValueError('Natural Hermes selection requires a controlled candidate')
     if skill and not natural:
@@ -126,7 +123,7 @@ def check_requests(rows, request, session, home, *, block):
             if (key in responses or (key in requests and requests[key] != row)
                     or row.get('catalog') != skill or 'block_sha256' not in row
                     or row['block_sha256'] != block or row.get('skill_sha256') != request.get('skill_sha256')
-                    or not required_tools <= set(row.get('tools', []))
+                    or not isinstance(row.get('tools'), list) or not required_tools <= set(row['tools'])
                     or set(row['tools']) - allowed_tools):
                 raise ValueError('Invalid native request receipt')
             # Hermes can repeat the receipt for an identical provider attempt.
@@ -640,6 +637,7 @@ def run(request, *, dispatch=None):
     require_private(directory.parent)
     require_private(directory)
     launcher = binary()
+    _, allowed_tools = worker.tool_contract(request)
     natural = request.get('mode') == 'trigger' and not request.get('attach_skill')
     if request.get('mode') == 'trigger' and not natural:
         raise ValueError('Hermes trigger evaluation must use natural skill selection')
@@ -682,6 +680,9 @@ def run(request, *, dispatch=None):
                        **catalog_settings,
                        'external_dirs': [str(Path(request['skill_path']).parent.parent)] if request.get('skill_path') else []},
         }
+        if not allowed_tools:
+            config['platform_toolsets'] = {'cli': []}
+            config['agent']['max_turns'] = 1
         if provider_args:
             config['model']['base_url'] = provider_args[1]
         versioned = home / 'config.yaml'
@@ -700,12 +701,12 @@ def run(request, *, dispatch=None):
             version_code, version, _ = invoke_version(launcher, directory, env, request['timeout_seconds'])
             if version_code != 0 or not (match := re.search(r'Hermes Agent\s+([^\s]+)', version, re.I)):
                 raise ValueError('The isolated Hermes CLI did not report an installed version')
-            toolsets = 'file' if request.get('text_only') else 'file,terminal'
+            toolsets = [] if not allowed_tools else ['file'] if request.get('text_only') else ['file', 'terminal']
             if request.get('mode') == 'trigger':
-                toolsets += ',skills'
+                toolsets.append('skills')
             command = [launcher, 'chat', '--query-file', str(prompt), '--format', 'stream-json',
                        '--in', str(directory), '--ignore-rules', '--provider', provider, '--model', model,
-                       '--toolsets', toolsets, *provider_args]
+                       *(['--toolsets', ','.join(toolsets)] if toolsets else []), *provider_args]
             if request.get('skill_path') and request.get('mode') != 'trigger' and request.get('attach_skill', True):
                 command += ['--skills', request['skill_id']]
             events = output / 'events.jsonl'
@@ -770,7 +771,7 @@ def run(request, *, dispatch=None):
                                'terminal': worker.BACKEND, 'provider': provider, 'model': model,
                                'base_url': config['model'].get('base_url'), 'model_settings': model_settings,
                                'catalog_settings': catalog_settings,
-                               'toolsets': ['file', 'terminal', 'skills'] if request.get('mode') == 'trigger' else ['file', 'terminal'],
+                               'toolsets': toolsets,
                                'timeout': request['timeout_seconds']}, sort_keys=True).encode())}
             write_json(output / 'environment.json', environment)
             write_json(output / 'messages.json', [

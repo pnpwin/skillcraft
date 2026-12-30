@@ -599,8 +599,18 @@ LEARNING="$SKILLCRAFT/scripts/learning.py"
 Preview counts eligible local inputs without storing dialogue or invoking
 Reflect. Saving prints a privacy warning to stderr. The journal stores bounded,
 redacted excerpts and source identities. SkillCraft checks complete source
-text against protected holdouts before retaining excerpts. When skills are
-excluded, each source turn needs recorded bindings that rule them out.
+text against protected holdouts before retaining excerpts. For JSON strings
+it checks the original and decoded spellings. Recognized private values are
+masked before clipping. Other text keeps its original spelling. Reflect
+also masks previously imported excerpts when reading them, leaving existing
+journal rows unchanged. An archived instruction that now needs masking can
+supply context only. If holdouts are active, Reflect skips older imports
+whose full source was checked before JSON decoding was supported. Import
+the same source again to refresh the check in place. For a changed preview,
+this requires the same profile and full source digest, and the saved context
+must match after masking. A different teaching classification or incomplete
+match keeps the old record out of use. When skills are excluded,
+each source turn needs recorded bindings that rule them out.
 During automated collection, a bound Codex or OpenCode reply keeps a local
 digest of its source directory until the message is deleted. Hermes uses the
 original profile's reply receipt. A missing profile proof, including an older
@@ -728,9 +738,17 @@ approval, valid model and input settings, and eligible training evidence. For
 `selection: all`, ordinary per-skill revisions also require current approved
 train/holdout datasets and fixtures. Scheduled creation can use approved
 deterministic cases and may save a draft before an independent holdout exists.
+When a holdout exists, SkillCraft checks the source turns and the actual author
+input, including structured checks, before drafting. If they overlap, the item
+returns `awaiting_checks` without calling the author. This check also applies
+to later batch slots and to drafts with automatic comparison disabled.
 Without scheduled `automation`, the ordinary revision worker may call models
-only for a skill with its own approved model settings and eligible evidence. A
-due scan with no eligible items records an empty batch and makes no model calls.
+only for a skill with its own approved model settings and eligible evidence.
+A scan with no eligible batch items makes no drafting calls. A scheduled
+worker can still assess completed tasks with the separately approved
+[benefit judge](configuration.md#optional-benefit-judge) or run
+[follow-up comparisons](configuration.md#follow-up-comparisons).
+Each requires eligible evidence and available budget.
 A signal with an unknown skill or version can support a new skill when a
 project-approved case confirms the result. Revising an enrolled
 skill requires its verified version. Repeats of the same case and input count
@@ -976,11 +994,56 @@ before updating the journal so resuming does not repeat the change.
 The preceding Learning result is kept.
 A forced review reports a planning approval error directly.
 
+After selection, quality and description comparisons recheck approval before
+opening the next dataset or fixture, copying a fixture, reading more evidence
+or retrying a SQLite read. A file operation already in progress can finish.
+If approval is withdrawn or an approved input becomes temporarily unavailable,
+the automatic worker pauses the same review. Restore the original input and
+approval to resume. Finished items stay complete. A forced review reports the
+problem on the selected item. The final consent check still runs before a model
+request.
+
+The saved selection includes a digest of the scope's validation and automation
+approvals. Selection checks holdouts across skills. Re-enabling with unchanged
+approvals lets a paused review continue, including a wait for OpenCode. If
+the approved inputs change, or a selection from an older release has no
+digest, the worker closes the review as `stale_inputs` and keeps completed
+items and their results. The next scheduled or forced review selects pending
+work under a new ID. Editing a dataset does not approve it.
+If a rollback already finished on disk, the worker completes its journal
+entry without repeating the change. For an automatic revision interrupted
+before catalog confirmation, a stale selection cannot finish publication.
+The worker restores the exact predecessor only if the grant, original
+directory identity and both snapshots still match and the owner has not
+pinned or adopted the revision. Check an item marked `needs_review` manually.
+Updating another skill's data alone does not repeat a completed description
+comparison.
+
+Older description records identified the full `automation.cases` approval
+and omitted per-skill validation. On re-enrollment under the same policy,
+SkillCraft can link a completed comparison to its individual automation
+dataset while the previous approval is still available. If the approval
+is missing or cannot prove the original inputs, including per-skill
+validation, SkillCraft keeps the history without crediting a new dataset.
+A fresh review may compare the currently approved inputs once.
+
 Quality review uses approved per-skill train and holdout datasets or
 `automation.cases.<skill>`. Configure evaluation harnesses and their profiles
 separately from the optimizer route and profile. Audit records the comparison
 before any editing. Improve mode may propose a revision only with a reproduced
 training failure tied to the comparison or a new approved training case witness.
+Scheduled and periodic Improve share a record of the training evidence each
+has processed. Whichever finishes first, the other skips the same finding.
+When a review resumes, Improve checks that the original evidence is still
+eligible. It skips a stale request if another queue handled the correction or
+if the turn is now linked to a holdout. The journal retains the observation.
+A different correction or artifact remains eligible. When legacy Hermes
+feedback IDs coincide across profiles, a truncated excerpt cannot confirm a
+match. Improve keeps that observation eligible. New observations can
+refresh the estimate while Improve reuses the saved proposal for the same
+version, comparison settings and training problems. A change to a reproduced
+problem can justify another proposal. An interrupted review keeps the key
+that identifies its original proposal and candidate across an upgrade.
 Holdout cases are withheld from the optimizer. Acceptance requires a holdout gain
 and protected checks across configured targets; publication also requires
 `auto_apply` and the existing publication checks. Automatic audit and candidate A/B run only with `ab_before_apply: true`.
@@ -1196,12 +1259,16 @@ stays under review. An inferred Home rule goes to its owner for assessment.
 
 For an unbound task group, the first comparison may see a name without
 the skill body. If the proposal cites verified examples and names one
-eligible local skill, Reflect can look up that skill once and ask for a
-fresh decision. This uses the approved text-only model and can cost one
-additional request. The model sees the original tasks and the complete
-sanitized instructions. It must decide whether to skip, flag a conflict
-or quote one unique passage for replacement. It never receives the
-unverified edit as an instruction.
+eligible local skill in `matches`, Reflect can look up that skill once
+and ask for a fresh decision. In either draft, `name` can be empty or
+repeat the same exact skill name. Repeating one name in the first list
+still identifies one target. A fresh edit must list the target exactly
+once. A different name, a new skill body or resource changes cannot use
+this lookup. The comparison can cost one additional request to the
+approved text-only model. The model sees the
+original tasks and the complete sanitized instructions. It must decide
+whether to skip, flag a conflict or quote one unique passage for
+replacement. It never receives the unverified edit as an instruction.
 
 Reflect checks the file identity, ownership and current permission before
 including the body. It binds the fresh proposal to the checked version.
@@ -1330,6 +1397,20 @@ request for a suggested next message. Its header and follow-up instructions
 identify the template. An exact copy sent by a user is indistinguishable
 when the client supplies no origin metadata. Existing journal rows stay intact.
 
+For `codex exec`, a timed-out inventory or journal write at Submit or Stop
+can leave a missing pair or a pending request. A later hook in the same
+session, including `exec resume`, can fill the gap once. The live Submit
+must first verify the enrolled project, profile, rollout and top-level
+turn. The hook keeps a digest binding that reservation to the prompt in
+its existing session state. Only a timeout marks the request for retry.
+Recovery requires unchanged approval, a single matching typed request,
+the same workspace and a final answer confirmed by the native terminal
+event. A partial long prompt also needs its complete retained text.
+Recovery records text only. It gives no credit for tools, skill reads
+or feedback. When approval, linkage or completion cannot be verified,
+the gap remains. A timeout during the initial verification alone does
+not authorize a scan of previous CLI requests.
+
 In an enrolled Desktop project, `SessionStart`, `UserPromptSubmit` and
 eligible `Stop` callbacks can reconcile missed text pairs in the same live
 session. Only Submit reserves the current turn for direct capture. A late
@@ -1421,6 +1502,17 @@ pause or completion plus a matching terminal result makes the latest result
 eligible for the existing Reflect queue. A Goal can finish in the original
 turn. Its final answer must match the turn ID and the terminal message,
 even when the two records arrive in separate scans.
+
+If the original pair is missing, recovery records the CLI or Desktop client
+verified from the rollout. This text-only record carries no skill reads, tool
+calls or verdict. A later receipt can add reads and actions once for the
+same turn and complete answer. A CLI receipt must identify the same client.
+A conflicting client or a masked answer cannot supply evidence. At the
+700-character preview limit, both clients require a specific matching client
+and an exact match against the complete answer already retained with
+permission. A preview alone is insufficient. Older Desktop receipts without
+a specific client remain eligible only for shorter answers. Recovery leaves
+existing attempts and their original client labels unchanged.
 
 The idle scheduler can observe the terminal record after Stop without waiting
 for another prompt. It uses only rollouts already associated with the enrolled
@@ -1623,7 +1715,20 @@ this way. The term IP is allowed, but addresses and numeric literals are not.
 
 Review curator recommendations before changing the active skill set. `curate`
 reports local inventory, duplicate signals, pins, and archive eligibility.
-Use `pin` and `unpin` to manage archive eligibility. Archiving requires an
+Use `pin` to keep the selected package at its current path. A Curator pin
+prevents automatic revisions, regression rollback and archival of that
+source. It is separate from selecting a path with `skills.<name>.source`.
+The pin follows the exact native package even when a parent project
+selects it directly or another project points to it through a linked skill.
+Observations and audits can continue. Scheduled Improve leaves the evidence
+available. A periodic improvement with a reproducible training problem can
+report `pinned`. A pin added during verification blocks the automatic write.
+Use `unpin` to allow a later pass under the current policy, or apply a
+specific candidate manually with its usual checks.
+When a pin is added after the directory exchange, SkillCraft must still
+finish the native catalog check or restore an unverified replacement.
+
+Archiving requires an
 explicit command and accepts only unpinned, non-symlinked
 packages in supported local skill roots with provenance showing that SkillCraft
 created and applied the skill. An explicitly enrolled skill stays in the policy
@@ -1724,7 +1829,12 @@ variations. A single observed task cannot supply both training and holdout.
 
 The local generator supports simple English and Russian requests for file
 exports, date sorting, duplicate handling, summaries, meeting tables and
-explicit requests for action lists.
+explicit requests for action lists. For sorting, the request must clearly
+ask to sort dates or use date as the sole key. Sorting by name while
+retaining a date column keeps the original check without a fictional date sort.
+This is a conservative check for simple English and Russian requests. If a
+retained attribute is unfamiliar, an explicit field or column name makes it
+clearer. Unrecognized clauses leave the original example in place.
 Several checks can describe one output. A file format alone does not establish
 which procedure to use. The generator can abstain on conflicting instructions,
 conditions it cannot represent, incomplete text or ambiguous outputs. It can
@@ -1990,7 +2100,8 @@ A started worker is only a handoff.
 Check the batch and publication receipts before counting a success.
 
 An empty scheduled Hermes scan advances its next deadline without
-creating a batch. When an early entry has no remaining evidence, only
+creating a batch. Separately approved assessments can still run on that
+scheduled pass. When an early entry has no remaining evidence, only
 that entry is retired. Later entries retain their own queue positions.
 
 If authorization changes during publication, the scheduler can restore the
@@ -2336,6 +2447,13 @@ is initialized. A fresh completed turn or accepted evaluation checks the deadlin
 An explicit `work` checks it when no new event has arrived. An early lesson keeps
 the next batch date. The due batch ranks candidates with approved independent
 checks ahead of drafts awaiting cases and prioritizes reproducible defects.
+When comparison is permitted for a new skill, the scheduler checks the
+holdout against the same training observations and check values the author
+will see. For an explicit dataset, link a confirmation to a training case
+by its ID or matching group. Identical prompt text alone leaves the draft
+waiting for linked evidence. The held-out task stays available
+for evaluation. An existing draft still needs a check
+independent of its full source history.
 It uses the oldest available journal order as a tie-breaker, with a stable
 source-local order for legacy records that share no timestamp.
 `verify-now` evaluates a chosen candidate immediately. Each project or
@@ -2356,6 +2474,15 @@ Scheduled revisions edit `SKILL.md` and Markdown, text, or CSV files under
 Use [request timing](continuous-outcomes.md#request-timing) in the status
 report for local queue wait, response times, incomplete runs and token costs.
 Compare only groups with comparable routes and available event coverage.
+
+Read [current_assessment](continuous-outcomes.md#current-assessment) in
+`status` for a later estimate by source, version and client. A load can
+have a checked outcome while the particular instruction remains unconfirmed.
+The `follow_up` field summarizes the evidence for that version. See
+[publication comparisons](continuous-outcomes.md#publication-comparisons)
+for the checks that preceded publication and their resource measurements.
+The [optional benefit judge](configuration.md#optional-benefit-judge)
+requires its own permission and budgets. It never schedules a replay.
 
 For promotion, confirmed feedback belongs to the previous completed turn.
 The [turn journal](continuous-outcomes.md#turn-capture) can also revise an

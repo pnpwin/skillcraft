@@ -29,6 +29,19 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def tool_contract(spec):
+    """Keep the live provider receipt and the saved check on one contract."""
+    if spec.get('mode') == 'judge':
+        if not spec.get('text_only') or spec.get('skill_path') or spec.get('attach_skill'):
+            raise ValueError('A Hermes judge requires a text-only baseline')
+        return set(), set()
+    if spec.get('text_only'):
+        return {'read_file', 'write_file'}, FILE_TOOLS
+    natural = spec.get('mode') == 'trigger' and not spec.get('attach_skill')
+    allowed = ADVERTISED_TOOLS if natural else ADVERTISED_TOOLS - NATURAL_SKILL_TOOLS - BLOCKED_SKILL_TOOLS
+    return {'read_file', 'write_file', 'terminal'}, allowed
+
+
 def policy(root, skill_path=None):
     root = Path(root).resolve()
     readable = [root / name for name in ('inputs', 'outputs', '.tool-tmp')]
@@ -202,13 +215,13 @@ def register(ctx):
                 row['block_sha256'] = preload_hash(spec, event.get('system_prompt'), event.get('request_messages'))
             row['skill_sha256'] = spec.get('skill_sha256')
             request = event.get('request') or {}
-            definitions = request.get('body', {}).get('tools')
+            required, allowed = tool_contract(spec)
+            body = request.get('body')
+            definitions = body.get('tools', [] if not allowed else None) if isinstance(body, dict) else None
             if not isinstance(definitions, list):
                 raise ValueError('Native tool definitions unavailable')
             tool_names = {t.get('function', t).get('name') for t in definitions}
             row['tools'] = sorted(name for name in tool_names if isinstance(name, str))
-            allowed = FILE_TOOLS if spec.get('text_only') else ADVERTISED_TOOLS
-            required = {'read_file', 'write_file'} if spec.get('text_only') else {'read_file', 'write_file', 'terminal'}
             if not required <= tool_names or tool_names - allowed:
                 raise ValueError('Unexpected tools in provider request')
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:

@@ -145,6 +145,9 @@ flowchart TD
     INTAKE -->|Capture disabled| WAIT
     INTAKE -->|Completed Codex or OpenCode chat| G["Record observations and bind verified feedback to the skill version"]
     INTAKE -->|Desktop gaps on resume, Submit or Stop| GAP{"Verified rollout, approved turn workspace and completed request?"}
+    INTAKE -->|Codex exec inventory or write timeout| CLI_RETRY{"Prior Submit reservation, unchanged approval and same rollout?"}
+    CLI_RETRY -->|Matching typed prompt and confirmed terminal answer| TEXT_ONLY
+    CLI_RETRY -->|Missing or conflicting evidence| WAIT
     INTAKE -->|Desktop Submit with busy journal or missing receipt| LIVE_SCOPE{"Verified live turn, approved workspace and scheduler registration?"}
     LIVE_SCOPE -->|Yes| PENDING_TURN["Hold the provider in the private registry using only turn metadata"]
     LIVE_SCOPE -->|No| WAIT
@@ -173,17 +176,35 @@ flowchart TD
     VERDICT -->|Yes| RESULT["Append a task verdict and preserve earlier attempts"]
     VERDICT -->|No| UNKNOWN["Leave the task outcome unknown"]
     RESULT --> ATTR{"Exactly one known source and version?"}
-    ATTR -->|Yes| EXACT["Count the measured application once"]
+    ATTR -->|Yes| EXACT["Record the checked outcome for the loaded version"]
     ATTR -->|No| JOINT["Keep only a task result"]
+    ATTEMPT -.-> ASSESS["Match the retained delivery to checks and independent Reflect verdicts"]
+    ASSESS --> MORE{"Scheduled background pass, evidence gap and explicit judge permission?"}
+    MORE -->|No| CURRENT_ESTIMATE["Report loads, supported applications, outcomes and uncertainty separately"]
+    MORE -->|Yes| READY_JUDGE{"Exact local snapshot, unprotected pair, approved runner and both budgets?"}
+    READY_JUDGE -->|Prompt over 128,000 bytes or full daily limit| NEXT_JUDGE["Skip without charging and consider later jobs"]
+    NEXT_JUDGE --> CURRENT_ESTIMATE
+    READY_JUDGE -->|Masked JSON, ambiguous decoding or missing requirements| CURRENT_ESTIMATE
+    READY_JUDGE -->|Temporary exhaustion| CURRENT_ESTIMATE
+    READY_JUDGE -->|Yes| CLEAN_JUDGE{"Fresh text-only context confirmed by the adapter?"}
+    CLEAN_JUDGE -->|No| CURRENT_ESTIMATE
+    CLEAN_JUDGE -->|Yes| ASK_STEP["Assess one skill in a fresh text-only request and check citations"]
+    ASK_STEP -->|Recheck evidence and consent| STEP_NOTE["Bind error, avoidable work and improvement hypotheses to the checked evidence"]
+    STEP_NOTE --> RECONCILE_CHECKS["Keep observed outcomes separate. Flag conflicts and count the task once"]
+    ASSESS -.->|Previously judged work| RECONCILE_CHECKS
+    RECONCILE_CHECKS --> CURRENT_ESTIMATE
+    CURRENT_ESTIMATE --> OBS_ONLY["Report keep, monitor or improve. No automatic action from status"]
+    ASSESS -.->|Complete saved verification pairs| PUBLISHED_PAIRS["Report publication deltas separately from later observations"]
+    PUBLISHED_PAIRS --> OBS_ONLY
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
     HISTORY -->|No| HISTORY_STOP["Reject before saving"]
     HISTORY -->|Yes| HISTORY_NATIVE["Read local Codex, OpenCode V2 or Hermes turns with native IDs"]
     HISTORY_NATIVE --> HISTORY_CHECK{"Selection complete and in scope?"}
     HISTORY_CHECK -->|No| HISTORY_STOP
-    HISTORY_CHECK -->|Yes| HISTORY_FILTER["Filter holdouts, exclusions and ineligible turns"]
+    HISTORY_CHECK -->|Yes| HISTORY_FILTER["Check holdouts in original and decoded text, enforce exclusions and mask private values before clipping"]
     HISTORY_FILTER -->|Preview| HISTORY_COUNTS["Return counts without retention or Reflect"]
-    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile under the project lock"]
+    HISTORY_FILTER -->|Save or run| HISTORY_SAVE["Deduplicate by source and profile, refresh full-source checks for unchanged imports under the project lock"]
     HISTORY_SAVE -->|Save| HISTORY_LATER["Leave eligible work queued without advancing live activity"]
     H --> J{"Automatic forwarding enabled or manual import requested?"}
     H --> PROFILE_TASKS{"Project and profile approved, no A/B, and task Reflect due?"}
@@ -386,7 +407,10 @@ flowchart TD
     OC_LOCAL -->|Next eligible pass| RECHECK
     BG_CHECK -->|Active or uncertain| BG_HOLD["Keep the item and release the database writer"]
     BG_HOLD -->|Recheck without new input| BG_CHECK
-    BG_CHECK -->|Client ready| BG_SLOT{"Provider slot available after rechecking current load?"}
+    BG_CHECK -->|Text-only Codex call| TEXT_CHECK{"Fresh thread with tool isolation confirmed?"}
+    TEXT_CHECK -->|No| TEXT_STOP["Report preflight error before admission"]
+    TEXT_CHECK -->|Yes| BG_SLOT
+    BG_CHECK -->|Other client or file workflow ready| BG_SLOT{"Provider slot available after rechecking current load?"}
     BG_SLOT -->|No| BG_HOLD
     BG_SLOT -->|Yes| BG_BUDGET{"Attempt still available?"}
     BG_BUDGET -->|No| BG_PENDING["Resume the same item when budget returns"]
@@ -394,6 +418,7 @@ flowchart TD
     BG_BUDGET -->|Changed demand| BG_HOLD
     BG_BUDGET -->|Yes| BG_ADMIT["Grant submission and hold the slot until the client finishes"]
     BG_ADMIT --> BG_TIMES
+    BG_ADMIT -->|Completed text-only Codex turn with tool activity or an incomplete stream| TEXT_ERROR["Reject the result and retain the attempt"]
     RECHECK -->|Automatic lesson retry| FOLLOWUP
     REFLECT -->|OpenCode service not discovered before first call| OSWAIT["Keep task pending and release the unused attempt"]
     REFLECT -->|Codex version check interrupted or timed out before launch| OSWAIT
@@ -418,7 +443,7 @@ flowchart TD
     CLAIM -->|No or unreadable| KEEP_FIRST
     CLAIM -->|After-turn task| PAIR_INPUTS
     CLAIM -->|Lesson retry| RETRY
-    DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit"]
+    DUE -->|Yes| SCAN["Rank ready candidates and admit one per skill within the batch limit. For a fresh creation from sessions, check the holdout against author training rows"]
     SCAN --> PAIR_INPUTS{"Cross-session comparison with eligible turns and unchanged summaries after waiting?"}
     PAIR_INPUTS -->|Yes| PAIRS["Compare procedures with grounded quotes"]
     PAIR_INPUTS -->|No comparison needed| ANY
@@ -434,6 +459,25 @@ flowchart TD
     BG_SAVE -.->|Lost, unreadable or timed out| BG_SKIP["Roll back unfinished samples and links. Keep results and attempt counts"]
     PAIRS --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan and keep previously issued attempts"]
+    PASS_END["Completed scheduled pass, including an empty scan"] --> PROSPECT{"Later tasks approved, strict A/B, capture and background allowed?"}
+    PROSPECT -->|No| WAIT
+    PROSPECT -->|Yes| PUBLISHED{"Catalog confirmed, live source and required snapshots match?"}
+    PUBLISHED -->|No| NO_WINDOW["No sampling window for this version"]
+    PUBLISHED -->|Yes| WINDOW["Open a prospective window or preserve the existing one under the same grant"]
+    WINDOW --> LATER_TASK{"New live session, first complete text task and exact published read?"}
+    LATER_TASK -->|No| OBSERVE_ONLY["Keep eligible observations and report exclusions"]
+    LATER_TASK -->|Yes| RESERVE["Reserve the task and exclude related training inputs"]
+    RESERVE --> INDEPENDENT{"Still approved, independent of protected cases and available in the original journal?"}
+    INDEPENDENT -->|No| OBSERVE_ONLY
+    INDEPENDENT -->|Yes| SAMPLE_READY["Keep one ready task per publication, client and profile"]
+    SAMPLE_READY --> LATER_CHECK{"Same task, grant, snapshots and route, with budget for the group?"}
+    LATER_CHECK -->|No| LATER_WAIT["Defer unstarted work or report the exclusion"]
+    LATER_CHECK -->|Yes| LATER_SOLVE["Reserve calls and bytes. Use fresh text-only sessions with no skill, published and any previous instructions"]
+    LATER_SOLVE -->|Complete| LATER_GRADE["Shuffle labels independently. Grade only the request and answers"]
+    LATER_SOLVE -->|Interrupted after admission| LATER_COST["Keep the charge and stop without a retry"]
+    LATER_GRADE -->|Approval lost or incomplete| LATER_COST
+    LATER_GRADE -->|Still eligible| LATER_RECORD["Save paired grades, unknowns and costs separately from observations"]
+    LATER_RECORD --> OBS_ONLY
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON
@@ -459,10 +503,10 @@ flowchart TD
     COVERAGE -->|Several matches with examples| CHOOSE{"One owner after a focused comparison?"}
     CHOOSE -->|Unclear| PREVIEW
     CHOOSE -->|Local| TASK_CHECK
-    COVERAGE -->|One local match with omitted body| CONTEXT{"Examples, approval, budget and unchanged source verified?"}
+    COVERAGE -->|One local match, body omitted, name empty or identical| CONTEXT{"Examples, approval, budget and unchanged source verified?"}
     CONTEXT -->|No| PREVIEW
     CONTEXT -->|Yes| COMPARE_ONE{"One fresh decision with complete instructions and checked version"}
-    COMPARE_ONE -->|Unique exact edit| TASK_CHECK
+    COMPARE_ONE -->|Unique exact edit, name empty or identical| TASK_CHECK
     COMPARE_ONE -->|Skip, conflict or incomplete| PREVIEW
     COVERAGE -->|Unbound task draft, no matches, catalog incomplete| PAGES{"Approved comparison and checked examples?"}
     PAGES -->|No| PREVIEW
@@ -549,14 +593,19 @@ flowchart TD
     EXISTING -->|No| RECHECK
     PRESERVE -->|Approved for exact source, candidate, and policy| RECHECK
     PRESERVE -->|Missing or rejected| PREVIEW
-    RECHECK -->|Match| NATIVE["Write exact native catalog path and verify path and content hash"]
+    RECHECK -->|Match| PINNED{"Is this revision target pinned in Curator?"}
+    PINNED -->|Yes| PREVIEW
+    PINNED -->|No or new package| NATIVE["Write exact native catalog path and verify path and content hash"]
     RECHECK -->|Mismatch| PREVIEW
     NATIVE -->|Match; A/B skipped| CHECKED["Record applied_checked"]
     NATIVE -->|Match; A/B passed| VERIFIED["Record verified publication"]
     NATIVE -->|Mismatch| RESTORE["Restore prior content from rollback data"]
-    NATIVE -->|Interrupted| RECOVER["Resume from saved intent; recheck required review and hashes before retrying a write"]
-    RECOVER --> NATIVE
-    ANY -->|Yes, ordinary creation or revision| ORDINARY["Draft from approved training evidence"]
+    NATIVE -->|Interrupted| RECOVER["Recheck the saved intent, review and hashes before retrying a write"]
+    RECOVER --> PINNED
+    ANY -->|Ordinary creation| AUTHOR_CHECK{"Do the source turns or author input overlap an existing holdout?"}
+    AUTHOR_CHECK -->|Yes| WAIT_CREATION["Keep the evidence and wait for independent checks without calling the author"]
+    AUTHOR_CHECK -->|No or no holdout yet| ORDINARY["Draft from approved training evidence"]
+    ANY -->|Ordinary revision| ORDINARY
     ORDINARY -->|Revision changes scripts| SCRIPT["Stage and check eligibility for static script publication"]
     ORDINARY -->|Eligible text draft| POLICY{"Scheduled A/B enabled?"}
     POLICY -->|No| MANUAL["Save the draft for explicit verification"]
@@ -600,7 +649,7 @@ flowchart TD
     FILE["Confirmed session file check"] --> HINT["Keep local evidence and any recognized operation"]
     HINT --> POLICY{"Comparison permitted and independent holdout available?"}
     POLICY -->|No| KEEP["No generated comparison"]
-    POLICY -->|Yes| MATCH{"Eligible held-out operation without supplied negatives?"}
+    POLICY -->|Yes| MATCH{"Unambiguous supported operation and no supplied negatives? For sorting, date alone is the key"}
     MATCH -->|No| USUAL["Keep existing checks"]
     MATCH -->|Yes| PAIR["Prepare fictional direct and nearby requests in the source group"]
     PAIR --> QUALITY{"Independent quality checks pass?"}
@@ -629,7 +678,9 @@ independent A/B. Verified-repair hypotheses retain the separate
 `experience_auto_apply` approval and require reproducible independent holdout
 gain, protected-case checks, and natural-selection checks with `ab_before_apply: true`.
 Automatic A/B stages, including audit, post-publication review, selection,
-description and Curator consolidation, require that flag. When required A/B is
+description and Curator consolidation, require that flag. A
+[blind comparison on a later task](continuous-outcomes.md#blind-comparisons)
+also requires separate approval. When required A/B is
 disabled, candidates remain drafts. Ordinary drafts remain
 available for explicit verification with zero automatic A/B calls. A focused
 review in strict mode keeps a
@@ -672,10 +723,16 @@ flowchart TD
     CHECK -->|No, automatic| PAUSE["Keep the deadline, prior result and finished items"]
     PAUSE -->|Next eligible wake| CLAIM
     CHECK -->|No, forced planning| ERROR["Report the approval error"]
-    CHECK -->|Yes| P["Select targets or resume unfinished items"]
-    CHECK -->|Eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
+    CHECK -->|Yes| INPUTS{"New selection or matching approval digest?"}
+    INPUTS -->|Changed or missing digest| RECOVER["Record completed rollback or restore an unconfirmed swap if still authorized and unchanged"]
+    RECOVER --> STALE["Keep finished work, flag conflicts for review, close as stale_inputs and select again next review"]
+    INPUTS -->|Yes| P["Select targets or resume unfinished items"]
+    INPUTS -->|Yes, eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
     VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
-    VISIBLE -->|Yes| TRIGGER{"Repeated misses on training positives?"}
+    VISIBLE -->|Yes| PREP{"Approval and inputs available before the next read, copy or SQLite retry?"}
+    PREP -->|No, automatic| PAUSE
+    PREP -->|No, forced| BLOCK["Report the blocked item"]
+    PREP -->|Ready, description| TRIGGER{"Repeated misses on training positives?"}
     TRIGGER -->|No| END
     TRIGGER -->|Yes| DESC["Optimize only the description with one training retry"]
     DESC -->|Training passes| CHOICE["Check new positives and close negatives on holdout"]
@@ -684,11 +741,16 @@ flowchart TD
     P --> KIND{"Built-in review with A/B disabled?"}
     KIND -->|Yes| EVIDENCE["Check the live version, snapshot, and new evidence"]
     EVIDENCE --> QUEUE["Queue eligible corrections for Reflect and report zero A/B calls"]
-    KIND -->|No| A["Compare active version, predecessor when available, and clean baseline"]
+    KIND -->|No| PREP
+    PREP -->|Ready, quality| A["Compare active version, predecessor when available, and clean baseline"]
     A --> R["Record audit and per-harness reports"]
     R --> M{"Improve mode and eligible training evidence?"}
     M -->|No| END["Keep the report"]
-    M -->|Yes| O["Optimize on approved training evidence"]
+    M -->|Yes| REUSE{"Same comparison, optimizer and reproduced problems?"}
+    REUSE -->|Reuse saved proposal| O["Check the proposal for this exact version"]
+    REUSE -->|New inputs or missing proposal| DRAFT["Optimize on approved training evidence"]
+    DRAFT --> O
+    O -->|No change| END
     O -->|Text candidate| H["Check withheld holdout and protected cases across targets"]
     O -->|Eligible script candidate| SC["Run static checks and any required text-only A/B"]
     SC --> PRESERVE
@@ -696,7 +758,9 @@ flowchart TD
     G -->|No| END
     G -->|Yes| PRESERVE{"Independent preservation review passes?"}
     PRESERVE -->|Missing or rejected| END
-    PRESERVE -->|Approved| PUB["Recheck the review and publish with native checks and rollback protection"]
+    PRESERVE -->|Approved| PIN{"Is the exact source pinned?"}
+    PIN -->|Yes| END
+    PIN -->|No| PUB["Recheck approval and publish with native checks and rollback protection"]
 ```
 
 The periodic deadline is separate from the ordinary batch and a forced review
@@ -712,7 +776,8 @@ flowchart LR
     DUE -->|Yes| B["Scan scoped evidence and artifact checks"]
     B -->|Verified experience and approved inputs| GEN["Prepare a candidate using existing Learning"]
     B -->|Reflect enabled and eligible chat signals| REF["Extract a reusable lesson and check skill coverage"]
-    B -->|No eligible work| EMPTY["Record empty scan with zero model calls"]
+    B -->|No eligible batch items| EMPTY["Skip drafting"]
+    EMPTY -->|Scheduled worker only| OPTIONAL["Check separate permissions, evidence and budget for the benefit judge and follow-up comparisons"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H
@@ -763,6 +828,7 @@ an ID for manual verification or apply. Reflected drafts already have an ID.
 
 Curator operations are separate from Learning publication: `curate` reports
 local skills, duplicate signals, pins, and archive protection and eligibility. Use `pin` and
-`unpin` to manage archive eligibility. `archive` requires an explicit command and
+`unpin` to control automatic revisions, regression rollback and archival for a local
+source. `archive` requires an explicit command and
 an unpinned, non-symlinked skill created and applied by SkillCraft in a
 supported local skill root. `restore` names the resulting archive ID.

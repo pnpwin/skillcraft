@@ -323,6 +323,11 @@ days and three skills. Use `work "$PWD" --periodic-review-now` for an extra pass
 the same policy without moving the regular deadline. See
 [periodic review](plugins/skillcraft/skills/skillcraft/references/learning.md#periodic-review).
 
+With [separate permission](plugins/skillcraft/skills/skillcraft/references/configuration.md#follow-up-comparisons)
+and `ab_before_apply: true`, the scheduler can compare a published skill,
+its predecessor if available, and a control on a new text task. See the
+[blind results](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#blind-comparisons).
+
 Set `skills.<id>.protect_from_archive: true` to protect a skill from archival.
 For Codex, check [skill description visibility](plugins/skillcraft/skills/skillcraft/references/learning.md#learning-when-to-select-a-skill)
 before enabling automatic description improvements.
@@ -408,6 +413,12 @@ For Python tests, import `isolated_home` from `tests` and call
 `self.enterContext(isolated_home())` before enrollment or launching a client.
 A temporary project or a client profile alone still shares the caller's
 scheduler and preferences.
+
+The [Reflect context comparison](tests/reflect_context.md) shows how to check
+the first decision, immediate full text and a focused second lookup on the
+same tasks. It reports skill selection separately from results on new tasks.
+The [Reflect recovery comparison](tests/reflect_recovery.md) measures whether
+a checked edit helps on unseen tasks after a draft omitted its examples.
 
 For a [native client check](tests/macos_scheduler.md#a-native-turn-between-two-reflect-requests),
 start the client and its children with `env -i`, a trusted `PATH` and a private
@@ -552,6 +563,18 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_codex_terminal.py  # Live prompt reconciliation
 │           ├── learning_selection_signals.py  # Local selection diagnostics
 │           ├── learning_selection_examples.py # Paired session selection examples
+│           ├── learning_assessment.py         # Observed results for exact skill versions
+│           ├── learning_controlled.py         # Paired evidence from publication checks
+│           ├── learning_followup.py           # Approved windows for later comparisons
+│           ├── learning_followup_samples.py   # Prospective task selection and checks
+│           ├── learning_followup_holdout.py   # Exclude selected work from training
+│           ├── learning_followup_hermes.py    # Verify an approved original profile
+│           ├── learning_followup_replay.py    # Isolated runs on a later text task
+│           ├── learning_followup_scoring.py   # Blind labels and scoring rules
+│           ├── learning_followup_results.py   # Reservations and paired results
+│           ├── learning_benefit_evidence.py   # Reuse of independent task checks
+│           ├── learning_benefit_judge.py      # Optional text-only assessment
+│           ├── learning_benefit_store.py      # Local receipts and judge budgets
 │           ├── opencode_history.py
 │           ├── hermes_session_history.py
 │           └── _vendor/                 # Bundled pure Python dependency

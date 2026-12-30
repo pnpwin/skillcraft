@@ -69,6 +69,11 @@ JSON_FIELD = re.compile(
     rf'(?P=escapes)"{_ESCAPED_JSON_SPACE}:{_ESCAPED_JSON_SPACE}', re.I,
 )
 JSON_CODEPOINT = re.compile(r'\\+u([0-9a-fA-F]{4})')
+JSON_STRING = re.compile(r'"((?:[^"\\\r\n]++|\\[^\r\n])*+)"?')
+# One non-BMP character can occupy two consecutive UTF-16 escapes.
+JSON_ESCAPE = re.compile(
+    r'\\(?:u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|["\\/bfnrt])'
+)
 JSON_UNICODE_QUOTE = re.compile(r'(?<!\\)(?P<escapes>\\+)u0022', re.I)
 SERIALIZED_KEY_SPACE = re.compile(r'\s+')
 JSON_QUOTE = re.compile(r'(?<!\\)\\*"')

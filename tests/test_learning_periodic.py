@@ -121,6 +121,11 @@ class PeriodicReviewTest(unittest.TestCase):
             self.skill(self.live, 'The owner changed the installed skill.')
         return report
 
+    def no_change(self, prompt, output, *args, **kwargs):
+        self.optimizer_calls.append(prompt)
+        write_json(output / 'response.txt', {'rationale': 'No safe fix.', 'changes': []})
+        return {'status': 'completed'}
+
     def optimize(self, prompt, output, model, **kwargs):
         self.optimizer_calls.append(prompt)
         self.assertNotIn('Complete the separate holdout fixture', prompt)
@@ -233,6 +238,450 @@ class PeriodicReviewTest(unittest.TestCase):
             self.assertTrue((folder / 'request.json').is_file())
             self.assertEqual(2, compare.call_count)
 
+    def test_pin_defers_automatic_replacement_until_unpinned(self):
+        from scripts.learning_curator import dispatch
+
+        self.policy['automation']['periodic_review']['max_skills_per_batch'] = 1
+        self.enroll()
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+        source = self.live.relative_to(self.project).as_posix()
+        dispatch('pin', root=self.project, skill=self.live.name, source=source)
+        pinned = self.review(2)['items'][0]
+        self.assertEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(pinned['status'], 'pinned')
+        self.assertTrue(pinned['regressions'])
+        self.assertEqual(self.optimizer_calls, [])
+        other = self.skill(self.live.with_name('other-skill'), 'Report the count.') / 'SKILL.md'
+        other.write_text(other.read_text().replace('name: fixture-skill', 'name: other-skill'))
+        self.assertEqual(self.review(3)['items'][0]['name'], 'other-skill')
+        dispatch('unpin', root=self.project, skill=self.live.name)
+        self.assertEqual(self.review(4)['items'][0]['status'], 'applied')
+        self.assertNotEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_pin_after_exchange_completes_the_interrupted_catalog_check(self):
+        from scripts.learning_curator import dispatch
+
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+        with (patch.object(candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.review(2)
+        installed = tree_hash(self.live)
+        self.assertNotEqual(installed, broken['candidate_hash'])
+        dispatch('pin', root=self.project, skill=self.live.name, source=self.live.relative_to(self.project).as_posix())
+        with patch.object(candidates, 'verify_catalog', wraps=candidates.verify_catalog) as verify:
+            result = self.review(2)['items'][0]
+        self.assertEqual(result['status'], 'applied', result.get('reason'))
+        verify.assert_called_once()
+        self.assertEqual(tree_hash(self.live), installed)
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_pin_during_revision_review_preserves_live_tree_and_allows_manual_apply(self):
+        from scripts.learning_curator import dispatch
+
+        self.publish('Use the word correct.')
+        self.review(1)
+        broken = self.publish('Use the word incorrect.')
+
+        approve = approved_review_response
+
+        def late_pin(*args, **kwargs):
+            decision = approve(*args, **kwargs)
+            dispatch('pin', root=self.project, skill=self.live.name,
+                     source=self.live.relative_to(self.project).as_posix())
+            return decision
+
+        with patch(__name__ + '.approved_review_response', side_effect=late_pin):
+            item = self.review(2)['items'][0]
+        self.assertEqual(tree_hash(self.live), broken['candidate_hash'])
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('pinned', item['reason'])
+        self.assertEqual(len(self.review_evidence), 1)
+        manual = self.publish('Explicit owner revision.')
+        self.assertEqual(tree_hash(self.live), manual['candidate_hash'])
+
+    def interrupt_audit(self, review_id):
+        with (patch.object(periodic, '_review_item', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.review(review_id)
+        return learning.config_for(self.project)['state'] / 'periodic-reviews' / str(review_id) / 'cohort.json'
+
+    def interrupt_exchange(self):
+        self.publish('Use the word correct.')
+        self.review(1)
+        previous = self.publish('Use the word incorrect.')
+        with (patch.object(candidates, 'verify_catalog', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.review(2)
+        self.assertNotEqual(tree_hash(self.live), previous['candidate_hash'])
+        train = self.project / 'train.json'
+        train.write_text(train.read_text().replace('separate', 'updated'))
+        self.enroll()
+        return previous['candidate_hash']
+
+    def test_stale_review_restores_only_the_unconfirmed_exchange(self):
+        previous = self.interrupt_exchange()
+        calls = len(self.quality_calls), len(self.optimizer_calls)
+        with patch.object(candidates, 'rollback_candidate', wraps=candidates.rollback_candidate) as restore:
+            report = self.review(2)
+            self.assertEqual('stale_inputs', report['status'])
+            self.assertEqual(previous, tree_hash(self.live))
+            self.assertEqual('publication_restored', report['items'][0]['status'])
+            self.review(2)
+            restore.assert_called_once()
+        self.assertEqual(calls, (len(self.quality_calls), len(self.optimizer_calls)))
+
+    def test_stale_review_preserves_owner_edits_after_exchange(self):
+        self.interrupt_exchange()
+        self.skill(self.live, 'Owner changed the installed copy.')
+        edited = tree_hash(self.live)
+        report = self.review(2)
+        self.assertEqual('stale_inputs', report['status'])
+        self.assertEqual(edited, tree_hash(self.live))
+        self.assertEqual('needs_review', report['items'][0]['status'])
+
+    def test_stale_review_never_undoes_a_pin(self):
+        from scripts.learning_curator import dispatch
+
+        self.interrupt_exchange()
+        installed = tree_hash(self.live)
+        dispatch('pin', root=self.project, skill=self.live.name, source=self.live.relative_to(self.project).as_posix())
+        with patch.object(candidates, 'rollback_candidate') as restore:
+            self.assertEqual('needs_review', self.review(2)['items'][0]['status'])
+            self.assertEqual('needs_review', self.review(2)['items'][0]['status'])
+            restore.assert_not_called()
+        self.assertEqual(installed, tree_hash(self.live))
+
+    def test_changed_case_approval_closes_the_old_selection(self):
+        self.publish('Use the word correct.')
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        train = self.project / 'train.json'
+        train.write_text(train.read_text().replace('separate', 'updated'))
+        self.enroll()
+        with patch.object(periodic, 'review_inputs') as prepare:
+            self.assertEqual('stale_inputs', self.review(1)['status'])
+            prepare.assert_not_called()
+        self.assertEqual(frozen, cohort.read_bytes())
+        self.assertEqual('audited', self.review(2)['items'][0]['status'])
+        self.assertEqual('empty', self.review(3)['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_changed_validation_fixture_and_legacy_selection_need_a_fresh_review(self):
+        self.publish('Use the word correct.')
+        self.policy['automation'].pop('cases')
+        self.policy['skills'] = {self.live.name: {'train': 'train.json', 'holdout': 'holdout.json'}}
+        fixture = self.project / 'notes.txt'
+        fixture.write_text('first')
+        held = self.project / 'holdout.json'
+        data = json.loads(held.read_text())
+        data['evals'][0]['files'] = [{'source': str(fixture), 'destination': 'notes.txt'}]
+        write_json(held, data)
+        self.enroll()
+        self.interrupt_audit(1)
+        fixture.write_text('second')
+        self.enroll()
+        self.assertEqual('stale_inputs', self.review(1)['status'])
+        legacy = self.interrupt_audit(2)
+        selection = json.loads(legacy.read_text())
+        del selection['approval_hash']
+        write_json(legacy, selection)
+        self.assertEqual('stale_inputs', self.review(2)['status'])
+        self.assertFalse(self.quality_calls)
+        self.assertEqual('audited', self.review(3)['items'][0]['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_approval_withdrawn_while_checking_the_installed_version(self):
+        self.withdraw_restore('installed')
+
+    def test_approval_withdrawn_while_preparing_a_restore(self):
+        self.withdraw_restore('copy')
+
+    def withdraw_restore(self, point):
+        from scripts import learning_dispatch, learning_promotion
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        previous = self.interrupt_exchange()
+        installed = tree_hash(self.live)
+        config = learning.config_for(self.project)
+        marker = config['state'] / 'enabled'
+        held = marker.with_name('withheld')
+        rollback = learning_promotion.rollback
+        read, copy = Path.read_bytes, shutil.copy2
+        after = []
+
+        def watch(path):
+            data = read(path)
+            if held.exists() and path.name == 'SKILL.md':
+                after.append('read')
+            elif point == 'installed' and path == self.live / 'SKILL.md':
+                marker.rename(held)
+            return data
+
+        def snapshot(source, target, **kwargs):
+            if held.exists():
+                after.append('copy')
+            result = copy(source, target, **kwargs)
+            if point == 'copy' and marker.exists():
+                marker.rename(held)
+            return result
+
+        def interrupt(*args, **kwargs):
+            with patch.object(Path, 'read_bytes', watch), patch.object(shutil, 'copy2', snapshot):
+                return rollback(*args, **kwargs)
+
+        before = set((config['state'] / 'promotion').glob('*/snapshots/*'))
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(learning_promotion, 'rollback', side_effect=interrupt), self.assertRaises(InspectionStopped)):
+            self.review(2)
+        self.assertTrue(held.exists())
+        self.assertEqual(installed, tree_hash(self.live))
+        self.assertEqual(after, [])
+        self.assertEqual(before, set((config['state'] / 'promotion').glob('*/snapshots/*')))
+        held.rename(marker)
+        self.assertEqual('publication_restored', self.review(2)['items'][0]['status'])
+        self.assertEqual(previous, tree_hash(self.live))
+
+    def test_withdrawal_after_the_selected_train_manifest_stops_before_fixtures(self):
+        self.interrupt_inputs('manifest')
+
+    def test_withdrawal_in_skill_validation_stops_before_the_holdout(self):
+        self.interrupt_inputs('validation')
+
+    def test_withdrawal_after_the_first_fixture_copy_stops_before_hashing_it(self):
+        self.interrupt_inputs('copy')
+
+    def test_withdrawal_between_evidence_queries_stops_before_protected_cases(self):
+        self.interrupt_inputs('evidence')
+
+    def test_temporarily_missing_validation_fixture_keeps_the_same_review(self):
+        self.interrupt_inputs('missing')
+
+    def test_withdrawal_between_runner_fixture_copies_resumes_the_audit(self):
+        self.interrupt_inputs('runner')
+
+    def test_interrupted_fixture_named_like_a_request_is_still_only_input(self):
+        self.interrupt_inputs('runner', destination='request.pending.json')
+
+    def test_missing_frozen_fixture_does_not_finish_the_selected_review(self):
+        self.interrupt_inputs('frozen-missing')
+
+    def test_missing_evaluation_manifest_does_not_finish_the_selected_review(self):
+        self.interrupt_inputs('missing-evals')
+
+    def test_missing_approved_dataset_during_runner_consent_does_not_seal_a_result(self):
+        self.interrupt_inputs('missing-at-consent')
+
+    def test_explicit_review_identifies_a_missing_dataset_without_claiming_approval_changed(self):
+        self.publish('Use the word correct.')
+        self.interrupt_audit(1)
+        (self.project / 'train.json').unlink()
+        item, = self.review(1)['items']
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('train.json', item['reason'])
+        self.assertEqual(self.quality_calls, [])
+
+    def test_absent_approved_dataset_inside_live_skill_pauses_instead_of_finishing_as_an_edit(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        proposal = self.home / 'proposal'
+        proposal.mkdir()
+        shutil.copy2(self.project / 'train.json', proposal / 'train.json')
+        self.publish('Use the word correct.')
+        dataset = self.live / 'train.json'
+        skills = self.policy['skills'] = self.policy['automation'].pop('cases')
+        skills['fixture-skill']['train'] = dataset.relative_to(self.project).as_posix()
+        self.enroll()
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        dataset.rename(self.home / 'withheld')
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch('scripts.learning_periodic_evaluation.run_quality') as run,
+              self.assertRaises(InspectionStopped)):
+            periodic.run_review(config, db, 1)
+        run.assert_not_called()
+        (self.home / 'withheld').rename(dataset)
+        self.assertEqual(frozen, cohort.read_bytes())
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(len(self.quality_calls), 1)
+
+    def test_interrupted_launch_does_not_seal_an_incomplete_benchmark(self):
+        self.interrupt_inputs('launch')
+
+    def test_withdrawal_during_last_manifest_read_prevents_the_native_grant(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+        from scripts.runtime import model_consent
+
+        self.publish('Use the word correct.')
+        config = learning.config_for(self.project)
+        enabled = config['state'] / 'enabled'
+        reads, grants = [], []
+        read = Path.read_bytes
+
+        def capture(path):
+            data = read(path)
+            if path == self.project / 'holdout.json':
+                reads.append(path)
+                if len(reads) == 2:
+                    enabled.rename(enabled.with_name('withheld'))
+            return data
+
+        with learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True):
+            reader = periodic.review_reader(config, db)
+            worker = learning_dispatch.current()
+            with (model_consent(lambda: periodic._require_current(config, reader=reader)),
+                  patch.object(worker, 'demand', return_value=False), patch.object(Path, 'read_bytes', capture),
+                  self.assertRaises(InspectionStopped)):
+                worker.grant(lambda: grants.append(True))
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(grants, [])
+
+    def interrupt_inputs(self, point, *, destination=None):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.publish('Use the word correct.')
+        auto = self.policy['automation']
+        auto.update(auto_apply=False, periodic_review={'mode': 'audit'})
+        if point in {'validation', 'missing'}:
+            self.policy['skills'] = auto.pop('cases')
+        for split in ('train', 'holdout'):
+            fixture = self.project / f'{split}.txt'
+            write_json(fixture, {'example': split})
+            path = self.project / f'{split}.json'
+            data = json.loads(path.read_text())
+            data['evals'][0]['files'] = [{'source': str(fixture), 'destination': destination or fixture.name}]
+            write_json(path, data)
+        self.enroll()
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        watched = self.project / 'train.txt' if point == 'missing' else config['state'] / 'enabled'
+        if point == 'missing-at-consent':
+            watched = self.project / 'train.json'
+        held = watched.with_name('withheld')
+        after = []
+        prepare, read, copy = periodic.review_inputs, Path.read_bytes, shutil.copy2
+        original_open = Path.open
+
+        def opening(path, *args, **kwargs):
+            if point == 'missing-evals' and path.name == 'evals.json' and path.exists() and not args:
+                raise FileNotFoundError('Frozen manifest unavailable')
+            if held.exists() and path.name == destination and 'snapshots' in path.parts:
+                after.append(path.name)
+            return original_open(path, *args, **kwargs)
+
+        def observe(path):
+            if held.exists() and path.name in {'holdout.json', 'train.txt', 'holdout.txt'}:
+                after.append(path.name)
+            data = read(path)
+            if path.name == 'train.json' and point in {'manifest', 'validation'} and watched.exists():
+                watched.rename(held)
+            return data
+
+        def copying(src, dst, **kwargs):
+            if held.exists():
+                after.append('copy')
+            if point == 'frozen-missing' and 'audit-codex' in dst.parts:
+                raise FileNotFoundError('Frozen input unavailable')
+            result = copy(src, dst, **kwargs)
+            if (point == 'copy' or point == 'runner' and 'audit-codex' in dst.parts) and watched.exists():
+                watched.rename(held)
+            return result
+
+        def trace(sql):
+            if 'FROM evidence WHERE' in sql or 'FROM protected_session_cases' in sql:
+                if held.exists():
+                    after.append('query')
+                elif point == 'evidence':
+                    watched.rename(held)
+
+        def selected(*args):
+            if point == 'missing':
+                watched.rename(held)
+            db.set_trace_callback(trace)
+            try:
+                with patch.object(Path, 'read_bytes', observe):
+                    return prepare(*args)
+            finally:
+                db.set_trace_callback(None)
+
+        def before_launch(*args, **kwargs):
+            if watched.exists():
+                watched.rename(held)
+            if point == 'missing-at-consent':
+                periodic._require_current(config, reader=periodic.review_reader(config, db))
+            raise InspectionStopped
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(periodic, 'review_inputs', side_effect=selected),
+              patch.object(Path, 'open', opening),
+              patch.object(shutil, 'copy2', copying),
+              patch('scripts.run_quality_eval.run_model', side_effect=before_launch) as launch,
+              patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=OSError),
+              self.assertRaises(InspectionStopped)):
+            periodic.run_review(config, db, 1)
+        self.assertEqual(launch.call_count, int(point in {'launch', 'missing-at-consent'}))
+        self.assertEqual(held.exists(), point not in {'frozen-missing', 'missing-evals'})
+        self.assertEqual(after, [])
+        self.assertFalse(list(cohort.parent.rglob('benchmark.json')))
+        if point in {'evidence', 'manifest', 'missing', 'copy', 'validation'}:
+            self.assertFalse(list(cohort.parent.rglob('evals.json')))
+        self.assertEqual(frozen, cohort.read_bytes())
+        if held.exists():
+            held.rename(watched)
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(len(self.quality_calls), 1)
+
+    def test_same_approval_resumes_after_temporary_loss(self):
+        from scripts import learning_dispatch
+
+        self.publish('Use the word correct.')
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        train = self.project / 'train.json'
+        moved = train.rename(self.project / 'unavailable')
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              self.assertRaises(learning_dispatch.Deferred)):
+            self.review(1)
+        self.assertEqual(frozen, cohort.read_bytes())
+        moved.rename(train)
+        self.enroll()
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
+    def test_input_change_preserves_a_finished_audit(self):
+        self.publish('Use the word correct.')
+        save = periodic._write_report
+
+        def stop_after_commit(directory, report):
+            save(directory, report)
+            if report['items'][0].get('finished'):
+                raise KeyboardInterrupt
+
+        with patch.object(periodic, '_write_report', side_effect=stop_after_commit), self.assertRaises(KeyboardInterrupt):
+            self.review(1)
+        held = self.project / 'holdout.json'
+        held.write_text(held.read_text().replace('separate', 'updated'))
+        self.enroll()
+        report = self.review(1)
+        self.assertEqual('stale_inputs', report['status'])
+        self.assertTrue(report['items'][0]['finished'])
+        self.assertEqual('audited', report['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(1, len(self.quality_calls))
+
     def test_owner_opt_out_cancels_frozen_reconsideration_before_new_calls(self):
         from scripts.learning_defaults import PREFERENCES
 
@@ -276,6 +725,7 @@ class PeriodicReviewTest(unittest.TestCase):
                        'start': {'before_hash': None, 'before_path': None},
                        'events': ['published-event']}],
             'policy_hash': config['fingerprint'],
+            'approval_hash': periodic.approval_hash(config),
         })
 
         with (learning.connection(config) as db,
@@ -387,6 +837,293 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(2)['items'][0]['status'], 'applied')
         self.assertEqual(self.review(3)['status'], 'empty')
         self.assertEqual(len(self.quality_calls), 3)
+
+    def test_reopen_only_spends_on_a_new_reproduced_training_problem(self):
+        publication = self.publish('Use the word pending.')
+        version = publication['candidate_hash']
+        config = learning.config_for(self.project)
+
+        self.optimize = self.no_change
+
+        def record(turn, reason):
+            with learning.connection(config) as db:
+                learning.record(db, turn, 'fixture-skill', version, 'session', 'codex', 's', turn,
+                                'family', 'train', 'failure', reason, reproducible=True)
+                db.commit()
+
+        record('bad', 'Missing the literal.')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        # A previous release tied this proposal to the evidence hash in its cohort.
+        reviews = config['state'] / 'periodic-reviews'
+        plan, = json.loads((reviews / '1/cohort.json').read_text())['plans']
+        audit, = (reviews / 'artifacts').glob('*/codex.json')
+        settings = config['skills'][self.live.name]
+        old_key = periodic.fingerprint([audit.parent.name, {'train': 'Missing the literal.'},
+                                        plan['evidence_hash'], None, settings.get('optimizer'), settings.get('editable')])
+        self.assertTrue((reviews / 'artifacts' / old_key / 'proposal.json').is_file())
+        with learning.connection(config) as db:
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(learning_periodic_seen)')}
+            if 'optimizer_basis' in columns:
+                db.execute('ALTER TABLE learning_periodic_seen DROP COLUMN optimizer_basis')
+            db.commit()
+        # A new observation can change the live estimate without changing the draft.
+        record('repeat', 'Missing the literal.')
+        self.review(2)
+        record('again', 'Missing the literal.')
+        self.review(3)
+        self.assertEqual((len(self.quality_calls), len(self.optimizer_calls)), (1, 1))
+        record('new', 'The literal was printed in the wrong file.')
+        self.assertEqual(self.review(4)['items'][0]['status'], 'no_change')
+        self.assertEqual((len(self.quality_calls), len(self.optimizer_calls)), (1, 2))
+        self.assertIn('wrong file', self.optimizer_calls[-1])
+
+    def _record_correction(self, config, *, profile=None):
+        from scripts.learning_observations import save_feedback
+
+        harness = 'hermes' if profile else 'codex'
+        with patch.object(learning, 'wake'):
+            for turn, role, content in [('task', 'user', 'Write an output.'), ('task', 'assistant', 'Output recorded.'),
+                                        ('reply', 'user', 'Fixture follow-up.'), ('reply', 'assistant', 'Acknowledged.')]:
+                loaded = learning.source_inventory(config, hermes=bool(profile)) if (turn, role) == ('task', 'assistant') else []
+                learning.observe(self.project, harness, 's', turn, role, content, loaded, hermes_home=profile)
+        with learning.connection(config) as db:
+            text = 'Use the required literal instead. [skillcraft-case:train]'
+            self.assertTrue(learning.record_feedback(db, harness, 's', 'reply', 'task', text, kind='correction'))
+            save_feedback(db, harness, 's', 'reply', 'task', text, 'correction')
+            db.commit()
+
+    def test_consumed_session_correction_does_not_return_as_an_observation(self):
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning.record(db, 'prior', self.live.name, version, 'ab', 'codex', 's', 'task',
+                            'family', 'train', 'failure', 'Missing the literal.', True)
+            db.commit()
+        self._record_correction(config)
+        with learning.connection(config) as db:
+            db.execute('UPDATE evidence SET consumed=1')
+            db.commit()
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_consumed_imported_hermes_correction_does_not_reopen_improve(self):
+        version = self.publish('Use the word pending.')['candidate_hash']
+        profile = self.home / 'hermes'
+        profile.mkdir()
+        self.assertEqual(learning.main(['--hermes-home', str(profile), 'enable', str(self.project), '--auto-import']), 0)
+        config = learning.config_for(self.project)
+        self._record_correction(learning.config_for(self.project, hermes_home=profile), profile=profile)
+        with learning.connection(config) as db:
+            learning.record(db, 'prior', self.live.name, version, 'ab', 'codex', 's', 'task',
+                            'family', 'train', 'failure', 'Missing the literal.', True)
+            db.commit()
+        with patch.object(learning, 'wake'):
+            imported = learning.import_hermes(self.project, profile)
+        self.assertEqual((imported['imported'], imported['observations']), (1, 1))
+        with learning.connection(config) as db:
+            db.execute('UPDATE evidence SET consumed=1')
+            db.commit()
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_imported_receipt_does_not_hide_a_different_retained_correction(self):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        native = ['hermes', 's', 'reply', 'task', self.live.name, 'correction']
+        identity = sha256(json.dumps(native, separators=(',', ':')).encode()).hexdigest()
+        with learning.connection(config) as db:
+            learning.record(db, 'hermes-import:' + identity, self.live.name, version, 'session', 'hermes', 's',
+                            'task', 'family', 'train', 'correction', 'Use the first literal.', True)
+            db.execute("UPDATE evidence SET consumed=1")
+            # A different profile can have the same native IDs, with different retained feedback.
+            write_observation(db, 'hermes', 's', 'task', 'reply', 'correction', self.live.name, 'family',
+                              bindings={self.live.name: version}, case_id='train', excerpt='Use the second literal.',
+                              details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': 'reply'})
+            db.commit()
+        self.optimize = self.no_change
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        self.assertIn('Use the second literal.', self.optimizer_calls[0])
+        self.assertNotIn('Use the first literal.', self.optimizer_calls[0])
+
+    def test_truncated_hermes_correction_cannot_prove_an_imported_receipt_matches(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        prefix = 'x' * LEGACY_EXCERPT_LIMIT
+        self._check_distinct_corrections(prefix, prefix + ' first.')
+
+    def test_imported_correction_is_not_equal_to_the_prefix_before_a_null_character(self):
+        self._check_distinct_corrections('Keep the literal.', 'Keep the literal.\x00 Additional correction.')
+
+    def _check_distinct_corrections(self, prefix, note):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        native = ['hermes', 's', 'reply', 'task', self.live.name, 'correction']
+        identity = sha256(json.dumps(native, separators=(',', ':')).encode()).hexdigest()
+        with learning.connection(config) as db:
+            learning.record(db, 'hermes-import:' + identity, self.live.name, version, 'session', 'hermes', 's',
+                            'task', 'family', 'train', 'correction', note)
+            write_observation(db, 'hermes', 's', 'task', 'reply', 'correction', self.live.name, 'family',
+                              bindings={self.live.name: version}, case_id='train', excerpt=prefix,
+                              details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': 'reply'})
+            db.execute("UPDATE evidence SET consumed=1")
+            self.assertEqual(len(periodic._evidence(db, config, self.live.name, version)), 1)
+            db.execute("UPDATE evidence SET consumed=0")
+            db.commit()
+        self.optimize = self.no_change
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute("SELECT consumed FROM evidence WHERE origin='session'").fetchone()[0], 0)
+
+    def test_periodic_consumes_only_the_original_correction_when_reproduction_came_later(self):
+        from scripts import learning_worker
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        self.policy['skills'] = {self.live.name: {'train': 'train.json', 'holdout': 'holdout.json'}}
+        self.enroll()
+        config = learning.config_for(self.project)
+        self._record_correction(config)
+        with learning.connection(config) as db:
+            self.assertEqual(db.execute("SELECT reproducible FROM evidence WHERE kind='correction'").fetchone()[0], 0)
+        self.optimize = self.no_change
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            learning.record(db, 'later', self.live.name, version, 'ab', 'codex', 's', 'later',
+                            'new-family', 'train', 'failure', 'A different problem.', True)
+            learning.queue(db, 'later')
+            db.commit()
+        with patch.object(learning_worker, 'run_model', side_effect=self.no_change):
+            learning_worker.work(config)
+        self.assertEqual(len(self.optimizer_calls), 2)
+        self.assertIn('A different problem.', self.optimizer_calls[-1])
+        self.assertNotIn('Use the required literal instead.', self.optimizer_calls[-1])
+
+    def test_periodic_use_of_observation_only_does_not_consume_a_later_correction(self):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+
+        def correction(db, turn):
+            write_observation(db, 'codex', 's', 'task', turn, 'correction', self.live.name, 'family',
+                              bindings={self.live.name: version}, case_id='train', excerpt=f'Fix the literal in {turn}.',
+                              details={'prompt': 'Write an output.', 'answer': 'Done.', 'review_turn': turn})
+            db.commit()
+
+        self.optimize = self.no_change
+        with learning.connection(config) as db:
+            correction(db, 'first')
+        self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            correction(db, 'second')
+            fresh = periodic._evidence(db, config, self.live.name, version)
+            self.assertEqual([row['note'] for row in fresh], ['Fix the literal in second.'])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE kind='correction'").fetchone()[0], 2)
+        self.review(2)
+        self.assertEqual(len(self.optimizer_calls), 2)
+        self.assertIn('second', self.optimizer_calls[-1])
+
+    def _pause_before_improve(self):
+        from scripts import learning_dispatch
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning.record(db, 'first', self.live.name, version, 'session', 'codex', 's', 't',
+                            'family', 'train', 'failure', 'Detail from original turn.', True)
+            db.commit()
+        with patch.object(periodic, '_review_item', side_effect=learning_dispatch.Deferred('opencode_unavailable')):
+            self.assertEqual(self.review(1)['status'], 'opencode_unavailable')
+        return config
+
+    def test_resumed_improve_skips_evidence_already_handled_by_scheduled_learning(self):
+        config = self._pause_before_improve()
+        with learning.connection(config) as db:
+            db.execute("UPDATE evidence SET consumed=1 WHERE witness='first'")
+            db.commit()
+        self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_resumed_improve_rechecks_late_holdout_relations(self):
+        from scripts.learning_observations import write_observation
+
+        config = self._pause_before_improve()
+        with learning.connection(config) as db:
+            write_observation(db, 'codex', 's', 't', 'later', 'success', self.live.name, 'family',
+                              details={'proof': {'provenance': 'native', 'input_rows_sha256': ['protected-row']}})
+            db.commit()
+        with patch('scripts.learning_experience.protected_row_hashes', return_value={'protected-row'}):
+            self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+        self.assertEqual(self.optimizer_calls, [])
+
+    def test_consumed_case_does_not_spend_twice_via_a_parallel_artifact_receipt(self):
+        from scripts.learning_observations import write_observation
+
+        publication = self.publish('Use the word pending.')
+        version = publication['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning.record(db, 'artifact:codex:s:bad:digest:failure', 'fixture-skill', version, 'tool_check', 'codex', 's', 'bad',
+                            'family', 'train', 'failure', 'Missing literal.', reproducible=True)
+            db.execute("UPDATE evidence SET consumed=1 WHERE origin='tool_check'")
+            write_observation(db, 'codex', 's', 'bad', 'digest:failure', 'failure', 'fixture-skill', 'family',
+                              bindings={'fixture-skill': version}, case_id='train')
+            db.commit()
+        with patch('scripts.learning_reflection._evidence', return_value=True):
+            self.assertEqual(self.review(1)['items'][0]['status'], 'audited')
+            self.assertEqual(self.optimizer_calls, [])
+            with learning.connection(config) as db:
+                # Another artifact on the same turn is still eligible for follow-up.
+                write_observation(db, 'codex', 's', 'bad', 'other:failure', 'failure', 'fixture-skill', 'family',
+                                  bindings={'fixture-skill': version}, case_id='train')
+                db.commit()
+            self.review(2)
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_consumed_mirrored_check_does_not_silence_another_profile(self):
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db, patch('scripts.learning_reflection._evidence', return_value=True):
+            for profile in ('first', 'second'):
+                witness = json.dumps(['hermes', 's', 't', 'proof:failure', 'failure', profile], separators=(',', ':'))
+                db.execute("""INSERT INTO observations
+                    (witness,harness,session,turn,kind,topic,skill,version,independent,case_id,excerpt,details)
+                    VALUES (?,'hermes','s','t','failure','fixture-skill','fixture-skill',?,'family','train',?,?)""",
+                           (witness, version, profile, json.dumps({'hermes_profile': profile})))
+                if profile == 'first':
+                    learning.record(db, 'hermes-tool-check:' + witness, 'fixture-skill', version, 'tool_check',
+                                    'hermes', 's', 't', 'family', 'train', 'failure', 'No literal.', True)
+                    db.execute("UPDATE evidence SET consumed=1 WHERE origin='tool_check'")
+            db.commit()
+        with patch('scripts.learning_reflection._evidence', return_value=True):
+            self.review(1)
+        prompt, = self.optimizer_calls
+        training, = json.loads(prompt.split('\n', 1)[1])['training_checks']
+        self.assertEqual(training['evidence'], 'second')
+
+    def test_periodic_first_finishes_only_the_artifact_actually_used(self):
+        from scripts.learning_observations import write_observation
+
+        version = self.publish('Use the word pending.')['candidate_hash']
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            for case in ('train', 'holdout'):
+                event = case + ':failure'
+                learning.record(db, 'artifact:codex:s:t:' + event, 'fixture-skill', version, 'tool_check',
+                                'codex', 's', 't', 'family', case, 'failure', 'Missing literal.', True)
+                write_observation(db, 'codex', 's', 't', event, 'failure', 'fixture-skill', 'family',
+                                  bindings={'fixture-skill': version}, case_id=case)
+            db.commit()
+
+        self.optimize = self.no_change
+        with patch('scripts.learning_reflection._evidence', return_value=True):
+            self.assertEqual(self.review(1)['items'][0]['status'], 'no_change')
+        with learning.connection(config) as db:
+            self.assertEqual(dict(db.execute("SELECT case_id,consumed FROM evidence")), {'train': 1, 'holdout': 0})
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observations WHERE skill='fixture-skill'").fetchone()[0], 2)
 
     def test_periodic_optimizer_omits_holdout_copies_in_frozen_skill(self):
         references = self.home / 'proposal' / 'references'

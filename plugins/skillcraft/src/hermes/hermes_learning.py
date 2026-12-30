@@ -1,6 +1,7 @@
 """Capture verified skill reads from local Hermes turns."""
 
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -8,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 from threading import Lock
@@ -79,6 +81,49 @@ def run_learning(home, verb, *args, payload=None, interactive=False):
 def final_reply(message):
     return (isinstance(message, dict) and message.get('role') == 'assistant'
             and not message.get('tool_calls') and message.get('phase') != 'commentary')
+
+
+def first_user_uid(history):
+    if not isinstance(history, (tuple, list)):
+        return None
+    uid = None
+    for row in history:
+        if not isinstance(row, dict):
+            return None
+        role = row.get('role')
+        if role == 'user':
+            if uid or row.get('display_kind') not in (None, '', 'user'):
+                return None
+            uid = _native_call_id(row.get('message_uid'))
+            if uid is None:
+                return None
+        elif uid is None and role not in ('system', 'developer'):
+            return None
+    return uid
+
+
+def session_created_ms(home, session, opened_ms):
+    """Read only the metadata of the current native session after enrollment."""
+    database = home / 'state.db'
+    try:
+        if database.is_symlink() or not database.is_file():
+            return None
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            row = db.execute(
+                'SELECT started_at, source, created_source, parent_session_id, ended_at, '
+                'message_count, rewind_count, archived FROM sessions WHERE id=?', (session,),
+            ).fetchone()
+        if row is not None:
+            created, source, origin, parent, ended, messages, rewinds, archived = row
+            if (source in {'local', 'cli', 'tui', 'gui', 'desktop'} and origin in LOCAL_SURFACES
+                    and not parent and ended is None and messages in (0, 1) and rewinds == archived == 0
+                    and type(created) in (float, int) and 0 < created < 2**53 / 1000):
+                millis = int(created * 1000)
+                if 0 < millis <= opened_ms:
+                    return millis
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        pass
+    return None
 
 
 def prior_reply_uid(history, prompt):
@@ -509,6 +554,8 @@ class Turn:
     lifecycle_loads: dict = field(default_factory=dict)
     started_at_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)
     started_tick: int = field(default_factory=lambda: monotonic_ns() // 1_000_000)
+    fresh_session_ms: int = None
+    first_user_uid: str = None
     routes: set = field(default_factory=set)
     api_usage: dict = field(default_factory=dict)
     step_aliases: dict = field(default_factory=dict)
@@ -557,6 +604,7 @@ class Learning:
         self.context = context
         self.get_home = get_home
         self.sessions = OrderedDict()
+        self.created_sessions = OrderedDict()
         self.python_notices = OrderedDict()
         self.lock = Lock()
         self.lifecycle_at_turn_start = False
@@ -573,19 +621,32 @@ class Learning:
                 key = f'_skillcraft_turns_{os.getpid()}_{identity}'
                 state = ModuleType(key)
                 state.sessions, state.lock, state.python_notices = self.sessions, self.lock, self.python_notices
+                state.created_sessions = self.created_sessions
                 state = sys.modules.setdefault(key, state)
                 self.sessions, self.lock = state.sessions, state.lock
                 self.python_notices = state.python_notices
+                self.created_sessions = state.created_sessions
         except (AttributeError, OSError, TypeError, ValueError):
             pass
 
     def session_opened(self, *, platform=None, reason=None, session_id=None, **_):
         if (platform not in LOCAL_SURFACES or reason not in {'create', 'resume'}
-                or sys.platform != 'darwin' or not PACKAGE_VALID or not python_runtime.supported(sys.version_info)
+                or not PACKAGE_VALID or not python_runtime.supported(sys.version_info)
                 or os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1'):
             return
         try:
             profile = self.get_home().resolve(strict=True)
+            if _native_call_id(session_id):
+                with self.lock:
+                    key = profile, session_id
+                    if reason == 'create' and key not in self.sessions:
+                        self.created_sessions.setdefault(key, time_ns() // 1_000_000)
+                        if len(self.created_sessions) > MAX_SESSIONS:
+                            self.created_sessions.popitem(last=False)
+                    else:
+                        self.created_sessions.pop(key, None)
+            if sys.platform != 'darwin':
+                return
             script = SCRIPT.with_name('learning_agent_lifecycle.py')
             if not _trusted_owner_plugin(profile):
                 return
@@ -692,7 +753,7 @@ class Learning:
             return None
 
     def start(self, *, session_id=None, turn_id=None, user_message=None,
-              parent_session_id=None, conversation_history=None, task_id=None, **kwargs):
+              parent_session_id=None, conversation_history=None, task_id=None, is_first_turn=None, **kwargs):
         started_tick = monotonic_ns() // 1_000_000
         started_at_ms = time_ns() // 1_000_000
         key = self.key(session_id, turn_id)
@@ -722,6 +783,7 @@ class Learning:
         with self.lock:
             self.python_notices.pop(key, None)
             prior = self.sessions.get(key)
+            opened = self.created_sessions.pop(key, None)
             if prior and (prior.id == turn_id or turn_id in prior.prior_turn_ids):
                 return
             if prior and not (prior.finished or prior.abandoned) and not self.abandon(key, prior):
@@ -762,6 +824,16 @@ class Learning:
             prior_turn_ids = prior.prior_turn_ids if prior else set()
             if prior:
                 prior_turn_ids.add(prior.id)
+            first_uid = created = None
+            if opened and not prior and is_first_turn is True and enrollment.get('followup_comparisons') is True:
+                try:
+                    if not any(callable(origin := getattr(self.context, name, None)) and origin()
+                               for name in ('fork_origin', 'turn_origin', 'in_delegated_child')):
+                        first_uid = first_user_uid(conversation_history)
+                        if first_uid:
+                            created = session_created_ms(key[0], key[1], opened)
+                except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                    LOG.debug('Could not verify the Hermes session creation metadata', exc_info=True)
             self.sessions[key] = Turn(turn_id, project, inventory, enrollment.get('auto_import', False),
                                       user_message=user_message,
                                       provider_hint=timing.get('provider'),
@@ -771,6 +843,7 @@ class Learning:
                                       prior_views=prior_views, prior_ids=prior_ids, prior_call_hashes=set(receipts),
                                       prior_turn_ids=prior_turn_ids,
                                       task_id=_native_call_id(task_id), started_at_ms=started_at_ms,
+                                      fresh_session_ms=created, first_user_uid=first_uid,
                                       started_tick=started_tick)
             self.sessions.move_to_end(key)
             if len(self.sessions) > MAX_SESSIONS:
@@ -1060,13 +1133,16 @@ class Learning:
                 loaded = dict(turn.loaded)
                 loaded.update((entry['path'], entry) for entry, source_id in turn.verified_views.values()
                               if source_id not in turn.tool_events)
+                journal = turn.journal(finished_at_ms, end_tick=end_tick)
+                if turn.fresh_session_ms and first_user_uid(conversation_history) == turn.first_user_uid:
+                    journal['fresh_session_ms'] = turn.fresh_session_ms
                 receipt, _ = self.record(key, turn.id, turn.project, 'assistant', assistant_response,
                                             loaded=loaded.values(),
                                             uid=uid if isinstance(uid, str) and uid else None,
                                             model_steps=len(turn.model_steps),
                                             tool_events=tool_events,
                                             capture_facts={
-                                                'journal': turn.journal(finished_at_ms, end_tick=end_tick),
+                                                'journal': journal,
                                                 'available': [Path(path).parent.name for path in list(turn.inventory)[:128]],
                                                 'native_loaded': list(turn.lifecycle_loads),
                                                 'reused_after_patch': [name for name, reused in turn.lifecycle_loads.items()

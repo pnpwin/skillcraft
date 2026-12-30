@@ -140,9 +140,40 @@ def record_publication(state_dir: Path, record: dict, *, origin: str) -> dict:
     return event
 
 
+def _catalog_matches(catalog, after):
+    return (isinstance(catalog, dict) and catalog.get("verified") is True
+            and catalog.get("target_hash") == after)
+
+
+def _confirmed(record, event, candidate_id, targets):
+    """Only explicit, finished publications can start a prospective comparison."""
+    promotion = record.get("promotion")
+    target, name = record.get("target_path"), record.get("name")
+    after, before = record.get("candidate_hash"), record.get("source_hash")
+    return (isinstance(target, str) and name and targets.get(target) == name
+            and record.get("id") == candidate_id
+            and record.get("status") in ("applied_verified", "applied_checked")
+            and _catalog_matches(record.get("catalog"), after)
+            and isinstance(event, dict) and event.get("active") is True
+            and event.get("name") == name and event.get("event_id") == f"{candidate_id}:{after}"
+            and isinstance(promotion, dict) and promotion.get("pending", False) is False
+            and promotion.get("after_hash") == event.get("after_hash") == after
+            and promotion.get("before_hash") == event.get("before_hash") == before
+            and ((record.get("kind") == "new" and before is None and not event.get("before_path"))
+                 or (record.get("kind") == "revision" and before and before != after
+                     and record.get("source_path") == target)))
+
+
 def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[str] = (),
-                              recheck: Callable[[], None] | None = None) -> list[dict]:
-    """Return active events grouped by canonical target; parent owns its audit watermark."""
+                              recheck: Callable[[], None] | None = None,
+                              verified_targets: dict[str, str] | None = None,
+                              observe: Callable[[Path], None] | None = None) -> list[dict]:
+    """Group active events. Prospective sampling requires existing, catalog-verified snapshots."""
+    def matches(path, version, modes=None):
+        if observe:
+            observe(path)
+        return learning_promotion._matches_tree(path, version, modes, recheck=recheck)
+
     state = Path(state_dir).expanduser().absolute()
     if state.is_symlink():
         raise ValueError("publication_state_symlink")
@@ -160,6 +191,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
         record_path = entry / "candidate.json"
         if record_path.is_symlink() or not record_path.is_file():
             continue
+        if observe:
+            observe(record_path)
         try:
             record = json.loads(record_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -169,6 +202,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
         if recheck is not None:
             recheck()
         event = record.get("publication")
+        if verified_targets is not None and not _confirmed(record, event, entry.name, verified_targets):
+            continue
         if (not isinstance(event, dict)
                 and str(record.get("status", "")).startswith("applied_")
                 and isinstance(record.get("promotion"), dict)):
@@ -218,15 +253,21 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
         after_path = Path(event.get("after_path", ""))
         if not after_path.is_dir() or after_path.is_symlink() or not _inside(after_path, state):
             continue
-        if learning_promotion._tree_hash(after_path, recheck=recheck) != expected_after:
+        if verified_targets is not None and not _inside(after_path, state / "publications" / "snapshots"):
+            continue
+        if not matches(after_path, expected_after):
             continue
         before_path = event.get("before_path")
         if before_path:
             before = Path(before_path)
             if not before.is_dir() or before.is_symlink() or not _inside(before, state):
                 before_path = None
-            elif event.get("before_hash") and learning_promotion._tree_hash(before, recheck=recheck) != event["before_hash"]:
+            elif verified_targets is not None and not _inside(before, state / "publications" / "snapshots"):
                 before_path = None
+            elif event.get("before_hash") and not matches(before, event["before_hash"]):
+                before_path = None
+        if verified_targets is not None and event.get("before_hash") and not before_path:
+            continue
         visible = {key: event.get(key) for key in (
             "event_id", "name", "before_hash", "after_hash", "origin", "created_at")}
         visible["before_path"] = before_path
@@ -242,6 +283,8 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
                 recheck()
             if report_path.is_symlink() or not report_path.is_file():
                 continue
+            if observe:
+                observe(report_path)
             try:
                 report = json.loads(report_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -255,6 +298,14 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
                 recheck()
             target = Path(promotion.get("source", ""))
             after_hash = promotion.get("after_hash")
+            if verified_targets is not None:
+                catalogs = report.get("catalogs")
+                if (verified_targets.get(str(target)) != (report.get("skill") or target.name)
+                        or not isinstance(catalogs, dict) or not catalogs
+                        or not all(_catalog_matches(c, after_hash) for c in catalogs.values())
+                        or promotion.get("pending") or not promotion.get("before_hash")
+                        or promotion["before_hash"] == after_hash):
+                    continue
             after_path_value = promotion.get("candidate_snapshot")
             if not target.is_absolute() or not after_hash or not after_path_value:
                 continue
@@ -265,12 +316,14 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
             if target.is_symlink() or not canonical_target.is_dir():
                 continue
             after_path = Path(after_path_value)
-            if (after_path.is_symlink() or not after_path.is_dir() or not _inside(after_path, state)
-                    or not learning_promotion._matches_tree(after_path, after_hash,
-                                                             promotion.get("after_modes"), recheck=recheck)):
+            if verified_targets is not None and not _inside(after_path, state / "snapshots"):
                 continue
-            after_path = _snapshot(state, after_path, after_hash, promotion.get("after_modes"),
-                                    name=report.get("skill") or target.name, recheck=recheck)
+            if (after_path.is_symlink() or not after_path.is_dir() or not _inside(after_path, state)
+                    or not matches(after_path, after_hash, promotion.get("after_modes"))):
+                continue
+            if verified_targets is None:
+                after_path = _snapshot(state, after_path, after_hash, promotion.get("after_modes"),
+                                       name=report.get("skill") or target.name, recheck=recheck)
             relative = report_path.relative_to(state).as_posix()
             event_id = "legacy:" + hashlib.sha256(f"{relative}\0{after_hash}".encode()).hexdigest()
             if event_id in excluded:
@@ -283,14 +336,19 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
                 try:
                     resolved_backup = backup.resolve(strict=True)
                     resolved_backup.relative_to(state.resolve(strict=True))
+                    if verified_targets is not None and not _inside(backup, state / "snapshots"):
+                        continue
                     if (not backup.is_symlink() and backup.is_dir()
-                            and learning_promotion._tree_hash(backup, recheck=recheck) == promotion.get("before_hash")
+                            and matches(backup, promotion.get("before_hash"))
                             and learning_promotion.tree_modes(backup) == promotion.get("before_modes")):
-                        before_path = str(_snapshot(state, backup, promotion["before_hash"],
+                        before_path = str(resolved_backup if verified_targets is not None else
+                                          _snapshot(state, backup, promotion["before_hash"],
                                                     promotion.get("before_modes"),
                                                     name=report.get("skill") or target.name, recheck=recheck))
                 except (OSError, ValueError):
                     pass
+            if verified_targets is not None and not before_path:
+                continue
             visible = {
                 "event_id": event_id,
                 "name": report.get("skill") or target.name,
@@ -308,7 +366,7 @@ def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[
         events.sort(key=lambda event: (event.get("created_at") or 0, event["event_id"]))
         current = Path(target)
         if (current.is_symlink() or not current.is_dir()
-                or not events or learning_promotion._tree_hash(current, recheck=recheck) != events[-1]["after_hash"]):
+                or not events or not matches(current, events[-1]["after_hash"])):
             continue
         result.append({"target": target, "events": events})
     return result

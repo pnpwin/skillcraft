@@ -234,14 +234,14 @@ def protected_row_hashes(config, *, projections=None, recheck=None):
     return hashes
 
 
-def holdout_resource_guard(config):
+def holdout_resource_guard(config, *, recheck=None):
     """Check approved paths and complete byte or JSON copies before composing a prompt."""
     from scripts.grade import _row_counts, projected_rows, row_multiset_digest
 
     paths = protected_file_paths(config)
     files = protected_file_hashes(config)
     projections = {}
-    rows = protected_row_hashes(config, projections=projections)
+    rows = protected_row_hashes(config, projections=projections, recheck=recheck)
 
     def protected(path, saved):
         if path in paths or (saved is not None and files and sha256(saved).hexdigest() in files):

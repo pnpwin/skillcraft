@@ -872,6 +872,7 @@ class ContinuousTests(unittest.TestCase):
     def test_explicit_worker_keeps_a_denied_retry_out_of_the_plan_while_the_journal_is_busy(self):
         from scripts import learning_history_repeated as repeated
 
+        self.assertIs(repeated.run_model, runtime.run_model)
         for transaction in ('BEGIN', 'BEGIN IMMEDIATE'):
             with self.subTest(transaction=transaction):
                 case = self.fixture(policy={'auto_apply': False})

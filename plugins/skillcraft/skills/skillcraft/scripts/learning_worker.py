@@ -772,14 +772,16 @@ def _scheduled_training_evidence(config, db, rows):
     if not rows:
         return rows
     from scripts.learning_reflection import _holdout_cases, _holdout_relation_turns, _relation_holdout_turn, _without_holdout
+    from scripts.learning_followup_holdout import training_rows
 
     if (config.get('automation') or {}).get('reflect') is not True:
+        rows = training_rows(db, rows, config=config)
         relation_turns = _holdout_relation_turns(db, config)
         return [row for row in rows if not _relation_holdout_turn(row, relation_turns)]
 
     holdout = _holdout_cases(config, db)
     if not holdout:
-        return rows
+        return training_rows(db, rows, config=config)
     projected = ({**dict(row), 'excerpt': row['note'], 'details': '{}'} for row in rows)
     eligible = {row['id'] for row in _without_holdout(db, projected, holdout, config=config)}
     eligible_turns = {}
@@ -812,6 +814,8 @@ def _scheduled_session_inputs(config, db, name, version, rows):
     if (config.get('automation') or {}).get('reflect') is True:
         observed = _without_holdout(db, observed, _holdout_cases(config, db), config=config)
     else:
+        from scripts.learning_followup_holdout import training_rows
+        observed = training_rows(db, observed, config=config)
         relation_turns = _holdout_relation_turns(db, config)
         observed = [row for row in observed if not _relation_holdout_turn(row, relation_turns, json.loads(row['details']))]
     cases = [case for split in derived_cases(observed) for case in split]
@@ -1503,6 +1507,7 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
                                         scheduled=scheduled, metadata_stamp=metadata_stamp)
 
             report['promotion'] = promote(source, candidate, version, config['state'],
+                                          curator_root=config['root'],
                                           track_directory_identity=scheduled,
                                           expected_candidate_hash=candidate_hash,
                                           expected_source_modes=source_modes,
@@ -1623,6 +1628,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                         or tree_modes(candidate) != intent.get('candidate_modes')):
                     raise ValueError('Verified activation no longer matches the current policy or package')
                 promote(source, candidate, intent['before_hash'], state,
+                        curator_root=config['root'],
                         track_directory_identity=True,
                         expected_candidate_hash=intent['after_hash'],
                         expected_source_modes=report.get('source_modes'),
@@ -1684,7 +1690,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                     raise ValueError('Unverified catalog rollback; activation was not replayed')
                 current_hash = _tree_hash(source)
                 if current_hash == record.get('before_hash'):
-                    if not report.get('scheduled') or not intent_path.is_file():
+                    if not config or not report.get('scheduled') or not intent_path.is_file():
                         raise ValueError('Promotion was not activated and its verified candidate is unavailable')
                     intent = read_json(intent_path)
                     candidate = Path(report['candidate']).resolve(strict=True)
@@ -1697,6 +1703,7 @@ def recover_attempt(attempt, source, state, *, linked=False, config=None, settin
                             or tree_modes(candidate) != checked_modes):
                         raise ValueError('Promotion was not activated and its verified candidate is unavailable')
                     record = promote(source, candidate, record['before_hash'], state,
+                                     curator_root=config['root'],
                                      track_directory_identity=True,
                                      expected_candidate_hash=record['after_hash'],
                                      expected_source_modes=record.get('before_modes'),
@@ -2224,6 +2231,36 @@ def _follow_up(config, db, reader, **options):
     return run_batch(config, db, **options)
 
 
+def _assess_due(config, db, report, reload_config):
+    """Only ordinary scheduled passes own the optional assessment queue."""
+    from scripts.learning_dispatch import current
+
+    # Explicit work can consume a due batch but has no native admission
+    # channel to recheck consent immediately before sending a model request.
+    if current() is None:
+        return
+    policy = config.get('automation') or {}
+    setting = policy.get('benefit_judge') or {}
+    scheduled = report.get('trigger', {}).get('kind') == 'scheduled'
+    if not scheduled or not (
+            report.get('status') in ('done', 'awaiting_checks')
+            or config.get('task_profile') and report.get('status') == 'no_evidence'):
+        return
+
+    def fresh():
+        require_worker_enrollment(config)
+        return reload_config()
+
+    if policy.get('followup_comparisons') is True:
+        from scripts.learning_followup import refresh
+
+        report['followup_comparisons'] = refresh(config, db, reload_config=fresh, compare=True)
+    if setting.get('enabled'):
+        from scripts.learning_benefit_judge import run_pending
+
+        report['benefit_judge'] = run_pending(config, db, reload_config=fresh)
+
+
 def work_profile(project, profile, lock_fd, *, selected=None, revoked_only=False):
     from scripts.learning_batch import run_batch
     from scripts.learning_dispatch import Deferred, automatic
@@ -2273,6 +2310,7 @@ def work_profile(project, profile, lock_fd, *, selected=None, revoked_only=False
                 from scripts.learning_scheduler import next_queued
                 require_worker_enrollment(config)
                 report = run_batch(config, db, reload_config=reload_config)
+                _assess_due(config, db, report, reload_config)
                 allow_queue = service_queue_allowed(config)
                 reader = worker_reader(config, db, background=True)
                 if allow_queue and report.get('status') in {'not_due', 'no_evidence'}:
@@ -2371,7 +2409,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     return config_for(config['root'], trusted_internal=True, _recheck=review_db.check)
 
                 def consent():
-                    _require_current(config, reload_config=reload_review)
+                    _require_current(config, reload_config=reload_review, reader=review_db)
 
                 from scripts.learning_timing_background import job as timing_job
                 pending_timings = []
@@ -2413,6 +2451,8 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                         reader.check()
                     report = run_batch(config, db, reflect_topic=reflect_topic,
                                        reload_config=reload_config, update=update, reserved_transfers=reserved)
+                    if reflect_topic is None and not retry_blocked:
+                        _assess_due(config, db, report, reload_config)
                 if (allow_queue and reflect_topic is None and report.get('status') == 'not_due'
                         and (config.get('automation') or {}).get('reflect') is True):
                     from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, budget_available

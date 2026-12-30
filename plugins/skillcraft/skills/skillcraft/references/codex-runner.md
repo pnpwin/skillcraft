@@ -58,6 +58,25 @@ own sandbox. If the runner reports this, launch the evaluation from a regular
 terminal or authorize the evaluation command through the parent harness. The
 child App Server applies the SkillCraft permission profile either way.
 
+Text-only Learning requests include structured revision reviews, optimizers
+and the [optional benefit judge](configuration.md#optional-benefit-judge).
+For these requests the adapter supplies the task instructions and an empty
+tool list. It requires the App Server to confirm `isolatedDynamicTools` on a
+fresh ephemeral thread with no inherited instruction sources, environments
+or turns. The adapter records `isolated_dynamic_tools` in `environment.json`
+after confirmation.
+
+If confirmation fails, the runner returns `preflight_error` before requesting
+admission or starting a model turn. Use a Codex client with an App Server
+that confirms the capability. There is no fallback to an ordinary thread.
+Before accepting a completed text-only turn, the runner waits for the end
+of the event stream. An incomplete read gives a `transport_error`.
+A tool event invalidates a completed text-only turn. The runner reports
+`turn_error` and supplies no answer for evaluation. An interrupted turn
+stays interrupted. The adapter chooses this policy by the explicit
+`text_only` flag. File-based graders can still read their input artifacts
+when returning structured output.
+
 Trigger runs send the original task prompt and collect
 `codex.skill_invocation` on a loopback OTLP endpoint. A matching implicit event
 is bound to the skill and turn. A completed turn with healthy telemetry and no

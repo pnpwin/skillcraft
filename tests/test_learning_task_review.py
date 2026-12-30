@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,6 +33,9 @@ class TaskReviewTests(unittest.TestCase):
         self.reference_path = None
         self.single_file = False
         self.verdict = 'approve'
+        # Comparisons bind run_model on first import. Load them before the
+        # proposal patch so its responder cannot survive fixture cleanup.
+        import_module('scripts.learning_history_repeated')
         self.enterContext(patch('scripts.runtime.run_model', side_effect=self.propose))
         self.enterContext(patch('scripts.learning_worker.run_model', side_effect=self.judge))
         self.enterContext(patch('scripts.learning_candidates.native_catalog_probe', return_value=self.catalog))

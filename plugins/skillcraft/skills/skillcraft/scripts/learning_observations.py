@@ -9,7 +9,7 @@ import stat
 import sys
 from pathlib import Path, PurePosixPath
 
-from scripts.learning import CASE_TAG, classify, prompt_key, sanitize
+from scripts.learning import CASE_TAG, classify, hermes_feedback_identity, prompt_key, sanitize
 
 
 from scripts.learning_dialogue import SCHEMA as DIALOGUE_SCHEMA
@@ -480,7 +480,10 @@ def _read_inspection_input(root, path, expected, *, max_bytes=MAX_ARTIFACT_BYTES
     with ExitStack() as descriptors:
         root_fd = _open_artifact_directories(root.parts, descriptors)
         captured = _capture_artifact_file(root_fd, relative, max_bytes=max_bytes)
-    if captured is None or captured[1]['sha256'] != expected:
+    if captured is None:
+        from scripts.inputs import InputUnavailable
+        raise InputUnavailable('Inspection input changed since approval')
+    if captured[1]['sha256'] != expected:
         raise ValueError('Inspection input changed since approval')
     return captured[0]
 
@@ -897,6 +900,32 @@ def _resolve_native_artifact(config, pending, tool_events):
     return baseline, verified, binding
 
 
+def _artifact_witness(harness, session, turn, event):
+    return f"artifact:{harness}:{session}:{turn}:{event}"
+
+
+def evidence_witnesses(row):
+    """Match the native, mirrored or owner feedback receipt for one observation."""
+    witness = row['witness']
+    if row['harness'] == 'hermes':
+        yield 'tool_check', 'hermes-tool-check:' + witness
+    try:
+        parts = json.loads(witness)
+    except (TypeError, ValueError):
+        return
+    if (isinstance(parts, list) and len(parts) == 5
+            and parts[:3] == [row['harness'], row['session'], row['turn']] and parts[4] == row['kind']):
+        yield 'tool_check', _artifact_witness(*parts[:4])
+        if row['kind'] == 'correction':
+            # record_feedback keys the reply before the task it corrected.
+            correction = [*parts[:2], parts[3], parts[2], row['skill'], row['kind']]
+            yield 'session', json.dumps(correction)
+            # Imported IDs can coincide across profiles. An excerpt at the
+            # retention limit cannot prove that the corrections were identical.
+            if row['harness'] == 'hermes' and len(row['excerpt']) < LEGACY_EXCERPT_LIMIT:
+                yield 'session', 'hermes-import:' + hermes_feedback_identity(correction)
+
+
 def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_events,
                          config=None, case_id=None, event_ids_are_hashed=False, completion_proofs=None,
                          allow_inspection=False, joint=None):
@@ -1047,8 +1076,9 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
                            (skill, version, verified['case_id'], verified['input_hash'])).fetchone()
         if prior:
             reported_kind = 'correction'
-    witness = f"artifact:{harness}:{session}:{turn}:{proof_key}:{reported_kind}"
-    inserted = write_observation(db, harness, session, turn, proof_key + ':' + reported_kind,
+    event = proof_key + ':' + reported_kind
+    witness = _artifact_witness(harness, session, turn, event)
+    inserted = write_observation(db, harness, session, turn, event,
                                  reported_kind, verified['topic'], independent, bindings=bindings,
                                  case_id=verified['case_id'], details=details)
     if skill is not None:
@@ -1110,7 +1140,7 @@ def save_standalone_rule(db, harness, session, turn):
         save_feedback(db, harness, session, turn, turn, row['prompt'], 'correction', reflect=True)
 
 
-def import_observations(db, source, session, config=None, *, source_profile=None):
+def import_observations(db, source, session, config=None, *, source_profile=None, imported_sessions=None):
     """Copy completed observations from an enrolled Hermes profile to its shared scope."""
     rows = source.execute("""
         WITH native_artifact_turns AS (
@@ -1179,6 +1209,9 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             tuple(values[key] for key in columns),
         ).rowcount
         imported += inserted
+        if imported_sessions is not None:
+            # A replay can restore a missing exclusion without adding a second observation.
+            imported_sessions.add(row['session'])
         if isinstance(proof, dict) and row['skill'] is not None:
             from scripts.learning import record
             record(db, 'hermes-tool-check:' + values['witness'], row['skill'], row['version'],

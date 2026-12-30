@@ -194,6 +194,8 @@ Set these fields inside `automation`.
 | `improve` | `false` | Prepare a revision from reproducible evidence for a current enrolled version. |
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
 | `permissions` | Existing policy | Optional boolean [operation permissions](#learning-permissions). |
+| `benefit_judge` | Disabled | Optional [independent assessment of delivered work](#optional-benefit-judge) with two required budgets. |
+| `followup_comparisons` | Disabled | Optional [permission to compare later tasks](#follow-up-comparisons) for a verified publication. |
 | `ab_before_apply` | `false` for the automatic preset, built-in policy and implicit local `all`. Authored policies with an explicit selection mode or a legacy source list retain `true` when omitted. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
 | `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
@@ -240,7 +242,9 @@ scripts covered by its explicit `editable` patterns after static checks and
 independent LLM review. The same Learning approval applies. The worker keeps ordinary optimization
 drafts, protected changes awaiting evaluation, and candidates with automatic
 application disabled in preview. An explicit `verify-now` remains available.
-An empty due scan makes zero model calls.
+An empty batch needs no model calls for drafting. A scheduled worker can
+still run a separately approved [benefit judge](#optional-benefit-judge)
+or [follow-up comparison](#follow-up-comparisons) within its budget.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
 
 #### Learning permissions
@@ -485,7 +489,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   locally. An independent verdict of insufficient evidence cannot start
   this retry. For an ordinary task draft naming one eligible local
   skill whose body was omitted, this setting also permits one fresh
-  text-only decision using that skill's full instructions. The early path
+  text-only decision using that skill's full instructions. In this lookup
+  only, a draft may repeat its single existing match in `name`. The early path
   reserves a separate model attempt for this decision. A transient failure
   ends this additional comparison without another attempt.
   For an unbound task proposing a new skill with no matches, the same
@@ -525,6 +530,121 @@ inherits periodic Improve when `periodic_review` is omitted.
   `learning.py rollback PROJECT --linked LESSON_ID` reverses an eligible
   linked Reflect publication.
 
+### Follow-up comparisons
+
+To allow comparison of future tasks on an already approved strict Learning
+scope, set `"followup_comparisons": true` inside `automation` and run
+`learning.py enable PROJECT` again. Leave it out to keep the current policy.
+This permission covers a redacted task, approved versions of its instructions
+and text-only answers for blind grading on the approved model route. The
+ceiling per journal over a rolling 24 hours is **four model calls and 512,000
+input bytes**. It limits work, not the provider's bill. The optional benefit
+judge has its own purpose and budget.
+
+The scope must allow sessions, reuse tracking, Reflect, background work and
+comparison with `ab_before_apply: true`. The setting never enables full task
+retention, tools or publication. Remove the setting or set it to `false`
+and re-enable to withdraw. A new approval starts a new window, even for
+the same settings. The automatic preset remains unchanged.
+
+After the [publication boundary](continuous-outcomes.md#follow-up-window),
+Learning can set aside a self-contained text task from a new session.
+Selection uses the existing redacted excerpts in the journal. It requires
+no new retention setting and makes no model calls. Hermes needs automatic
+import and approval in the project and the original profile.
+
+An eligible scheduled pass can then start one
+[blind comparison](continuous-outcomes.md#blind-comparisons). It uses the
+approved `model` for all solutions and `judge_model` for grading. If the
+route omits `judge_model`, the grader uses `model` in a separate session.
+A new skill needs three calls. A revision needs four. The scheduler
+reserves them together. Each prompt is limited to 128,000 UTF-8 bytes.
+The byte limit covers prompt text, excluding transport and client overhead.
+No enrolled setting needs to change to keep comparisons off.
+
+### Optional benefit judge
+
+The [current estimate](continuous-outcomes.md#current-assessment) uses local
+evidence by default. To allow extra model calls on completed tasks, add this
+object inside an authored `automation` policy and re-run `enable` for the
+affected scope. These example limits are per journal over a rolling 24 hours.
+
+```json
+{
+  "benefit_judge": {
+    "enabled": true,
+    "max_calls_24h": 3,
+    "max_input_bytes_24h": 64000
+  }
+}
+```
+
+Both limits must be positive integers when enabled. Each judge job reserves
+one runner attempt and the UTF-8 bytes of its assessment prompt. A runner
+can send several provider requests. The byte limit excludes the runner's
+system instructions, transport overhead and generated output. These limits
+cannot guarantee a provider charge or token cap. Inspect
+`current_assessment.judge` for measured usage and missing data.
+Reservations remain active through admission waits. The rolling charge
+starts at completion or when a later worker recovers an interrupted job.
+Proven unissued preflights release the reservation.
+
+The worker skips prompts larger than 128,000 UTF-8 bytes before queuing,
+regardless of the budget. For a queued prompt that exceeds the entire
+approved byte limit, it records `over_input_limit` without a charge
+and continues with shorter jobs.
+An approved increase can make that prompt eligible. Temporary exhaustion
+of either rolling allowance pauses the queue with `budget_exhausted`.
+A timeout or transient failure can retry on a later
+scheduled pass within budget when `scheduler.retry_transient_errors` allows it.
+
+The worker requires continuous Learning, session and full task capture,
+reuse tracking, background work, Reflect, and an approved model for that
+client. It uses the skill's harness settings first, then the automation
+harnesses, choosing `judge_model` or `model` for the matching harness.
+Every skill in a shared delivery must permit the same route.
+The [Codex runner](codex-runner.md#evaluation-and-evidence) requires
+confirmation of an isolated thread before submitting the task.
+The Hermes profile worker requires macOS, `ab_before_apply: false`, an
+enrolled auto-importing profile and matching project approval.
+A Hermes profile and the shared project have separate
+budgets. The shared journal never dispatches on a mirrored turn.
+
+Only a scheduled background worker with a native dispatch channel can
+start a judgment. Running `work` manually skips this step even when a batch
+is due. An empty scheduled Hermes scan can assess a completed task even
+when there is no draft. An early wake for a pair of tasks cannot. The
+worker rechecks enrollment after collecting evidence, before native
+submission and before saving a decision.
+
+The judge can receive the redacted request, the delivered answer, the
+exact read version of the local SKILL.md and categorical action and check
+records. For one successful data action with one reported measurement,
+the worker can add a local `measurement_in_answer` flag. It looks for the
+numeric literal in the redacted answer. The flag adds no tool values or raw
+output. A match can belong to another label, and formatting or unit changes
+can obscure a match. The flag alone cannot certify or reject the answer.
+Only eligible retained work is considered. Unavailable snapshots,
+linked sources and protected examples are skipped. The check covers quoted
+expectations and structured answers, including reordered keys and rows.
+The worker skips a JSON string containing a masking marker, whether the
+original value was literal or escaped. It also skips JSON text that needs
+more redaction after decoding escapes. Approximate text matches can
+withhold an unrelated example. The judge cannot call tools, run the task
+again or approve changes. Enabling this judge never
+enables A/B. Remove the object or set `enabled` to `false` and re-enable to
+stop new requests. A prior decision counts only while the retained evidence
+matches the exact text that was judged. If masking changes that text, the
+charge and decision stay in the journal but the estimate excludes the
+decision. The same applies if a previously used measurement flag can no
+longer be reproduced. Existing approvals grant no new calls on upgrade.
+
+Before enabling the judge on OpenCode, check the server's history policy.
+The [OpenCode runner](opencode-runner.md) archives the judge session.
+The server can retain the prompt, including the redacted exchange and
+the skill instructions, and the judge's reply. Removing the temporary
+files used for assessment does not delete the server session.
+
 ### Periodic review
 
 Add an optional `periodic_review` object inside `automation` and re-run `enable`
@@ -563,8 +683,13 @@ provider in the OpenCode server or a supported local endpoint in the Hermes prof
 See [periodic review](learning.md#periodic-review) for datasets, gates and reports.
 If approval becomes unavailable during automatic selection, the next eligible
 wake resumes the open review. Its deadline stays unchanged until completion.
+Approving different inputs closes the old selection as `stale_inputs`.
+The next scheduled or forced review selects pending work again.
 Automatic A/B, including periodic audit, post-publication review, selection,
 description and Curator consolidation, runs only when `ab_before_apply: true`.
+Reading [saved publication comparisons](continuous-outcomes.md#publication-comparisons)
+and `follow_up` in `status` uses local records. It makes no model calls and
+does not grant permission to run a comparison, publish or roll back.
 When A/B is required for automatic publication and disabled, the candidate
 remains a draft. Ordinary Reflect checks continue without A/B.
 
@@ -738,6 +863,7 @@ are supported only with OpenCode. Codex and Hermes reject them.
 | Natural trigger evaluation and trigger-based optimization loop | Yes | Yes | macOS, native skill loading |
 | Schema-checked description proposal with `improve_description.py` | Yes | Yes | Yes, with the configured Hermes runner |
 | Model-judged grading and blind comparison | Yes | Yes | Unavailable |
+| [Assessment of delivered work](#optional-benefit-judge) | Opt-in | Opt-in | Opt-in on macOS with a connected no-A/B profile |
 
 Controlled Codex comparisons use an isolated profile with web search, apps and
 plugins disabled. The runner checks the effective feature flags and MCP server
@@ -745,6 +871,11 @@ list before evaluating a task. It makes descriptions visible to compare the
 actual wording. [Automatic description learning](learning.md#learning-when-to-select-a-skill)
 also checks the selected Codex client's `omit_skill_descriptions` setting and
 does not edit the profile.
+
+On both Codex clients, [text-only Learning requests](codex-runner.md)
+require an App Server that confirms `isolatedDynamicTools` before the first
+turn. If this check fails, update the selected Codex client. No extra
+setting is required. File-based evaluation keeps its usual permissions.
 
 Deterministic grading of an existing artifact can also run locally without a
 judge model. For Learning in Hermes, see the
@@ -860,7 +991,7 @@ for the full current option list.
 | `learning.py work` | Project path | `--retry-lesson ID` reconsiders one saved ordinary task suggestion with status `needs_review`. Supply the original 64-character lesson ID. Requires current task evidence, the same approved scope and `ab_before_apply: false`. Cannot combine with a profile hook or other work modes. Repeating a completed retry returns `already_reflected`. |
 | `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |
-| `learning.py pin`, `unpin` | Project path and exact skill ID | `pin` also takes `--source PATH` for a discovered local skill. |
+| `learning.py pin`, `unpin` | Scope root and exact skill ID | `pin` takes `--source PATH`. It protects that local package against automatic revisions, regression rollback and archival. `unpin` removes this protection. The `source` setting alone only selects a path. |
 | `learning.py archive` | Project path, exact skill ID and `--source PATH` | Explicitly archive an unpinned SkillCraft-created package already applied in an eligible local skill root. |
 | `learning.py restore` | Project path and archive ID | Restore an explicitly archived skill. |
 | `run_quality_eval.py` | `--evals`, `--workspace`, `--model`, and either `--skill` or both `--instruction-a` and `--instruction-b` | Paired quality runs. `--repeats` (3), `--workers` (1), `--judge-model`, `--judge-profile`, repeated `--pilot-case` (defaults to first case), `--previous` (skill mode), `--stop-threshold` (2), `--json`, `--timeout` (180), `--profile`, `--harness`. |

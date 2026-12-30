@@ -404,6 +404,28 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_reads').fetchone()[0], 0)
         self.assertEqual(self.report()['reasons'], {'text_only': 1})
 
+    def test_direct_receipt_preserves_the_recovered_codex_client(self):
+        from scripts.learning_desktop import _insert_pair
+
+        with learning.connection(self.config) as db:
+            for turn in ('legacy', 'cli'):
+                self.assertTrue(_insert_pair(db, self.config, 's', turn, 'Hello', 'Hi', allow_partial=True,
+                                             cli=turn == 'cli'))
+            self.assertFalse(_insert_pair(db, self.config, 's', 'legacy', 'Hello', 'Hi', allow_partial=True,
+                                          cli=True))
+        for turn, client, applications in [('legacy', 'codex_cli', 0), ('cli', 'codex_desktop', 0),
+                                            ('cli', None, 0), ('cli', 'codex', 0),
+                                            ('cli', 'codex_cli', 2), ('cli', 'codex_cli', 2),
+                                            ('legacy', 'codex', 4)]:
+            self.assertFalse(learning.observe(self.project, 'codex', 's', turn, 'assistant', 'Hi', self.loaded,
+                                              capture_facts={'journal': {'client': client}} if client else None))
+            self.assertEqual(self.report()['applications'], applications)
+        with learning.connection(self.config) as db:
+            rows = db.execute('SELECT client,origin FROM outcome_attempts')
+            self.assertEqual(dict(rows), {'codex_desktop': 'desktop_enriched', 'codex_cli': 'cli_enriched'})
+            self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE kind='verdict'").fetchone())
+        self.assertEqual(self.report()['attributed_tasks'], 0)
+
     def test_delivery_skips_are_explicit_and_untrusted_tools_cannot_claim_success(self):
         self.turn('mixed', loaded=self.loaded[:1],
                   events=[{'id': 'call', 'tool': 'read', 'status': 'ok'},
@@ -427,6 +449,68 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(self.report()['applications'], 4)
         self.assertEqual(self.report()['ambiguous_tasks'], 2)
         self.assertEqual(self.report()['attributed_tasks'], 0)
+
+    def test_recovered_answer_needs_a_complete_match_before_direct_evidence(self):
+        from scripts.learning_desktop import _insert_pair
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        preview = 'Я' * LEGACY_EXCERPT_LIMIT
+        cases = [
+            (preview[:-1], preview[:-1], True),
+            (preview, preview, True),
+            (preview + 'a', preview + 'a', True),
+            (preview + 'a', preview, False),
+            (preview + 'a', preview + 'b', False),
+            ('password=example', '[redacted]', False),
+            (preview + ' password=example', preview + ' [redacted]', False),
+            ('sshpass -P Label example', 'sshpass -P [prompt] example', False),
+            ('Use [prompt] here.', 'Use [prompt] here.', True),
+        ]
+        for client in ('codex_cli', 'codex_desktop'):
+            for index, (original, received, match) in enumerate(cases):
+                with self.subTest(client=client, case=index):
+                    turn = f'{client}-{index}'
+                    with learning.connection(self.config) as db:
+                        self.assertTrue(_insert_pair(db, self.config, 's', turn, 'Hello', original,
+                                                     allow_partial=True, cli=client == 'codex_cli'))
+                    for _ in range(2):
+                        self.assertFalse(learning.observe(
+                            self.project, 'codex', 's', turn, 'assistant', received, self.loaded,
+                            tool_events=[{'tool': 'read', 'status': 'ok', 'id': 'r1'}],
+                            capture_facts={'journal': {'client': client}}))
+                    with learning.connection(self.config) as db:
+                        row = db.execute("""
+                            SELECT (SELECT COUNT(*) FROM outcome_reads WHERE attempt=a.id),
+                                   (SELECT COUNT(*) FROM outcome_events WHERE attempt=a.id AND kind='action'),
+                                   (SELECT COUNT(*) FROM outcome_events WHERE attempt=a.id AND kind='verdict')
+                            FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq WHERE m.turn=?
+                        """, (turn,)).fetchone()
+                        self.assertEqual(tuple(row), (2, 1, 0) if match else (0, 0, 0))
+        self.wake.assert_not_called()
+
+    def test_unavailable_task_answer_never_uses_the_preview_as_proof(self):
+        from scripts import learning_journal
+        from scripts.learning_desktop import _insert_pair
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        preview = 'A' * LEGACY_EXCERPT_LIMIT
+        with learning.connection(self.config) as db:
+            self.assertTrue(_insert_pair(db, self.config, 's', 'r', 'Hello', preview, allow_partial=True))
+
+            def replay(config, client='codex_desktop'):
+                facts = {'journal': {'client': client}} if client else {}
+                learning_journal.duplicate(db, config, ('codex', 's', 'r'), preview, self.loaded, {}, facts, [])
+                self.assertFalse(db.execute('SELECT 1 FROM outcome_reads').fetchone())
+
+            replay(self.config, None)
+            replay(self.config, 'codex')
+            replay(dict(self.config, automation=dict(self.config['automation'], reflect=False)))
+            self.assertEqual(db.execute('UPDATE task_answers SET complete=0').rowcount, 1)
+            replay(self.config)
+            db.execute('DELETE FROM task_answers')
+            replay(self.config)
+            db.execute('ALTER TABLE task_answers RENAME TO older_answers')
+            replay(self.config)
 
     def test_recovered_desktop_can_add_direct_proof_once_and_never_resurrect_cancelled_turns(self):
         from scripts.learning_desktop import _insert_pair

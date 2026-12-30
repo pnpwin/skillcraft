@@ -1,7 +1,42 @@
 """Versioned, explicit input destinations; legacy paths retain their basename."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 import shutil
 import unicodedata
+
+_input_check = ContextVar('evaluation_input_check', default=None)
+
+
+@contextmanager
+def checking_inputs(check):
+    """Propagate a cheap approval check into the evaluator and its executor threads."""
+    token = _input_check.set(check)
+    try:
+        yield
+    finally:
+        _input_check.reset(token)
+
+
+def recheck_input():
+    if check := _input_check.get():
+        check()
+
+
+class InputUnavailable(ValueError):
+    """An input is missing, but the approved set can be retried unchanged."""
+
+
+@contextmanager
+def reading_fixtures():
+    """A missing staged input can be frozen again before the first request."""
+    try:
+        yield
+    except (OSError, InputUnavailable) as error:
+        if _input_check.get() is None:
+            raise
+        from scripts.learning_scheduler_registry import InspectionStopped
+        raise InspectionStopped from error
 
 
 def input_spec(item, base=None):
@@ -15,7 +50,8 @@ def input_spec(item, base=None):
     source = Path(raw)
     source = source if source.is_absolute() else base / source
     if not source.is_file() or source.is_symlink():
-        raise ValueError(f'Invalid input file: {source}')
+        error = ValueError if source.exists() or source.is_symlink() else InputUnavailable
+        raise error(f'Invalid input file: {source}')
     # Base itself is a trusted, canonical caller-supplied root. Reject symlinks
     # below it, including directories, before resolving the final source.
     for parent in source.parents:
@@ -44,8 +80,11 @@ def input_specs(items, base=None):
     return specs
 
 
-def copy_inputs(items, target, *, base=None, readonly=False):
+@reading_fixtures()
+def copy_inputs(items, target, *, base=None, readonly=False, recheck=None):
     from scripts.utils import digest
+    if recheck is None:
+        recheck = _input_check.get()
     specs = input_specs(items, base)
     target = Path(target).resolve()
     result = []
@@ -61,9 +100,13 @@ def copy_inputs(items, target, *, base=None, readonly=False):
     for spec in specs:
         destination = target / spec['destination']
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if recheck is not None:
+            recheck()
         shutil.copy2(spec['source'], destination)
         if readonly:
             destination.chmod(0o444)
+        if recheck is not None:
+            recheck()
         result.append({**spec, 'copied': str(destination), 'sha256': digest(destination)})
     return result
 

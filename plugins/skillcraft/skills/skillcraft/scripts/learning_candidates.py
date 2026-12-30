@@ -227,7 +227,7 @@ def _revision_snapshot(source: Path, proposal: Path, destination: Path) -> None:
         shutil.copy2(item, target)
 
 
-def _evaluation_hash(path: Path) -> str:
+def _evaluation_hash(path: Path, *, recheck: Callable[[], None] | None = None) -> str:
     """Match utils.copy_tree(skill=True)'s projected hash, without optional YAML."""
     excluded = {".git", "node_modules", ".venv", "__pycache__", ".DS_Store"}
     root = _real_directory(path, "skill_snapshot")
@@ -244,6 +244,8 @@ def _evaluation_hash(path: Path) -> str:
             continue
         if len(parts) > 1 and parts[0] in {"evals", "tests"}:
             continue
+        if recheck is not None:
+            recheck()
         digest.update(relative.as_posix().encode() + b"\0" + item.read_bytes() + b"\0")
     return digest.hexdigest()
 
@@ -398,15 +400,24 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
             raise
 
 
-def load_candidate(*, candidate_id: str, state_dir: Path) -> tuple[dict, Path]:
+def load_candidate(*, candidate_id: str, state_dir: Path,
+                   recheck: Callable[[], None] | None = None) -> tuple[dict, Path]:
     directory = _candidate_dir(state_dir, candidate_id)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("candidate_not_found")
+    if recheck is not None:
+        recheck()
     record = _read_json(directory / "candidate.json")
+    if recheck is not None:
+        recheck()
     name = _safe_name(record.get("name"))
     skill = directory / name
-    if (record.get("id") != candidate_id or _hash(skill) != record.get("candidate_hash") or
-            learning_promotion.tree_modes(skill) != record.get("staged_modes")):
+    if (record.get("id") != candidate_id
+            or learning_promotion._tree_hash(skill, recheck=recheck) != record.get("candidate_hash")):
+        raise ValueError("candidate_hash_mismatch: staged candidate changed")
+    if recheck is not None:
+        recheck()
+    if learning_promotion.tree_modes(skill) != record.get("staged_modes"):
         raise ValueError("candidate_hash_mismatch: staged candidate changed")
     return record, skill
 
@@ -1177,6 +1188,14 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         source_modes = record.get("source_modes")
         source_written = bool(source is not None and pending and learning_promotion._matches_tree(
             source, record["candidate_hash"], record["candidate_modes"]))
+        curator_root = None
+        if source is not None and not manual and not source_written:
+            from scripts.learning_curator import pinned_source
+
+            curator_root = (home_root if home_root and not source.is_relative_to(Path(project_root).resolve())
+                            else project_root)
+            if pinned_source(curator_root, source):
+                raise ValueError("A pinned skill cannot be replaced automatically")
 
         def verify_stamp(live, staged):
             require_revision_stamp(live, staged, record.get("metadata_stamp"),
@@ -1387,6 +1406,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                         record_path=recovery_path,
                         expected_source_modes=source_modes or learning_promotion.tree_modes(source),
                         track_directory_identity=not manual,
+                        curator_root=curator_root,
                         before_write=before_write)
                     shutil.rmtree(deployment, ignore_errors=True)
                     promotion["pending"] = False
@@ -1413,6 +1433,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     expected_candidate_modes=record["candidate_modes"], record_path=recovery_path,
                     expected_source_modes=source_modes or learning_promotion.tree_modes(source),
                     track_directory_identity=not manual,
+                    curator_root=curator_root,
                     before_write=before_write)
                 shutil.rmtree(deployment, ignore_errors=True)
                 promotion["pending"] = False
@@ -1488,10 +1509,10 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 
 def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
                        expected_revision: int | None = None, require_directory_identity: bool = False,
-                       before_rollback: Callable | None = None) -> dict:
+                       before_rollback: Callable | None = None, recheck: Callable[[], None] | None = None) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
-    record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
-    parameters = dict(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source,
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir, recheck=recheck)
+    parameters = dict(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source, recheck=recheck,
                       expected_revision=expected_revision, require_directory_identity=require_directory_identity)
 
     def restore():
@@ -1509,12 +1530,15 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
 
 
 def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
-                        expected_revision: int | None = None, require_directory_identity: bool = False) -> dict:
-    record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
+                        expected_revision: int | None = None, require_directory_identity: bool = False,
+                        recheck: Callable[[], None] | None = None) -> dict:
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir, recheck=recheck)
     revision = record.get("record_revision", 0)
     with _candidate_lock(Path(state_dir).absolute()):
         learning_promotion.check_rollback()
         current = _read_json(_candidate_dir(state_dir, candidate_id) / "candidate.json")
+        if recheck is not None:
+            recheck()
         if (current.get("record_revision", 0) != revision
                 or (expected_revision is not None and revision != expected_revision)):
             raise ValueError("candidate_state_conflict: state changed before rollback")
@@ -1552,10 +1576,13 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
                 if recovery_path.is_symlink() or not recovery_path.is_file():
                     raise ValueError("candidate_not_applied")
                 recovered = _read_json(recovery_path)
+                if recheck is not None:
+                    recheck()
                 if (recovered.get("before_hash") != record.get("source_hash")
                         or recovered.get("after_hash") != record.get("candidate_hash")
                         or not learning_promotion.recover_exchange(
-                            target, recovered, state, require_directory_identity=require_directory_identity)):
+                            target, recovered, state, require_directory_identity=require_directory_identity,
+                            recheck=recheck)):
                     raise ValueError("candidate_not_applied")
                 promotion = {**recovered, "pending": False}
             record["promotion"] = promotion
@@ -1603,7 +1630,7 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
             result = {"rolled_back": True, "removed": str(target), "archive": str(archive)}
         else:
             result = learning_promotion.rollback(target, promotion, state,
-                                                 require_directory_identity=require_directory_identity)
+                                                 require_directory_identity=require_directory_identity, recheck=recheck)
         record["rollback"] = result
         record["status"] = "rolled_back"
         publication = record.get("publication")

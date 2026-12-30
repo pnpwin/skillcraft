@@ -144,24 +144,33 @@ class PartialValidation(ValueError):
     """Keep an issued comparison for review without scheduling a replay."""
 
 
-def validation_unissued(workspace):
+def validation_unissued(workspace, *, audit=False):
     """Only unissued or explicitly rejected requests can be prepared again."""
     if workspace.is_symlink() or (workspace / 'benchmark.json').exists():
         return False
     records = ('request.pending.json', 'request.json', 'run.json')
-    folders = {f.parent for kind in records for f in workspace.rglob(kind)}
+    # The audit's top-level snapshots directory contains only frozen inputs.
+    # A fixture or package file may itself be named request.pending.json.
+    folders = {f.parent for kind in records for f in workspace.rglob(kind)
+               if not audit or not f.is_relative_to(workspace / 'snapshots')}
     return all(prepared(folder) for folder in folders)
 
 
 @contextmanager
-def validation_workspace(workspace):
+def validation_workspace(workspace, *, audit=False):
     """Retain partial A/B results and free only an unissued workspace for retry."""
     try:
         yield
+    except registry.InspectionStopped:
+        # A stopped input check is not an evaluator error. Leave issued
+        # requests in place and retry only a proven unsubmitted comparison.
+        if audit and workspace.exists() and validation_unissued(workspace, audit=True):
+            workspace.rename(workspace.with_name('.unsubmitted-' + uuid.uuid4().hex))
+        raise
     except Deferred as pause:
         if pause.reason != 'opencode_unavailable':
             raise
-        if pause.previous_attempts or not validation_unissued(workspace):
+        if pause.previous_attempts or not validation_unissued(workspace, audit=audit):
             raise PartialValidation('OpenCode became unavailable during A/B. '
                                     f'Review partial results in {workspace.name}.') from pause
         if workspace.exists():

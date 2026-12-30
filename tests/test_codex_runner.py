@@ -12,6 +12,42 @@ from scripts import codex_runner
 
 
 class CodexRunnerTests(unittest.TestCase):
+    def test_text_only_is_a_structured_baseline_not_a_catalog_or_file_run(self):
+        request = {"schema_version": 1, "mode": "judge", "text_only": True, "model": {"id": "test"},
+                   "directory": "/tmp/work", "output": "/tmp/result", "output_schema": {"type": "object"}}
+        codex_runner._validate_request(request)
+        for change in ({"mode": "trigger"}, {"mode": "quality"}, {"operation": "probe"},
+                       {"text_only": "false"}, {"skill_path": "/tmp/skill/SKILL.md"}, {"output_schema": None}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "text-only"):
+                codex_runner._validate_request({**request, **change})
+
+    def test_isolated_judge_needs_positive_confirmation_before_any_turn(self):
+        params = {"ephemeral": True, "developerInstructions": "Judge only this answer."}
+        thread = {"id": "test", "environments": [], "ephemeral": True, "turns": []}
+        confirmed = {"isolatedDynamicTools": True, "instructionSources": [], "thread": thread}
+        rpc = Mock()
+        rpc.request.return_value = confirmed
+        self.assertEqual(codex_runner._start_thread(rpc, params, isolated_judge=True), confirmed)
+        sent = rpc.request.call_args.args[1]
+        self.assertTrue(sent["baseInstructions"])
+        self.assertIs(sent["isolatedDynamicTools"], True)
+        self.assertEqual((sent["dynamicTools"], sent["environments"]), ([], []))
+        for reply in ({"thread": thread}, {**confirmed, "isolatedDynamicTools": 1},
+                      {**confirmed, "instructionSources": ["project"]},
+                      *({**confirmed, "thread": {**thread, **change}} for change in
+                        ({"turns": [{}]}, {"ephemeral": False}, {"environments": [{}]}))):
+            with self.subTest(reply=reply):
+                rpc = Mock()
+                rpc.request.return_value = reply
+                with self.assertRaisesRegex(RuntimeError, "isolated judge"):
+                    codex_runner._start_thread(rpc, params, isolated_judge=True)
+                self.assertEqual(rpc.request.call_args_list, [call("thread/start", sent)])
+        rpc = Mock()
+        rpc.request.return_value = {"thread": {"id": "legacy"}}
+        self.assertEqual(codex_runner._start_thread(rpc, params), rpc.request.return_value)
+        rpc.request.assert_called_once_with("thread/start", params)
+        self.assertNotIn("isolatedDynamicTools", params)
+
     def test_broken_dispatch_cli_fails_before_loading_the_request(self):
         from scripts import hermes_runner
 
@@ -258,7 +294,8 @@ class CodexRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             skill_a, skill_b = root / "a/SKILL.md", root / "b/SKILL.md"
-            skill_a.parent.mkdir(); skill_b.parent.mkdir()
+            skill_a.parent.mkdir()
+            skill_b.parent.mkdir()
             skill_a.write_text("---\nname: bg\ndescription: Same\n---\n")
             skill_b.write_text(skill_a.read_text())
             one = codex_runner._environment(None, [{"name": "bg", "description": "Same", "enabled": True,

@@ -141,6 +141,11 @@ class WorkerInspection(Inspection):
         """Bind an additional approval to the pending claim only."""
         self._commit_checks.append(approved)
 
+    def check_dependencies(self):
+        """Check external evidence again at admission, including on read-only passes."""
+        if not all(check() for check in self._commit_checks):
+            raise InspectionStopped
+
     def execute(self, statement, *args):
         if statement.lstrip()[:6].upper() == 'SELECT':
             return self._checked(lambda: self._db.execute(statement, *args))
@@ -157,8 +162,7 @@ class WorkerInspection(Inspection):
             return
 
         def finish():
-            if not all(check() for check in self._commit_checks):
-                raise InspectionStopped
+            self.check_dependencies()
             self._db.commit()
 
         self._checked(finish, committing=True)
@@ -349,6 +353,14 @@ def _validated(contents):
 
 def read():
     return deepcopy(_registry()['scopes'])
+
+
+def project_states(config):
+    """Include capture-only profile bindings without a scheduled job."""
+    identity = config.get('_project_identity')
+    if not identity:
+        return ()
+    return tuple(path for path, bound in _registry().get('projects', {}).items() if bound == identity)
 
 
 @contextmanager

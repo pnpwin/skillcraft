@@ -88,6 +88,9 @@ def selection_mode(raw):
 
 
 PERMISSIONS = ('capture', 'background', 'comparison', 'publication')
+# One text-only comparison (up to three solvers and one blind grader).
+# Seal the limits with the grant so an upgrade cannot silently raise them.
+FOLLOWUP_LIMITS = {'max_calls_24h': 4, 'max_input_bytes_24h': 512_000}
 
 
 def permission_settings(value):
@@ -163,6 +166,19 @@ def permission_status(config):
             'requires_ab': policy['ab_before_apply'], 'reasons': reasons}
 
 
+def benefit_budget(policy):
+    """Only explicit, bounded, separately approved requests can use a judge."""
+    settings = policy.get('benefit_judge', {})
+    limits = ('max_calls_24h', 'max_input_bytes_24h')
+    if (not isinstance(settings, dict) or set(settings) - {'enabled', *limits}
+            or type(settings.get('enabled', False)) is not bool
+            or any(type(settings[k]) is not int or not 1 <= settings[k] < 2**63 for k in limits if k in settings)
+            or (settings.get('enabled') and any(k not in settings for k in limits))):
+        raise ValueError('automation.benefit_judge needs boolean enabled and positive integer budgets '
+                         'max_calls_24h and max_input_bytes_24h when enabled')
+    return settings if settings.get('enabled') else {}
+
+
 def parse_automation(raw):
     if 'automation' not in raw:
         return None
@@ -170,13 +186,14 @@ def parse_automation(raw):
     defaults = raw.get('defaults', {})
     if not isinstance(value, dict) or not isinstance(defaults, dict):
         raise ValueError('automation must be an object')
-    flags = {'create', 'improve', 'auto_apply', 'reflect', 'ab_before_apply'}
+    flags = {'create', 'improve', 'auto_apply', 'reflect', 'ab_before_apply', 'followup_comparisons'}
     for section in CONTINUOUS_DEFAULTS:
         if section in value:
             options(value, section)
     permission_settings(value.get('permissions', {}))
+    benefit_budget(value)
     accepted = flags | CONTINUOUS_DEFAULTS.keys() | {'permissions', 'interval_days', 'max_candidates_per_batch',
-                'cases', 'harnesses', 'periodic_review'}
+                'cases', 'harnesses', 'periodic_review', 'benefit_judge'}
     if set(value) - accepted:
         raise ValueError('Unsupported automation settings')
     selection = selection_mode(raw)
@@ -189,7 +206,8 @@ def parse_automation(raw):
               'cases': {}, 'harnesses': defaults.get('harnesses', {}),
               **value}
     if any(type(policy[key]) is not bool for key in flags if key in policy):
-        raise ValueError('automation.create, improve, auto_apply, reflect and ab_before_apply must be booleans')
+        raise ValueError('automation.create, improve, auto_apply, reflect, ab_before_apply and '
+                         'followup_comparisons must be booleans')
     if policy.get('reflect') and not (policy['create'] or policy['improve']):
         raise ValueError('automation.reflect requires create or improve')
     if any(type(policy[key]) is not int or policy[key] < 1
@@ -358,6 +376,8 @@ def automation_approval(config, *, recheck=None):
     if recheck and 'binary' in codex:
         recheck()
     result = {'cases': cases, 'binary': describe(codex['binary']) if 'binary' in codex else None}
+    if automation.get('followup_comparisons') is True:
+        result['followup_comparisons'] = dict(FOLLOWUP_LIMITS)
     periodic = automation.get('periodic_review')
     # Existing owner approvals bind the authored policy and its runner.
     # An inherited schedule adds no new runner, optimizer, or case inputs.

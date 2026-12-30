@@ -191,7 +191,8 @@ def cancel_runner(proc, output, request):
 def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=None,
               attach=False, files=(), timeout=180, profile=None, operation='run', preparation=None,
               harness='opencode', output_schema=None, additional_instructions=None, text_only=False,
-              trigger_context=None, expected_entry_hash=None, expected_fixtures=None, lesson_id=None):
+              trigger_context=None, expected_entry_hash=None, expected_fixtures=None, lesson_id=None,
+              isolated_judge=False, execution_root=None):
     require_model_consent()
     model_config = model_ref(model, harness)
     selection = harness_metadata(harness)
@@ -206,14 +207,20 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     if text_only and (mode not in {'optimizer', 'judge'} or operation != 'run' or output_schema is None
                       or skill or attach or files or preparation or profile):
         raise ValueError('Text-only Learning needs an isolated, structured model request')
+    if isolated_judge and (not text_only or mode != 'judge'):
+        raise ValueError('An isolated judge needs a text-only assessment')
+    if execution_root is not None and not text_only:
+        raise ValueError('An ephemeral execution root requires a text-only request')
     if harness == 'opencode' and operation not in ('run', 'probe', 'catalog_probe'):
         raise ValueError('OpenCode operation must be run, probe or catalog_probe')
     if harness == 'hermes' and (operation != 'run' or preparation or
                                  (mode == 'quality' and bool(skill) != attach) or
                                  (mode == 'trigger' and (not skill or attach)) or
                                  (mode == 'optimizer' and (skill or attach or output_schema is None)) or
-                                 mode not in {'quality', 'trigger', 'optimizer'}):
-        raise ValueError('Unsupported Hermes run: use paired files, natural skill selection, or schema-checked optimization')
+                                 (mode == 'judge' and not text_only) or
+                                 mode not in {'quality', 'trigger', 'optimizer', 'judge'}):
+        raise ValueError('Unsupported Hermes run: use paired files, natural selection, structured optimization '
+                         'or a text-only judge')
     settings = profile_settings(profile, safe_id(skill_id or Path(skill).name) if skill else None, harness=harness)
     if timeout <= 0:
         raise ValueError('timeout must be positive')
@@ -227,11 +234,12 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     else:
         output.mkdir(parents=True, exist_ok=False)
     # Outside the project: no inherited candidate, reviewer artifacts or AGENTS.md.
+    scratch = execution_root if execution_root is not None else os.environ.get('SKILLCRAFT_TEMP')
     if harness == 'hermes':
         from scripts.hermes_runner import create_run_directory
-        directory = create_run_directory(os.environ.get('SKILLCRAFT_TEMP'))
+        directory = create_run_directory(scratch)
     else:
-        temp_root = Path(os.environ.get('SKILLCRAFT_TEMP', Path(tempfile.gettempdir()) / 'skillcraft'))
+        temp_root = Path(scratch) if scratch is not None else Path(tempfile.gettempdir()) / 'skillcraft'
         temp_root.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix='skill-eval-', dir=temp_root)).resolve()
     for name in ['inputs', 'outputs']:
@@ -240,7 +248,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
         subprocess.run(['git', 'init', '--quiet', '--template=', str(directory)], env=git_env,
                        check=True, capture_output=True, timeout=15)
-    from scripts.inputs import copy_inputs
+    from scripts.inputs import copy_inputs, reading_fixtures, recheck_input
     input_manifest = copy_inputs(files, directory / 'inputs')
     fixture_hashes = {entry['destination']: entry['sha256'] for entry in input_manifest}
     write_json(output / 'input-manifest.json', {'schema_version': 1, 'transport_version': 2, 'files': input_manifest})
@@ -249,7 +257,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     if skill:
         skill_id = safe_id(skill_id or Path(skill).name)
         installed = directory / SKILL_ROOT / skill_id
-        installed_hash = copy_tree(skill, installed, skill=True, readonly=True)
+        installed_hash = copy_tree(skill, installed, skill=True, readonly=True, recheck=recheck_input)
     if expected_entry_hash is not None and (mode != 'trigger' or attach or preparation or profile
                                             or installed_hash != expected_entry_hash
                                             or fixture_hashes != expected_fixtures):
@@ -264,8 +272,11 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     from scripts.preparation import prepare_fixture
     try:
         preparation_evidence = prepare_fixture(directory, cli_state, preparation or [], output)
-        if any(digest(directory / 'inputs' / name) != expected for name, expected in fixture_hashes.items()):
-            raise ValueError('Preparation changed an input fixture')
+        with reading_fixtures():
+            for name, expected in fixture_hashes.items():
+                recheck_input()
+                if digest(directory / 'inputs' / name) != expected:
+                    raise ValueError('Preparation changed an input fixture')
     except (OSError, ValueError, TypeError, KeyError) as error:
         result = {'schema_version': 1, **selection, 'status': 'preparation_error', 'error': str(error), 'triggered': None,
                   'execution_directory': str(directory), 'fixtures': fixture_hashes, 'profile': settings}
@@ -306,6 +317,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
                 'system': system, 'steps': settings['steps'],
                 'permissions': permissions + [{'action': 'subagent', 'resource': '*', 'effect': 'deny'}]}
         write_json(directory / '.opencode' / 'opencode.json', config)
+    recheck_input()
     request = {
         'schema_version': 1, 'operation': operation, **selection, 'directory': str(directory), 'output': str(output),
         'prompt': prompt, 'model': model_config, 'agent': agent, 'timeout_seconds': timeout,
@@ -333,6 +345,8 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         request['admission_required'] = gated
     if text_only:
         request['text_only'] = True
+    if isolated_judge and harness == 'codex':
+        request['isolated_judge'] = True
     request_path = output / ('request.pending.json' if gated else 'request.json')
     write_json(request_path, request)
     write_json(output / 'fixtures.json', fixture_hashes)

@@ -17,7 +17,7 @@ def protect(f, text):
 
 class MissingContextTests(unittest.TestCase):
     def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
-                    early_limit=None, read_only=False, duplicate=False,
+                    early_limit=None, read_only=False, first_fields=None,
                     description='Process ledger transfers.', extra='', before_send=None):
         f = test_learning_task_review.TaskReviewTests()
         self.addCleanup(f.doCleanups)
@@ -74,8 +74,10 @@ class MissingContextTests(unittest.TestCase):
                     second(answer, path)
                 else:
                     answer['decision'] = second
-            elif duplicate:
-                answer['matches'].append(f.skill.name)
+            elif first_fields:
+                answer.update(first_fields)
+            if len(calls) == 1:
+                f.first_decision = (prompt, answer)
             output.mkdir(parents=True)
             write_json(output / 'response.txt', answer)
             return {'status': 'completed'}
@@ -96,6 +98,68 @@ class MissingContextTests(unittest.TestCase):
                   patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', early_limit)):
                 batch()
         return f, calls, before, path.read_text()
+
+    def test_compare_body_lookup_on_the_same_tasks_and_skill(self):
+        catalog = learning_reflection._catalog
+
+        def stop_after_first(*args, **kwargs):
+            result = catalog(*args, **kwargs)
+            # Keep the actual first catalog, but discard eligibility to fetch an omitted body.
+            if kwargs.get('task_gaps') is not None:
+                kwargs['task_gaps'].clear()
+            return result
+
+        def include_immediately(*args, **kwargs):
+            return catalog(*args, **{**kwargs, 'preferred': ('ledger-guide',)})
+
+        with patch.object(learning_reflection, '_catalog', stop_after_first):
+            first, calls, original, unchanged = self.run_unbound()
+        self.assertEqual(calls, [('reflector', False)])
+        self.assertEqual(unchanged, original)
+        self.assertFalse(first.calls)
+
+        with patch.object(learning_reflection, '_catalog', include_immediately):
+            full, calls, before, edited = self.run_unbound()
+        self.assertEqual(calls, [('reflector', True)])
+        self.assertEqual(before, original)
+        self.assertEqual(edited, original.replace(full.old, full.old + ' ' + full.step))
+
+        focused, calls, before, after = self.run_unbound()
+        self.assertEqual(focused.first_decision, first.first_decision)
+        self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+        self.assertEqual((before, after), (original, edited))
+        for fixture in (focused, full):
+            self.assertEqual(fixture.calls, ['review', 'catalog'])
+            self.assertEqual(fixture.lesson()['verification_status'], 'applied_checked')
+
+    def test_omitted_body_and_no_named_target_do_not_authorize_lookup(self):
+        f, calls, before, after = self.run_unbound(first_fields={'matches': [], 'new_text': ''})
+        self.assertEqual(calls, [('reflector', False)])
+        self.assertEqual(before, after)
+        self.assertFalse(f.calls)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_redundant_name_on_one_omitted_target_preserves_fresh_review(self):
+        skill = 'ledger-guide'
+        for first, second in ((skill, ''), ('', skill), (skill, skill)):
+            with self.subTest(first=first, second=second):
+                f, calls, before, after = self.run_unbound(
+                    first_fields={'name': first}, second=lambda reply, _: reply.update(name=second))
+                self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+                self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+                self.assertEqual(f.calls, ['review', 'catalog'])
+                self.assertEqual(f.lesson()['verification_status'], 'applied_checked')
+
+    def test_redundant_name_does_not_replace_permission_or_hide_creation(self):
+        for fields, permitted in (({'name': 'other-skill'}, True),
+                                  ({'name': 'ledger-guide', 'skill_md': 'Create a skill.'}, True),
+                                  ({'name': 'ledger-guide'}, False)):
+            with self.subTest(fields=fields, permitted=permitted):
+                f, calls, before, after = self.run_unbound(first_fields=fields, reconsider=permitted)
+                self.assertEqual(calls, [('reflector', False)])
+                self.assertEqual(before, after)
+                self.assertFalse(f.calls)
+                self.assertFalse(learning.staged_candidates(f.config['state']))
 
     def test_suggested_local_skill_gets_one_fresh_decision_and_checked_edit(self):
         f, calls, before, after = self.run_unbound()
@@ -120,6 +184,9 @@ class MissingContextTests(unittest.TestCase):
 
     def test_no_fallback_to_first_draft_on_unusable_second_response(self):
         for second in ('failed', lambda reply, path: reply.update(old_text='Missing quote'),
+                       lambda reply, path: reply.update(name='other-skill'),
+                       lambda reply, path: reply.update(matches=['ledger-guide', 'ledger-guide']),
+                       lambda reply, path: reply.update(name='ledger-guide', skill_md='Create instead'),
                        lambda reply, path: reply.update(matches=[]),
                        lambda reply, path: reply.update(skill_md='Create instead')):
             with self.subTest(second=second):
@@ -377,10 +444,23 @@ class MissingContextTests(unittest.TestCase):
         self.assertTrue(f.lesson()['candidate_id'])
 
     def test_repeated_name_still_refers_to_one_unique_target(self):
-        f, calls, before, after = self.run_unbound(duplicate=True)
+        for name in ('', 'ledger-guide'):
+            with self.subTest(name=name):
+                fields = {'name': name, 'matches': ['ledger-guide', 'ledger-guide']}
+                f, calls, before, after = self.run_unbound(first_fields=fields)
+                self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+                self.assertEqual(f.lesson()['targets'], ['ledger-guide'])
+                self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+
+    def test_exact_quote_in_first_draft_cannot_replace_failed_lookup(self):
+        fields = {'name': 'ledger-guide', 'old_text': 'List each current holder.',
+                  'new_text': 'List each current holder using the most recent transfer.'}
+        f, calls, before, after = self.run_unbound(first_fields=fields, second='failed')
         self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
-        self.assertEqual(f.lesson()['targets'], ['ledger-guide'])
-        self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+        self.assertIn(fields['old_text'], before)
+        self.assertEqual(before, after)
+        self.assertFalse(f.calls)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
 
     def test_skip_and_conflict_also_require_the_compared_file_version(self):
         for decision in ('skip', 'conflict'):
@@ -493,6 +573,7 @@ class TaskTargetTests(unittest.TestCase):
 
     def test_wrong_skill_and_unmatched_anchor_keep_the_original_review(self):
         for update in (lambda result: result.update(matches=['search-ledger']),
+                       lambda result: result.update(name='report-owners'),
                        lambda result: result.update(old_text='Text from a different skill.')):
             with self.subTest(update=update):
                 fixture, before, phases = self.run_ambiguous(update_focused=update)

@@ -1,5 +1,6 @@
 """Local deadline and durable batch state for opt-in periodic skill review."""
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 
 
@@ -58,6 +59,12 @@ def active_batch(db):
     ).fetchone()
 
 
+def approval_hash(config):
+    """Selection excludes holdouts across the scope, including other skills."""
+    grants = [config.get('approval'), config.get('automation_inputs')]
+    return sha256(json.dumps(grants, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
 def waiting_for_runner(batch, config):
     """Keep the original cohort, but avoid waking a worker just to wait again."""
     from scripts.scheduler_opencode import snapshot_ready
@@ -66,6 +73,7 @@ def waiting_for_runner(batch, config):
         return False
     saved = json.loads(batch['report'])
     return (saved.get('status') == 'opencode_unavailable' and saved.get('policy_hash') == config['fingerprint']
+            and saved.get('approval_hash') == approval_hash(config)
             and not snapshot_ready())
 
 
@@ -140,7 +148,7 @@ def mark_handled(db, review_id, config, report, *, now=None):
     if batch is None:
         raise ValueError('Unknown periodic review ID')
     if report['status'] == 'opencode_unavailable':
-        wait = {'status': report['status'], 'policy_hash': config['fingerprint']}
+        wait = {'status': report['status'], 'policy_hash': config['fingerprint'], 'approval_hash': approval_hash(config)}
         db.execute("UPDATE periodic_review_batches SET status='pending',updated_at=?,report=? WHERE id=?",
                    (stamp, json.dumps(wait), review_id))
         return
