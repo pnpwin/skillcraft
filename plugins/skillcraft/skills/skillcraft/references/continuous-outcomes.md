@@ -550,6 +550,13 @@ and known client on both versions. CLI and Desktop remain separate. A
 follow-up reply without another read leaves the original attribution intact.
 Older turns without a matching source receipt cannot establish a regression.
 
+When the same content returns, periodic priority uses the latest publication
+and its immediate predecessor. After A → B → C → B, only the last B and C
+contribute to this comparison. Match feedback to the original use, even if
+it arrives later. A previous use of B cannot reopen the review or supply
+an example for the new B. Tasks without a clear period stay in the full
+history. Recheck saved examples before sending them for improvement.
+
 Each shared combination contributes one first-pass rate per version, with
 equal weight across combinations. This keeps changes in the client or task
 mix from looking like a change in success rate. `matched_families` counts

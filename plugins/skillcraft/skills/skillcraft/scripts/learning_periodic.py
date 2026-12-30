@@ -14,7 +14,7 @@ from scripts.learning_automation import automation_approval, permits
 from scripts.learning_candidates import (
     _evaluation_hash, _save_candidate, _trusted_pass, check_automatic_draft, load_candidate, stage_candidate,
 )
-from scripts.learning_outcomes import continuous_controls, publication_outcomes
+from scripts.learning_outcomes import continuous_controls, period_rows, publication_outcomes, publication_turns
 from scripts.learning_timing_background import periodic_plan
 from scripts.learning_periodic_evaluation import evaluate, evaluate_static, review_inputs
 from scripts.learning_periodic_schedule import approval_hash
@@ -159,7 +159,7 @@ def _same_finding(observation, receipt):
             and (receipt['origin'] != 'session' or receipt['note'][:LEGACY_EXCERPT_LIMIT] == observation['excerpt']))
 
 
-def _evidence(db, config, name, version, *, active_review=False, handled=None):
+def _evidence(db, config, name, version, *, active_review=False, handled=None, turns=None):
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
 
@@ -171,7 +171,7 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None):
 
     withheld = _holdout_cases(config, db)
     relation_turns = _holdout_relation_turns(db, config) if withheld else {}
-    approved = _without_holdout(db, observations, withheld, relation_turns=relation_turns)
+    approved = _without_holdout(db, period_rows(observations, turns), withheld, relation_turns=relation_turns)
     # Scheduled Improve and periodic review may see two records of the same event.
     used = {}
     if not active_review and db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_periodic_used'").fetchone():
@@ -199,6 +199,7 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None):
         "AND kind IN ('correction','failure') AND case_id IS NOT NULL AND origin IN ('session','ab') ORDER BY id",
         (name, version),
     ).fetchall()
+    cases = period_rows(cases, turns)
     accepted = _without_holdout(db, ({**dict(row), 'excerpt': row['note'], 'details': '{}'} for row in cases),
                                 withheld, relation_turns=relation_turns)
     for row in accepted:
@@ -628,7 +629,7 @@ def _record_target(db, target, kind, review_id, evidence_hash=None):
                (target, kind, review_id, evidence_hash))
 
 
-def _experience_sources(config, db, name, version):
+def _experience_sources(config, db, name, version, *, turns=None):
     from scripts.learning_experience import _eligible, episode_sources
     from scripts.learning_experience_evidence import MAX_OBSERVATIONS
 
@@ -641,7 +642,7 @@ def _experience_sources(config, db, name, version):
     ).fetchall()
     if not rows:
         return []
-    allowed = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
+    allowed = _without_holdout(db, period_rows(rows, turns), _holdout_cases(config, db), config=config)
     source_ids = [row['id'] for row in allowed]
     if not source_ids:
         return []
@@ -669,10 +670,12 @@ def _plans(config, db, policy):
             rank[row['target']] = row['review_id']
         elif row['kind'] == policy['mode']:
             seen[row['target']] = row['evidence_hash']
-    outcomes_for = publication_outcomes(db, config)
+    periods = publication_turns(db, config, recheck=recheck)
+    outcomes_for = publication_outcomes(db, config, turns=periods)
     publication_seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
     descriptions = opportunities(config, db, publication_seen) if pair else {}
-    ranked = _comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions) if pair else []
+    ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods)
+              if pair else [])
     # Even on the A/B path, Reflect can take well-founded corrections on selected
     # packages with no publication history. Its own policy governs promotion.
     covered = {item['name'] for _, item in ranked}
@@ -683,9 +686,10 @@ def _plans(config, db, policy):
             continue
         events = group['events'] if group else []
         latest = events[-1] if events else None
-        evidence = _evidence(db, config, name, version, active_review=True)
+        turns = periods.get((name, version))
+        evidence = _evidence(db, config, name, version, active_review=True, turns=turns)
         outcomes = outcomes_for(name, version, latest['before_hash'] if latest else None)
-        experience = (_experience_sources(config, db, name, version)
+        experience = (_experience_sources(config, db, name, version, turns=turns)
                       if improve and config['automation'].get('reflect') else [])
         evidence_hash = fingerprint([name, version, evidence, outcomes, experience, config['fingerprint'],
                                      config.get('activity_v1'), config.get('continuous_disabled')])
@@ -717,7 +721,7 @@ def _plans(config, db, policy):
     return list(selected.values())
 
 
-def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions):
+def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions, periods):
     legacy_starts = None
     ranked = []
     continuous = continuous_controls(config)
@@ -726,7 +730,8 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
         latest = events[-1]
         name = latest['name']
         handled = set()
-        evidence = _evidence(db, config, name, latest['after_hash'], handled=handled)
+        turns = periods.get((name, latest['after_hash']))
+        evidence = _evidence(db, config, name, latest['after_hash'], handled=handled, turns=turns)
         previous_hash = latest['before_hash']
         outcomes = outcomes_for(name, latest['after_hash'], previous_hash)
         evidence_hash = fingerprint([evidence, outcomes]) if outcomes else fingerprint(evidence)
@@ -1066,7 +1071,9 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     if selected and live_hash == latest['after_hash']:
         # A pause can span another queue's completion or a newly protected turn.
         # Revalidate the frozen inputs without adding fresh evidence to this job.
-        eligible = _evidence(review_reader(config, db), config, name, latest['after_hash'])
+        reader = review_reader(config, db)
+        turns = publication_turns(reader, config, recheck=getattr(reader, 'check', None))
+        eligible = _evidence(reader, config, name, latest['after_hash'], turns=turns.get((name, latest['after_hash'])))
         if any(row not in eligible for row in selected.values()):
             entry['reason'] = 'Selected training evidence is no longer eligible'
             return False
@@ -1139,6 +1146,10 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
         raise ValueError('Active skill changed since selecting the periodic cohort')
 
     evidence = plan.get('evidence') or []
+    experience = plan.get('experience_sources', [])
+    # A frozen plan may outlive two publications, ending at the same hash.
+    turns = (publication_turns(reader, config, recheck=recheck).get((name, version))
+             if evidence or experience else None)
     observation_ids = {
         int(item['id'].split(':', 1)[1])
         for item in evidence
@@ -1156,7 +1167,7 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
         # queue boundary so a changed holdout or an outdated cohort cannot leak.
         from scripts.learning_reflection import _holdout_cases, _without_holdout, early_evidence
 
-        eligible = _without_holdout(reader, rows, _holdout_cases(config, reader), config=config)
+        eligible = _without_holdout(reader, period_rows(rows, turns), _holdout_cases(config, reader), config=config)
         observations = [row for row in eligible
                         if row['harness'] != 'hermes' and early_evidence(row)]
 
@@ -1179,7 +1190,9 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
                      reason=('Skill publication disabled' if settings.get('auto_apply') is False
                              else 'Scheduled Reflect queue is not enabled'))
 
-    experience = plan.get('experience_sources', [])
+    if can_queue and experience and turns is not None:
+        eligible = set(_experience_sources(config, reader, name, version, turns=turns))
+        experience = [key for key in experience if key in eligible]
     if can_queue and experience:
         from scripts.learning_experience import enqueue
 
