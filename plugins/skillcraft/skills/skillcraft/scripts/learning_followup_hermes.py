@@ -169,18 +169,37 @@ def independent_of_mirrors(db, config, sample):
     return True
 
 
-def original_request(db, config, sample, held):
+def _original_scope(db, config, sample):
     mirror = _turn(db, sample['attempt'])
     if not mirror or mirror['origin'] != 'hermes_mirror':
         return None
     owner = db.execute("SELECT owner FROM outcome_mirrors WHERE scope_id=? AND profile_id=?",
                        (mirror['scope_id'], mirror['profile_id'])).fetchone()
     scope = owner and _scope(config, owner[0])
-    if not scope:
+    if not scope or _stamp(scope, config) != sample['profile_stamp']:
         return None
+    return scope, mirror
 
-    if _stamp(scope, config) != sample['profile_stamp']:
+
+def comparison_profile(db, config, sample):
+    """A strict comparison needs the shared grant and the original profile's route."""
+    origin = _original_scope(db, config, sample)
+    if not origin:
         return None
+    scope, _ = origin
+    pair = learning_profile.connected_policies(scope)
+    if not pair or grant(pair[0]) != grant(config) or not permits(pair[1], 'comparison'):
+        return None
+    local = pair[1]
+    return {**config, **scope, 'hermes': True, 'hermes_skill_home': scope['task_profile'],
+            'profile_harnesses': local['automation']['harnesses'], 'profile_skills': local['skills']}
+
+
+def original_request(db, config, sample, held):
+    origin = _original_scope(db, config, sample)
+    if not origin:
+        return None
+    scope, mirror = origin
     with learning_profile.profile_database(scope, scan_only=True) as original:
         original.row_factory = sqlite3.Row
         source = _checked_source(db, original, scope, config, sample['profile_stamp'])

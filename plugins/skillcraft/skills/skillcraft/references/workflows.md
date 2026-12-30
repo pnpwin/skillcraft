@@ -194,8 +194,8 @@ flowchart TD
     ASSESS -.->|Previously judged work| RECONCILE_CHECKS
     RECONCILE_CHECKS --> CURRENT_ESTIMATE
     CURRENT_ESTIMATE --> OBS_ONLY["Report keep, monitor or improve. No automatic action from status"]
-    ASSESS -.->|Complete saved verification pairs| PAIRS["Report publication deltas separately from later observations"]
-    PAIRS --> OBS_ONLY
+    ASSESS -.->|Complete saved verification pairs| PUBLISHED_PAIRS["Report publication deltas separately from later observations"]
+    PUBLISHED_PAIRS --> OBS_ONLY
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
     HISTORY -->|No| HISTORY_STOP["Reject before saving"]
@@ -464,12 +464,20 @@ flowchart TD
     PROSPECT -->|Yes| PUBLISHED{"Catalog confirmed, live source and required snapshots match?"}
     PUBLISHED -->|No| NO_WINDOW["No sampling window for this version"]
     PUBLISHED -->|Yes| WINDOW["Open a prospective window or preserve the existing one under the same grant"]
-    WINDOW --> LATER{"New live session, first complete text task and exact published read?"}
-    LATER -->|No| OBSERVE_ONLY["Keep eligible observations and report exclusions"]
-    LATER -->|Yes| RESERVE["Reserve the task and exclude related training inputs"]
+    WINDOW --> LATER_TASK{"New live session, first complete text task and exact published read?"}
+    LATER_TASK -->|No| OBSERVE_ONLY["Keep eligible observations and report exclusions"]
+    LATER_TASK -->|Yes| RESERVE["Reserve the task and exclude related training inputs"]
     RESERVE --> INDEPENDENT{"Still approved, independent of protected cases and available in the original journal?"}
     INDEPENDENT -->|No| OBSERVE_ONLY
     INDEPENDENT -->|Yes| SAMPLE_READY["Keep one ready task per publication, client and profile"]
+    SAMPLE_READY --> LATER_CHECK{"Same task, grant, snapshots and route, with budget for the group?"}
+    LATER_CHECK -->|No| LATER_WAIT["Defer unstarted work or report the exclusion"]
+    LATER_CHECK -->|Yes| LATER_SOLVE["Reserve calls and bytes. Use fresh text-only sessions with no skill, published and any previous instructions"]
+    LATER_SOLVE -->|Complete| LATER_GRADE["Shuffle labels independently. Grade only the request and answers"]
+    LATER_SOLVE -->|Interrupted after admission| LATER_COST["Keep the charge and stop without a retry"]
+    LATER_GRADE -->|Approval lost or incomplete| LATER_COST
+    LATER_GRADE -->|Still eligible| LATER_RECORD["Save paired grades, unknowns and costs separately from observations"]
+    LATER_RECORD --> OBS_ONLY
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON
@@ -670,7 +678,9 @@ independent A/B. Verified-repair hypotheses retain the separate
 `experience_auto_apply` approval and require reproducible independent holdout
 gain, protected-case checks, and natural-selection checks with `ab_before_apply: true`.
 Automatic A/B stages, including audit, post-publication review, selection,
-description and Curator consolidation, require that flag. When required A/B is
+description and Curator consolidation, require that flag. A
+[blind comparison on a later task](continuous-outcomes.md#blind-comparisons)
+also requires separate approval. When required A/B is
 disabled, candidates remain drafts. Ordinary drafts remain
 available for explicit verification with zero automatic A/B calls. A focused
 review in strict mode keeps a

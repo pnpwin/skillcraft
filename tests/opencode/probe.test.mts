@@ -33,7 +33,7 @@ test('compatibility and publication probes keep their distinct evidence without 
     '/openapi.json': openapi,
     '/api/skill': { data: [
       { id: 'example', path: skill, description: 'Example', content: body, autoinvoke: true },
-      { id: 'opencode', path: '/builtin/opencode/SKILL.md', content: 'Built-in', autoinvoke: true },
+      { id: 'opencode', path: 'skill://opencode/SKILL.md', content: 'Built-in', autoinvoke: true },
     ] },
     '/api/plugin': { data: [{ id: 'builtin', source: { type: 'builtin' }, state: { status: 'active' } }] },
     '/api/config': [{ type: 'document', path: path.join(root, 'global.json'), info: { model: 'test/model' } }],
@@ -57,13 +57,14 @@ test('compatibility and publication probes keep their distinct evidence without 
   const address = server.address();
   assert.ok(address && typeof address === 'object');
 
-  async function probe(operation: string, controlled: boolean, explicitService = true) {
+  async function probe(operation: string, controlled: boolean, explicitService = true, textOnly = false) {
     const output = path.join(root, operation);
     const request = output + '.json';
     await writeFile(request, JSON.stringify({
       schema_version: 1, operation, directory: root, output, prompt: '',
       model: { providerID: 'test', id: 'model' }, agent: 'test', timeout_seconds: 15,
-      mode: 'quality', skill_id: 'example', skill_path: skill,
+      mode: textOnly ? 'judge' : 'quality', text_only: textOnly,
+      skill_id: textOnly ? 'isolated' : 'example', skill_path: textOnly ? undefined : skill,
       skill_sha256: createHash('sha256').update(body).digest('hex'),
       controlled, permissions: [], run_id: operation,
     }));
@@ -90,6 +91,14 @@ test('compatibility and publication probes keep their distinct evidence without 
   assert.equal(publication.candidate.realpath, skill);
   assert.deepEqual(publication.plugins, ['builtin']);
   assert.deepEqual(new Set(requests), new Set(['/api/info', '/openapi.json', '/api/skill', '/api/plugin']));
+
+  requests.length = 0;
+  await assert.rejects(probe('run', true, true, true));
+  const fileBacked = JSON.parse(await readFile(path.join(root, 'run', 'run.json'), 'utf8'));
+  assert.equal(fileBacked.status, 'preflight_error');
+  assert.match(fileBacked.error, /file-backed skills/);
+  assert.equal(fileBacked.session_id, null);
+  assert.ok(!requests.includes('/api/session'));
 
   responses['/api/plugin'] = { data: [{ id: 'external', source: { type: 'local' }, state: { status: 'active' } }] };
   await assert.rejects(probe('catalog_probe', false));

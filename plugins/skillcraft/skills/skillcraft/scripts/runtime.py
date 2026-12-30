@@ -192,7 +192,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
               attach=False, files=(), timeout=180, profile=None, operation='run', preparation=None,
               harness='opencode', output_schema=None, additional_instructions=None, text_only=False,
               trigger_context=None, expected_entry_hash=None, expected_fixtures=None, lesson_id=None,
-              isolated_judge=False):
+              isolated_judge=False, execution_root=None):
     require_model_consent()
     model_config = model_ref(model, harness)
     selection = harness_metadata(harness)
@@ -209,6 +209,8 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         raise ValueError('Text-only Learning needs an isolated, structured model request')
     if isolated_judge and (not text_only or mode != 'judge'):
         raise ValueError('An isolated judge needs a text-only assessment')
+    if execution_root is not None and not text_only:
+        raise ValueError('An ephemeral execution root requires a text-only request')
     if harness == 'opencode' and operation not in ('run', 'probe', 'catalog_probe'):
         raise ValueError('OpenCode operation must be run, probe or catalog_probe')
     if harness == 'hermes' and (operation != 'run' or preparation or
@@ -232,11 +234,12 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     else:
         output.mkdir(parents=True, exist_ok=False)
     # Outside the project: no inherited candidate, reviewer artifacts or AGENTS.md.
+    scratch = execution_root if execution_root is not None else os.environ.get('SKILLCRAFT_TEMP')
     if harness == 'hermes':
         from scripts.hermes_runner import create_run_directory
-        directory = create_run_directory(os.environ.get('SKILLCRAFT_TEMP'))
+        directory = create_run_directory(scratch)
     else:
-        temp_root = Path(os.environ.get('SKILLCRAFT_TEMP', Path(tempfile.gettempdir()) / 'skillcraft'))
+        temp_root = Path(scratch) if scratch is not None else Path(tempfile.gettempdir()) / 'skillcraft'
         temp_root.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix='skill-eval-', dir=temp_root)).resolve()
     for name in ['inputs', 'outputs']:

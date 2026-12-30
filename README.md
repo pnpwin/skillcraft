@@ -323,6 +323,11 @@ days and three skills. Use `work "$PWD" --periodic-review-now` for an extra pass
 the same policy without moving the regular deadline. See
 [periodic review](plugins/skillcraft/skills/skillcraft/references/learning.md#periodic-review).
 
+With [separate permission](plugins/skillcraft/skills/skillcraft/references/configuration.md#follow-up-comparisons)
+and `ab_before_apply: true`, the scheduler can compare a published skill,
+its predecessor if available, and a control on a new text task. See the
+[blind results](plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#blind-comparisons).
+
 Set `skills.<id>.protect_from_archive: true` to protect a skill from archival.
 For Codex, check [skill description visibility](plugins/skillcraft/skills/skillcraft/references/learning.md#learning-when-to-select-a-skill)
 before enabling automatic description improvements.
@@ -558,6 +563,9 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_followup_samples.py   # Prospective task selection and checks
 │           ├── learning_followup_holdout.py   # Exclude selected work from training
 │           ├── learning_followup_hermes.py    # Verify an approved original profile
+│           ├── learning_followup_replay.py    # Isolated runs on a later text task
+│           ├── learning_followup_scoring.py   # Blind labels and scoring rules
+│           ├── learning_followup_results.py   # Reservations and paired results
 │           ├── learning_benefit_evidence.py   # Reuse of independent task checks
 │           ├── learning_benefit_judge.py      # Optional text-only assessment
 │           ├── learning_benefit_store.py      # Local receipts and judge budgets

@@ -39,7 +39,9 @@ def status(db, config):
     if not identity:
         return result
     from scripts.learning_followup_samples import counts
+    from scripts import learning_followup_results
     result.update(counts(db, identity))
+    result.update(learning_followup_results.status(db, identity))
     result.update(FOLLOWUP_LIMITS, status='awaiting_publication')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_publications'").fetchone():
         count = db.execute('SELECT count(*) FROM followup_publications WHERE grant_id=?', (identity,)).fetchone()[0]
@@ -89,7 +91,7 @@ def _save(db, reader, identity, events):
             db.rollback()
 
 
-def refresh(config, db, *, reload_config):
+def refresh(config, db, *, reload_config, compare=False):
     """A promotion's timestamp can precede its exchange. Observe the installed result instead."""
     identity = grant(config)
     if not identity or not installed(db):
@@ -137,6 +139,11 @@ def refresh(config, db, *, reload_config):
             with checking_inputs(reader.check):
                 if not prepare(db, approved, current, identity, unchanged):
                     return {'status': 'deferred'}
+        if compare:
+            from scripts.learning_followup_replay import run_pending
+            outcome = run_pending(current, db, events, approved=approved, unchanged=unchanged,
+                                  reload_config=reload_config)
+            return {**status(reader, current), 'dispatch': outcome}
         return status(reader, current)
     except (InspectionStopped, EnrollmentUnavailable, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         return {'status': 'unavailable'}

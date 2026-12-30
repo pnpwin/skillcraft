@@ -358,8 +358,9 @@ The combined outcome stays unknown and the observed result stays visible.
 its recorded source, within one profile and client. Inspect sample sizes,
 model mix and missing observations on each side before interpreting
 resource changes per loaded task. This estimate never requests a control
-run. `controlled_comparison` stays `not_measured` and `controlled_delta`
-stays null even for a positive observation.
+run. Its `controlled_delta` stays null even for a positive observation.
+Only a [matched follow-up](#blind-comparisons) can change the top-level
+`controlled_comparison` from `not_measured` to `measured`.
 
 ### Publication comparisons
 
@@ -419,7 +420,7 @@ If a manual or automatic Hermes import adds feedback or observations
 between a request and reservation of its answer, Learning skips that
 comparison. It keeps only the latest import time and message sequence
 for this check. Existing selections keep their original boundary.
-The status shows counts only.
+Check the selection counts before interpreting results.
 
 - `reserved` counts provisional tasks withheld from training on capture.
 - `ready` counts tasks rechecked by the scheduler. One task can wait per
@@ -438,6 +439,48 @@ attempt. A repeated import can restore a missing link. Matching native
 session IDs remain separate when the turn identifies a unique profile.
 The original observations and linked feedback remain available for
 assessment. Renewing permission cannot reuse old selections.
+
+### Blind comparisons
+
+With [permission and budget](configuration.md#follow-up-comparisons), the
+scheduled worker can use a ready task once. It checks the original evidence,
+versions and permissions again at admission and before saving the grades.
+An unavailable source, a protected example or a request that explicitly
+names the skill can prevent a comparison. Check `exclusions` and `states`.
+The original work remains available for observational assessment.
+
+Each solver gets the same request in a fresh text-only session. One gets
+no skill, one gets the published instructions, and one gets the previous
+instructions for a revision. The model, limits and scoring rules stay fixed.
+The worker shuffles the runs. It gives a fresh grader the request and
+independently shuffled submissions under letter labels. It withholds the
+label key, the skill texts and the original response. Tools and real actions
+are disabled. OpenCode requires a catalog free of file-backed skills.
+This tests the instructions when supplied. It cannot measure discovery.
+
+Read `current_assessment.followup_comparisons` in `status`.
+
+- `comparisons` groups results by publication, versions, client, profile
+  and protocol, including the solver and grader environments. Each group
+  records usage separately for every arm and the grader, including failures.
+- `matched_tasks` counts tasks with at least one known pair. Within each
+  group, compare the published answer against each baseline separately.
+  The pair reports wins, losses, ties, unknowns and the pass-rate difference.
+  Wilson 95% intervals apply to each pass rate. A match proves that a
+  comparison ran. Even a win on one task leaves considerable uncertainty.
+- `resource_delta` subtracts the baseline from the published result on
+  the same known pairs. A negative value means less usage. Missing token,
+  cost or elapsed-time data leave the corresponding total unknown.
+  Include grading and failed work when estimating overall costs.
+- Missing evidence, a failed run or a grader that cannot decide gives
+  no win. Conflicting grades on identical text become unknown. The worker
+  keeps no replay transcript in the journal and makes no publication
+  or rollback decision from these grades.
+
+`calls_24h` and `input_bytes_24h` include active reservations. A group
+deferred before any admission can wait for a later pass. After an uncertain
+interruption the reservation counts in full and the worker cannot retry
+that task. Renewing permission leaves the rolling charge in place.
 
 ## First-pass success
 

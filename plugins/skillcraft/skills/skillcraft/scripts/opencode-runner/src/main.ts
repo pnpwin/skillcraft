@@ -94,6 +94,9 @@ async function audit(client: Client, r: Request) {
     client.skill.list({ location }), client.config.get({ location }), client.plugin.list({ location }),
   ]);
   const candidate = skills.data.find(s => s.id === r.skill_id);
+  if (r.text_only && r.skill_id && skills.data.some(s => s.path !== `skill://${s.id}/SKILL.md`)) {
+    throw Error('A text-only comparison requires a catalog without file-backed skills');
+  }
   if (r.skill_path) {
     if (!candidate || await realpath(candidate.path) !== await realpath(r.skill_path)) throw Error('Candidate missing or shadowed in skill catalog');
     if (hash(await readFile(candidate.path, 'utf8')) !== r.skill_sha256) throw Error('Candidate snapshot hash mismatch');

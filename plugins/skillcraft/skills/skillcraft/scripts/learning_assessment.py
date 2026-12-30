@@ -320,6 +320,8 @@ def current_assessment(db, config, *, candidates=()):
         reviews.setdefault(key, []).extend(checks)
     result['judge'] = learning_benefit_store.status(db, benefit_budget(config['automation']))
     result['followup_comparisons'] = learning_followup.status(db, config)
+    if result['followup_comparisons'].get('controlled_comparison') == 'measured':
+        result['controlled_comparison'] = 'measured'
     if result['judge']['enabled'] and config.get('hermes') and config['automation']['ab_before_apply']:
         result['judge']['unavailable'] = 'hermes_profile_requires_ab_before_apply_false'
     for group in tasks:
