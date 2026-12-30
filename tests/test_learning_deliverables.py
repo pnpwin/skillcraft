@@ -243,6 +243,28 @@ class DeliverableTests(unittest.TestCase):
         self.assertEqual(self.calls, ['reflect', 'reflect', 'outcome', 'review', 'catalog'])
         self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
 
+    def check_recovered_draft_stays_private(self, expected_calls):
+        first = self.incomplete()
+        before = tree_hash(self.skill)
+        learning_worker.work(self.config)
+        self.assertEqual(self.calls, expected_calls)
+        latest, original = learning_reflection.lesson_view(self.config, self.db)
+        self.assertEqual(original, first)
+        self.assertEqual(latest['retry_of'], first['lesson_id'])
+        self.assertEqual(latest['candidate_status'], 'staged')
+        self.assertEqual(latest['verification_status'], 'needs_review')
+        self.assertNotIn('applied_version', latest)
+        self.assertEqual(tree_hash(self.skill), before)
+        self.assertIsNone(learning_replay.automatic_lesson(self.config, self.db))
+
+    def test_recovered_examples_still_require_a_supported_outcome(self):
+        self.supported = False
+        self.check_recovered_draft_stays_private(['reflect', 'reflect', 'outcome'])
+
+    def test_recovered_examples_still_require_an_approved_edit(self):
+        self.verdict = 'reject'
+        self.check_recovered_draft_stays_private(['reflect', 'reflect', 'outcome', 'review'])
+
     def test_empty_examples_twice_leave_no_candidate_or_third_attempt(self):
         self.incomplete(existing=False, twice=True)
         learning_worker.work(self.config)

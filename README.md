@@ -417,6 +417,8 @@ scheduler and preferences.
 The [Reflect context comparison](tests/reflect_context.md) shows how to check
 the first decision, immediate full text and a focused second lookup on the
 same tasks. It reports skill selection separately from results on new tasks.
+The [Reflect recovery comparison](tests/reflect_recovery.md) measures whether
+a checked edit helps on unseen tasks after a draft omitted its examples.
 
 For a [native client check](tests/macos_scheduler.md#a-native-turn-between-two-reflect-requests),
 start the client and its children with `env -i`, a trusted `PATH` and a private
