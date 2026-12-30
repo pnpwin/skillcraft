@@ -487,7 +487,8 @@ inherits periodic Improve when `periodic_review` is omitted.
   locally. An independent verdict of insufficient evidence cannot start
   this retry. For an ordinary task draft naming one eligible local
   skill whose body was omitted, this setting also permits one fresh
-  text-only decision using that skill's full instructions. The early path
+  text-only decision using that skill's full instructions. In this lookup
+  only, a draft may repeat its single existing match in `name`. The early path
   reserves a separate model attempt for this decision. A transient failure
   ends this additional comparison without another attempt.
   For an unbound task proposing a new skill with no matches, the same

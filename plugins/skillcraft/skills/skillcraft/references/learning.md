@@ -1255,12 +1255,16 @@ stays under review. An inferred Home rule goes to its owner for assessment.
 
 For an unbound task group, the first comparison may see a name without
 the skill body. If the proposal cites verified examples and names one
-eligible local skill, Reflect can look up that skill once and ask for a
-fresh decision. This uses the approved text-only model and can cost one
-additional request. The model sees the original tasks and the complete
-sanitized instructions. It must decide whether to skip, flag a conflict
-or quote one unique passage for replacement. It never receives the
-unverified edit as an instruction.
+eligible local skill in `matches`, Reflect can look up that skill once
+and ask for a fresh decision. In either draft, `name` can be empty or
+repeat the same exact skill name. Repeating one name in the first list
+still identifies one target. A fresh edit must list the target exactly
+once. A different name, a new skill body or resource changes cannot use
+this lookup. The comparison can cost one additional request to the
+approved text-only model. The model sees the
+original tasks and the complete sanitized instructions. It must decide
+whether to skip, flag a conflict or quote one unique passage for
+replacement. It never receives the unverified edit as an instruction.
 
 Reflect checks the file identity, ownership and current permission before
 including the body. It binds the fresh proposal to the checked version.
