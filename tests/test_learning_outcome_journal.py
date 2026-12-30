@@ -611,6 +611,141 @@ class JournalTest(unittest.TestCase):
             stats = status(db, self.config)['versions'][0]
             self.assertEqual((stats['measured_tasks'], stats['corrections'], stats['first_pass']), (1, 1, 0))
 
+    def feedback_profile(self, name, note, *, session='same'):
+        profile = self.profile(name)
+        self.turn('task', loaded=self.loaded[:1], harness='hermes', profile=profile, session=session)
+        self.turn('reply', prompt=note, target='task', harness='hermes', profile=profile, session=session)
+        return profile
+
+    def imported_corrections(self):
+        with learning.connection(self.config) as db:
+            receipts = list(db.execute("SELECT * FROM evidence WHERE origin='session' AND kind='correction' ORDER BY id"))
+            observations = list(db.execute("SELECT * FROM observations WHERE kind='correction' ORDER BY id"))
+        return receipts, observations
+
+    def test_import_retains_two_different_corrections_for_one_native_key(self):
+        from scripts.learning_observations import evidence_witnesses
+
+        notes = ['Correction: Keep the owner. [skillcraft-case:status]',
+                 'Correction: Keep the deadline. [skillcraft-case:status]']
+        profiles = [self.feedback_profile(f'profile-{i}', note) for i, note in enumerate(notes)]
+        profiles.append(self.feedback_profile('same-exchange', notes[0]))
+        before = [(learning.config_for(self.project, hermes_home=p)['state'] / 'journal.sqlite').read_bytes()
+                  for p in profiles]
+        for profile in reversed(profiles):
+            learning.import_hermes(self.project, profile)
+        for profile in profiles:
+            result = learning.import_hermes(self.project, profile)
+            self.assertEqual((result['imported'], result['duplicates'], result['observations']), (0, 1, 0))
+        receipts, observations = self.imported_corrections()
+        self.assertCountEqual([row['note'] for row in receipts], notes)
+        self.assertCountEqual([row['excerpt'] for row in observations], notes)
+        for receipt, row in zip(receipts, observations):
+            self.assertIn(('session', receipt['witness']), list(evidence_witnesses(row)))
+            self.assertEqual(receipt['note'], row['excerpt'])
+            self.assertNotIn(row['excerpt'], row['witness'])
+            self.assertFalse(receipt['reproducible'])
+        for profile, original in zip(profiles, before):
+            journal = learning.config_for(self.project, hermes_home=profile)['state'] / 'journal.sqlite'
+            self.assertEqual(journal.read_bytes(), original)
+
+    def test_hermes_consumption_resumes_at_the_other_profiles_correction(self):
+        from scripts import learning_periodic as periodic
+
+        version = self.loaded[0]['snapshot_hash']
+        first, second = ('Correction: Keep the owner. [skillcraft-case:status]',
+                         'Correction: Keep the date. [skillcraft-case:status]')
+        for name, note in [('one', first), ('two', second)]:
+            profile = self.feedback_profile(name, note)
+            learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+            learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+        with learning.connection(self.config) as db:
+            periodic._ensure_review_state(db)
+            rows = periodic._evidence(db, self.config, 'one', version)
+            self.assertEqual([r['note'] for r in rows], [first, second])
+            plan = {'name': 'one', 'latest': {'after_hash': version}}
+            periodic._finish_training(db, plan, {'status': rows[1]})
+            used = [(r['note'], r['consumed']) for r in db.execute("SELECT * FROM evidence ORDER BY id")]
+            self.assertEqual(used, [(first, 0), (second, 1)])
+            self.assertEqual(periodic._evidence(db, self.config, 'one', version), rows[:1])
+            periodic._finish_training(db, plan, {'status': rows[0]})
+            self.assertEqual(periodic._evidence(db, self.config, 'one', version), [])
+
+    def test_hermes_matching_uses_the_retained_note_beyond_the_short_preview(self):
+        from scripts import learning_periodic as periodic
+
+        version = self.loaded[0]['snapshot_hash']
+        prefix = 'Correction: [skillcraft-case:status] ' + ('Column. ' * 87)
+        for name in ('first', 'second'):
+            profile = self.feedback_profile(name, prefix + name)
+            learning.import_hermes(self.project, profile)
+        receipts, observations = self.imported_corrections()
+        self.assertEqual((len(receipts), len(observations)), (2, 2))
+        self.assertEqual(observations[0]['excerpt'], observations[1]['excerpt'])
+        with learning.connection(self.config) as db:
+            periodic._ensure_review_state(db)
+            db.execute("UPDATE evidence SET consumed=1 WHERE id=?", (receipts[0]['id'],))
+            remaining = periodic._evidence(db, self.config, 'one', version)
+            self.assertEqual([r['id'] for r in remaining], [f"observation:{observations[1]['id']}"])
+
+    def test_legacy_hermes_receipts_keep_their_ids_and_usage_when_another_profile_arrives(self):
+        first = self.feedback_profile('original', 'Correction: Keep the owner. [skillcraft-case:status]')
+        second = self.feedback_profile('alternative', 'Correction: Keep the date. [skillcraft-case:status]')
+        learning.import_hermes(self.project, first)
+        old = ['hermes', 'same', 'reply', 'task', 'one', 'correction']
+        legacy = 'hermes-import:' + learning.hermes_feedback_identity(old)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE evidence SET consumed=1, witness=? WHERE origin='session'", (legacy,))
+            db.execute("UPDATE observations SET witness=? WHERE kind='correction'",
+                       (json.dumps(['hermes', 'same', 'task', 'reply', 'correction']),))
+        old_receipts, old_observations = self.imported_corrections()
+        for profile in (second, first, first, second):
+            learning.import_hermes(self.project, profile)
+        receipts, observations = self.imported_corrections()
+        self.assertEqual(receipts[:1], old_receipts)
+        self.assertEqual(observations[:1], old_observations)
+        self.assertEqual([r['consumed'] for r in receipts], [1, 0])
+        self.assertEqual(len(observations), 2)
+
+    def test_import_queues_distinct_case_sensitive_hermes_literals_once(self):
+        for name, value in [('first', 'FLAG'), ('second', 'flag'), ('replay', 'FLAG')]:
+            profile = self.feedback_profile(name, f'Correction: Always use the literal {value}. [skillcraft-case:status]')
+            for _ in range(2):
+                learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+        receipts, observations = self.imported_corrections()
+        self.assertEqual(len(receipts), 2)
+        with learning.connection(self.config) as db:
+            queued = [json.loads(row[0]) for row in db.execute('SELECT row_ids FROM after_turn_queue ORDER BY id')]
+        self.assertEqual(queued, [[row['id']] for row in observations])
+        self.assertEqual(len(queued), 2)
+
+    def test_hermes_import_does_not_replace_a_protected_case_with_its_training_peer(self):
+        from scripts import learning_periodic as periodic
+
+        version = self.loaded[0]['snapshot_hash']
+        train = 'Correction: Always keep the column name. [skillcraft-case:train]'
+        withheld = 'Correction: Keep the gray legend. [skillcraft-case:withheld]'
+        for name, note in [('one', withheld), ('two', train)]:
+            learning.import_hermes(self.project, self.feedback_profile(name, note))
+        holdout = [{'id': 'withheld', 'prompt': 'Build a chart for the towers.', 'expectations': ['Include a legend.']}]
+        with learning.connection(self.config) as db, patch.object(periodic, '_holdout_cases', return_value=holdout):
+            rows = periodic._evidence(db, self.config, 'one', version)
+            self.assertEqual([r['note'] for r in rows], [train])
+        receipts, observations = self.imported_corrections()
+        self.assertEqual((len(receipts), len(observations)), (2, 2))
+
+    def test_hermes_import_keeps_the_same_correction_on_a_new_version(self):
+        note = 'Correction: Always keep the column name. [skillcraft-case:train]'
+        learning.import_hermes(self.project, self.feedback_profile('first', note))
+        prior = self.loaded[0]['snapshot_hash']
+        source = Path(self.loaded[0]['path'])
+        source.write_text(source.read_text() + 'Revised.\n')
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+        learning.import_hermes(self.project, self.feedback_profile('second', note))
+        receipts, observations = self.imported_corrections()
+        for rows in receipts, observations:
+            self.assertEqual([r['version'] for r in rows], [prior, self.loaded[0]['snapshot_hash']])
+
     def checked_profile_turn(self, profile, session, value, *, task=False, alias=None, case='rows', failed=False):
         from scripts import learning_journal as journal
         from scripts.learning_observations import write_observation

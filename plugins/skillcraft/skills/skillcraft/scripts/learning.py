@@ -1937,6 +1937,20 @@ def hermes_feedback_identity(witness):
     return sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
 
 
+def hermes_import_identity(db, witness, version, case_id, note):
+    """Keep legacy receipts in place. Distinguish corrections by retained content, never profile path."""
+    legacy = hermes_feedback_identity(witness)
+    if witness[-1] != 'correction':
+        return legacy
+    note = sanitize(note)
+    if db.execute("""SELECT 1 FROM evidence WHERE witness=? AND origin='session' AND harness='hermes'
+                     AND session=? AND turn=? AND skill=? AND version=? AND case_id IS ?
+                     AND kind='correction' AND note=?""",
+                  ('hermes-import:' + legacy, witness[1], witness[3], witness[4], version, case_id, note)).fetchone():
+        return legacy
+    return hermes_feedback_identity([witness, version, case_id, note])
+
+
 def import_hermes(project, profile, *, completed_session=None, automatic=False):
     """Import current-version conversation evidence from an enrolled Hermes profile."""
     project = Path(project).resolve()
@@ -2084,7 +2098,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                            AND origin='ab' AND kind='failure' AND reproducible=1 ORDER BY id LIMIT 1""",
                         (name, version, entry['case_id']),
                     ).fetchone()
-                identity = hermes_feedback_identity(witness)
+                identity = hermes_import_identity(db, witness, version, entry['case_id'], entry['note'])
                 imported_sessions.add(entry['session'])
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],

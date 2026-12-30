@@ -79,6 +79,8 @@ def witness_key(row):
     # of the same rule for the same topic/target is one lesson.
     prompt_identity = '' if authority == 'user_rule' else prompt_key(details.get('prompt', ''))
     feedback_identity = prompt_key(row['excerpt'] or '')
+    if details.get('hermes_feedback_digest') and row['kind'] == 'correction' and row['harness'] == 'hermes':
+        feedback_identity = details['hermes_feedback_digest']
     value = [row['kind'], str(row['topic'] or '').casefold().strip(), row['skill'], authority,
              prompt_identity, feedback_identity, proof_identity]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
