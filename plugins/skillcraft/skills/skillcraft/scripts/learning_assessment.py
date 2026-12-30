@@ -414,7 +414,16 @@ def _comparisons(groups, candidates, gaps):
                                                              'applying', 'rolled_back')):
             staged[c.get('source_id'), c['name']].append(c)
     periods = {key: _periods(rows) for key, rows in staged.items()}
-    for key in sorted(groups):
+    successors = defaultdict(set)
+    for (source, name), path in periods.items():
+        for version, (record, _, _) in path.items():
+            successors[source, name, record['source_hash']].add(version)
+    # Include publications still awaiting their first observed use in this client.
+    keys = set(groups)
+    for scope, profile, source, name, version, client in groups:
+        for successor in successors.get((source, name, version), ()):
+            keys.add((scope, profile, source, name, successor, client))
+    for key in sorted(keys):
         scope, profile, source, name, version, client = key
         path = periods.get((source, name))
         if path is None:
@@ -429,7 +438,7 @@ def _comparisons(groups, candidates, gaps):
         previous = groups.get((scope, profile, source, name, prior, client))
         if prior == version:
             continue
-        if not previous:
+        if not previous or key not in groups:
             gaps.append({**dict(zip(KEY, key)), 'reason': 'unbound_period'})
             continue
         # Split before folding repeated inputs. The aggregate snapshot history

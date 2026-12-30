@@ -864,13 +864,24 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(sum(v['resources']['tokens']['total'] for v in current['versions']), 390)
 
     def test_missing_predecessor_cannot_reuse_an_older_period(self):
-        (_, b, _, _), _paths = self.republication()
+        (_, b, c, _), _paths = self.republication()
         with learning.connection(self.config) as db:
             db.execute("UPDATE outcome_attempts SET state='unpaired' WHERE started_at_ms=2100")
         current = self.cli('status')['current_assessment']
         self.assertEqual(current['comparisons'], [])
-        self.assertEqual([(g['version'], g['reason']) for g in current['comparison_gaps']],
-                         [(b, 'unbound_period')])
+        self.assertEqual({(g['version'], g['reason']) for g in current['comparison_gaps']},
+                         {(b, 'unbound_period'), (c, 'unbound_period')})
+
+    def test_waiting_for_first_use_has_a_gap_for_the_new_version(self):
+        (_, b, _, _), paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET state='unpaired' WHERE started_at_ms>1000")
+            records = learning.staged_candidates(self.config['state'], limit=None, assessment=self.config)
+            one = [r for r in records if r['id'] == paths[0].parent.name]
+            report = learning_outcomes.current_assessment(db, self.config, candidates=one)
+        self.assertEqual(report['comparisons'], [])
+        gap, = report['comparison_gaps']
+        self.assertEqual((gap['version'], gap['reason']), (b, 'unbound_period'))
 
     def test_hash_rotation_matches_only_shared_families_and_preserves_publication(self):
         self.opt_in()
