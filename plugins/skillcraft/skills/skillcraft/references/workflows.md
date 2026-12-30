@@ -682,7 +682,10 @@ gain, protected-case checks, and natural-selection checks with `ab_before_apply:
 Automatic A/B stages, including audit, post-publication review, selection,
 description and Curator consolidation, require that flag. A
 [blind comparison on a later task](continuous-outcomes.md#blind-comparisons)
-also requires separate approval. When required A/B is
+also requires separate approval. Its
+[choice report](continuous-outcomes.md#choosing-an-outcome) uses complete
+trials without triggering another run or a change to the installation.
+When required A/B is
 disabled, candidates remain drafts. Ordinary drafts remain
 available for explicit verification with zero automatic A/B calls. A focused
 review in strict mode keeps a
@@ -780,6 +783,10 @@ flowchart LR
     B -->|Reflect enabled and eligible chat signals| REF["Extract a reusable lesson and check skill coverage"]
     B -->|No eligible batch items| EMPTY["Skip drafting"]
     EMPTY -->|Scheduled worker only| OPTIONAL["Check separate permissions, evidence and budget for the benefit judge and follow-up comparisons"]
+    OPTIONAL -->|Approved follow-up trials| PAIRS["Report pairs and costs separately"]
+    PAIRS --> COMPLETE{"Current publication, complete independent trials and consistent wins across groups?"}
+    COMPLETE -->|Yes, no observed veto| FOLLOWUP_CHOICE["Report the winning variant for forced use only"]
+    COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H

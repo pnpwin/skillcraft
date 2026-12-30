@@ -527,6 +527,47 @@ deferred before any admission can wait for a later pass. After an uncertain
 interruption the reservation counts in full and the worker cannot retry
 that task. Renewing permission leaves the rolling charge in place.
 
+### Choosing an outcome
+
+Read `decisions` alongside `comparisons`. Each decision identifies an exact
+publication with trials. Its `choice` is `published`, `previous_skill` (for a
+revision), `without_skill` or `abstain`. Check the `reason` and the individual
+`groups`. A group's `leader` describes its recorded grades, even if a later
+publication has superseded that trial. Only the top-level `choice` applies
+to the current publication. The selection concerns forced use on eligible
+tasks only.
+`discovery` stays `not_measured` and `action` stays `none`. This report cannot
+publish, remove, retry or roll back a skill.
+
+`complete_tasks` counts tasks with known grades for **every** variant.
+Two wins against different controls on different incomplete tasks count as
+zero complete tasks. An incomplete or interrupted trial prevents selection.
+The report also abstains on repeated inputs or sessions, a stale publication,
+or lost history. An expired trial loses its publication link, so its loss
+affects all sampling windows open in that journal at the time of the trial.
+Observed corrections or failures on the published version in its window
+veto a recommendation to keep it.
+
+Each client, profile and protocol must independently support the same
+choice. A variant must pass whenever any competitor passes. Let `w`
+(`weakest_wins`) be its fewest wins against any one competitor, and `k`
+the number of variants. The report requires `k × (k − 1) × 2⁻ʷ ≤ 0.05`.
+For example, six straight wins over both controls give a bound of 0.09375.
+Seven give 0.046875. Ties add no wins. A loss rules out that variant for
+the series, including at later reads.
+
+The bound assumes independent tasks and conditionally even odds of either
+direction on each discordant result under equal performance. The probability
+of reaching `w` wins before the first loss is then at most `2⁻ʷ`, even with
+repeated looks. The multiplier covers all directed pairs within a series.
+Selection bias, correlated tasks and systematic grader errors can violate
+these assumptions. The result cannot establish an effect on other work.
+
+Equal pass grades cannot establish equal quality or equal correction rates.
+Trial costs do not cover the full costs of learning and later corrections
+for each alternative. The report leaves `net_savings` unknown and never
+breaks a quality tie by price alone.
+
 ## First-pass success
 
 The older `outcomes` view used by existing maintenance checks keeps its

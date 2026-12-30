@@ -562,6 +562,10 @@ reserves them together. Each prompt is limited to 128,000 UTF-8 bytes.
 The byte limit covers prompt text, excluding transport and client overhead.
 No enrolled setting needs to change to keep comparisons off.
 
+The [choice report](continuous-outcomes.md#choosing-an-outcome) uses the
+same permission and the existing results. Reading it makes no model calls.
+It cannot change the skill or authorize a rollback.
+
 ### Optional benefit judge
 
 The [current estimate](continuous-outcomes.md#current-assessment) uses local

@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import os
+import time
 from unittest.mock import patch
 
 from scripts import learning, learning_assessment, learning_dispatch, learning_followup
@@ -13,7 +14,7 @@ from tests.test_learning_followup import FollowupFixture
 from tests.test_learning_followup_samples import ANSWER, REQUEST, SampleFixture
 
 
-class ReplayTests(SampleFixture):
+class ReplayFixture(SampleFixture):
     def setUp(self):
         super().setUp()
         self.calls = []
@@ -68,6 +69,114 @@ class ReplayTests(SampleFixture):
         self.open_window(**kwargs)
         self.send('one')
 
+
+class ChoiceTests(ReplayFixture):
+    def series(self, signs, *, new=False):
+        self.open_window(new=new)
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, marks in enumerate(signs):
+                clock.time.return_value += 90000
+                for arm, mark in zip(('published', 'without_skill', 'previous_skill'), marks):
+                    self.grades[self.answers[arm]] = {'+': 'pass', '-': 'fail', '?': 'unknown'}[mark]
+                self.send(f'day{i}', f'Sort these values: {500 + i}, {11 + i}, {165 + i}.',
+                          answer=f'{11 + i}, {165 + i}, {500 + i}')
+                report = self.scheduled()
+                self.assertEqual(report['matched_tasks'], i + 1)
+        return report
+
+    def choice(self, expected, reason=None):
+        with learning.connection(self.config) as db:
+            db.execute('PRAGMA query_only=ON')
+            report = learning_assessment.current_assessment(db, self.config)['followup_comparisons']
+        self.assertIn('decisions', report)
+        item, = report['decisions']
+        self.assertEqual(item['choice'], expected, item)
+        self.assertEqual(item['action'], 'none')
+        self.assertEqual(item['discovery'], 'not_measured')
+        self.assertIsNone(item['net_savings'])
+        if reason:
+            self.assertEqual(item['reason'], reason)
+        return item
+
+    def test_disjoint_pairs_remain_visible_without_a_decision(self):
+        report = self.series(['+-?', '+?-'])
+        self.assertEqual([x['wins'] for x in report['comparisons'][0]['comparisons']], [1, 1])
+        self.assertEqual(self.choice('abstain', 'incomplete_comparison')['complete_tasks'], 0)
+
+    def test_joint_coverage_counts_comparisons_between_both_controls(self):
+        self.series(['--+'] * 7)
+        winner = self.choice('previous_skill')
+        self.assertEqual(winner['complete_tasks'], 7)
+        self.assertEqual(winner['publication_id'], self.window['publication_id'])
+        self.assertEqual(winner['previous_version'], self.window['previous_version'])
+        self.assertEqual(winner['groups'][0]['error_bound'], 6 / 128)
+        self.assertEqual(len(self.calls), 28)
+        self.manifest.write_text('The owner edited this skill.')
+        stale = self.choice('abstain', 'stale_publication')
+        self.assertEqual(stale['groups'][0]['leader'], 'previous_skill')
+        self.assertEqual(len(self.calls), 28)
+        self.assertEqual(self.manifest.read_text(), 'The owner edited this skill.')
+
+    def test_new_skill_can_lose_to_no_skill_and_reapproval_cannot_reuse_the_result(self):
+        self.series(['-+'] * 6, new=True)
+        self.assertIsNone(self.choice('without_skill')['previous_version'])
+        self.enable()
+        self.assertFalse(self.status().get('decisions'))
+        self.assertEqual(len(self.calls), 18)
+
+    def test_confirmed_correction_vetoes_a_published_win(self):
+        report = self.series(['+--'] * 7)
+        self.assertIn('decisions', report)
+        self.assertEqual(report['decisions'][0]['choice'], 'published')
+        self.assertEqual(self.choice('published')['groups'][0]['weakest_wins'], 7)
+        self.send('day0', 'Correction: the last two values were reversed.', turn='reply',
+                  target='first', start=None, answer='I corrected the order.')
+        self.choice('abstain', 'observed_regression')
+        self.assertEqual(len(self.calls), 28)
+
+    def test_a_loss_cannot_be_removed_to_start_a_new_winning_series(self):
+        self.series(['-++'] + ['+--'] * 7)
+        self.choice('abstain', 'conflicting_results')
+        with learning.connection(self.config) as db:
+            db.execute('DELETE FROM outcome_attempts WHERE user_seq=(SELECT min(user_seq) FROM outcome_attempts)')
+        self.assertEqual(self.status()['matched_tasks'], 7)
+        self.choice('abstain', 'incomplete_history')
+
+    def test_separate_series_cannot_pool_wins_or_reuse_an_input(self):
+        self.series(['+--'] * 7)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET client='codex_desktop' WHERE user_seq<7")
+        result = self.choice('abstain', 'insufficient_evidence')
+        self.assertEqual(len(result['groups']), 2)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET client='codex_cli'")
+            db.execute("UPDATE followup_samples SET prompt_key=(SELECT min(prompt_key) FROM followup_samples)")
+        self.choice('abstain', 'dependent_inputs')
+
+    def test_missing_grade_or_interrupted_run_cannot_be_skipped(self):
+        self.series(['+--'] * 8)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE followup_runs SET grades=NULL,state='interrupted' "
+                       "WHERE updated=(SELECT max(updated) FROM followup_runs)")
+        self.assertEqual(self.choice('abstain', 'incomplete_comparison')['complete_tasks'], 7)
+        with learning.connection(self.config) as db:
+            db.execute("""UPDATE followup_runs SET grades='{"published":"pass","without_skill":"fail"}',
+                          state='matched' WHERE state='interrupted'""")
+        self.choice('abstain', 'incomplete_comparison')
+
+    def test_pass_ties_and_cheaper_answers_do_not_prove_equal_quality_or_net_savings(self):
+        def prices(run, reply, folder):
+            cost = .01 if self.calls[-1][0] == 'published' else .5
+            write_json(folder / 'usage.json', {'executor': {'total_tokens': 10, 'cost': cost}})
+
+        self.modify = prices
+        report = self.series(['+++'])
+        self.assertLess(report['comparisons'][0]['comparisons'][0]['resource_delta']['cost_usd']['total'], 0)
+        self.choice('abstain', 'quality_parity_unproven')
+
+
+class ReplayTests(ReplayFixture):
     def test_scheduled_worker_measures_a_revision_once_without_training_on_the_task(self):
         self.rules['harnesses']['codex']['judge_model'] = 'other-model#low'
         self.enable()

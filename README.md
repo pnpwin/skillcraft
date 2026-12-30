@@ -572,6 +572,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_followup_replay.py    # Isolated runs on a later text task
 │           ├── learning_followup_scoring.py   # Blind labels and scoring rules
 │           ├── learning_followup_results.py   # Reservations and paired results
+│           ├── learning_followup_choice.py    # Report-only selection on complete trials
 │           ├── learning_benefit_evidence.py   # Reuse of independent task checks
 │           ├── learning_benefit_judge.py      # Optional text-only assessment
 │           ├── learning_benefit_store.py      # Local receipts and judge budgets
