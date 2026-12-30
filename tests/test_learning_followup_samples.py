@@ -41,6 +41,35 @@ class SampleFixture(FollowupFixture):
 
 
 class SampleTests(SampleFixture):
+    def test_retained_quote_beyond_preview_withholds_its_later_turn(self):
+        from scripts import learning_worker
+
+        self.rules['permissions'] = {'capture': True}
+        self.enable()
+        self.open_window()
+        self.send('chosen')
+        self.assertEqual(self.assess()['ready'], 1)
+        filler = 'A line about colors and shapes. ' * 26
+        quote = 'Use the earlier chart with ASH / ELM / WILLOW.'
+        for role, table in [('user', 'task_prompts'), ('assistant', 'task_answers')]:
+            with self.subTest(role=role):
+                prompt = filler + quote if role == 'user' else 'Repeat the results in the long account.'
+                answer = filler + quote if role == 'assistant' else 'Done.'
+                self.send(role, prompt, answer=answer, start=None)
+                self.send(role, 'Return the middle label in the chart.', turn='later', answer='elm', start=None)
+                with learning.connection(self.config) as db:
+                    row = db.execute(f"""SELECT m.excerpt,t.excerpt FROM messages m JOIN {table} t ON t.seq=m.seq
+                                         WHERE m.session=? AND m.role=?""", (role, role)).fetchone()
+                    self.assertNotIn('ASH', row[0])
+                    self.assertIn('ASH', row[1])
+                    note = dict(id=1, session=role, harness='codex', turn='later', case_id=None,
+                                independent=None, note='Correction: the answer should be a plain list.')
+                    self.assertEqual(learning_worker._scheduled_training_evidence(self.config, db, [note]), [])
+                self.assertEqual(self.entered(), [])
+        self.send('independent', filler + 'Which color is last in red, blue?', answer='blue', start=None)
+        self.assertEqual(self.entered(), [('independent', 'first')])
+        self.assertEqual(len(self.entered(assessment=True)), 6)
+
     def test_new_protected_case_during_selection_cancels_the_transition(self):
         from unittest.mock import patch
         from scripts import learning_followup_samples as samples, learning_observations

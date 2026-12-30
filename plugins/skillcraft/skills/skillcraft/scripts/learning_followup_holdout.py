@@ -52,6 +52,17 @@ def protected(db, config=None):
                         return True
         return False
 
+    # Match the same retained text that task planning can use, even if
+    # this call considers only a later note. Old journals have previews.
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    columns, joins = 'm.case_key,m.excerpt', ''
+    if 'task_prompts' in tables:
+        columns += ',p.excerpt'
+        joins += ' LEFT JOIN task_prompts p ON p.seq=m.seq AND p.pending_since IS NULL'
+    if 'task_answers' in tables:
+        columns += ',a.excerpt'
+        joins += ' LEFT JOIN task_answers a ON a.seq=m.seq AND a.complete=1'
+    query = f'SELECT {columns} FROM messages m{joins} WHERE m.harness=? AND m.session=?'
     checked = set()
 
     def blocked(harness, session, fields, keys=()):
@@ -60,13 +71,17 @@ def protected(db, config=None):
         identity = harness, _id(session)
         if session and identity not in checked and identity not in sessions:
             checked.add(identity)
-            for key, text in db.execute("SELECT case_key,excerpt FROM messages WHERE harness=? AND session=?",
-                                        (harness, session)):
-                if key in prompts or (text and matches(text)):
+            for key, *texts in db.execute(query, (harness, session)):
+                if key in prompts or any(text and matches(text) for text in texts):
                     sessions.add(identity)
                     break
-        return (identity in sessions or not prompts.isdisjoint(keys)
-                or any(matches(field) for field in fields if isinstance(field, str)))
+        if identity in sessions:
+            return True
+        if not prompts.isdisjoint(keys) or any(matches(field) for field in fields if isinstance(field, str)):
+            if session:
+                sessions.add(identity)
+            return True
+        return False
     return blocked
 
 
@@ -92,4 +107,5 @@ def training_rows(db, rows, *, config=None):
             fields.append(details['case'].get('prompt'))
         if not withheld(row['harness'], row['session'], fields, details.get('history_prompt_keys') or ()):
             result.append(row)
-    return result
+    # A full observation can reveal a copy after a later note was visited.
+    return [row for row in result if not withheld(row['harness'], row['session'], ())]
