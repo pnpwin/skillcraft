@@ -47,9 +47,10 @@ class AssessmentTests(unittest.TestCase):
         self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
 
     def turn(self, turn, *, client='codex_cli', count=1, target=None, events=None, usage=None, profile=None,
-             prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.'):
+             prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.',
+             session='session'):
         harness = 'codex' if client.startswith('codex') else client
-        key = self.project, harness, 'session', turn
+        key = self.project, harness, session, turn
         learning.observe(*key, 'user', prompt, [], target_turn=target, defer_feedback=True, hermes_home=profile)
         learning.observe(*key, 'assistant', answer, self.inventory[:count], tool_events=events,
                          capture_facts={'journal': {'client': client, 'usage': usage or {}}}, hermes_home=profile)
@@ -251,6 +252,71 @@ class AssessmentTests(unittest.TestCase):
         row, = self.summary()['versions']
         self.assertEqual(row['observed_outcomes']['success'], 1)
         self.assertEqual(row['observed_outcomes']['corrected'], 0)
+
+    def checked_turn(self, session, value, *, case='count', client='codex_cli', task_check=False):
+        from scripts import learning_journal as journal, learning_observations
+
+        self.turn('result', session=session, client=client, usage={'input_tokens': 10, 'output_tokens': 3})
+        key = ('codex', session, 'result')
+        with learning.connection(self.config) as db:
+            attempt = journal._keys(db, self.config, key)[1]
+            bindings = json.loads(db.execute(
+                "SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
+                key).fetchone()[0])
+            event = journal._digest(*key)
+            if task_check:
+                facts = {'family': case, 'input': journal._digest(value, session),
+                         'normalized_body': journal._digest(value), 'checks': ['totals']}
+                receipt = {'writer': event, 'events': [event], 'result': facts, 'bindings': bindings,
+                           'tools': ['write']}
+                db.execute("INSERT INTO task_checks VALUES(?,?,?,?,?,'verified',?)",
+                           (*key, self.config['fingerprint'], '{}', json.dumps(receipt)))
+                journal._event(db, attempt, event, 'verdict', 'task_check', 'success')
+            else:
+                proof = {'provenance': 'native', 'case_id': case, 'input_hash': journal._digest(value),
+                         'skill': 'ledger', 'version': bindings['ledger'], 'tool_event_hashes': [event],
+                         'artifacts': {'result': journal._digest('totals')}}
+                learning_observations.write_observation(
+                    db, *key, event, 'success', 'account', value, bindings=bindings, case_id=case,
+                    details={'proof': proof})
+                observation = db.execute('SELECT last_insert_rowid()').fetchone()[0]
+                journal._event(db, attempt, event, 'verdict', 'artifact', 'success', observation_id=observation)
+
+    def test_checked_replays_keep_usage_but_do_not_inflate_evidence(self):
+        self.opt_in()
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            for index, value in enumerate(('alpha', 'alpha', 'beta')):
+                self.checked_turn(str(index), value)
+            self.checked_turn('other-case', 'alpha', case='balance')
+            self.checked_turn('desktop', 'alpha', client='codex_desktop')
+            self.assertEqual(self.pending()['results'], {'judged': 5})
+            first, desktop = self.summary()['versions']
+            self.assertEqual((first['loaded_tasks'], first['applied_tasks'], first['measured_tasks']), (3, 3, 3))
+            self.assertEqual((first['first_pass'], first['first_pass_rate']['denominator']), (3, 3))
+            self.assertEqual(first['resources']['tokens']['total'], 52)
+            self.assertEqual(len(first['recent']), 4)
+            self.assertEqual(desktop['first_pass'], 1)
+            self.assertEqual(self.pending()['results'], {})
+            self.assertEqual(model.call_count, 5)
+
+    def test_normalized_check_replay_and_late_negative_feedback(self):
+        from scripts import learning_journal as journal
+
+        self.opt_in()
+        for session in ('one', 'two'):
+            self.checked_turn(session, 'alpha', task_check=True)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'judged': 2})
+        before, = self.summary()['versions']
+        self.assertEqual((before['first_pass'], before['measured_tasks']), (1, 1))
+        with learning.connection(self.config) as db:
+            attempt = journal._keys(db, self.config, ('codex', 'one', 'result'))[1]
+            journal._event(db, attempt, journal._digest('late'), 'verdict', 'feedback', 'failure')
+        after, = self.summary()['versions']
+        self.assertEqual((after['loaded_tasks'], after['first_pass']), (1, 0))
+        self.assertNotEqual(before['data_version'], after['data_version'])
+        self.assertNotEqual(after['follow_up'], 'keep')
+        self.assertEqual(after['resources'], before['resources'])
 
     def test_mirror_requires_the_same_cited_events_in_both_journals(self):
         from scripts import learning_profile

@@ -278,7 +278,15 @@ runs a model. Compare `data_version` to identify a changed estimate.
 Missing history stays missing.
 
 Each row separates scope, profile, source, skill name, snapshot hash and
-client. The same task can load multiple skills. Its joint result alone
+client. Within a row, repeated verified inputs count once in the rates,
+outcome counts and comparisons. An approved artifact check identifies the
+case and input. Otherwise, a verified task check identifies the family and
+normalized input when available. Similar wording alone never merges tasks.
+Disagreements withhold credit. A later checked correction can establish a
+repair without restoring first-pass success. Resources still include every
+attempt, and recent decisions retain the individual task records.
+
+The same task can load multiple skills. Its joint result alone
 cannot establish which instruction contributed. Duplicate deliveries,
 repeated reads, attempts at a correction and a reimported mirror do not
 create additional tasks. Conflicting checks of the same joint delivery
@@ -288,7 +296,7 @@ method, evidence IDs, data revision, conflicts and any observed problem.
 
 | Field | Interpretation |
 | --- | --- |
-| `loaded_tasks` | Unique completed tasks with an exact read of this version. |
+| `loaded_tasks` | Unique completed tasks with an exact read of this version, counting each verified input once. |
 | `observed_outcomes` | Outcomes supported by local checks or explicit feedback before model inference. See `observed_outcome` for each recent task. A shared delivery alone gives no individual verdict. |
 | `task_outcomes` | Known success, corrected answer, failure or unknown across loaded tasks. An artifact check, a verified native check, linked feedback or a validated independent assessment can support a result. A successful command alone cannot. |
 | `applied_tasks` | Tasks with a grounded instruction match in an independently reviewed delivery. A review of a patch cannot establish application. |
