@@ -313,6 +313,55 @@ class SampleTests(SampleFixture):
 
 
 class ProfileSampleTests(SampleFixture):
+    def test_import_withholds_correction_after_profile_only_quote(self):
+        from scripts import learning_worker
+        from scripts.learning_reflection import _without_holdout
+
+        self.rules['permissions'] = {'capture': True}
+        self.enable()
+        profile = self.enroll()
+        self.open_window()
+        self.send('chosen')
+        self.assertEqual(self.assess()['ready'], 1)
+        filler = 'A line about colors and shapes. ' * 26
+        quote = 'Use the earlier chart with ASH / ELM / WILLOW.'
+        for role in ('user', 'assistant', 'manual', 'control'):
+            with self.subTest(role=role):
+                def deliver(turn, prompt, answer, target=None):
+                    self.send(role, prompt, client='hermes', profile=profile, turn=turn,
+                              answer=answer, target=target, start=None)
+                    if role == 'manual':
+                        return self.sync(profile, session=None, automatic=False)
+                    return self.sync(profile, session=role)
+
+                deliver('long', filler + (quote if role in ('user', 'manual') else 'Repeat the long account.'),
+                        filler + (quote if role == 'assistant' else 'Done.'))
+                deliver('later', 'Return the middle label in the chart.', 'elm')
+                result = deliver('note', 'Correction: the answer should be a plain list.', 'OK.', 'later')
+                self.assertEqual(result['imported'], 1)
+                self.assertEqual(result['observations'], 1)
+                with learning.connection(self.config) as db:
+                    self.assertFalse(db.execute("""SELECT 1 FROM messages WHERE harness='hermes'
+                                                AND (excerpt IS NOT NULL OR case_key IS NOT NULL)""").fetchone())
+                    evidence = db.execute("SELECT * FROM evidence WHERE session=?", (role,)).fetchall()
+                    observations = db.execute("SELECT * FROM observations WHERE session=?", (role,)).fetchall()
+                    self.assertEqual(len(evidence), 1)
+                    self.assertEqual(len(observations), 1)
+                    self.assertEqual(len(learning_worker._scheduled_training_evidence(self.config, db, evidence)),
+                                     int(role == 'control'))
+                    self.assertEqual(len(_without_holdout(db, observations, [])), int(role == 'control'))
+                    self.assertEqual(len(_without_holdout(db, observations, [], assessment=True)), 1)
+        self.sync(profile, session='user')
+        with learning.connection(self.config) as db:
+            links = db.execute("SELECT session_id,attempt FROM followup_hermes_links").fetchall()
+            self.assertEqual(len(links), 3)
+            for row in links:
+                for digest in row:
+                    self.assertRegex(digest, r'^[0-9a-f]{64}$')
+            db.execute("DELETE FROM messages WHERE session='chosen'")
+            self.assertFalse(db.execute("SELECT 1 FROM followup_hermes_links").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM evidence WHERE harness='hermes'").fetchone()[0], 4)
+
     def test_withdrawal_of_earlier_profile_prevents_independence_claim(self):
         from unittest.mock import patch
         from scripts import learning_followup_hermes as hermes

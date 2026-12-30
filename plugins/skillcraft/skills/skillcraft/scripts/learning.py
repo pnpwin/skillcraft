@@ -2043,6 +2043,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         learning_experience.enqueue(db, target, after_id=new_observation_start)
                     if learning_experience.pending(db):
                         checkpoint |= budget_available(db)
+            imported_sessions = set()
             for entry in rows:
                 try:
                     witness = json.loads(entry['witness'])
@@ -2089,6 +2090,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                           entry['case_id'], kind, entry['note'], bool(reproduction)):
                     counts['imported'] += 1
                     imported.update(identity.encode())
+                    imported_sessions.add(entry['session'])
                 else:
                     counts['duplicates'] += 1
             if counts['imported'] and not activity_enabled:
@@ -2156,6 +2158,13 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             if automatic and 'followup_starts' in source_tables:
                 from scripts.learning_followup_hermes import sync as sync_followup
                 sync_followup(db, target, hermes, profile, completed_session)
+            if counts.get('observations'):
+                imported_sessions.update(r[0] for r in db.execute(
+                    "SELECT DISTINCT session FROM observations WHERE harness='hermes' AND id>?",
+                    (new_observation_start,)))
+            if imported_sessions:
+                from scripts.learning_followup_holdout import link_imported_sessions
+                link_imported_sessions(db, hermes, imported_sessions)
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s
