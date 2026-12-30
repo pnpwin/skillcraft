@@ -2624,7 +2624,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     omitted = None
     if (tasks and not draft_only and not (retry or bound or multiple or resume_only)
             and proposal['decision'] == 'draft' and len(reported_matches) == 1
-            and not any(proposal.get(k) for k in ('name', 'skill_md', 'script_changes', 'reference_changes',
+            and proposal['name'] in ('', proposal['matches'][0])
+            and not any(proposal.get(k) for k in ('skill_md', 'script_changes', 'reference_changes',
                                                  'script_templates'))):
         target_name = proposal['matches'][0]
         gap = task_gaps.get(target_name)
@@ -2699,7 +2700,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                     elif focused['decision'] in {'skip', 'conflict'}:
                         proposal = {**proposal, 'decision': focused['decision'],
                                     'reason': focused['reason'] or proposal['reason']}
-                    elif has_targeted_edit(focused, destinations):
+                    elif has_targeted_edit(focused, destinations, omitted_name=target_name if omitted else None):
                         if omitted:
                             catalog.update(alternatives)
                             targets.update(available)

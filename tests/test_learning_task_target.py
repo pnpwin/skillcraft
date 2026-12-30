@@ -17,7 +17,7 @@ def protect(f, text):
 
 class MissingContextTests(unittest.TestCase):
     def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
-                    early_limit=None, read_only=False, duplicate=False, named=True,
+                    early_limit=None, read_only=False, duplicate=False, first_fields=None,
                     description='Process ledger transfers.', extra='', before_send=None):
         f = test_learning_task_review.TaskReviewTests()
         self.addCleanup(f.doCleanups)
@@ -76,8 +76,8 @@ class MissingContextTests(unittest.TestCase):
                     answer['decision'] = second
             elif duplicate:
                 answer['matches'].append(f.skill.name)
-            elif not named:
-                answer.update(matches=[], old_text='', new_text='')
+            elif first_fields:
+                answer.update(first_fields)
             if len(calls) == 1:
                 f.first_decision = (prompt, answer)
             output.mkdir(parents=True)
@@ -135,11 +135,33 @@ class MissingContextTests(unittest.TestCase):
             self.assertEqual(fixture.lesson()['verification_status'], 'applied_checked')
 
     def test_omitted_body_and_no_named_target_do_not_authorize_lookup(self):
-        f, calls, before, after = self.run_unbound(named=False)
+        f, calls, before, after = self.run_unbound(first_fields={'matches': [], 'new_text': ''})
         self.assertEqual(calls, [('reflector', False)])
         self.assertEqual(before, after)
         self.assertFalse(f.calls)
         self.assertFalse(learning.staged_candidates(f.config['state']))
+
+    def test_redundant_name_on_one_omitted_target_preserves_fresh_review(self):
+        skill = 'ledger-guide'
+        for first, second in ((skill, ''), ('', skill), (skill, skill)):
+            with self.subTest(first=first, second=second):
+                f, calls, before, after = self.run_unbound(
+                    first_fields={'name': first}, second=lambda reply, _: reply.update(name=second))
+                self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+                self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+                self.assertEqual(f.calls, ['review', 'catalog'])
+                self.assertEqual(f.lesson()['verification_status'], 'applied_checked')
+
+    def test_redundant_name_does_not_replace_permission_or_hide_creation(self):
+        for fields, permitted in (({'name': 'other-skill'}, True),
+                                  ({'name': 'ledger-guide', 'skill_md': 'Create a skill.'}, True),
+                                  ({'name': 'ledger-guide'}, False)):
+            with self.subTest(fields=fields, permitted=permitted):
+                f, calls, before, after = self.run_unbound(first_fields=fields, reconsider=permitted)
+                self.assertEqual(calls, [('reflector', False)])
+                self.assertEqual(before, after)
+                self.assertFalse(f.calls)
+                self.assertFalse(learning.staged_candidates(f.config['state']))
 
     def test_suggested_local_skill_gets_one_fresh_decision_and_checked_edit(self):
         f, calls, before, after = self.run_unbound()
@@ -164,6 +186,8 @@ class MissingContextTests(unittest.TestCase):
 
     def test_no_fallback_to_first_draft_on_unusable_second_response(self):
         for second in ('failed', lambda reply, path: reply.update(old_text='Missing quote'),
+                       lambda reply, path: reply.update(name='other-skill'),
+                       lambda reply, path: reply.update(name='ledger-guide', skill_md='Create instead'),
                        lambda reply, path: reply.update(matches=[]),
                        lambda reply, path: reply.update(skill_md='Create instead')):
             with self.subTest(second=second):
@@ -537,6 +561,7 @@ class TaskTargetTests(unittest.TestCase):
 
     def test_wrong_skill_and_unmatched_anchor_keep_the_original_review(self):
         for update in (lambda result: result.update(matches=['search-ledger']),
+                       lambda result: result.update(name='report-owners'),
                        lambda result: result.update(old_text='Text from a different skill.')):
             with self.subTest(update=update):
                 fixture, before, phases = self.run_ambiguous(update_focused=update)

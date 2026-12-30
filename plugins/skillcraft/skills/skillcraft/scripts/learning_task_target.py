@@ -122,9 +122,12 @@ def instruction_destinations(config, alternatives, targets, route_targets, bound
     return destinations
 
 
-def has_targeted_edit(proposal, destinations):
+def has_targeted_edit(proposal, destinations, *, omitted_name=None):
     matches = proposal['matches']
-    if len(matches) != 1 or matches[0] not in destinations or proposal['skill_md'] or proposal['name']:
+    if len(matches) != 1 or matches[0] not in destinations or proposal['skill_md']:
+        return False
+    # Only the single omitted local body can repeat its known name in both fields.
+    if proposal['name'] and not (proposal['name'] == matches[0] == omitted_name):
         return False
     body = destinations[matches[0]]
     old, new = proposal['old_text'], proposal['new_text']

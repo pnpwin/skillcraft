@@ -503,10 +503,10 @@ flowchart TD
     COVERAGE -->|Several matches with examples| CHOOSE{"One owner after a focused comparison?"}
     CHOOSE -->|Unclear| PREVIEW
     CHOOSE -->|Local| TASK_CHECK
-    COVERAGE -->|One local match with omitted body| CONTEXT{"Examples, approval, budget and unchanged source verified?"}
+    COVERAGE -->|One local match, body omitted, name empty or identical| CONTEXT{"Examples, approval, budget and unchanged source verified?"}
     CONTEXT -->|No| PREVIEW
     CONTEXT -->|Yes| COMPARE_ONE{"One fresh decision with complete instructions and checked version"}
-    COMPARE_ONE -->|Unique exact edit| TASK_CHECK
+    COMPARE_ONE -->|Unique exact edit, name empty or identical| TASK_CHECK
     COMPARE_ONE -->|Skip, conflict or incomplete| PREVIEW
     COVERAGE -->|Unbound task draft, no matches, catalog incomplete| PAGES{"Approved comparison and checked examples?"}
     PAGES -->|No| PREVIEW
