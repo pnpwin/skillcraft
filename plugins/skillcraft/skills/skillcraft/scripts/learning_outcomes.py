@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
+from math import fsum
 import re
 
 
@@ -48,15 +49,21 @@ def verified_receipt(receipt, bindings):
             and facts.get('checks'))
 
 
-def _reconcile_attempts(db, attempts):
+def _reconcile_attempts(db, attempts, *, sources=None):
     """Late feedback may invalidate an old pass. It never grants new positive evidence."""
+    from scripts.learning_journal import CLIENTS
+
     links = defaultdict(list)
     versions = defaultdict(set)
+    clients = defaultdict(set)
+    loads = set()
     ambiguous = set()
     retried = set()
     for row in db.execute("""
-        SELECT m.harness,m.session,m.turn,a.task,a.ordinal,a.reason,r.skill,r.source_id,r.version
+        SELECT m.harness,m.session,m.turn,m.bindings,a.task,a.ordinal,a.reason,a.client,
+               t.scope_id,t.profile_id,r.skill,r.source_id,r.version,r.basis
         FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
+        JOIN outcome_tasks t ON t.id=a.task
         LEFT JOIN outcome_reads r ON r.attempt=a.id
         WHERE a.state='completed' AND a.origin='live' ORDER BY a.task,a.ordinal"""):
         task, key = row['task'], _key(row)
@@ -66,6 +73,15 @@ def _reconcile_attempts(db, attempts):
             ambiguous.add(task)
         if row['source_id']:
             versions[task].add((row['skill'], row['source_id'], row['version']))
+        if sources is not None and row['source_id']:
+            owner = row['scope_id'], row['profile_id'], row['source_id'], row['client']
+            clients[task].add(row['client'])
+            if (row['basis'] in ('bound', 'snapshot') and VERSION.fullmatch(row['version'] or '')
+                    and (row['scope_id'], row['skill'], row['source_id']) in sources
+                    and _mapping(row['bindings']).get(row['skill']) == row['version']):
+                loads.add((key, row['skill'], row['version']))
+                if key in attempts:
+                    attempts[key]['owner'] = owner
         if key in attempts and (not links[task] or key != links[task][-1]):
             links[task].append(key)
     revisions = defaultdict(set)
@@ -80,6 +96,14 @@ def _reconcile_attempts(db, attempts):
             if task in ambiguous or len(versions[task]) != 1:
                 current['verdicts'].clear()
                 continue
+            if sources is not None:
+                # An exact, independently checked failure can still stand alone.
+                # Unknown or mixed clients can never supply either side of a pair.
+                owner = current.get('owner')
+                client = owner[-1] if owner else None
+                known = client in CLIENTS.get(key[0], ()) and client != 'codex'
+                family = current['family']
+                current['family'] = (owner, family) if family and known and len(clients[task]) == 1 else None
             # Keep each deterministic receipt on its own turn. Only the
             # reporting identity and disqualifying feedback are shared.
             # A prior attempt may have no skill binding, or its source may
@@ -88,9 +112,10 @@ def _reconcile_attempts(db, attempts):
                 current['first_attempt'] = group[0]
             if current['verdicts'] or key == group[0]:
                 current['verdicts'].update(revisions[task])
+    return Counter((name, version) for _, name, version in loads)
 
 
-def _attempts(db, config):
+def _attempts(db, config, *, sources=None):
     """Use normalized capture and point-in-time receipts, never assistant self-reports."""
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {'messages', 'observations'} <= tables:
@@ -156,8 +181,14 @@ def _attempts(db, config):
                 attempt['input'] = alias if isinstance(alias, str) and alias else facts['input']
             attempt['verified'] = True
             attempt['verdicts'].add('correction' if receipt.get('corrected') else 'success')
-    if attempts and {'outcome_attempts', 'outcome_reads', 'outcome_events'} <= tables:
-        _reconcile_attempts(db, attempts)
+    if (attempts or sources) and {'outcome_attempts', 'outcome_reads', 'outcome_events', 'outcome_tasks'} <= tables:
+        bound = _reconcile_attempts(db, attempts, sources=sources)
+    else:
+        bound = Counter()
+    if sources is not None:
+        loaded = bound
+        attempts = {key: a for key, a in attempts.items()
+                    if a.get('owner') and attempts[a.get('first_attempt', key)].get('owner')}
     return attempts, loaded, coverage
 
 
@@ -195,8 +226,8 @@ def _ratio(numerator, denominator):
     return round(numerator / denominator, 4) if denominator else None
 
 
-def _summarize(db, config):
-    attempts, reads, coverage = _attempts(db, config)
+def _summarize(db, config, *, sources=None):
+    attempts, reads, coverage = _attempts(db, config, sources=sources)
     versions = defaultdict(_stats)
     families = defaultdict(set)
     measured = defaultdict(dict)
@@ -274,12 +305,31 @@ def current_assessment(db, config, *, candidates=()):
     return assess(db, config, candidates=candidates)
 
 
+def _matched_rate(rows):
+    """Keep the same mix on both sides when the volumes per client or family shift."""
+    counts = Counter(r['family'] for r in rows)
+    passed = Counter(r['family'] for r in rows if not r['bad'])
+    return _ratio(fsum(passed[k] / n for k, n in counts.items()), len(counts))
+
+
 def publication_outcomes(db, config):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)
     if not policy or not policy.get('track_reuse_after_patch', True):
         return lambda *_: {}
-    versions, measured, _ = _summarize(db, config)
+    from scripts.learning import skill_source
+    from scripts.learning_journal import _digest
+
+    scope = _digest(config.get('scope'), str(config.get('root')))
+    sources = set()
+    for name, settings in config.get('skills', {}).items():
+        if name in config.get('excluded_skills', ()):
+            continue
+        try:
+            sources.add((scope, name, _digest(str(skill_source(config, settings)))))
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            continue
+    versions, measured, _ = _summarize(db, config, sources=sources)
 
     def compare(name, current, previous):
         active = measured.get((name, current), {})
@@ -290,17 +340,16 @@ def publication_outcomes(db, config):
             label: [item for item in data.values() if item['family'] in comparable]
             for label, data in [('active', active), ('previous', baseline)]
         }
-        rate = {label: _ratio(sum(not row['bad'] for row in rows), len(rows))
-                for label, rows in matched.items()}
+        rate = {label: _matched_rate(rows) for label, rows in matched.items()}
         trend = 'insufficient_evidence'
         if comparable:
             trend = ('higher_observed_first_pass' if rate['active'] > rate['previous'] else
                      'lower_observed_first_pass' if rate['active'] < rate['previous'] else 'same_observed_first_pass')
         passing_families = {item['family'] for item in matched['previous'] if not item['bad']}
-        linked_failures = sorted(
-            repr(key) for key, item in active.items()
-            if item['bad'] and item['family'] in passing_families
-        )
+        linked = {key: item['family'] for key, item in active.items()
+                  if item['bad'] and item['family'] in passing_families}
+        linked_failures = sorted(map(repr, linked))
+        repeated = any(count >= 2 for count in Counter(linked.values()).values())
         native_failures = sorted(repr(key) for key, item in active.items() if item['native_failure'])
         signals = []
         if policy.get('detect_regressions', True):
@@ -316,7 +365,7 @@ def publication_outcomes(db, config):
             'matched_first_pass_rate': rate,
             'observed_trend': trend,
             'signals': signals,
-            'risk': bool(signals and (len(linked_failures) >= 2 or native_failures)),
+            'risk': bool(signals and (repeated or native_failures)),
             'signal_hash': (sha256(json.dumps([linked_failures, native_failures]).encode()).hexdigest()
                             if signals else None),
         }

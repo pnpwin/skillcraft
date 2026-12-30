@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import learning, learning_curator, learning_library, learning_periodic
+from scripts import learning_journal, learning_journal_schema
 from scripts import learning_merge_evaluation, learning_script_ab, learning_worker, run_eval
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import SCHEMA, write_observation
@@ -53,6 +54,27 @@ class JournalFixture(unittest.TestCase):
                         (*pair, 'policy', '{}', 'verified', json.dumps(receipt)))
 
 class OutcomesTests(JournalFixture):
+    def setUp(self):
+        super().setUp()
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.source = root / 'fixture'
+        self.source.mkdir()
+        (self.source / 'SKILL.md').write_text('Synthetic skill')
+        self.config.update(root=root, scope='project', skills={'fixture': {'source': 'fixture'}},
+                           sources=['sessions'])
+        learning_journal_schema.ensure(self.db, self.config)
+
+    def turn(self, session, version, name='fixture', *, bindings=None, key='same-prompt', client='codex_cli'):
+        pair = super().turn(session, version, name, bindings=bindings, key=key)
+        if client == 'opencode':
+            self.db.execute("UPDATE messages SET harness='opencode' WHERE session=?", (session,))
+            pair = ('opencode', *pair[1:])
+        learning_journal.record(self.db, self.config, pair,
+                                loaded=[{'path': str(self.source / 'SKILL.md'), 'snapshot_hash': version,
+                                         'hash': 'c' * 64}], bindings=bindings or {name: version},
+                                facts={'journal': {'client': client}})
+        return pair
+
     def test_existing_reflect_policy_gets_observation_defaults_without_mutation_permissions(self):
         config = {'automation': {'reflect': True}}
         actual = continuous_controls(config)
@@ -93,19 +115,116 @@ class OutcomesTests(JournalFixture):
         self.policy['track_reuse_after_patch'] = False
         self.assertEqual(status(self.db, self.config), {'status': 'disabled'})
 
+    def test_client_switch_or_missing_client_cannot_reopen_for_regression(self):
+        for previous, current in [('codex_cli', 'codex_desktop'), ('codex_cli', 'opencode'),
+                                  ('codex', 'codex'), ('codex', 'codex_cli')]:
+            with self.subTest(previous=previous, current=current):
+                self.db.execute('SAVEPOINT example')
+                self.feedback(self.turn('old', OLD, client=previous), OLD, 'success')
+                self.feedback(self.turn('bad1', NEW, client=current), NEW, 'failure')
+                self.feedback(self.turn('bad2', NEW, client=current), NEW, 'correction')
+                result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+                self.db.execute('ROLLBACK TO example')
+                self.db.execute('RELEASE example')
+                self.assertEqual(result['matched_families'], 0)
+                self.assertEqual(result['observed_trend'], 'insufficient_evidence')
+                self.assertFalse(result['signals'])
+                self.assertFalse(result['risk'])
+
+    def test_legacy_turns_without_read_receipts_do_not_supply_a_client(self):
+        for uid, version in (('old', OLD), ('bad1', NEW), ('bad2', NEW)):
+            self.feedback(super().turn(uid, version), version, 'success' if version == OLD else 'failure')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_families'], 0)
+        self.assertFalse(result['risk'])
+        self.assertEqual(sum(r['measured_tasks'] for r in status(self.db, self.config)['versions']), 3)
+
+    def test_two_partial_signals_from_different_clients_or_families_do_not_add_up(self):
+        for i, (client, family) in enumerate([('codex_cli', 'one'), ('codex_desktop', 'one'),
+                                              ('codex_cli', 'two')]):
+            self.feedback(self.turn(f'good-{i}', OLD, client=client, key=family), OLD, 'success')
+            self.feedback(self.turn(f'bad-{i}', NEW, client=client, key=family), NEW, 'correction')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_families'], 3)
+        self.assertEqual(result['matched_measured_tasks'], {'previous': 3, 'active': 3})
+        self.assertEqual(result['observed_trend'], 'lower_observed_first_pass')
+        self.assertTrue(result['signals'])
+        self.assertFalse(result['risk'])
+        self.feedback(self.turn('new', NEW, key='one'), NEW, 'failure')
+        self.assertTrue(publication_outcomes(self.db, self.config)('fixture', NEW, OLD)['risk'])
+
+    def test_unrelated_source_profile_or_scope_never_supplies_a_predecessor(self):
+        self.feedback(self.turn('good', OLD), OLD, 'success')
+        for s in ('bad-a', 'bad-b'):
+            self.feedback(self.turn(s, NEW), NEW, 'failure')
+        for query in (
+                "UPDATE outcome_reads SET source_id=? WHERE version=?",
+                "UPDATE outcome_tasks SET profile_id=? WHERE id IN (SELECT task FROM outcome_attempts a "
+                "JOIN outcome_reads r ON a.id=r.attempt WHERE r.version=?)",
+                "UPDATE outcome_tasks SET scope_id=? WHERE id IN (SELECT task FROM outcome_attempts a "
+                "JOIN outcome_reads r ON a.id=r.attempt WHERE r.version=?)"):
+            with self.subTest(query=query):
+                self.db.execute('SAVEPOINT move')
+                self.db.execute(query, ('f' * 64, OLD))
+                result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+                self.db.execute('ROLLBACK TO move')
+                self.db.execute('RELEASE move')
+                self.assertEqual((result['matched_families'], result['risk']), (0, False))
+
+    def test_feedback_without_another_read_keeps_the_original_client(self):
+        self.feedback(self.turn('confirmed', OLD), OLD, 'success')
+        for session in ('wrong-a', 'wrong-b'):
+            request = self.turn(session, NEW)
+            self.feedback(request, NEW, 'failure')
+            followup = super().turn(session + '-reply', NEW, bindings={})
+            learning_journal.record(self.db, self.config, followup, facts={'journal': {'client': 'codex_cli'}})
+            self.db.execute("""UPDATE outcome_attempts SET ordinal=2,
+                            task=(SELECT task FROM outcome_attempts JOIN messages ON seq=answer_seq WHERE session=?)
+                            WHERE answer_seq=(SELECT seq FROM messages WHERE session=? AND role='assistant')""",
+                            (session, followup[1]))
+        compared = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(compared['matched_measured_tasks'], {'previous': 1, 'active': 2})
+        self.assertTrue(compared['risk'])
+
+    def test_client_mix_does_not_change_the_direction_of_the_trend(self):
+        # Both clients stay constant. Only their share of observations changes.
+        for client, kind, before, now in (('codex_cli', 'success', 4, 1), ('opencode', 'failure', 1, 4)):
+            for version, count in ((OLD, before), (NEW, now)):
+                for index in range(count):
+                    self.feedback(self.turn(f'{client}-{version[0]}-{index}', version, client=client), version, kind)
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_first_pass_rate'], {'previous': .5, 'active': .5})
+        self.assertEqual(result['observed_trend'], 'same_observed_first_pass')
+        self.assertFalse(result['risk'])
+
+    def test_checked_failure_needs_its_own_source_but_no_previous_client(self):
+        pair = self.turn('direct', NEW, client='codex')
+        proof = {'provenance': 'native', 'case_id': 'rows', 'skill': 'fixture', 'version': NEW,
+                 'input_hash': 'f' * 64, 'artifacts': {'result': 'a' * 64}, 'tool_event_hashes': ['1' * 64]}
+        write_observation(self.db, *pair, 'check', 'failure', 'table', 'row',
+                          bindings={'fixture': NEW}, case_id='rows', details={'proof': proof})
+        compare = publication_outcomes(self.db, self.config)
+        self.assertTrue(compare('fixture', NEW, None)['risk'])
+        self.assertEqual(compare('fixture', NEW, OLD)['signals'], ['independently_checked_failure'])
+        self.policy['detect_regressions'] = False
+        self.assertFalse(publication_outcomes(self.db, self.config)('fixture', NEW, None)['risk'])
+        self.policy['detect_regressions'] = True
+        self.db.execute('UPDATE outcome_reads SET source_id=?', ('e' * 64,))
+        self.assertFalse(publication_outcomes(self.db, self.config)('fixture', NEW, None)['risk'])
+
     def test_new_regression_reopens_an_audited_publication(self):
         old = self.turn('old', OLD)
         self.feedback(old, OLD, 'success')
         for session in ('new-failure-a', 'new-failure-b'):
             self.feedback(self.turn(session, NEW), NEW, 'failure')
-        self.config.update(state=Path('/unused'), skills={'fixture': {}})
+        self.config.update(state=self.source.parent / 'state')
         self.config['automation'].update(improve=True, ab_before_apply=True)
         periodic = {'mode': 'improve', 'max_skills_per_batch': 1}
         event = {'event_id': 'candidate', 'created_at': 10, 'origin': 'scheduled',
                  'name': 'fixture', 'after_hash': NEW, 'before_hash': OLD, 'before_path': '/unused'}
         learning_periodic._ensure_review_state(self.db)
         self.db.execute("INSERT INTO learning_periodic_seen(event_id,evidence_hash,regressed) VALUES ('candidate','old',0)")
-        group = {'target': '/unused/fixture', 'events': [event]}
+        group = {'target': str(self.source), 'events': [event]}
         with patch.object(learning_periodic, '_active_sources', return_value={'fixture': (group['target'], NEW)}), \
                 patch.object(learning_periodic, 'list_pending_publications', return_value=[group]), \
                 patch.object(learning_periodic, '_evidence', return_value=[]):
