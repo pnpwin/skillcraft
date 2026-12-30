@@ -48,12 +48,13 @@ class AssessmentTests(unittest.TestCase):
 
     def turn(self, turn, *, client='codex_cli', count=1, target=None, events=None, usage=None, profile=None,
              prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.',
-             session='session', task=None):
+             session='session', task=None, timing=None):
         harness = 'codex' if client.startswith('codex') else client
         key = self.project, harness, session, turn
         learning.observe(*key, 'user', prompt, [], target_turn=target, defer_feedback=True, hermes_home=profile)
         learning.observe(*key, 'assistant', answer, self.inventory[:count], tool_events=events,
-                         capture_facts={'journal': {'client': client, 'usage': usage or {}, 'task_id': task}},
+                         capture_facts={'journal': {'client': client, 'usage': usage or {}, 'task_id': task,
+                                                    **(timing or {})}},
                          hermes_home=profile)
 
     def summary(self):
@@ -719,6 +720,168 @@ class AssessmentTests(unittest.TestCase):
                 db.execute("DELETE FROM messages WHERE role='assistant'")
             learning.import_hermes(self.project, profile)
             self.assertEqual(len(self.summary()['versions']), 3)
+
+    def republication(self, *, timed=True):
+        hashes, receipts = [], []
+        for i, (content, cost) in enumerate(zip('ABCB', (200, 30, 50, 110))):
+            source = str(self.install('ledger', content))
+            self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+            version = self.inventory[0]['snapshot_hash']
+            hashes.append(version)
+            if i:
+                key = f'publish-{i}'
+                path = self.config['state'] / 'candidates' / key / 'candidate.json'
+                path.parent.mkdir(parents=True)
+                pair = {'before_hash': hashes[-2], 'after_hash': version}
+                record = {
+                    'id': key, 'name': 'ledger', 'kind': 'revision', 'created_at': 10 - i,
+                    'status': 'applied_checked', 'source_path': source, 'target_path': source,
+                    'source_hash': hashes[-2], 'candidate_hash': version,
+                    'catalog': {'verified': True, 'target_hash': version},
+                    'publication': dict(pair, event_id=f'{key}:{version}', name='ledger',
+                                        active=True, created_at=i, confirmed_at=i + .05),
+                    'promotion': dict(pair, timestamp=i, source=source),
+                }
+                write_json(path, record)
+                receipts.append(path)
+            stamp = {'started_at_ms': i * 1000 + 100, 'finished_at_ms': i * 1000 + 500} if timed else {}
+            self.turn(str(i), session=f'visit-{i}', usage={'input_tokens': cost, 'output_tokens': 0},
+                      timing=stamp)
+        self.assertEqual(hashes[1], hashes[3])
+        return hashes, receipts
+
+    def test_returning_hash_uses_only_adjacent_publication_periods(self):
+        (a, b, c, _), paths = self.republication()
+        original = [p.read_bytes() for p in paths]
+        report = self.cli('status')
+        result = report['current_assessment']
+        latest = {row['version']: row for row in result['comparisons']}
+        self.assertEqual(set(latest), {b, c})
+        self.assertEqual(latest[b]['previous_version'], c)
+        self.assertEqual(latest[b]['observed_change_per_loaded_task']['tokens'], 60)
+        self.assertEqual(latest[c]['observed_change_per_loaded_task']['tokens'], 20)
+        self.assertEqual(latest[b]['candidate_id'], 'publish-3')
+        self.assertEqual(latest[b]['current']['loaded_tasks'], 1)
+        self.assertIsNone(latest[b]['controlled_delta'])
+        self.assertEqual(result['comparison_gaps'], [])
+        self.assertEqual({row['version']: row['resources']['tokens']['total'] for row in result['versions']},
+                         {a: 200, b: 140, c: 50})
+        self.assertEqual([p.read_bytes() for p in paths], original)
+        self.assertNotIn('publication_ms', json.dumps(report['candidates']))
+        records = learning.staged_candidates(self.config['state'], limit=None, assessment=self.config)
+        with learning.connection(self.config) as db:
+            unrelated = dict(records[-1], source_id='f' * 64, status='rolled_back')
+            draft = dict(records[0], status='staged', id='draft')
+            draft.pop('publication_ms')
+            for order in (records, list(reversed(records)), [*records, unrelated, draft], [*records, records[0]]):
+                check = learning_outcomes.current_assessment(db, self.config, candidates=order)
+                self.assertEqual(check['comparisons'], result['comparisons'])
+                self.assertEqual(check['comparison_gaps'], [])
+
+    def test_missing_period_or_incomplete_lineage_is_not_an_estimate(self):
+        self.republication(timed=False)
+        result = self.cli('status')['current_assessment']
+        self.assertEqual(result['comparisons'], [])
+        self.assertEqual({g['reason'] for g in result['comparison_gaps']}, {'unbound_period'})
+        self.assertEqual(len(result['versions']), 3)
+
+    def test_confirmed_periods_can_resume_after_legacy_publication(self):
+        (_, b, c, _), paths = self.republication()
+        first = json.loads(paths[0].read_text())
+        del first['publication']['confirmed_at']
+        write_json(paths[0], first)
+        current = self.cli('status')['current_assessment']
+        pair, = current['comparisons']
+        self.assertEqual((pair['version'], pair['previous_version']), (b, c))
+        self.assertEqual(pair['observed_change_per_loaded_task']['tokens'], 60)
+
+    def test_unordered_changed_or_reverted_publications_do_not_guess_a_period(self):
+        _, paths = self.republication()
+        original = json.loads(paths[-1].read_text())
+        for problem in ('missing', 'tied', 'rolled_back', 'manual_change', 'wrong_target', 'unconfirmed',
+                        'wrong_event', 'different_stamp', 'applying', 'source_hash', 'candidate_hash', 'status',
+                        'unfinished_clock', 'older_receipt'):
+            with self.subTest(problem=problem):
+                changed = json.loads(json.dumps(original))
+                if problem == 'missing':
+                    del changed['publication']
+                elif problem == 'tied':
+                    changed['publication']['created_at'] = changed['promotion']['timestamp'] = 2
+                elif problem == 'rolled_back':
+                    changed['status'] = 'rolled_back'
+                    changed['publication']['active'] = False
+                elif problem == 'manual_change':
+                    changed['source_hash'] = changed['publication']['before_hash'] = 'a' * 64
+                    changed['promotion']['before_hash'] = changed['source_hash']
+                elif problem == 'wrong_target':
+                    changed['target_path'] += '-other'
+                elif problem == 'wrong_event':
+                    changed['publication']['event_id'] = 'another'
+                elif problem == 'different_stamp':
+                    changed['publication']['created_at'] = 7
+                elif problem == 'applying':
+                    changed['status'] = 'applying'
+                    del changed['publication']
+                elif problem == 'unfinished_clock':
+                    changed['publication']['confirmed_at'] = 1
+                elif problem == 'older_receipt':
+                    del changed['publication']['confirmed_at']
+                elif problem in ('source_hash', 'candidate_hash', 'status'):
+                    del changed[problem]
+                else:
+                    changed['catalog']['verified'] = False
+                write_json(paths[-1], changed)
+                current = self.cli('status')['current_assessment']
+                self.assertEqual(current['comparisons'], [])
+                self.assertEqual({g['reason'] for g in current['comparison_gaps']}, {'unconfirmed_lineage'})
+
+    def test_task_crossing_publication_cannot_enter_either_period(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE outcome_attempts SET started_at_ms=3020 WHERE started_at_ms=3100')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual([pair['version'] for pair in current['comparisons']], [c])
+        self.assertEqual([gap['version'] for gap in current['comparison_gaps']], [b])
+        self.assertEqual(current['comparison_gaps'][0]['reason'], 'unbound_period')
+
+    def test_middle_period_also_needs_a_complete_interval(self):
+        self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE outcome_attempts SET finished_at_ms=NULL WHERE started_at_ms=2100')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual(len(current['comparison_gaps']), 2)
+
+    def test_same_task_on_two_snapshots_keeps_cost_outside_adjacent_pairs(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('''UPDATE outcome_attempts SET ordinal=2,
+                          task=(SELECT task FROM outcome_attempts WHERE started_at_ms=2100)
+                          WHERE started_at_ms=3100''')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual({gap['version'] for gap in current['comparison_gaps']}, {b, c})
+        self.assertEqual(sum(v['resources']['tokens']['total'] for v in current['versions']), 390)
+
+    def test_missing_predecessor_cannot_reuse_an_older_period(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET state='unpaired' WHERE started_at_ms=2100")
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual({(g['version'], g['reason']) for g in current['comparison_gaps']},
+                         {(b, 'unbound_period'), (c, 'unbound_period')})
+
+    def test_waiting_for_first_use_has_a_gap_for_the_new_version(self):
+        (_, b, _, _), paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET state='unpaired' WHERE started_at_ms>1000")
+            records = learning.staged_candidates(self.config['state'], limit=None, assessment=self.config)
+            one = [r for r in records if r['id'] == paths[0].parent.name]
+            report = learning_outcomes.current_assessment(db, self.config, candidates=one)
+        self.assertEqual(report['comparisons'], [])
+        gap, = report['comparison_gaps']
+        self.assertEqual((gap['version'], gap['reason']), (b, 'unbound_period'))
 
     def test_hash_rotation_matches_only_shared_families_and_preserves_publication(self):
         self.opt_in()

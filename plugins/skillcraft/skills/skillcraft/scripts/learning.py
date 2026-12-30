@@ -2846,6 +2846,10 @@ def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
                                        ('trusted_pass', 'reason', 'workspace')}
             if assessment and (comparison := _published_comparison(assessment, state, record)):
                 details['publication_comparison'] = comparison
+            if assessment and (record.get('publication') is not None or record.get('promotion') is not None):
+                from scripts.learning_publications import publication_window_ms
+
+                details['publication_ms'] = publication_window_ms(record)
             records.append(details)
         except (OSError, TypeError, ValueError):
             continue
@@ -3543,6 +3547,7 @@ def main(argv=None):
                     summary['current_assessment'] = current_assessment(db, config, candidates=records)
                     for record in records:
                         record.pop('publication_comparison', None)
+                        record.pop('publication_ms', None)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':
