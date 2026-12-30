@@ -1,0 +1,261 @@
+"""Reserve a later task in the transaction that records its first complete answer."""
+import json
+import re
+import sqlite3
+import time
+from hashlib import sha256
+
+from scripts import learning
+from scripts.learning_followup import grant
+from scripts.learning_journal import _digest, _metadata
+from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, observation_kind
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
+
+
+def _exists(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+
+
+def counts(db, identity):
+    result = {'reserved': 0, 'ready': 0, 'exclusions': {}}
+    if _exists(db, 'followup_samples'):
+        for status, reason, n in db.execute("""
+            SELECT s.status,s.reason,count(*) FROM followup_samples s
+            JOIN followup_publications p USING(source_id,publication_id,grant_id)
+            JOIN outcome_attempts a ON a.id=s.attempt
+            WHERE s.grant_id=? AND (s.status='excluded' OR (a.user_seq>p.after_seq AND s.started_ms>p.opened_ms))
+            GROUP BY s.status,s.reason""", (identity,)):
+            if status in ('reserved', 'ready'):
+                result[status] += n
+            elif status == 'excluded':
+                result['exclusions'][reason] = result['exclusions'].get(reason, 0) + n
+    return result
+
+
+def _turn(db, attempt):
+    return db.execute("""
+        SELECT a.*,t.harness,t.session_id,t.profile_id,t.scope_id,u.session,u.turn,
+               u.case_key,u.excerpt AS prompt,v.excerpt AS answer,v.bindings
+        FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
+        JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+        WHERE a.id=? AND a.state='completed' AND t.harness=u.harness AND v.harness=u.harness
+          AND u.role='user' AND v.role='assistant' AND u.session=v.session AND u.turn=v.turn
+          AND u.seq<v.seq""", (attempt,)).fetchone()
+
+
+def _reads(db, attempt):
+    return db.execute("SELECT DISTINCT source_id,skill,version,basis FROM outcome_reads WHERE attempt=?",
+                      (attempt,)).fetchall()
+
+
+def _standalone(prompt):
+    # The first supported comparison is a transformation of supplied text.
+    # A runner cannot reconstruct an attachment, prior conversation or live state.
+    instruction, *data = re.split(r'[:\n]', prompt, maxsplit=1)
+    return (data and data[0].strip() and re.search(
+        r'\b(?:sort|format|convert|rewrite|categorize|classify|group|count|list|extract|summarize|translate|'
+        r'compute|calculate|total|normalize|reorder|return|render|transform|arrange|'
+        r'отсортируй|упорядочь|преобразуй|переведи|сгруппируй|посчитай|подсчитай|'
+        r'перепиши|выдели|извлеки|оформи|отформатируй|верни|классифицируй)\b', instruction, re.I)
+        and not re.search(
+            r'\b(?:send|post|publish|upload|email|call|execute|deploy|run|update|delete|save|open|'
+            r'file|attachment|previous|earlier|above|website|database|'
+            r'отправ\w*|опублику\w*|удали\w*|обнови\w*|выполни\w*|запусти\w*|'
+            r'сохрани\w*|файл\w*|вложени\w*|предыдущ\w*)\b|https?://|[/\\]\S+[/\\]', prompt, re.I))
+
+
+def _reason(db, config, row, window, started):
+    if (type(started) is not int or not window['opened_ms'] < started <= time.time_ns() // 1_000_000
+            or row['ordinal'] != 1 or row['origin'] != 'live'
+            or row['client'] not in ('codex_cli', 'codex_desktop', 'opencode', 'hermes')
+            or db.execute("SELECT 1 FROM messages WHERE harness=? AND session=? AND seq<? LIMIT 1",
+                          (row['harness'], row['session'], row['user_seq'])).fetchone()):
+        return 'not_a_new_session'
+    reads = _reads(db, row['id'])
+    if (row['reason'] or len(reads) != 1 or reads[0]['basis'] != 'snapshot'
+            or reads[0]['source_id'] != window['source_id'] or reads[0]['version'] != window['version']
+            or json.loads(row['bindings']) != {reads[0]['skill']: window['version']}):
+        return 'unconfirmed_version'
+    # An otherwise text-like task can depend on a second lookup or a real action.
+    if row['skipped'] or db.execute("""
+            SELECT 1 FROM outcome_events e WHERE e.attempt=? AND e.kind='action'
+            AND (e.status NOT IN ('ok','unknown') OR NOT EXISTS (
+                 SELECT 1 FROM outcome_reads r WHERE r.attempt=e.attempt AND r.read_id=e.event_id))""",
+            (row['id'],)).fetchone():
+        return 'requires_tools'
+    prompt, answer = row['prompt'], row['answer']
+    if (not prompt or not answer or max(len(prompt), len(answer)) >= LEGACY_EXCERPT_LIMIT
+            or not row['case_key'] or learning.prompt_key(prompt) != row['case_key']
+            or '[redacted]' in prompt or learning.CASE_TAG.search(prompt) or observation_kind(prompt, config)
+            or not _standalone(prompt)):
+        return 'not_self_contained'
+    if db.execute("SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
+                  (row['user_seq'], row['case_key'])).fetchone():
+        return 'overlap'
+    return None
+
+
+def _store(db, row, window, started, reason, *, profile_stamp=None):
+    db.execute("""CREATE TABLE IF NOT EXISTS followup_samples (
+        attempt TEXT PRIMARY KEY, source_id TEXT NOT NULL, publication_id TEXT NOT NULL, grant_id TEXT NOT NULL,
+        started_ms INTEGER, status TEXT NOT NULL, reason TEXT, profile_stamp TEXT,
+        session_id TEXT, prompt_key TEXT, answer_key TEXT, prompt_words INTEGER, answer_words INTEGER,
+        dialogue_hash TEXT)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS followup_sample_removed AFTER DELETE ON outcome_attempts BEGIN
+        DELETE FROM followup_samples WHERE attempt=OLD.id; END""")
+    keys = (None,) * 6
+    if not reason:
+        prompt, answer = row['prompt'], row['answer']
+        keys = (row['session_id'], row['case_key'], learning.prompt_key(answer),
+                len(re.findall(r'\w+', prompt.casefold())), len(re.findall(r'\w+', answer.casefold())),
+                _digest(prompt, answer))
+    db.execute("""INSERT OR IGNORE INTO followup_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (row['id'], window['source_id'], window['publication_id'], window['grant_id'],
+                started if type(started) is int and 0 < started < 2**63 else None,
+                'excluded' if reason else 'reserved', reason, profile_stamp, *keys))
+
+
+def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, received_ms=None):
+    """Only mark a reference. Dataset and independent-task checks run off the hook path."""
+    identity = grant(config)
+    if not identity or not _exists(db, 'followup_publications'):
+        return
+    window = db.execute("""
+        SELECT p.* FROM followup_publications p JOIN outcome_reads r USING(source_id)
+        WHERE r.attempt=? AND p.grant_id=? ORDER BY p.source_id LIMIT 1""", (attempt, identity)).fetchone()
+    if not window:
+        return
+    source = original if original is not None else db
+    row = _turn(source, attempt)
+    shared = _turn(db, attempt) if original is not None else row
+    if not row or not shared or row['harness'] == 'hermes' and not profile_stamp:
+        return
+    reason = _reason(source, config, row, window, started)
+    if shared['user_seq'] <= window['after_seq'] or (received_ms is not None and received_ms <= window['opened_ms']):
+        reason = 'not_a_new_session'
+    if not reason and _exists(db, 'followup_samples'):
+        if db.execute("SELECT 1 FROM followup_samples WHERE prompt_key=? AND attempt<>? LIMIT 1",
+                      (row['case_key'], attempt)).fetchone():
+            reason = 'overlap'
+        elif db.execute("""
+                SELECT 1 FROM followup_samples s JOIN outcome_attempts a ON a.id=s.attempt
+                JOIN outcome_tasks t ON t.id=a.task
+                WHERE s.grant_id=? AND s.source_id=? AND s.publication_id=? AND s.status='ready'
+                  AND a.client=? AND t.profile_id IS ? AND s.started_ms>? AND a.user_seq>? LIMIT 1""",
+                (identity, window['source_id'], window['publication_id'], row['client'], row['profile_id'],
+                 window['opened_ms'], window['after_seq'])).fetchone():
+            reason = 'already_selected'
+    if grant(learning.config_for(config['root'], trusted_internal=True, _clock_only=True)) == identity:
+        _store(db, row, window, started, reason, profile_stamp=profile_stamp)
+
+
+def capture(db, config, key, seq, role, facts, profile):
+    """A missing approval or incomplete optional receipt must not lose ordinary observations."""
+    if (config.get('automation') or {}).get('followup_comparisons') is not True:
+        return
+    try:
+        started = _metadata(facts).get('fresh_session_ms')
+        if profile is not None:
+            from scripts.learning_followup_hermes import remember
+            remember(db, config, profile, key, seq, role, started)
+        elif role == 'assistant':
+            row = db.execute("SELECT id FROM outcome_attempts WHERE answer_seq=?", (seq,)).fetchone()
+            if row:
+                reserve(db, config, row[0], started)
+    except (InspectionStopped, EnrollmentUnavailable, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return
+
+
+def _protected_examples(config, db):
+    from scripts.learning_benefit_judge import _protected
+    from scripts.learning_reflection import _holdout_cases
+
+    examples = _holdout_cases(config, db)
+    sources = [v.get('datasets', {}) for v in (config.get('approval') or {}).values()]
+    sources.extend((config.get('automation_inputs') or {}).get('cases', {}).values())
+    for item in sources:
+        if snapshot := item.get('train'):
+            raw, cases = learning.dataset_snapshot(learning.local_path(config['root'], snapshot['path']))
+            if sha256(raw).hexdigest() != snapshot['sha256']:
+                raise InspectionStopped
+            examples.extend(cases)
+    return _protected(examples)
+
+
+def _request(db, config, sample, row, held):
+    from scripts import learning_tasks
+    from scripts.learning_benefit_judge import _judge_text
+
+    if (not row or _digest(row['prompt'], row['answer']) != sample['dialogue_hash']
+            or _reason(db, config, row, sample, sample['started_ms'])):
+        return None
+    key = row['harness'], row['session'], row['turn']
+    entries = learning_tasks._entries(db, config, for_dispatch=True, assessment=True, only_turn=key)
+    if len(entries) != 1:
+        return None
+    details = json.loads(entries[0]['details'])
+    if (details.get('continuation') or details.get('prompt') != row['prompt']
+            or details.get('answer') != row['answer'] or _judge_text(row['prompt'], held) != row['prompt']
+            or not _judge_text(row['answer'], held)):
+        return None
+    return row['prompt']
+
+
+def request(db, config, sample, held=None):
+    """Rebuild from the approved original. Never reconstruct from mirrored message stubs."""
+    held = held or _protected_examples(config, db)
+    if sample['profile_stamp']:
+        from scripts.learning_followup_hermes import original_request
+        return original_request(db, config, sample, held)
+    return _request(db, config, sample, _turn(db, sample['attempt']), held)
+
+
+def pending(db, identity):
+    if not _exists(db, 'followup_samples'):
+        return []
+    return db.execute("""
+        SELECT s.*,p.version,p.previous_version,p.opened_ms,p.after_seq,a.client,a.user_seq,t.profile_id
+        FROM followup_samples s JOIN followup_publications p USING(source_id,publication_id,grant_id)
+        JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
+        WHERE s.grant_id=? AND s.status IN ('reserved','ready') AND a.user_seq>p.after_seq
+          AND s.started_ms>p.opened_ms ORDER BY a.user_seq""", (identity,)).fetchall()
+
+
+def prepare(db, reader, config, identity, unchanged):
+    samples = pending(reader, identity)
+    if not samples:
+        return
+    held = _protected_examples(config, reader)
+    updates = []
+    selected = set()
+    for sample in samples:
+        reader.check()
+        # A burst before the first worker pass must not consume every later
+        # example as evaluation data. Keep one waiting per client and profile.
+        key = sample['source_id'], sample['client'], sample['profile_id']
+        if key in selected:
+            status, reason = 'excluded', 'already_selected'
+        elif request(reader, config, sample, held):
+            selected.add(key)
+            status, reason = 'ready', None
+        else:
+            status, reason = 'excluded', 'unavailable_or_protected'
+        if status != sample['status']:
+            updates.append((status, reason, sample))
+    if not updates:
+        return
+    reader.begin_immediate()
+    try:
+        reader.require_at_commit(unchanged)
+        for status, reason, sample in updates:
+            reader.execute("""UPDATE followup_samples SET status=?,reason=?
+                              WHERE attempt=? AND status=? AND grant_id=? AND publication_id=?""",
+                           (status, reason, sample['attempt'], sample['status'], identity, sample['publication_id']))
+            if reason == 'already_selected':
+                reader.execute("""UPDATE followup_samples SET session_id=NULL,prompt_key=NULL,answer_key=NULL,
+                                  prompt_words=NULL,answer_words=NULL,dialogue_hash=NULL
+                                  WHERE attempt=? AND reason='already_selected'""", (sample['attempt'],))
+        reader.commit()
+    finally:
+        if db.in_transaction:
+            db.rollback()

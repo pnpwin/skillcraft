@@ -1,0 +1,232 @@
+"""Independent, prospective examples for controlled comparison. No provider calls."""
+import json
+import time
+
+from scripts import learning, learning_followup, learning_tasks
+from tests.test_learning_followup import FollowupFixture
+
+REQUEST = 'Sort these invoice labels and return one line: willow, ash, elm.'
+ANSWER = 'ash, elm, willow'
+
+
+class SampleFixture(FollowupFixture):
+    def open_window(self, **kw):
+        self.publish(**kw)
+        self.assess()
+        self.window, = self.opened()
+        self.inventory = learning.source_inventory(self.config)
+        while time.time_ns() // 1_000_000 <= self.window['opened_ms']:
+            time.sleep(.001)
+
+    def send(self, session, prompt=REQUEST, *, client='codex_cli', answer=ANSWER, turn='first',
+             start=True, snapshot=True, profile=None, target=None, events=None, send_user=True):
+        harness = 'codex' if client.startswith('codex') else client
+        key = self.project, harness, session, turn
+        if send_user:
+            learning.observe(*key, 'user', prompt, [], target_turn=target, defer_feedback=True, hermes_home=profile)
+        facts = {'client': client, 'reads': self.inventory if snapshot else []}
+        if start is not None:
+            facts['fresh_session_ms'] = time.time_ns() // 1_000_000 if start is True else start
+        learning.observe(*key, 'assistant', answer, self.inventory, hermes_home=profile,
+                         capture_facts={'journal': facts}, tool_events=events or [])
+
+    def status(self):
+        with learning.connection(self.config) as db:
+            return learning_followup.status(db, self.config)
+
+    def entered(self, *, assessment=False):
+        with learning.connection(self.config) as db:
+            return [(row['session'], row['turn']) for row in learning_tasks._entries(
+                db, self.config, for_dispatch=True, assessment=assessment)]
+
+
+class SampleTests(SampleFixture):
+    def test_select_one_pending_task_without_withholding_the_rest_of_learning(self):
+        self.open_window()
+        self.send('first')
+        self.send('second', 'Sort these animals: hare, fox.', answer='fox, hare')
+        status = self.assess()
+        self.assertEqual(status['ready'], 1)
+        self.assertEqual(status['exclusions'], {'already_selected': 1})
+        self.send('third', 'Sort these colors: red, blue.', answer='blue, red')
+        self.assertEqual(self.status()['reserved'], 0)
+        self.assertEqual(self.assess()['exclusions'], {'already_selected': 2})
+        self.assertEqual(set(self.entered()), {('second', 'first'), ('third', 'first')})
+        self.assertEqual(len(self.entered(assessment=True)), 3)
+
+    def test_note_and_later_imported_turn_cannot_disclose_the_chosen_task(self):
+        from scripts import learning_history as history, learning_worker
+
+        self.open_window()
+        self.send('chosen')
+        self.send('echo', 'Use the previous output “ASH / ELM / WILLOW” to make a chart.', start=None)
+        self.send('control', 'Sort these new labels: hawk, dove.', answer='dove, hawk', start=None)
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            notes = [dict(id=i, harness='codex', session=s, turn='first', case_id=None, independent=None,
+                          note='Correction: the answer should be a plain list.') for i, s in enumerate(('echo', 'control'))]
+            self.assertEqual(learning_worker._scheduled_training_evidence(self.config, db, notes), notes[1:])
+            turns = [
+                dict(id='copy', user=REQUEST.upper(), assistant=ANSWER),
+                dict(id='next', user='Reverse this result.', assistant='Done.'),
+                dict(id='later', user='Return the middle label.', assistant='elm'),
+                dict(id='new', user='List the letters in a vowel pair.', assistant='a, e')]
+            sessions = [dict(session=s, harness='codex', history_profile='a' * 64, turns=items)
+                        for s, items in [('import', turns[:3]), ('other', turns[3:])]]
+            subset = ['later', 'new']
+            observations, _ = history._observations_for(self.config, db, sessions, subset, True)
+            self.assertEqual([o['feedback_turn'] for o in observations], ['new'])
+            self.assertEqual([e['turn'] for e in history._repeated_evidence(self.config, db, sessions, subset)], ['new'])
+
+    def test_select_once_and_preserve_assessment(self):
+        self.open_window()
+        self.send('fresh')
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(self.entered(assessment=True), [('fresh', 'first')])
+        self.assertEqual(self.status().get('reserved'), 1)
+        self.send('fresh')
+        self.assertEqual(self.assess().get('ready'), 1)
+        self.assertEqual(self.assess().get('ready'), 1)
+        with learning.connection(self.config) as db:
+            a = db.execute('SELECT * FROM outcome_attempts').fetchone()
+            rows = db.execute('SELECT * FROM followup_samples').fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['attempt'], a['id'])
+            self.assertEqual(rows[0]['publication_id'], self.window['publication_id'])
+            self.assertEqual(a['duplicates'], 1)
+            self.assertNotIn('willow', json.dumps([dict(rows[0]), self.status()]))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM protected_session_cases').fetchone()[0], 0)
+
+    def test_active_permission_uses_the_same_rules_for_local_clients(self):
+        self.open_window(new=True)
+        for client in ('codex_cli', 'codex_desktop', 'opencode'):
+            self.send(client, REQUEST + ' Tag ' + client, client=client)
+        self.assertEqual(len(self.entered(assessment=True)), 3)
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(self.assess().get('ready'), 3)
+
+    def test_time_provenance_overlap_and_unsafe_tasks_remain_observations(self):
+        learning.observe(self.project, 'codex', 'early', 'first', 'user', REQUEST, [])
+        self.open_window()
+        self.send('early', send_user=False)
+        self.send('same', REQUEST.upper())
+        self.send('no-proof', REQUEST + ' A.', start=None)
+        self.send('old', REQUEST + ' B.', start=self.window['opened_ms'])
+        self.send('future', REQUEST + ' C.', start=time.time_ns() // 1_000_000 + 60000)
+        self.send('resume', REQUEST + ' D.', turn='other', start=None)
+        self.send('resume', REQUEST + ' E.')
+        self.send('inferred', REQUEST + ' F.', snapshot=False)
+        self.send('ambiguous', REQUEST + ' G.', client='codex')
+        self.send('long', REQUEST + ' X' * 400)
+        self.send('external', 'Send the next report to the recipients in the shared file.')
+        self.send('file', 'Sort the rows from ledger.csv and write the result to output.txt.')
+        self.send('context', 'Continue where we left off.')
+        self.send('masked', 'Sort the following contacts: fixture@example.invalid, willow.')
+        status = self.assess()
+        self.assertEqual(status.get('ready'), 0)
+        self.assertEqual(sum(status['exclusions'].values()), 14)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attempts WHERE state='completed'").fetchone()[0], 14)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 28)
+
+    def test_selected_copies_and_followups_stay_out_of_training(self):
+        self.open_window()
+        self.send('chosen')
+        self.send('chosen', 'Correction: the last two labels belong in the opposite order.', turn='reply',
+                  target='first', start=None, answer='I corrected the order.')
+        self.send('copy', REQUEST.upper(), start=None)
+        self.send('continuation', 'Use the previous output “ASH / ELM / WILLOW” to make a chart.', start=None)
+        self.send('other', 'List three bird names in order: duck, dove, dove.', answer='dove dove duck', start=None)
+        self.assertEqual(self.entered(), [('other', 'first')])
+        self.assertEqual(self.assess().get('ready'), 1)
+        self.rules.pop('followup_comparisons')
+        self.enable()
+        self.assertFalse(self.status()['enabled'])
+        self.assertEqual(self.entered(), [('other', 'first')])
+        with learning.connection(self.config) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+
+    def test_renewal_and_new_versions_do_not_adopt_selected_work(self):
+        self.open_window()
+        self.send('one')
+        self.assertEqual(self.assess().get('ready'), 1)
+        self.enable()
+        self.assertEqual(self.assess().get('ready'), 0)
+        self.open_window(uid='next')
+        self.send('copied')
+        self.assertEqual(self.assess().get('ready'), 0)
+        self.assertEqual(self.entered(), [])
+        self.send('new', 'Sort the following fruit: peach, pear, apple.', answer='apple, peach, pear')
+        self.assertEqual(self.assess().get('ready'), 1)
+
+    def test_tampered_or_stale_inputs_never_become_ready(self):
+        self.open_window()
+        self.send('changed')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Sort the letters: d, a.' WHERE role='user'")
+        self.assertEqual(self.assess().get('ready'), 0)
+        self.send('live', 'Sort the labels: West, East.', answer='East, West')
+        self.assertEqual(self.assess().get('ready'), 1)
+        self.manifest.write_text(self.manifest.read_text() + 'Manually edited.\n')
+        self.assertEqual(self.assess().get('ready'), 0)
+        self.assertEqual(self.opened(), [])
+
+
+class ProfileSampleTests(SampleFixture):
+    def enroll(self, name='test', *, automatic=True):
+        from types import SimpleNamespace
+        profile = self.home / name
+        profile.mkdir(mode=0o700, exist_ok=True)
+        learning.enable_learning(SimpleNamespace(
+            project=self.project, auto_import=automatic, preview_linked_roots=False,
+            approve_linked_root=[], linked_roots_preview_sha256=None), profile)
+        return profile
+
+    def sync(self, profile, session='same', *, automatic=True):
+        return learning.import_hermes(self.project, profile, completed_session=session, automatic=automatic)
+
+    def test_import_only_reserves_once_and_never_copies_dialogue(self):
+        profile = self.enroll()
+        self.open_window()
+        self.send('same', client='hermes', profile=profile)
+        self.sync(profile, automatic=False)
+        self.assertEqual(self.status()['reserved'], 0)
+        self.sync(profile)
+        self.sync(profile)
+        self.assertEqual(self.status()['reserved'], 1)
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            self.assertEqual([tuple(r) for r in db.execute('SELECT case_key,excerpt FROM messages')],
+                             [(None, None), (None, None)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM followup_samples").fetchone()[0], 1)
+        self.enroll(automatic=False)
+        self.enroll()
+        self.assertEqual(self.assess()['ready'], 0)
+        self.sync(profile)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_profile_reset_between_capture_and_sync_cannot_restore_an_old_approval(self):
+        profile = self.enroll()
+        self.open_window()
+        self.send('same', client='hermes', profile=profile)
+        self.enroll(automatic=False)
+        self.enroll()
+        self.sync(profile)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_profile_collision_and_return_to_regular_reflect(self):
+        from scripts.learning_profile import profile_context, profile_policy
+        profiles = self.enroll(), self.enroll('second')
+        self.open_window()
+        for i, profile in enumerate(profiles):
+            self.send('same', REQUEST + ' Tag ' + str(i), client='hermes', profile=profile)
+            self.sync(profile)
+        self.assertEqual(self.assess()['ready'], 2)
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.enroll()
+        config = profile_policy(profile_context(self.project, profiles[0]))
+        self.assertIsNotNone(config)
+        with learning.connection(config) as db:
+            self.assertEqual(learning_tasks._entries(db, config), [])
+            self.assertEqual(len(learning_tasks._entries(db, config, assessment=True)), 1)

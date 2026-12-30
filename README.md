@@ -555,6 +555,9 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_assessment.py         # Observed results for exact skill versions
 │           ├── learning_controlled.py         # Paired evidence from publication checks
 │           ├── learning_followup.py           # Approved windows for later comparisons
+│           ├── learning_followup_samples.py   # Prospective task selection and checks
+│           ├── learning_followup_holdout.py   # Exclude selected work from training
+│           ├── learning_followup_hermes.py    # Verify an approved original profile
 │           ├── learning_benefit_evidence.py   # Reuse of independent task checks
 │           ├── learning_benefit_judge.py      # Optional text-only assessment
 │           ├── learning_benefit_store.py      # Local receipts and judge budgets

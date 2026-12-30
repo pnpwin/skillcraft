@@ -551,18 +551,25 @@ def _wake_profile(project, profile, after_message, recovery_only, selected):
         wake(config)
 
 
-def shared_holdouts(config):
+@contextmanager
+def shared_journal(config):
     # Inherited holdouts are used for exclusions in memory only. Do not copy
     # their contents to this journal or use them as reflection material.
     journal = learning_state(config['root']) / 'journal.sqlite'
     if journal.resolve() != journal:
         raise ValueError('Shared holdout journal escaped its approved scope')
     if not journal.exists():
-        return []
+        yield None
+        return
     if not journal.is_file():
         raise ValueError('Shared holdout journal must be a regular file')
     with closing(sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True, timeout=5)) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protected_session_cases'").fetchone():
+        yield db
+
+
+def shared_holdouts(config):
+    with shared_journal(config) as db:
+        if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protected_session_cases'").fetchone():
             return [json.loads(row[0]) for row in db.execute('SELECT DISTINCT payload FROM protected_session_cases')]
     return []
 

@@ -772,14 +772,16 @@ def _scheduled_training_evidence(config, db, rows):
     if not rows:
         return rows
     from scripts.learning_reflection import _holdout_cases, _holdout_relation_turns, _relation_holdout_turn, _without_holdout
+    from scripts.learning_followup_holdout import training_rows
 
     if (config.get('automation') or {}).get('reflect') is not True:
+        rows = training_rows(db, rows, config=config)
         relation_turns = _holdout_relation_turns(db, config)
         return [row for row in rows if not _relation_holdout_turn(row, relation_turns)]
 
     holdout = _holdout_cases(config, db)
     if not holdout:
-        return rows
+        return training_rows(db, rows, config=config)
     projected = ({**dict(row), 'excerpt': row['note'], 'details': '{}'} for row in rows)
     eligible = {row['id'] for row in _without_holdout(db, projected, holdout, config=config)}
     eligible_turns = {}
@@ -812,6 +814,8 @@ def _scheduled_session_inputs(config, db, name, version, rows):
     if (config.get('automation') or {}).get('reflect') is True:
         observed = _without_holdout(db, observed, _holdout_cases(config, db), config=config)
     else:
+        from scripts.learning_followup_holdout import training_rows
+        observed = training_rows(db, observed, config=config)
         relation_turns = _holdout_relation_turns(db, config)
         observed = [row for row in observed if not _relation_holdout_turn(row, relation_turns, json.loads(row['details']))]
     cases = [case for split in derived_cases(observed) for case in split]

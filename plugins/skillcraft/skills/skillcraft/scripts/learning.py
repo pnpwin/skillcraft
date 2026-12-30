@@ -1539,6 +1539,10 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
                  case_key, excerpt),
             )
         inserted = message.rowcount
+        sample = auto and config['automation'].get('followup_comparisons') is True
+        if inserted and role == 'user' and hermes_home is not None and sample:
+            from scripts.learning_followup_samples import capture as followup_capture
+            followup_capture(db, config, (harness, session, turn), message.lastrowid, role, capture_facts, hermes_home)
         if inserted and auto and labels and role == 'assistant' and hermes_home is None:
             from scripts.history_sources import record_binding_profile
 
@@ -1633,6 +1637,9 @@ def observe(project, harness, session, turn, role, text, loaded, *, target_turn=
             journal.record(db, config, (harness, session, turn), loaded=loaded, bindings=labels,
                            facts=capture_facts, normalized=normalized if isinstance(tool_events, list) else None,
                            feedback=not home_feedback, joint=joint)
+            if paired and sample:
+                from scripts.learning_followup_samples import capture as followup_capture
+                followup_capture(db, config, (harness, session, turn), message.lastrowid, role, capture_facts, hermes_home)
             if paired:
                 # A standalone teaching turn may have no previous turn to target.
                 keep = (retain_task_text and not feedback and user['excerpt']
@@ -2146,6 +2153,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
 
                     checkpoint |= due(db, target['automation'], include_catchup=True)
             mirror(db, hermes, source, target, completed_session, destination)
+            if automatic and 'followup_starts' in source_tables:
+                from scripts.learning_followup_hermes import sync as sync_followup
+                sync_followup(db, target, hermes, profile, completed_session)
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s
@@ -2890,6 +2900,8 @@ def _record_hermes_view_receipts(db, session, events):
 def _hermes_view_inventory(config, home, session):
     if home is None or not session or len(session) > 256:
         return {}
+    sampling = ({'followup_comparisons': True} if config.get('auto_import') and
+                (config.get('automation') or {}).get('followup_comparisons') is True else {})
     journal = config['state'] / 'journal.sqlite'
     if journal.is_file() and journal.resolve() == journal:
         try:
@@ -2901,11 +2913,11 @@ def _hermes_view_inventory(config, home, session):
                     (session,),
                 )
                 views = {'skill_view_receipts': dict(rows)}
-                return {**views, **pending(db, config, session)}
+                return {**sampling, **views, **pending(db, config, session)}
         except sqlite3.OperationalError:
             # A fresh, old, or briefly unavailable journal has no reusable proof.
             pass
-    return {}
+    return sampling
 
 
 HISTORY_IMPORT_WARNING = (

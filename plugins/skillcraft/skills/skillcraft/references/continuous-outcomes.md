@@ -399,6 +399,32 @@ boundary for an unchanged publication. A replacement starts another window.
 The status command never starts a window. An `observed` status describes
 the previous pass and cannot authorize a launch or establish any benefit.
 
+Only the first complete exchange of a new live root session can qualify.
+Both its native start and its user message must follow the boundary.
+Learning needs an exact read-time snapshot of the published version.
+A version inferred at the end of a turn is insufficient. The first
+supported tasks are transformations of text supplied in the request,
+such as sorting a list. A missing input, attachment, prior conversation,
+additional tool action or overlap with a known case prevents selection.
+Such work still contributes ordinary observations where eligible.
+
+The shared journal records references and fingerprints. It does not keep a
+second copy of the dialogue. For Hermes the original text stays in the
+approved profile. Learning rechecks that profile, the automatic import
+approval and the matching mirror. The status shows counts only.
+
+- `reserved` counts provisional tasks withheld from training on capture.
+- `ready` counts tasks rechecked by the scheduler. One task can wait per
+  publication, client and profile. Other independent tasks remain available
+  for learning. Readiness alone says nothing about the skill's effect.
+- `exclusions` groups reasons such as an unconfirmed version, overlap,
+  unavailable inputs or an existing selection.
+
+The selected session, retries, recognized copies and quoted exchanges
+remain separate from optimizer inputs, including later history imports.
+The original observations and linked feedback remain available for
+assessment. Renewing permission cannot reuse old selections.
+
 ## First-pass success
 
 The older `outcomes` view used by existing maintenance checks keeps its

@@ -1,0 +1,112 @@
+"""Bind a live Hermes example to its original auto-import approval, without mirroring its text."""
+from pathlib import Path
+import sqlite3
+import time
+
+from scripts import learning, learning_profile, learning_scheduler_registry
+from scripts.learning_automation import permits
+from scripts.learning_followup import grant
+from scripts.learning_followup_samples import _exists, _reads, _request, _turn, reserve
+from scripts.learning_journal import _digest
+from scripts.learning_journal_hermes import _profile
+from scripts.learning_scheduler import timer_target
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped
+
+
+def _stamp(scope, shared=None):
+    pair = scope and learning_profile.connected_policies(scope, clock_only=True)
+    if not pair:
+        return None
+    current, local = pair
+    identity = grant(current)
+    if (not identity or (shared is not None and identity != grant(shared))
+            or not local.get('continuous_v1') or not permits(local, 'comparison')):
+        return None
+    return timer_target({**local, **scope})
+
+
+def remember(db, config, profile, key, seq, role, started):
+    """The project message sequence alone cannot date a delayed import."""
+    if not config.get('auto_import') or key[0] != 'hermes':
+        return
+    if role == 'user':
+        if db.execute("SELECT 1 FROM messages WHERE harness='hermes' AND session=? AND seq<? LIMIT 1",
+                      (key[1], seq)).fetchone():
+            return
+        stamp = _stamp(learning_profile.profile_context(config['root'], profile))
+        if stamp:
+            db.execute("""CREATE TABLE IF NOT EXISTS followup_starts (
+                user_seq INTEGER PRIMARY KEY, stamp TEXT NOT NULL, received_ms INTEGER NOT NULL, started_ms INTEGER)""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS followup_start_removed AFTER DELETE ON messages BEGIN
+                DELETE FROM followup_starts WHERE user_seq=OLD.seq; END""")
+            db.execute("INSERT OR IGNORE INTO followup_starts(user_seq,stamp,received_ms) VALUES(?,?,?)",
+                       (seq, stamp, time.time_ns() // 1_000_000))
+    elif _exists(db, 'followup_starts'):
+        db.execute("""UPDATE followup_starts SET started_ms=? WHERE user_seq=(
+            SELECT user_seq FROM outcome_attempts WHERE answer_seq=?)""",
+                   (started if type(started) is int and 0 < started < 2**63 else None, seq))
+
+
+def sync(db, config, hermes, profile, session):
+    """The only selection belongs to the project, in the same commit as its verified mirror."""
+    if not session or not grant(config) or not _exists(hermes, 'followup_starts'):
+        return
+    try:
+        scope = learning_profile.profile_context(config['root'], profile)
+        stamp = _stamp(scope, config)
+        if not stamp:
+            return
+        row = hermes.execute("""
+            SELECT a.id,f.started_ms,f.received_ms FROM followup_starts f
+            JOIN outcome_attempts a ON a.user_seq=f.user_seq JOIN messages m ON m.seq=f.user_seq
+            WHERE m.harness='hermes' AND m.session=? AND f.stamp=?""", (session, stamp)).fetchone()
+        if row and _stamp(scope, config) == stamp:
+            reserve(db, config, row['id'], row['started_ms'], original=hermes, profile_stamp=stamp,
+                    received_ms=row['received_ms'])
+    except (InspectionStopped, EnrollmentUnavailable, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return
+
+
+def _location(config, owner):
+    # A strict project has a binding even when profile-local Reflect is off.
+    # Do not open unrelated profile directories or persist another path.
+    for state in learning_scheduler_registry.project_states(config):
+        if _digest(state) == owner:
+            return Path(state).parents[2]
+    if config['scope'] == 'home':
+        settings = config['automation']['harnesses'].get('hermes', {})
+        for path in (config.get('hermes_skill_home'), settings.get('home'), Path.home() / '.hermes'):
+            if path and _digest(str(learning.learning_state(config['root'], Path(path)))) == owner:
+                return Path(path)
+    return None
+
+
+def original_request(db, config, sample, held):
+    mirror = _turn(db, sample['attempt'])
+    if not mirror or mirror['origin'] != 'hermes_mirror':
+        return None
+    owner = db.execute("SELECT owner FROM outcome_mirrors WHERE scope_id=? AND profile_id=?",
+                       (mirror['scope_id'], mirror['profile_id'])).fetchone()
+    profile = owner and _location(config, owner[0])
+    scope = profile and learning_profile.profile_context(config['root'], profile)
+    if not scope or _digest(str(scope['state'])) != owner[0]:
+        return None
+
+    def approved():
+        return _stamp(scope, config) == sample['profile_stamp']
+
+    if not approved():
+        return None
+    with learning_profile.profile_database(scope, scan_only=True) as original:
+        original.row_factory = sqlite3.Row
+        source = Inspection(original, approved)
+        original.execute('BEGIN')
+        row = _turn(source, sample['attempt'])
+        if (not row or _profile(source) != mirror['profile_id'] or row['task'] != mirror['task']
+                or _reads(db, sample['attempt']) != _reads(source, sample['attempt'])
+                or not source.execute("""SELECT 1 FROM followup_starts
+                                        WHERE user_seq=? AND stamp=? AND started_ms=?""",
+                                      (row['user_seq'], sample['profile_stamp'], sample['started_ms'])).fetchone()):
+            return None
+        text = _request(source, config, sample, row, held)
+        return text if approved() else None
