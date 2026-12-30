@@ -611,7 +611,7 @@ class JournalTest(unittest.TestCase):
             stats = status(db, self.config)['versions'][0]
             self.assertEqual((stats['measured_tasks'], stats['corrections'], stats['first_pass']), (1, 1, 0))
 
-    def checked_profile_turn(self, profile, session, value, *, task=False, alias=None, case='rows'):
+    def checked_profile_turn(self, profile, session, value, *, task=False, alias=None, case='rows', failed=False):
         from scripts import learning_journal as journal
         from scripts.learning_observations import write_observation
 
@@ -633,7 +633,7 @@ class JournalTest(unittest.TestCase):
                 proof = {'provenance': 'native', 'case_id': case, 'skill': 'one', 'version': bindings['one'],
                          'input_hash': journal._digest(value), 'artifacts': {'result': 'a' * 64},
                          'tool_event_hashes': ['b' * 64]}
-                write_observation(db, *key, 'check', 'success', 'table', 'row', bindings=bindings,
+                write_observation(db, *key, 'check', 'failure' if failed else 'success', 'table', 'row', bindings=bindings,
                                   case_id=case, details={'proof': proof})
             journal._verdicts(db, journal._keys(db, source, key)[1], key, bindings)
         return source
@@ -645,6 +645,227 @@ class JournalTest(unittest.TestCase):
             report = current_assessment(db, config)
         return sorted((v['loaded_tasks'], v['resources']['tokens']['total'], len(v['recent']))
                       for v in report['versions'])
+
+    def priority(self, *, previous=None, config=None, turns=None):
+        from scripts.learning_outcomes import publication_outcomes
+
+        with learning.connection(self.config) as db:
+            compare = publication_outcomes(db, config or self.config, turns=turns)
+            return compare('one', self.loaded[0]['snapshot_hash'], previous)
+
+    def test_priority_uses_only_auto_verified_hermes_receipts(self):
+        profile = self.profile('first')
+        source = self.checked_profile_turn(profile, 's', 'sample', failed=True)
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.priority()['active']['loaded_turns'], 0)
+        for _ in range(2):
+            learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        outcome = self.priority()
+        with learning.connection(source) as db:
+            from scripts.learning_outcomes import publication_outcomes
+            direct = publication_outcomes(db, source)('one', self.loaded[0]['snapshot_hash'], None)
+        self.assertTrue(direct['risk'])
+        self.assertEqual(outcome['active'], direct['active'])
+        self.assertEqual(outcome['signals'], ['independently_checked_failure'])
+        self.assertTrue(outcome['risk'])
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.priority(), outcome)
+        self.assertEqual(self.priority(config={**self.config, 'excluded_skills': ['one']})['active']['loaded_turns'], 0)
+        self.assertEqual(self.priority(config={**self.config, 'continuous_disabled': True}), {})
+        with learning.connection(source) as db:
+            db.execute("DELETE FROM observations WHERE kind='failure'")
+        learning.import_hermes(self.project, profile)
+        self.assertFalse(self.priority()['risk'])
+        self.assertEqual(self.priority()['active']['unmeasured_loads'], 1)
+
+    def test_priority_folds_only_within_the_same_hermes_profile_and_input(self):
+        for name in ('first', 'second'):
+            profile = self.profile(name)
+            for session in ('s', 'other'):
+                self.checked_profile_turn(profile, session, 'sample', failed=name == 'second')
+                learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        result = self.priority()
+        self.assertTrue(result['risk'])
+        active = result['active']
+        self.assertEqual((active['loaded_turns'], active['measured_tasks'], active['first_pass'], active['failures']),
+                         (4, 2, 1, 1))
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM messages WHERE bindings!='{}'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM task_checks").fetchone())
+
+    def test_priority_retracts_a_mirrored_pass_only_for_linked_auto_feedback(self):
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 's', 'sample', task=True)
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        self.assertEqual(self.priority()['active']['first_pass'], 1)
+        self.turn('fix', prompt='Fix the sample.', target='work', harness='hermes', profile=profile)
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.priority()['active']['first_pass'], 1)
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        active = self.priority()['active']
+        self.assertEqual((active['first_pass'], active['corrections'], active['measured_tasks']), (0, 1, 1))
+        self.assertFalse(self.priority()['risk'])
+
+    def test_priority_rejects_a_new_manual_failure_even_with_existing_message_links(self):
+        profile = self.profile('first')
+        source = self.checked_profile_turn(profile, 's', 'sample')
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        with learning.connection(source) as db:
+            from scripts import learning_journal as journal
+            db.execute("DELETE FROM outcome_events WHERE kind='verdict'")
+            db.execute("UPDATE observations SET kind='failure' WHERE kind='success'")
+            key = ('hermes', 's', 'work')
+            journal._verdicts(db, journal._keys(db, source, key)[1], key, {'one': self.loaded[0]['snapshot_hash']})
+        learning.import_hermes(self.project, profile)
+        self.assertFalse(self.priority()['risk'])
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        self.assertTrue(self.priority()['risk'])
+
+    def test_priority_ignores_plain_reads_and_checks_aliases_without_combining_sessions(self):
+        profile = self.profile('first')
+        self.turn('work', session='plain', harness='hermes', loaded=self.loaded[:1], profile=profile)
+        learning.import_hermes(self.project, profile, completed_session='plain', automatic=True)
+        self.assertFalse(self.priority()['risk'])
+        self.assertEqual(self.priority()['active']['unmeasured_loads'], 1)
+        for session in ('s', 'other'):
+            self.checked_profile_turn(profile, session, session, task=True, alias='same')
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        active = self.priority()['active']
+        self.assertEqual((active['loaded_turns'], active['measured_tasks'], active['first_pass']), (3, 1, 1))
+
+    def test_auto_priority_uses_matching_profile_across_versions(self):
+        profile, other = self.profile('first'), self.profile('second')
+        self.checked_profile_turn(profile, 'same-id', 'first')
+        learning.import_hermes(self.project, profile, completed_session='same-id', automatic=True)
+        old = self.loaded[0]['snapshot_hash']
+        source = Path(self.loaded[0]['path'])
+        source.write_text(source.read_text() + 'Revised.\n')
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+        self.checked_profile_turn(other, 'same-id', 'second', failed=True)
+        learning.import_hermes(self.project, other, completed_session='same-id', automatic=True)
+        result = self.priority(previous=old)
+        self.assertEqual(result['matched_families'], 0)
+        self.assertEqual(result['signals'], ['independently_checked_failure'])
+        self.checked_profile_turn(profile, 'new', 'second', failed=True)
+        learning.import_hermes(self.project, profile, completed_session='new', automatic=True)
+        matched = self.priority(previous=old)
+        self.assertEqual(matched['matched_families'], 1)
+        self.assertEqual(matched['matched_measured_tasks'], {'active': 1, 'previous': 1})
+        self.assertEqual(matched['observed_trend'], 'lower_observed_first_pass')
+
+    def test_auto_priority_separates_mirrors_from_project_training_and_earlier_publications(self):
+        from scripts.learning_journal import _digest
+        from scripts.learning_outcomes import period_rows, publication_turns
+
+        profile = self.profile('first')
+        source_id = _digest(str(Path(self.loaded[0]['path']).parent))
+        current = self.loaded[0]['snapshot_hash']
+        rows = [dict(kind='revision', name='one', source_id=source_id, source_hash=before, candidate_hash=after,
+                     status='applied_manual', publication_ms=(stamp, stamp + 1))
+                for before, after, stamp in [('a'*64, current, 10), (current, 'a'*64, 20), ('a'*64, current, 30)]]
+        for session, stamp in [('first', 14), ('overlap', 30), ('unknown', None), ('latest', 35)]:
+            source = self.checked_profile_turn(profile, session, 'sample', failed=True)
+            with learning.connection(source) as db:
+                db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq IN
+                              (SELECT seq FROM messages WHERE session=?)""", (stamp, stamp, session))
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+            with patch.object(learning, 'staged_candidates', return_value=rows):
+                result = self.priority()
+                self.assertEqual(result['risk'], session == 'latest')
+                self.assertEqual(result['active']['loaded_turns'], int(session == 'latest'))
+                with learning.connection(self.config) as db:
+                    turns = publication_turns(db, self.config)
+                unrelated = [{'harness': 'hermes', 'session': session, 'turn': 'work'}]
+                self.assertFalse(period_rows(unrelated, turns['one', current]))
+
+    def test_planner_prioritizes_automatic_hermes_failure_without_an_ab(self):
+        from scripts import learning_periodic as periodic
+
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 's', 'sample', failed=True)
+        config = {**self.config, 'automation': {**self.config['automation'], 'reflect': False, 'improve': True}}
+        policy = {'mode': 'improve', 'include_existing': True, 'max_skills_per_batch': 1}
+        active = {'one': ('z-target', self.loaded[0]['snapshot_hash']), 'two': ('a-control', self.loaded[1]['snapshot_hash'])}
+        with patch.object(periodic, '_active_sources', return_value=active), patch.object(periodic, '_comparison_plans') as compare:
+            for auto, expected in [(False, 'two'), (True, 'one')]:
+                learning.import_hermes(self.project, profile, completed_session='s' if auto else None, automatic=auto)
+                with learning.connection(self.config) as db:
+                    periodic._ensure_review_state(db)
+                    plan, = periodic._plans(config, db, policy)
+                    self.assertEqual(plan['name'], expected)
+                    self.assertEqual(plan['outcomes']['risk'], auto)
+            compare.assert_not_called()
+
+    def test_existing_mirror_without_auto_marker_is_unmeasured_until_auto_sync(self):
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 's', 'sample', failed=True)
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            if any(row[1] == 'automatic' for row in db.execute('PRAGMA table_info(outcome_mirror_inputs)')):
+                db.execute('ALTER TABLE outcome_mirror_inputs DROP COLUMN automatic')
+        self.assertEqual(self.priority()['active']['unmeasured_loads'], 1)
+        self.assertFalse(self.priority()['risk'])
+        learning.import_hermes(self.project, profile)
+        self.assertFalse(self.priority()['risk'])
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        self.assertTrue(self.priority()['risk'])
+
+    def test_auto_priority_keeps_mixed_checks_out_of_previously_passing_families(self):
+        from scripts import learning_journal as journal
+        from scripts.learning_observations import write_observation
+
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 'previous', 'prior')
+        learning.import_hermes(self.project, profile, completed_session='previous', automatic=True)
+        old = self.loaded[0]['snapshot_hash']
+        source = Path(self.loaded[0]['path'])
+        source.write_text(source.read_text() + 'Revised.\n')
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+        version = self.loaded[0]['snapshot_hash']
+        for session, failed in [('a', True), ('b', False)]:
+            config = self.checked_profile_turn(profile, session, 'first', failed=failed, case='other' if failed else 'rows')
+            key = ('hermes', session, 'work')
+            with learning.connection(config) as db:
+                case = 'rows' if failed else 'other'
+                proof = {'provenance': 'native', 'case_id': case, 'input_hash': journal._digest('second'),
+                         'skill': 'one', 'version': version, 'artifacts': {'result': 'b' * 64},
+                         'tool_event_hashes': ['c' * 64]}
+                write_observation(db, *key, 'additional', 'success' if failed else 'failure', 'table', 'row',
+                                  bindings={'one': version}, case_id=case, details={'proof': proof})
+                journal._verdicts(db, journal._keys(db, config, key)[1], key, {'one': version})
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+            result = self.priority(previous=old)
+            self.assertTrue(result['risk'])
+            self.assertEqual(result['signals'], ['independently_checked_failure'])
+            self.assertEqual(result['matched_families'], 0)
+
+    def test_auto_priority_never_lends_a_task_correction_to_a_passing_artifact(self):
+        from scripts import learning_journal as journal
+
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 'previous', 'prior')
+        learning.import_hermes(self.project, profile, completed_session='previous', automatic=True)
+        old = self.loaded[0]['snapshot_hash']
+        source = Path(self.loaded[0]['path'])
+        source.write_text(source.read_text() + 'Revised.\n')
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+        bindings = {'one': self.loaded[0]['snapshot_hash']}
+        for session in ('a', 'b'):
+            config = self.checked_profile_turn(profile, session, session)
+            key = ('hermes', session, 'work')
+            facts = {'family': 'separate', 'input': 'other-' + session, 'output': 'd' * 64, 'checks': ['verified']}
+            receipt = {'bindings': bindings, 'writer': 'write', 'tools': ['write'], 'events': ['write'],
+                       'result': facts, 'corrected': True}
+            with learning.connection(config) as db:
+                db.execute("INSERT INTO task_checks VALUES(?,?,?,?,?,'verified',?)",
+                           (*key, config['fingerprint'], '{}', json.dumps(receipt)))
+                journal._verdicts(db, journal._keys(db, config, key)[1], key, bindings)
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        result = self.priority(previous=old)
+        self.assertFalse(result['risk'])
+        self.assertFalse(result['signals'])
+        self.assertEqual(result['matched_families'], 0)
+        self.assertEqual(result['active']['loaded_turns'], 2)
 
     def test_auto_mirror_folds_checked_inputs_without_discarding_deliveries(self):
         profile = self.profile('first')
@@ -695,7 +916,7 @@ class JournalTest(unittest.TestCase):
         learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
         with learning.connection(self.config) as db:
             self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_inputs'").fetchone())
-            row, = db.execute('SELECT * FROM outcome_mirror_inputs')
+            row, = db.execute('SELECT event_seq,source_id,version,family,literal,normalized FROM outcome_mirror_inputs')
             for field in row[1:]:
                 self.assertRegex(field, r'^[0-9a-f]{64}$')
             self.assertNotIn('private alias', str(tuple(row)))
