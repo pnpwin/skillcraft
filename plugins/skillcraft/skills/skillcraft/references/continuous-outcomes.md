@@ -556,6 +556,8 @@ contribute to this comparison. Match feedback to the original use, even if
 it arrives later. A previous use of B cannot reopen the review or supply
 an example for the new B. Tasks without a clear period stay in the full
 history. Recheck saved examples before sending them for improvement.
+When a saved comparison resumes after the same content was republished,
+skip the obsolete plan. The next review can select the new publication.
 
 Each shared combination contributes one first-pass rate per version, with
 equal weight across combinations. This keeps changes in the client or task

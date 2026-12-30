@@ -1339,6 +1339,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     # let the next review select pending work under its own ID.
     stale_inputs = frozen.get('approval_hash') != approval_hash(config)
     waiting_for_node = False
+    resumed_publications = None
     for index, plan in enumerate(plans):
         prior = report['items'][index] if index < len(report['items']) else {}
         if prior.get('finished') or (stale_inputs and prior.get('status') == 'needs_review'):
@@ -1401,6 +1402,17 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                     with learning_dispatch.validation_workspace(item_directory):
                         retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
                 else:
+                    if frozen_exists:
+                        # The same bytes can return with a different predecessor.
+                        # A changed hash has a separate recovery path in _review_item.
+                        if resumed_publications is None:
+                            resumed_publications = {
+                                group['target']: group['events'][-1]
+                                for group in list_pending_publications(config['state'], recheck=recheck)}
+                        active = resumed_publications.get(plan['target'])
+                        if (active and active['after_hash'] == latest['after_hash']
+                                and active['event_id'] != latest['event_id']):
+                            raise ValueError('Active publication changed since selecting the periodic cohort')
                     retry = _review_item(config, db, plan, entry, item_directory, policy,
                                          lambda: _write_report(directory, report), reload_config)
                     if entry['status'] == 'rolled_back':

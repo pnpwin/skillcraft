@@ -1672,6 +1672,24 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(self.review(4)['status'], 'empty')
         self.assertEqual(len(self.optimizer_calls), 1)
 
+    def test_saved_audit_does_not_run_on_a_later_publication_of_the_same_content(self):
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        self.skill(self.live, 'Start with fixture A.')
+        first = self.publish('Use the word correct.')
+        self.interrupt_audit(1)
+        self.publish('Review fixture C.')
+        latest = self.publish('Use the word correct.')
+        self.assertEqual(first['candidate_hash'], latest['candidate_hash'])
+        self.assertNotEqual(first['id'], latest['id'])
+
+        item = self.review(1)['items'][0]
+        self.assertEqual(self.quality_calls, [])
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('publication', item['reason'])
+        self.assertEqual(self.review(2)['items'][0]['status'], 'audited')
+        self.assertEqual(len(self.quality_calls), 1)
+
     def test_multiple_publications_compare_the_entire_window(self):
         older = self.publish('Use the word correct.')
         self.review(1)

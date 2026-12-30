@@ -199,6 +199,20 @@ class OutcomesTests(JournalFixture):
         self.assertTrue(outcome['risk'])
         self.assertEqual(outcome['matched_families'], 0)
 
+    def test_followup_without_a_read_preserves_the_original_period(self):
+        self.revisited()
+        self.feedback(self.dated('previous', OLD, 22000), OLD, 'success')
+        self.feedback(self.dated('current', NEW, 33000), NEW, 'success')
+        followup = super().turn('previous', OLD, bindings={}, turn='followup')
+        user = self.db.execute("""SELECT seq FROM messages WHERE harness=? AND session=? AND turn=?
+                                AND role='user'""", followup).fetchone()[0]
+        learning_journal.pending_link(self.db, self.config, followup, user, 'first', 'correction')
+        learning_journal.record(self.db, self.config, followup, facts={'journal': {
+            'client': 'codex_cli', 'started_at_ms': 34000, 'finished_at_ms': 34100}})
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['previous']['corrections'], 1)
+        self.assertEqual(result['matched_first_pass_rate'], {'active': 1, 'previous': 0})
+
     def test_existing_reflect_policy_gets_observation_defaults_without_mutation_permissions(self):
         config = {'automation': {'reflect': True}}
         actual = continuous_controls(config)

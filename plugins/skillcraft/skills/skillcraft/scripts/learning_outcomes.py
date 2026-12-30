@@ -389,11 +389,13 @@ def publication_turns(db, config, *, recheck=None):
         return allowed
 
     scope = _digest(config.get('scope'), str(config.get('root')))
+    # A linked reply with no read can correct the earlier result. Its own
+    # delivery time does not extend the period in which the skill was used.
     attempts = db.execute("""
         SELECT a.task,a.started_at_ms,a.finished_at_ms,m.harness,m.session,m.turn,m.bindings,
                r.source_id,r.skill,r.version,r.basis
         FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
-        JOIN messages m ON m.seq=a.answer_seq LEFT JOIN outcome_reads r ON r.attempt=a.id
+        JOIN messages m ON m.seq=a.answer_seq JOIN outcome_reads r ON r.attempt=a.id
         WHERE t.scope_id=? AND a.state='completed' AND a.origin='live'
         ORDER BY a.task,a.ordinal""", (scope,))
     for _, task in groupby(attempts, key=lambda a: a['task']):
