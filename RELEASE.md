@@ -5,6 +5,8 @@
 Learning now reports what happened after a specific version of a skill
 was published. Existing enrollments need no new settings. Two optional
 features can make additional model calls. Both are off by default.
+If you enable either one, it can run on a scheduled pass even when
+there is no new draft to prepare.
 
 ### Check the effect of a change
 
@@ -29,6 +31,7 @@ features can make additional model calls. Both are off by default.
   When a tool reports one clear measurement, a local check can tell the
   judge whether that value occurs in the answer. The check omits raw
   tool output. A matching number alone cannot verify the result.
+  OpenCode can retain the judge's prompt and reply in its session history.
 - [Follow-up comparisons](https://github.com/pnpwin/skillcraft/blob/v0.2.8/plugins/skillcraft/skills/skillcraft/references/configuration.md#follow-up-comparisons)
   require separate approval and re-enrollment, even if A/B is already
   enabled. Eligible future tasks stay out of training. A blind text-only

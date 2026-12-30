@@ -242,7 +242,9 @@ scripts covered by its explicit `editable` patterns after static checks and
 independent LLM review. The same Learning approval applies. The worker keeps ordinary optimization
 drafts, protected changes awaiting evaluation, and candidates with automatic
 application disabled in preview. An explicit `verify-now` remains available.
-An empty due scan makes zero model calls.
+An empty batch needs no model calls for drafting. A scheduled worker can
+still run a separately approved [benefit judge](#optional-benefit-judge)
+or [follow-up comparison](#follow-up-comparisons) within its budget.
 [Batch workflow, statuses and reports](learning.md#scheduled-learning)
 
 #### Learning permissions
@@ -636,6 +638,12 @@ matches the exact text that was judged. If masking changes that text, the
 charge and decision stay in the journal but the estimate excludes the
 decision. The same applies if a previously used measurement flag can no
 longer be reproduced. Existing approvals grant no new calls on upgrade.
+
+Before enabling the judge on OpenCode, check the server's history policy.
+The [OpenCode runner](opencode-runner.md) archives the judge session.
+The server can retain the prompt, including the redacted exchange and
+the skill instructions, and the judge's reply. Removing the temporary
+files used for assessment does not delete the server session.
 
 ### Periodic review
 

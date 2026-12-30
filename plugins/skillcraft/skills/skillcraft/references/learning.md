@@ -743,8 +743,12 @@ input, including structured checks, before drafting. If they overlap, the item
 returns `awaiting_checks` without calling the author. This check also applies
 to later batch slots and to drafts with automatic comparison disabled.
 Without scheduled `automation`, the ordinary revision worker may call models
-only for a skill with its own approved model settings and eligible evidence. A
-due scan with no eligible items records an empty batch and makes no model calls.
+only for a skill with its own approved model settings and eligible evidence.
+A scan with no eligible batch items makes no drafting calls. A scheduled
+worker can still assess completed tasks with the separately approved
+[benefit judge](configuration.md#optional-benefit-judge) or run
+[follow-up comparisons](configuration.md#follow-up-comparisons).
+Each requires eligible evidence and available budget.
 A signal with an unknown skill or version can support a new skill when a
 project-approved case confirms the result. Revising an enrolled
 skill requires its verified version. Repeats of the same case and input count
@@ -2096,7 +2100,8 @@ A started worker is only a handoff.
 Check the batch and publication receipts before counting a success.
 
 An empty scheduled Hermes scan advances its next deadline without
-creating a batch. When an early entry has no remaining evidence, only
+creating a batch. Separately approved assessments can still run on that
+scheduled pass. When an early entry has no remaining evidence, only
 that entry is retired. Later entries retain their own queue positions.
 
 If authorization changes during publication, the scheduler can restore the

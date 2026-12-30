@@ -776,7 +776,8 @@ flowchart LR
     DUE -->|Yes| B["Scan scoped evidence and artifact checks"]
     B -->|Verified experience and approved inputs| GEN["Prepare a candidate using existing Learning"]
     B -->|Reflect enabled and eligible chat signals| REF["Extract a reusable lesson and check skill coverage"]
-    B -->|No eligible work| EMPTY["Record empty scan with zero model calls"]
+    B -->|No eligible batch items| EMPTY["Skip drafting"]
+    EMPTY -->|Scheduled worker only| OPTIONAL["Check separate permissions, evidence and budget for the benefit judge and follow-up comparisons"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H

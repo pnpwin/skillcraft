@@ -332,8 +332,10 @@ stored judgment whose evidence expired. It cannot add or replace one.
 
 New judge entries in `recent[].independent_checks` include the quoted
 step's digest in `instruction_id`, cited event IDs and a `diagnosis`.
-The judge explains its check in the transient response. Only the following
-categories and evidence references are retained with the judgment.
+The judge explains its check in the response. The local judgment stores
+only the following categories and evidence references. The OpenCode server
+can also retain the [judge session](configuration.md#optional-benefit-judge),
+including the prompt and response, under its own history policy.
 
 | Category | Interpretation |
 | --- | --- |
