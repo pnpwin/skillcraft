@@ -1140,7 +1140,7 @@ def save_standalone_rule(db, harness, session, turn):
         save_feedback(db, harness, session, turn, turn, row['prompt'], 'correction', reflect=True)
 
 
-def import_observations(db, source, session, config=None, *, source_profile=None):
+def import_observations(db, source, session, config=None, *, source_profile=None, imported_sessions=None):
     """Copy completed observations from an enrolled Hermes profile to its shared scope."""
     rows = source.execute("""
         WITH native_artifact_turns AS (
@@ -1209,6 +1209,9 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             tuple(values[key] for key in columns),
         ).rowcount
         imported += inserted
+        if imported_sessions is not None:
+            # A replay can restore a missing exclusion without adding a second observation.
+            imported_sessions.add(row['session'])
         if isinstance(proof, dict) and row['skill'] is not None:
             from scripts.learning import record
             record(db, 'hermes-tool-check:' + values['witness'], row['skill'], row['version'],

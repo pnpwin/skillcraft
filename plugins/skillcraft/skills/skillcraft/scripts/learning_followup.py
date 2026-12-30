@@ -38,6 +38,8 @@ def status(db, config):
     result = {'enabled': bool(identity), 'publications': 0, 'status': 'disabled'}
     if not identity:
         return result
+    from scripts.learning_followup_samples import counts
+    result.update(counts(db, identity))
     result.update(FOLLOWUP_LIMITS, status='awaiting_publication')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_publications'").fetchone():
         count = db.execute('SELECT count(*) FROM followup_publications WHERE grant_id=?', (identity,)).fetchone()[0]
@@ -130,6 +132,11 @@ def refresh(config, db, *, reload_config):
             events = dict(active_publications(current, reader.check, observe=observe))
         reader.require_at_commit(unchanged)
         _save(db, reader, identity, events)
+        if events:
+            from scripts.learning_followup_samples import prepare
+            with checking_inputs(reader.check):
+                if not prepare(db, approved, current, identity, unchanged):
+                    return {'status': 'deferred'}
         return status(reader, current)
     except (InspectionStopped, EnrollmentUnavailable, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         return {'status': 'unavailable'}

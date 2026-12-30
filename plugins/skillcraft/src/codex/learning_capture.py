@@ -1225,6 +1225,86 @@ def rollout_time_ms(row):
     return None
 
 
+def fresh_session_ms(header, lines, session, turn, answer):
+    """Prove the live answer belongs to the first user turn in the rollout."""
+    origin = header.get('originator'), header.get('source')
+    if (origin not in (('codex_exec', 'exec'), ('codex_cli_rs', 'cli'), ('Codex Desktop', 'vscode'))
+            or header.get('session_id', session) != session or header.get('thread_source') != 'user'
+            or header.get('parent_thread_id') or header.get('forked_from_id')):
+        return None
+
+    def scoped(fields):
+        return (fields.get('turn_id', turn) == fields.get('root_turn_id', turn) == turn
+                and fields.get('session_id', session) == fields.get('thread_id', session) == session
+                and not (fields.get('parent_turn_id') or fields.get('initiating_agent_path')))
+
+    allowed_kinds = {'user.text', 'agents_md.instructions', 'environments.environment_context',
+                     'skills.selected_skill_instructions', 'host_skills.instructions', 'permissions.instructions'}
+    started = user = final = False
+    try:
+        created = rollout_time_ms(header)
+        if created is None or not lines:
+            return None
+        initial = json.loads(lines[0])
+        if (initial.get('type') != 'session_meta' or initial.get('payload') != header
+                or type(initial.get('ordinal')) is not int or initial['ordinal'] != 0
+                or (recorded := rollout_time_ms(initial)) is None or created > recorded):
+            return None
+        for ordinal in range(1, len(lines)):
+            row = json.loads(lines[ordinal])
+            if type(row.get('ordinal')) is not int or row['ordinal'] != ordinal:
+                return None
+            row_type, payload = row['type'], row['payload']
+            kind = payload.get('type')
+            if row_type in {'session_meta', 'compacted'}:
+                return None
+            if row_type == 'event_msg' and kind == 'task_started':
+                attribution = payload.get('turn_attribution')
+                triggers = {'exec'} if origin[1] == 'exec' else {'composer', 'queue'}
+                if (started or payload.get('turn_id') != turn or not scoped(payload)
+                        or not isinstance(attribution, dict) or not scoped(attribution)
+                        or attribution.get('turn_trigger') not in triggers
+                        or (start := rollout_time_ms(row)) is None or start < recorded):
+                    return None
+                started = True
+            elif row_type == 'event_msg' and kind in TURN_OUTCOMES:
+                if kind != 'task_complete' or payload.get('turn_id') != turn or not scoped(payload):
+                    return None
+                break
+            elif row_type == 'turn_context' and (not started or payload.get('turn_id') != turn or not scoped(payload)):
+                return None
+            elif row_type == 'response_item' and kind == 'message' and payload.get('role') in {'user', 'assistant'}:
+                metadata = payload.get('internal_chat_message_metadata_passthrough')
+                if (not started or not scoped(payload) or not isinstance(metadata, dict)
+                        or metadata.get('turn_id') != turn or not scoped(metadata)):
+                    return None
+                if payload['role'] == 'user':
+                    kinds = set(metadata['content_item_kinds'])
+                    if not kinds or kinds - allowed_kinds:
+                        return None
+                    if 'user.text' in kinds:
+                        if (user or final or not any(part.get('type') == 'input_text'
+                                and isinstance(part.get('text'), str) and part['text'].strip()
+                                for part in payload.get('content', []))):
+                            return None
+                        user = True
+                elif payload.get('phase') == 'final_answer':
+                    if not user or final:
+                        return None
+                    text = ''.join(part['text'] for part in payload['content'] if part['type'] == 'output_text')
+                    # The Stop payload can omit a single trailing memory citation.
+                    visible, marker, citation = text.partition('<oai-mem-citation>')
+                    final = (text == answer or (marker and visible == answer
+                             and '<oai-mem-citation>' not in citation
+                             and citation.count('</oai-mem-citation>') == 1
+                             and citation.rstrip().endswith('</oai-mem-citation>')))
+                    if not final:
+                        return None
+        return created if final else None
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def native_boundary_ms(row, seconds):
     coarse = seconds * 1000 if type(seconds) is int and 0 < seconds < 2**53 else None
     try:
@@ -1354,7 +1434,8 @@ class TurnSelection:
         return facts
 
 
-def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None, versions=None):
+def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=False, anchor=None,
+                 versions=None, fresh_answer=None):
     header, lines = rollout_tail(path)
     matches = header is not None and header.get('id') == session
     journal = {'client': turn_client(header if matches else None)}
@@ -1363,6 +1444,9 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
         journal['timing'] = timing
     if not matches:
         return journal
+    if live and not abandoned and fresh_answer is not None:
+        if (created := fresh_session_ms(header, lines, session, turn, fresh_answer)) is not None:
+            journal['fresh_session_ms'] = created
     starts, native_starts, finishes, native_finishes = set(), set(), set(), set()
     answers = set()
     precise_clock = True
@@ -1377,6 +1461,7 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
     terminal = ABORTED if abandoned else {'task_complete'}
     counter_events = ('task_started', 'token_count', *TURN_OUTCOMES)
     active = False
+    metadata_seen = False
     selection = (TurnSelection(session, turn, versions) if live and not abandoned and versions is not None
                  and journal['client'] in {'codex_cli', 'codex_desktop'} and not header.get('parent_thread_id') else None)
     for line in lines:
@@ -1394,6 +1479,9 @@ def turn_journal(path, session, turn, *, abandoned=False, model_steps=0, live=Fa
                 selection.record(row_type, payload, root)
             if row_type == 'session_meta':
                 # Resumed rollouts can have another record for the same session.
+                if metadata_seen:
+                    journal.pop('fresh_session_ms', None)
+                metadata_seen = True
                 provider = payload.get('model_provider')
                 if payload.get('id') == session and provider is not None:
                     identities['provider'].add(provider if isinstance(provider, str) else None)
@@ -1843,7 +1931,8 @@ def capture(event):
             return 0
         unchanged = [version for version in versions if version in state.get('versions', [])]
         model_steps = request_count(state, turn)
-        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor, versions=unchanged)
+        journal = turn_journal(path, session, turn, model_steps=model_steps, live=live, anchor=anchor,
+                               versions=unchanged, fresh_answer=text if route in {'cli', 'desktop'} else None)
         goal_update_seen = journal.pop('goal_update_seen', False)
         selection = journal.pop('selection', {'selection_uncertain': True})
         tool_events, reads = turn_tools(path, session, turn, state_path) if automation_active else ([], [])

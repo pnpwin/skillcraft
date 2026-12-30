@@ -351,6 +351,14 @@ def read():
     return deepcopy(_registry()['scopes'])
 
 
+def project_states(config):
+    """Include capture-only profile bindings without a scheduled job."""
+    identity = config.get('_project_identity')
+    if not identity:
+        return ()
+    return tuple(path for path, bound in _registry().get('projects', {}).items() if bound == identity)
+
+
 @contextmanager
 def lock(name, *, create=False, blocking=False):
     path = _directory(create=create) / name

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 from types import SimpleNamespace
 import unittest
@@ -176,6 +177,70 @@ class HermesLearningTest(unittest.TestCase):
             'env': {'HOME': str(self.owner), 'HERMES_HOME': str(self.home),
                     'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'},
         })
+
+    def test_creation_metadata_requires_the_first_live_root_reply(self):
+        self.home.mkdir()
+        created = 1796824800.25
+        self.context.fork_origin.return_value = ''
+        self.context.turn_origin.return_value = None
+        self.context.in_delegated_child.return_value = False
+        cases = ('new', 'no-open', 'resume', 'old-history', 'rewound', 'reset', 'branch', 'system', 'prior',
+                 'different-uid', 'origin-unavailable', 'disabled')
+        with sqlite3.connect(self.home / 'state.db') as native:
+            native.execute('''CREATE TABLE sessions(
+                id TEXT PRIMARY KEY, source TEXT, created_source TEXT, parent_session_id TEXT,
+                started_at REAL, ended_at REAL, message_count INTEGER, rewind_count INTEGER, archived INTEGER
+            )''')
+            native.executemany('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+                (case, 'local', 'cli', 'parent' if case == 'branch' else None, created,
+                 created + 0.1 if case == 'reset' else None, 2 if case == 'old-history' else 1,
+                 int(case == 'rewound'), 0)
+                for case in cases
+            ])
+        observations = []
+
+        def capture(_, action, *args, payload=None):
+            if action == 'observe':
+                observations.append(payload)
+                return {'status': 'inserted'}
+            return {'root': str(self.project), 'versions': [], 'followup_comparisons': case != 'disabled'}
+
+        with patch.object(hermes_learning, 'run_learning', side_effect=capture), \
+                patch.object(hermes_learning.subprocess, 'Popen'), \
+                patch.object(hermes_learning, 'session_created_ms', wraps=hermes_learning.session_created_ms) as opened, \
+                patch.object(hermes_learning, 'time_ns', return_value=1796824801950000000):
+            for case in cases:
+                with self.subTest(case=case):
+                    if case != 'no-open':
+                        self.hooks['on_session_open'](platform='cli', session_id=case, reason='create')
+                    if case == 'resume':
+                        self.hooks['on_session_open'](platform='cli', session_id=case, reason='resume')
+                    user = {'role': 'user', 'content': 'Fixture', 'message_uid': 'user'}
+                    if case == 'system':
+                        user['display_kind'] = 'goal'
+                    history = [user]
+                    if case == 'prior':
+                        history.insert(0, {'role': 'user', 'message_uid': 'prior', 'content': 'Old'})
+                    origin_error = RuntimeError('unavailable') if case == 'origin-unavailable' else None
+                    opened.reset_mock()
+                    with patch.object(self.context, 'fork_origin', Mock(return_value='', side_effect=origin_error)):
+                        self.hooks['pre_llm_call'](session_id=case, turn_id='turn', user_message='Fixture',
+                                                   is_first_turn=case != 'prior', conversation_history=history)
+                    reply = {'role': 'assistant', 'content': 'Answer', 'message_uid': 'reply'}
+                    if case == 'different-uid':
+                        history = [{**user, 'message_uid': 'different'}]
+                    self.hooks['post_llm_call'](session_id=case, turn_id='turn', assistant_response='Answer',
+                                                conversation_history=[*history, reply])
+                    user_observation, assistant = observations[-2:]
+                    self.assertEqual((user_observation['role'], assistant['role']), ('user', 'assistant'))
+                    self.assertNotIn('fresh_session_ms', user_observation['capture_facts']['journal'])
+                    facts = assistant['capture_facts']['journal']
+                    if case == 'disabled':
+                        opened.assert_not_called()
+                    if case == 'new':
+                        self.assertEqual(facts.get('fresh_session_ms'), 1796824800250)
+                    else:
+                        self.assertNotIn('fresh_session_ms', facts)
 
     def test_registered_skill_and_confirmed_success_are_deduplicated(self):
         name, path = self.context.register_skill.call_args.args

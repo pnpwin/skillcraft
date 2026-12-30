@@ -576,10 +576,14 @@ def _relation_holdout_turn(row, relation_turns, details=None):
     return profile is None or None in profiles or profile in profiles
 
 
-def _without_holdout(db, observations, holdout, *, include_case_material=False, config=None, relation_turns=None):
+def _without_holdout(db, observations, holdout, *, include_case_material=False, config=None, relation_turns=None,
+                     assessment=False):
     from scripts.learning import prompt_key
+    from scripts.learning_followup_holdout import training_rows
     from scripts.learning_worker import families
 
+    if not assessment:
+        observations = training_rows(db, observations, config=config)
     if not holdout:
         return observations
     contains_holdout, prompts = _holdout_text_matches(holdout)

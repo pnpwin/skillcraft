@@ -544,8 +544,11 @@ retention, tools or publication. Remove the setting or set it to `false`
 and re-enable to withdraw. A new approval starts a new window, even for
 the same settings. The automatic preset remains unchanged.
 
-At this stage the scheduled worker only records the [publication boundary](continuous-outcomes.md#follow-up-window)
-in the shared Learning journal. It does not sample a task or call a model.
+After the [publication boundary](continuous-outcomes.md#follow-up-window),
+Learning can set aside a self-contained text task from a new session.
+Selection uses the existing redacted excerpts in the journal. It requires
+no new retention setting and makes no model calls. Hermes needs automatic
+import and approval in the project and the original profile.
 
 ### Optional benefit judge
 

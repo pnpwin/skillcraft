@@ -368,7 +368,8 @@ def _entries(db, config, *, original=None, for_dispatch=False, assessment=False,
         return []
     relations = _holdout_relation_turns(db, config)
     eligible = [row for row in entries if not _relation_holdout_turn(row, relations)]
-    eligible = list(_without_holdout(db, eligible, holdout, relation_turns=relations))
+    eligible = list(_without_holdout(db, eligible, holdout, relation_turns=relations,
+                                     config=config, assessment=assessment))
     if assessment:
         return eligible  # Each completed attempt, with no preceding dialogue.
     from scripts.learning_dialogue import attach_previous_dialogue

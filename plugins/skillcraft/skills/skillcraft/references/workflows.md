@@ -464,6 +464,12 @@ flowchart TD
     PROSPECT -->|Yes| PUBLISHED{"Catalog confirmed, live source and required snapshots match?"}
     PUBLISHED -->|No| NO_WINDOW["No sampling window for this version"]
     PUBLISHED -->|Yes| WINDOW["Open a prospective window or preserve the existing one under the same grant"]
+    WINDOW --> LATER{"New live session, first complete text task and exact published read?"}
+    LATER -->|No| OBSERVE_ONLY["Keep eligible observations and report exclusions"]
+    LATER -->|Yes| RESERVE["Reserve the task and exclude related training inputs"]
+    RESERVE --> INDEPENDENT{"Still approved, independent of protected cases and available in the original journal?"}
+    INDEPENDENT -->|No| OBSERVE_ONLY
+    INDEPENDENT -->|Yes| SAMPLE_READY["Keep one ready task per publication, client and profile"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON

@@ -570,6 +570,82 @@ class LearningCaptureTests(unittest.TestCase):
             self.assertTrue(all('echo transient' not in path.read_text()
                                 and 'bounded result' not in path.read_text() for path in state_files))
 
+    def test_native_first_turn_reports_creation_on_direct_stop_only(self):
+        project = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        profile = Path.home() / '.codex'
+        session = '01234567-aaaa-7111-bbbb-012345678901'
+        turn = '11234567-aaaa-7111-bbbb-012345678901'
+        rollout = profile / 'sessions' / f'rollout-fixture-{session}.jsonl'
+        rollout.parent.mkdir(parents=True)
+        stamp = '2026-12-09T14:00:01.100Z'
+        base = {'cwd': str(project), 'session_id': session, 'turn_id': turn, 'transcript_path': str(rollout)}
+        header = {'id': session, 'session_id': session, 'thread_source': 'user', 'cwd': str(project),
+                  'timestamp': '2026-12-09T14:00:00.250Z'}
+        root = {'turn_id': turn, 'root_turn_id': turn, 'thread_id': session}
+        request = {'turn_id': turn, 'content_item_kinds': ['user.text']}
+        final = {'turn_id': turn, 'content_item_kinds': ['unknown']}
+        entry = 'internal_chat_message_metadata_passthrough'
+        rows = [
+            ('event_msg', {'type': 'task_started', **root, 'started_at': 1796824801,
+                           'turn_attribution': {**root, 'turn_trigger': 'exec'}}),
+            ('response_item', {'type': 'message', 'role': 'user',
+                               entry: {**request, 'content_item_kinds': ['environments.environment_context']}}),
+            ('turn_context', root),
+            ('response_item', {'type': 'message', 'role': 'user', entry: request,
+                               'content': [{'type': 'input_text', 'text': 'Fixture'}]}),
+            ('response_item', {'type': 'message', 'role': 'assistant', 'phase': 'final_answer', entry: final,
+                               'content': [{'type': 'output_text', 'text': 'Answer'}]}),
+        ]
+        with mock.patch.dict(os.environ, {'CODEX_HOME': str(profile)}), \
+                mock.patch.object(capture, 'installed_user_plugin', return_value=True), \
+                mock.patch.object(capture, 'python_executable', return_value='python'), \
+                mock.patch.object(capture, 'inventory', return_value={
+                    'root': str(project), 'versions': [], 'automation': True}), \
+                mock.patch.object(capture, 'reconcile', return_value={'status': 'reconciled'}), \
+                mock.patch.object(capture, 'observe', return_value=True) as observe:
+            for name in ('cli', 'desktop', 'fork', 'ongoing', 'earlier', 'bad-date', 'gap', 'wrong-answer',
+                         'image', 'file', 'unknown-origin', 'resumed', 'bounded-tail'):
+                with self.subTest(name=name), mock.patch.dict(os.environ, {'PLUGIN_DATA': str(project / name)}):
+                    meta = {**header, 'source': 'exec', 'originator': 'codex_exec'}
+                    native = rows.copy()
+                    if name == 'desktop':
+                        meta.update(source='vscode', originator='Codex Desktop')
+                        native[0] = ('event_msg', {**native[0][1], 'turn_attribution': {
+                            **root, 'turn_trigger': 'composer'}})
+                    if name == 'fork':
+                        meta['forked_from_id'] = 'another-session'
+                    if name == 'ongoing':
+                        native[0] = ('event_msg', {**native[0][1], 'turn_attribution': {
+                            **root, 'turn_trigger': 'goal'}})
+                    if name == 'earlier':
+                        native.insert(0, ('event_msg', {'type': 'task_started', 'turn_id': 'earlier'}))
+                    if name == 'bad-date':
+                        meta['timestamp'] = '2026-12-09T14:00:00'
+                    if name in ('image', 'file'):
+                        native[3] = ('response_item', {**native[3][1], entry: {
+                            **request, 'content_item_kinds': ['user.text', f'user.{name}']}})
+                    if name == 'unknown-origin':
+                        meta.update(source='cli', originator={'opaque': True})
+                    if name == 'resumed':
+                        native += [('event_msg', {'type': 'task_complete', **root}), ('session_meta', meta)]
+                    rollout.write_text(''.join(json.dumps({
+                        'ordinal': index + int(name == 'gap' and index > 1),
+                        'timestamp': stamp, 'type': kind, 'payload': data,
+                    }) + '\n' for index, (kind, data) in enumerate([('session_meta', meta), *native])))
+                    self.invoke({**base, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'Fixture'})
+                    limit = 1024 if name == 'bounded-tail' else capture.TRANSCRIPT_BYTES
+                    with mock.patch.object(capture, 'TRANSCRIPT_BYTES', limit):
+                        self.invoke({**base, 'hook_event_name': 'Stop',
+                                     'last_assistant_message': 'Different' if name == 'wrong-answer' else 'Answer'})
+                    user, assistant = [call.args[2] for call in observe.call_args_list[-2:]]
+                    self.assertEqual((user['role'], assistant['role']), ('user', 'assistant'))
+                    self.assertNotIn('fresh_session_ms', user['capture_facts']['journal'])
+                    facts = assistant['capture_facts']['journal']
+                    if name in ('cli', 'desktop'):
+                        self.assertEqual(facts.get('fresh_session_ms'), 1796824800250)
+                    else:
+                        self.assertNotIn('fresh_session_ms', facts)
+
     def test_codex_hook_only_or_conflicting_completion_disables_native_evidence(self):
         cases = (
             [{'tool_name': 'apply_patch', 'tool_use_id': 'late', 'tool_response': {}}],
